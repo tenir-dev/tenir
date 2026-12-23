@@ -1,0 +1,12 @@
+# expect: model | write type: model to serve a model
+# expect: traffic | only a model has classes of calls
+# expect: allocation.gpus | only a model holds GPUs
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/notes:1.0
+model: { source: hf://Qwen/Qwen3-8B }
+traffic:
+  chat: { shape: { prompt: 2000, output: 300 }, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
+allocation: { cpu: "1", memory: 1Gi, atOnce: 1, gpus: { nvidia-l4: 1 } }

@@ -1,0 +1,6 @@
+# expect: model.name | is 31 characters: a model's name has at most 30
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: { source: hf://Qwen/Qwen3-8B, name: support-assistant-for-customers }

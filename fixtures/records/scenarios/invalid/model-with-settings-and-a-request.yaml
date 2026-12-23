@@ -1,0 +1,9 @@
+# expect: settings | a model has no environment to set
+# expect: request | a model gets messages
+kind: Scenario
+version: v1alpha1
+settings: { LANGUAGE: en }
+request: { path: /healthz }
+messages:
+  - { role: user, content: "How do I reset my VPN token?" }
+check: { output: token }

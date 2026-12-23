@@ -352,7 +352,7 @@ fn plan_by(
         .collect();
     let may_run = |kind: WorkloadType| charter.may_run.iter().any(|m| m.kind == kind);
     // The types with a workload on the cluster: accepted, of a type that the
-    // charter allows, or an agent that is placed.
+    // charter allows, or an agent or a model that is placed.
     let mut kinds: BTreeSet<WorkloadType> = record
         .workloads
         .values()
@@ -361,6 +361,13 @@ fn plan_by(
         .collect();
     if !placed_agents.is_empty() {
         kinds.insert(WorkloadType::Agent);
+    }
+    if record
+        .platforms
+        .get(cluster)
+        .is_some_and(|p| !p.models.is_empty())
+    {
+        kinds.insert(WorkloadType::Model);
     }
     let needs = Needs::by(table, kinds.iter().copied());
     let tasks = kinds.contains(&WorkloadType::Task);
@@ -1938,6 +1945,29 @@ mod tests {
             .iter()
             .map(|p| (p.component.name.as_str(), p.phase))
             .collect()
+    }
+
+    /// A model that is placed keeps what its type needs, whatever becomes of
+    /// its file and of the charter's permission.
+    #[test]
+    fn a_placed_model_keeps_the_packs_of_its_type() {
+        let packs = Index::builtin().unwrap();
+        let mut record = record(&[WorkloadType::Agent]);
+        record.workloads.clear();
+        let planned = |record: &Snapshot| {
+            let plan = plan_by(agents_need_nothing, record, &lab(), &packs, &inputs());
+            plan.components
+                .iter()
+                .map(|p| p.component.name.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(planned(&record), Vec::<String>::new());
+        let placed = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/platforms/valid/models.yaml");
+        let placed: tenir_record::Platform =
+            tenir_record::from_yaml(&std::fs::read_to_string(placed).unwrap()).unwrap();
+        record.platforms.get_mut(&lab()).unwrap().models = placed.models;
+        assert_eq!(planned(&record), ["argo-cd", "tenir"]);
     }
 
     #[test]

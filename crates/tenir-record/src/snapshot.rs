@@ -16,11 +16,12 @@ use crate::changelog::ChangelogEntry;
 use crate::charter::Charter;
 use crate::decision::Decision;
 use crate::layout::{PathError, RecordPath, RelPath};
+use crate::model::{name_problems, team_problem};
 use crate::name::{Id, Name};
 use crate::parse::{Validate, from_yaml};
 use crate::patch::LocalPatch;
 use crate::platform::Platform;
-use crate::scenario::Scenario;
+use crate::scenario::{Check, Scenario};
 use crate::values::WorkloadRef;
 use crate::workload::Workload;
 
@@ -345,6 +346,9 @@ impl Loader {
         for (workload_ref, workload) in std::mem::take(&mut self.workloads) {
             if let Some(workload) = workload {
                 let scenarios = by_workload.remove(&workload_ref).unwrap_or_default();
+                if workload.model.is_some() {
+                    self.model(&workload_ref, &scenarios);
+                }
                 self.snapshot.workloads.insert(
                     workload_ref,
                     WorkloadDir {
@@ -355,6 +359,33 @@ impl Loader {
             }
         }
         (self.snapshot, self.errors)
+    }
+
+    /// What is wrong with a model that only its place in the repository
+    /// tells: the names of its folders, which name what runs in the cluster,
+    /// and a scenario that has the task of another team ask its questions.
+    fn model(&mut self, model: &WorkloadRef, scenarios: &BTreeMap<Name, Scenario>) {
+        let path = format!("workloads/{model}/workload.yaml");
+        for why in name_problems(&model.name) {
+            self.error(&path, "", format!("the name of its folder {why}"));
+        }
+        if let Some(why) = team_problem(&model.team) {
+            self.error(&path, "team", why);
+        }
+        for (name, scenario) in scenarios {
+            if let Some(Check::Task(task)) = &scenario.check
+                && task.team != model.team
+            {
+                self.error(
+                    &format!("workloads/{model}/scenarios/{name}/scenario.yaml"),
+                    "check.task",
+                    format!(
+                        "{task} is a task of another team: name one of {}'s own",
+                        model.team
+                    ),
+                );
+            }
+        }
     }
 }
 

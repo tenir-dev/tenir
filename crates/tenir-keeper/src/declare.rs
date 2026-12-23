@@ -150,6 +150,10 @@ where
             if !drafts(dir.workload.workload_type) {
                 continue;
             }
+            // Only a model names no image, and Tenir drafts none.
+            let Some(image) = dir.workload.image.as_ref().map(ToString::to_string) else {
+                continue;
+            };
             let refused = refusal(charter, &workload, &status.author);
             if let Some(reason) = refused {
                 host.comment(&status.change, &format!("{reason}\n\n{REFUSED}"))
@@ -161,7 +165,6 @@ where
                     reason,
                 });
             } else {
-                let image = dir.workload.image.to_string();
                 let said = match dir.workload.workload_type {
                     WorkloadType::Agent => {
                         let stage = match charter.registry() {

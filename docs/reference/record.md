@@ -339,19 +339,21 @@ One of: `task` or `agent` or `model`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `allocation` | `WorkloadAllocation` | no | What one run of a task, or one running session of an agent, may use, out of the team's allocation. |
-| `askFirst` | list of `AskFirst` | no | What Tenir must ask the owner before changing. Without it, a task asks about its image, model, tools, hosts and repositories, and an agent about its image, model, tools, hosts, agents and callers. |
-| `image` | `ImageRef` | yes | The image. A declaration may name a tag; an accepted workload is pinned by digest. Where the charter names a registry, an accepted agent's image is under it: Tenir copies a declared image there by its digest, and the gate refuses an agent's file that names an image outside it. |
+| `allocation` | `WorkloadShare` | no | What the workload may use, out of the team's allocation: one run of a task, one running session of an agent, or the whole of a model. |
+| `askFirst` | list of `AskFirst` | no | What Tenir must ask the owner before changing. Without it, a task asks about its image, model, tools, hosts and repositories, and an agent about its image, model, tools, hosts, agents and callers. A model has none: its team accepts each change of its file. |
+| `image` | `ImageRef` | no | The image of a task or an agent, which must have one. A declaration may name a tag; an accepted workload is pinned by digest. Where the charter names a registry, an accepted agent's image is under it: Tenir copies a declared image there by its digest, and the gate refuses an agent's file that names an image outside it. A model has `model` instead. |
 | `keep` | `Keep` | no | What each session of an agent keeps. Only an agent has it. |
 | `kind` | `WorkloadKind` | yes |  |
+| `model` | `Model` | no | The model to serve. Only a model has it, and must. |
 | `pass` | `PassRule` | no | How many runs of each scenario must pass, out of how many. |
-| `reach` | `WorkloadReach` | no |  |
-| `run` | `Run` | no | How a task runs. An agent has `serve` instead. |
-| `serve` | `Serve` | no | How an agent is called, per session or per tenant. Only an agent has it. |
+| `reach` | `WorkloadReach` | no | What a task or an agent may reach. A model reaches nothing. |
+| `run` | `Run` | no | How a task runs. An agent and a model have `serve` instead. |
+| `serve` | `Serve` | no | How an agent is called, per session or per tenant, or who may call a model, which has `callers` here and nothing else. A task has none. |
 | `team` | `Name` | yes | The team that owns the workload. It names the directory: `workloads/<team>/<name>/`. |
+| `traffic` | map of `TrafficClass` | no | The classes of a model's calls, by their names. The order is their priority: when there is no room for all, the first class with an `slo` is served first, and a sheddable one after all of those. A model has at least one class with an `slo`, and only a model has any. |
 | `type` | `WorkloadType` | yes |  |
 | `version` | `Version` | yes |  |
-| `whileOpen` | `WhileOpen` | no | What runs while a decision about the workload is open. |
+| `whileOpen` | `WhileOpen` | no | What runs while a decision about the workload is open. A model has none: it goes on answering. |
 
 ### `AskFirst`
 
@@ -402,6 +404,35 @@ An absolute directory that a session keeps, such as /data.
 
 One of: string.
 
+### `Latency`
+
+A short time such as 50ms, 1s or 1.5s.
+
+One of: string.
+
+### `Model`
+
+The model to serve.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `name` | `Name` | no | The name that callers send as `model`: at most 30 lowercase letters, digits and inner hyphens, starting with a letter. |
+| `source` | `ModelSource` | yes | Where the model's files are. A declaration may leave the revision of one on Hugging Face out, or name a branch; an accepted model names the full commit. |
+
+### `ModelAllocation`
+
+What a model may use, out of the team's allocation.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `gpus` | object | yes | The most GPUs that the model may hold at once, by type, those that prove a change of it included. Its CPU and memory are what the charter gives with each GPU. |
+
+### `ModelSource`
+
+Where a model's files are: hf://owner/model:revision, s3://bucket/folder or pvc://claim/folder.
+
+One of: string.
+
 ### `Name`
 
 Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.
@@ -419,6 +450,12 @@ One of: string.
 What one actor serves.
 
 One of: `session` or `tenant`.
+
+### `Percent`
+
+A share of the calls, such as 99% or 99.5%.
+
+One of: string.
 
 ### `Quantity`
 
@@ -464,6 +501,44 @@ How many sessions of an agent may exist, and how long an idle one is kept.
 | `expireAfter` | `Duration` | no | How long a session that gets no request is kept before it is deleted with its files. Without it, 7 days. A caller that comes back with the same session name gets a new, empty session. |
 | `max` | integer | no | The most sessions that may exist, running or suspended. Without it, 100. |
 
+### `Shape`
+
+What a call of a class looks like, in tokens. A token is about four characters of English.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `gap` | `Duration` | no | For a conversation: how long passes between an answer and the next call. |
+| `output` | integer | yes | How long the answer is. |
+| `prompt` | `Tokens` | yes | How long the prompt is: a number, or a range such as `30000-100000`. |
+| `sharedPrefix` | integer | no | How much of the prompt's start every call of the class shares, such as the instructions. Left out when they share none. |
+| `turns` | integer | no | For a conversation: how many calls it makes, each with what was said before. |
+
+### `Slo`
+
+What the calls of a class are promised. It has all three.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `goodput` | `Percent` | yes | The share of the calls that must meet both. |
+| `tpot` | `Latency` | yes | The longest time for each token after the first. |
+| `ttft` | `Latency` | yes | The longest time to the first token of the answer. |
+
+### `Tokens`
+
+How many tokens: a number, or a range such as 30000-100000.
+
+One of: integer or string.
+
+### `TrafficClass`
+
+One class of calls to a model. It has `shape`, and either `slo` or `sheddable: true`.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `shape` | `Shape` | yes | What a call of the class looks like, roughly. Tenir measures the model with calls of this shape. |
+| `sheddable` | boolean | no | Promises nothing: the calls are answered when there is room, and refused first when there is none. |
+| `slo` | `Slo` | no | What the calls are promised. |
+
 ### `UrlPath`
 
 A path on the agent's HTTP server, such as /healthz.
@@ -507,6 +582,12 @@ A workload by team and name, such as growth/release-notes.
 
 One of: string.
 
+### `WorkloadShare`
+
+What a workload may use: `cpu`, `memory` and `atOnce` for a task or an agent, and `gpus` for a model.
+
+One of: `WorkloadAllocation` or `ModelAllocation`.
+
 ### `WorkloadType`
 
 The kinds of workload: a task runs to its end, an agent serves HTTP until it is retired, and a model answers prompts until it is retired.
@@ -517,9 +598,10 @@ One of: `task` or `agent` or `model`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `check` | `Check` | no | How a run of a task is judged, or the answer to an agent's single request. An agent's steps carry a check each. |
-| `goal` | string | yes | What the agent is asked to achieve. |
+| `check` | `Check` | no | How a run of a task is judged, the answer to an agent's single request, or a model's answer. An agent's steps carry a check each. |
+| `goal` | string | no | What the agent is asked to achieve. The scenario of a task or an agent must have it. For a model it is a note that nobody sends. |
 | `kind` | `ScenarioKind` | yes |  |
+| `messages` | list of `Message` | no | The messages that a model's scenario sends, the last one a user's. Its `check` is `output`, on the answer to them. |
 | `request` | `Request` | no | The request of an agent's scenario that has one request and no steps. |
 | `runs` | integer | no | How many times the scenario runs. Without it, the workload's pass rule gives the number. |
 | `settings` | map of string | no | Environment variables for the run of a task. |
@@ -539,7 +621,16 @@ What an answer must look like.
 
 How a run of the scenario is judged. Exactly one.
 
-One of: object or object or object or object.
+One of: object or object or object or object or object.
+
+### `Message`
+
+One message of a conversation with a model.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `content` | string | yes |  |
+| `role` | `Role` | yes | Who says it. |
 
 ### `Method`
 
@@ -554,6 +645,12 @@ One request to an agent's session.
 | `body` | string | no | The request's body. |
 | `method` | `Method` | no | The HTTP method. Without it, `GET`. |
 | `path` | `UrlPath` | yes | The path on the agent's server. |
+
+### `Role`
+
+Who says a message to a model.
+
+One of: `system` or `user` or `assistant`.
 
 ### `ScenarioKind`
 
@@ -580,6 +677,12 @@ One of: string.
 The version of every record file. A change to the shape of a file after the first tagged release comes with a new version and a migration note.
 
 One of: `v1alpha1`.
+
+### `WorkloadRef`
+
+A workload by team and name, such as growth/release-notes.
+
+One of: string.
 
 ## `decisions/<id>.yaml`
 
@@ -909,6 +1012,12 @@ How the prompts already read are stored on the GPU.
 
 One of: `fp8`.
 
+### `Latency`
+
+A short time such as 50ms, 1s or 1.5s.
+
+One of: string.
+
 ### `ModelGpu`
 
 The GPUs of one copy of a model.
@@ -966,6 +1075,12 @@ What one actor serves.
 
 One of: `session` or `tenant`.
 
+### `Percent`
+
+A share of the calls, such as 99% or 99.5%.
+
+One of: string.
+
 ### `Phase`
 
 Which of its pack's steps a change goes through.
@@ -1016,13 +1131,26 @@ An agent as it was placed: everything of its accepted file that renders. Its fil
 | `version` | `Name` | no | The name of the version this entry's form is, the one new sessions get, when it is not the name its image gives ([`image_version_name`]): set on a version that was placed beside another, whose name was chosen then. Absent on an agent's first version, whose name its image gives, as it always did. |
 | `workload` | `WorkloadRef` | yes |  |
 
-### `PlacedModel`
+### `PlacedClass`
 
-A model on the platform.
+A class of a placed model, with either `slo` or `sheddable: true`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
+| `name` | `Name` | yes | The name that a call gives in its `Tenir-Class` header. |
+| `sheddable` | boolean | no | Promises nothing: the calls are refused first when there is no room. |
+| `slo` | `Slo` | no | What the calls are promised. |
+
+### `PlacedModel`
+
+A model on the platform: what its accepted file says of its callers and of what they are promised, and the versions that run. What the file says belongs to the model and to no version of it, so a new caller or another SLO starts nothing again.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `callers` | list of `Caller` | yes | Who may call it, as it was accepted. |
+| `classes` | list of `PlacedClass` | yes | The classes of its calls and what each is promised, as they were accepted, in the order of their priority. |
 | `name` | `Name` | yes | The model's name in the team's folder. |
+| `servedName` | `Name` | yes | The name that callers send as `model`, as it was accepted. |
 | `team` | `Name` | yes | The team that owns the model. |
 | `versions` | list of `ModelVersion` | yes | The versions that run: one, or two while one takes over from the other. |
 
@@ -1072,6 +1200,16 @@ How many sessions of an agent may exist, and how long an idle one is kept.
 | --- | --- | --- | --- |
 | `expireAfter` | `Duration` | no | How long a session that gets no request is kept before it is deleted with its files. Without it, 7 days. A caller that comes back with the same session name gets a new, empty session. |
 | `max` | integer | no | The most sessions that may exist, running or suspended. Without it, 100. |
+
+### `Slo`
+
+What the calls of a class are promised. It has all three.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `goodput` | `Percent` | yes | The share of the calls that must meet both. |
+| `tpot` | `Latency` | yes | The longest time for each token after the first. |
+| `ttft` | `Latency` | yes | The longest time to the first token of the answer. |
 
 ### `Timestamp`
 

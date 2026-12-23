@@ -8,6 +8,11 @@
 //! models:
 //!   - team: support
 //!     name: support-assistant
+//!     servedName: support-assistant   # what callers send as "model"
+//!     callers: [growth/triage, "pod:support-apps/assistant"]
+//!     classes:                        # the first class matters most
+//!       - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
+//!       - { name: batch, sheddable: true }
 //!     versions:
 //!       - id: fa78ff25
 //!         source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
@@ -27,13 +32,18 @@
 //! settings always have the same id, and a change of any of them is another
 //! version, which runs beside the one that serves until it is proven.
 
+use std::collections::BTreeSet;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::agent::Caller;
 use crate::name::Name;
 use crate::parse::Errors;
+use crate::traffic::{PlacedClass, check_classes};
 use crate::values::{ModelSource, Quantity, WorkloadRef};
+use crate::workload::{Workload, callers_once};
 
 /// The most characters in a model's name. The cluster runs each version
 /// under the name and the version's id, and other names are made from that
@@ -44,11 +54,44 @@ pub const NAME_MAX: usize = 30;
 /// is `tenir-models-<team>`, inside Kubernetes's 63.
 pub const TEAM_NAME_MAX: usize = 50;
 
+/// How many characters the id of a version has.
+pub const ID_LEN: usize = 8;
+
+/// What is wrong with the name of a model, in the platform file or in the
+/// workload's: this is the one place that says it.
+pub fn name_problems(name: &Name) -> Vec<String> {
+    let mut problems = Vec::new();
+    let length = name.as_str().len();
+    if length > NAME_MAX {
+        problems.push(format!(
+            "is {length} characters: a model's name has at most {NAME_MAX}"
+        ));
+    }
+    if name.as_str().starts_with(|c: char| c.is_ascii_digit()) {
+        problems.push(format!(
+            "{name} starts with a digit: a model's name starts with a letter, as its Service's does"
+        ));
+    }
+    problems
+}
+
+/// What is wrong with the name of a team that has a model, in the platform
+/// file or as its folder in the repository.
+pub fn team_problem(team: &Name) -> Option<String> {
+    let length = team.as_str().len();
+    (length > TEAM_NAME_MAX).then(|| {
+        format!("is {length} characters: the name of a team with models has at most {TEAM_NAME_MAX}, so that its namespace tenir-models-<team> stays within Kubernetes's 63")
+    })
+}
+
 /// The most versions of one model at once: the one that serves, and one that
 /// is proving or leaving.
 pub const VERSIONS_MAX: usize = 2;
 
-/// A model on the platform.
+/// A model on the platform: what its accepted file says of its callers and
+/// of what they are promised, and the versions that run. What the file says
+/// belongs to the model and to no version of it, so a new caller or another
+/// SLO starts nothing again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PlacedModel {
@@ -56,6 +99,13 @@ pub struct PlacedModel {
     pub team: Name,
     /// The model's name in the team's folder.
     pub name: Name,
+    /// The name that callers send as `model`, as it was accepted.
+    pub served_name: Name,
+    /// Who may call it, as it was accepted.
+    pub callers: Vec<Caller>,
+    /// The classes of its calls and what each is promised, as they were
+    /// accepted, in the order of their priority.
+    pub classes: Vec<PlacedClass>,
     /// The versions that run: one, or two while one takes over from the
     /// other.
     pub versions: Vec<ModelVersion>,
@@ -165,6 +215,68 @@ pub enum ModelPhase {
 }
 
 impl PlacedModel {
+    /// The entry for `accepted`, the file of `workload`, with the versions
+    /// that run.
+    pub fn of(
+        workload: &WorkloadRef,
+        accepted: &Workload,
+        versions: Vec<ModelVersion>,
+    ) -> Result<Self, String> {
+        let model = accepted
+            .model
+            .as_ref()
+            .ok_or_else(|| format!("{workload} is not a model"))?;
+        Ok(Self {
+            team: workload.team.clone(),
+            name: workload.name.clone(),
+            served_name: model
+                .name
+                .clone()
+                .ok_or_else(|| format!("{workload} has no model.name"))?,
+            callers: model.callers.clone(),
+            classes: classes_of(model),
+            versions,
+        })
+    }
+
+    /// The fields of `accepted` that this entry does not hold as they are,
+    /// by their names in the workload file; empty when the entry is the
+    /// accepted file's. The callers are compared as a set, and the classes
+    /// in their order, which is their priority.
+    ///
+    /// The source is held when a version that stays has it, and no version
+    /// that is being proven has another: while a new one is proven, the one
+    /// that serves still has the old source. So a file that is put back while
+    /// its change is proven differs until that version is gone.
+    ///
+    /// An empty answer is not yet "equal". The GPUs that the file allows and
+    /// the lengths of its shapes are in no entry: whoever judges a placement
+    /// compares them with the versions' GPUs and `maxModelLen`.
+    pub fn differs(&self, accepted: &Workload) -> Vec<&'static str> {
+        let Some(model) = &accepted.model else {
+            return vec!["type"];
+        };
+        let set = |callers: &[Caller]| callers.iter().cloned().collect::<BTreeSet<_>>();
+        let accepted_source = |v: &ModelVersion| v.source == model.source;
+        let held = self
+            .versions
+            .iter()
+            .any(|v| v.phase != ModelPhase::Leaving && accepted_source(v))
+            && self
+                .versions
+                .iter()
+                .all(|v| v.phase != ModelPhase::Proving || accepted_source(v));
+        [
+            ("model.source", !held),
+            ("model.name", Some(&self.served_name) != model.name.as_ref()),
+            ("serve.callers", set(&self.callers) != set(&model.callers)),
+            ("traffic", self.classes != classes_of(model)),
+        ]
+        .into_iter()
+        .filter_map(|(field, differs)| differs.then_some(field))
+        .collect()
+    }
+
     /// The model by team and name.
     pub fn workload(&self) -> WorkloadRef {
         WorkloadRef {
@@ -175,26 +287,27 @@ impl PlacedModel {
 
     /// What is wrong with the entry, each under `field`.
     pub(crate) fn validate(&self, errors: &mut Errors, field: &str) {
-        let length = self.name.as_str().len();
-        if length > NAME_MAX {
+        for (key, name) in [("name", &self.name), ("servedName", &self.served_name)] {
+            for why in name_problems(name) {
+                errors.push(format!("{field}.{key}"), why);
+            }
+        }
+        if let Some(why) = team_problem(&self.team) {
+            errors.push(format!("{field}.team"), why);
+        }
+        if self.callers.is_empty() {
             errors.push(
-                format!("{field}.name"),
-                format!("is {length} characters: a model's name has at most {NAME_MAX}"),
+                format!("{field}.callers"),
+                "must have at least one caller: a model that nobody may call is not placed",
             );
         }
-        if self.name.as_str().starts_with(|c: char| c.is_ascii_digit()) {
-            errors.push(
-                format!("{field}.name"),
-                format!("{} starts with a digit: a model's name starts with a letter, as its Service's does", self.name),
-            );
-        }
-        let length = self.team.as_str().len();
-        if length > TEAM_NAME_MAX {
-            errors.push(
-                format!("{field}.team"),
-                format!("is {length} characters: the name of a team with models has at most {TEAM_NAME_MAX}, so that its namespace tenir-models-<team> stays within Kubernetes's 63"),
-            );
-        }
+        callers_once(errors, &format!("{field}.callers"), &self.callers);
+        check_classes(
+            errors,
+            &format!("{field}.classes"),
+            self.classes.iter().map(|c| (&c.name, &c.promise)),
+            |i, _| format!("{field}.classes[{i}].name"),
+        );
         match self.versions.len() {
             0 => errors.push(
                 format!("{field}.versions"),
@@ -241,6 +354,18 @@ impl PlacedModel {
             );
         }
     }
+}
+
+/// The classes of an accepted model as its entry holds them.
+fn classes_of(model: &crate::workload::ModelWorkload) -> Vec<PlacedClass> {
+    model
+        .traffic
+        .iter()
+        .map(|(name, class)| PlacedClass {
+            name: name.clone(),
+            promise: class.promise.clone(),
+        })
+        .collect()
 }
 
 impl ModelVersion {

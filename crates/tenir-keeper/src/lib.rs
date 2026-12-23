@@ -1162,12 +1162,16 @@ where
             if waits {
                 continue;
             }
+            // Only a model names no image, and Tenir drafts none.
+            let Some(image) = dir.workload.image.as_ref().map(ToString::to_string) else {
+                continue;
+            };
             let declaration = declare::Declaration {
                 change: status.change.clone(),
                 workload: workload.clone(),
                 author: status.author.clone(),
                 head: status.head.clone(),
-                image: dir.workload.image.to_string(),
+                image,
                 declared: dir.workload.clone(),
             };
             // The author must still be on the team, by the charter on main,
@@ -1333,13 +1337,10 @@ where
             // A draft without its image read would name no digest, which the
             // gate refuses: Tenir says what is missing, keeps the
             // declaration open and tries again.
-            let unread = found.unread.clone().or_else(|| {
-                completed
-                    .image
-                    .digest()
-                    .is_none()
-                    .then(|| found.notes.join(" "))
-            });
+            let unread = found
+                .unread
+                .clone()
+                .or_else(|| draft::unpinned(&completed).then(|| found.notes.join(" ")));
             if let Some(why) = unread {
                 self.hold_draft(&status, &workload, &comments, charter, why)
                     .await?;
@@ -1437,10 +1438,12 @@ where
             .map(|(_, d)| &d.workload)
             .collect();
         let agent = draft::complete_agent(&dir.workload, found, charter, &others);
-        if agent.completed.image.digest().is_none() {
+        if let Some(image) = &agent.completed.image
+            && image.digest().is_none()
+        {
             return Err(format!(
                 "Tenir read the image, but the draft would name {} with no digest, which the gate refuses.",
-                agent.completed.image
+                image
             ));
         }
         Ok(agent)
@@ -1604,7 +1607,7 @@ where
     ) -> bool {
         let now = head
             .workload(workload.team.as_str(), workload.name.as_str())
-            .map(|d| d.workload.image.clone());
+            .and_then(|d| d.workload.image.clone());
         let key = (
             number,
             format!("image {}", draft.on.0),
@@ -1618,7 +1621,7 @@ where
         };
         let was = then
             .workload(workload.team.as_str(), workload.name.as_str())
-            .map(|d| d.workload.image.clone());
+            .and_then(|d| d.workload.image.clone());
         let changed = now.is_some() && was.is_some() && now != was;
         if let Ok(mut trying) = self.trying.lock() {
             trying.saw_moved(key, changed);

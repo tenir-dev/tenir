@@ -635,7 +635,14 @@ pub fn card(
             });
         }
     };
-    line("image", workload.image.to_string());
+    line(
+        "image",
+        workload
+            .image
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+    );
     if let Some(placed) = placed {
         line("wrapped", placed.image.to_string());
         line("command", placed.command.join(" "));
@@ -674,7 +681,7 @@ pub fn card(
         (WorkloadType::Agent, None) => {
             line("serves", "an agent, one copy per session".to_owned());
         }
-        // What a model serves is not in its file yet.
+        // Told once a model can be placed.
         (WorkloadType::Model, _) => {}
         (WorkloadType::Task, _) => {
             let when = workload

@@ -1,0 +1,7 @@
+# expect: askFirst | its team accepts each change
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: { source: hf://Qwen/Qwen3-8B }
+askFirst: [model]

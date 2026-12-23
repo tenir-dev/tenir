@@ -14,6 +14,10 @@ components:
 models:
   - team: growth
     name: support-assistant
+    servedName: support-assistant
+    callers: [growth/triage]
+    classes:
+      - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
     versions:
       - id: 5e4673b0
         source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5

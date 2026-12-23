@@ -391,7 +391,7 @@ where
         };
         let declared = size_of(&ran);
         let hash = entry_hash(entry);
-        let carry = run_key(entry, &dir.workload.image.to_string());
+        let carry = run_key(entry, &declaration.image);
         let Some(run) = trials.agent_trial(declaration, &hash).await else {
             return Ok(Step::Card(None));
         };

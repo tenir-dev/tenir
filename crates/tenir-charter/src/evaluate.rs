@@ -19,7 +19,7 @@ use tenir_record::agent::{
 use tenir_record::charter::{Authority, Charter, Sandbox, WorkloadType};
 use tenir_record::decision::Crew;
 use tenir_record::snapshot::{RecordError, Snapshot};
-use tenir_record::values::{Login, WorkloadRef};
+use tenir_record::values::{ImageRef, Login, WorkloadRef};
 use tenir_record::workload::{Completeness, Workload};
 use tenir_record::{ChangeClass, Id, Name, UndoKind};
 
@@ -1239,10 +1239,11 @@ fn agent_charter_faults(
 fn image_outside_registry(workload: &Workload, charter: &Charter) -> Option<String> {
     let registry = charter.registry()?;
     let under = format!("{}/", registry.wraps().as_str().trim_end_matches('/'));
-    (!workload.image.as_str().starts_with(&under)).then(|| {
+    let image = workload.image.as_ref()?;
+    (!image.as_str().starts_with(&under)).then(|| {
         format!(
             "the agent's image {} is not in the charter's registry, {}: declare the image instead, with tenir declare --agent, and Tenir copies it there by its digest and drafts the agent's file",
-            workload.image,
+            image,
             registry.wraps()
         )
     })
@@ -1295,8 +1296,9 @@ fn agent_render_faults(
             team.len()
         )));
     }
-    let image = workload.image.as_str();
-    if image.len() > IMAGE_CHARS_MAX {
+    if let Some(image) = workload.image.as_ref().map(ImageRef::as_str)
+        && image.len() > IMAGE_CHARS_MAX
+    {
         faults.push(("image", format!(
             "the image reference has {} characters, and Agent Substrate's API accepts at most {IMAGE_CHARS_MAX}",
             image.len()
@@ -1438,11 +1440,13 @@ mod tests {
             tenir_record::parse::from_yaml(DIGEST_BOT).expect("the workload reads");
         let mut with = charter("{ host: api.openai.com, env: OPENAI_API_KEY }");
         assert_eq!(image_outside_registry(&workload, &with), None);
-        workload.image = tenir_record::values::ImageRef::parse(&format!(
-            "docker.io/acme/digest-bot@sha256:{}",
-            "61".repeat(32)
-        ))
-        .unwrap();
+        workload.image = Some(
+            tenir_record::values::ImageRef::parse(&format!(
+                "docker.io/acme/digest-bot@sha256:{}",
+                "61".repeat(32)
+            ))
+            .unwrap(),
+        );
         let why = image_outside_registry(&workload, &with).expect("refused");
         assert!(why.contains("declare the image instead"), "{why}");
         with.registry = None;

@@ -2072,7 +2072,8 @@ fn by_hand(keeper_repo: &std::path::Path, image: &str) -> anyhow::Result<String>
         .context("notes' file")?
         .workload
         .clone();
-    file.image = tenir_record::values::ImageRef::parse(image).map_err(|e| anyhow::anyhow!(e))?;
+    file.image =
+        Some(tenir_record::values::ImageRef::parse(image).map_err(|e| anyhow::anyhow!(e))?);
     file.allocation = Some(tenir_record::workload::WorkloadAllocation {
         cpu: tenir_record::values::Quantity::parse("250m").map_err(|e| anyhow::anyhow!(e))?,
         memory: tenir_record::values::Quantity::parse("256Mi").map_err(|e| anyhow::anyhow!(e))?,
@@ -4187,7 +4188,8 @@ where
     )?;
     let file: tenir_record::workload::Workload = tenir_record::parse::from_yaml(&drafted)
         .map_err(|e| anyhow::anyhow!("the drafted file does not read: {e:?}"))?;
-    let staged = file.image.to_string();
+    let image = file.image.as_ref().context("the draft names no image")?;
+    let staged = image.to_string();
     let charter = head.charters.values().next().context("no charter")?;
     let registry = charter
         .registry()
@@ -4198,8 +4200,7 @@ where
         staged.starts_with(&format!("{registry}/")),
         "the draft names {staged}, not an image in the charter's registry {registry}"
     );
-    let staged_digest = file
-        .image
+    let staged_digest = image
         .digest()
         .context("the draft's image has no digest")?
         .to_owned();

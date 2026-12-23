@@ -47,107 +47,322 @@
 //! allocation: { cpu: "1", memory: 2Gi, atOnce: 20 }   # one running session; atOnce sessions run at once
 //! askFirst: [image, model, tools, hosts, agents, callers]
 //! ```
+//!
+//! A model is a workload of type `model`: files that Tenir serves, for calls
+//! that come in the classes of `traffic`. It runs nothing of the team's, so
+//! it has no image, and none of what an image needs:
+//!
+//! ```yaml
+//! kind: Workload
+//! version: v1alpha1
+//! type: model
+//! team: support
+//! model:
+//!   source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+//!   name: support-assistant       # what callers send as "model"
+//! serve: { callers: [growth/triage, "pod:support-apps/assistant"] }
+//! traffic:                        # the first class matters most
+//!   chat:
+//!     shape: { prompt: 2300, sharedPrefix: 2000, output: 250, turns: 8, gap: 60s }
+//!     slo: { ttft: 1s, tpot: 50ms, goodput: 99% }
+//!   batch:
+//!     shape: { prompt: 1500, output: 120 }
+//!     sheddable: true
+//! pass: 9 of 10
+//! allocation: { gpus: { nvidia-h100-80gb: 6 } }
+//! ```
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 
 use crate::Version;
 use crate::agent::{
     Caller, EXPIRE_AFTER_DEFAULT, KeptDir, Per, SESSIONS_MAX_DEFAULT, SessionLimits, UrlPath,
 };
 use crate::charter::WorkloadType;
+use crate::model::name_problems;
 use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate};
-use crate::values::{Duration, GitUrl, Host, ImageRef, Quantity, WorkloadRef};
+use crate::traffic::{NO_CLASS, Traffic};
+use crate::values::{Duration, GitUrl, Host, ImageRef, ModelSource, Quantity, WorkloadRef};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+/// A workload as it is read. A task and an agent have an image, and a model
+/// has `model`: a file with both, or with neither, is not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workload {
     pub kind: WorkloadKind,
     pub version: Version,
-    #[serde(rename = "type")]
     pub workload_type: WorkloadType,
-    /// The team that owns the workload. It names the directory:
-    /// `workloads/<team>/<name>/`.
     pub team: Name,
-    /// The image. A declaration may name a tag; an accepted workload is
-    /// pinned by digest. Where the charter names a registry, an accepted
-    /// agent's image is under it: Tenir copies a declared image there by its
-    /// digest, and the gate refuses an agent's file that names an image
-    /// outside it.
-    pub image: ImageRef,
-    /// How a task runs. An agent has `serve` instead.
-    #[serde(default, skip_serializing_if = "Run::is_empty")]
+    /// The image of a task or an agent. A model has none.
+    pub image: Option<ImageRef>,
+    /// All that a model's file says of the model. Only a model has it, and
+    /// then nothing below but `pass` says anything: its callers and its GPUs
+    /// are here, not in `serve` and `allocation`.
+    pub model: Option<ModelWorkload>,
     pub run: Run,
-    /// How an agent is called, per session or per tenant. Only an agent has
-    /// it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serve: Option<Serve>,
-    /// What each session of an agent keeps. Only an agent has it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep: Option<Keep>,
-    #[serde(default)]
     pub reach: WorkloadReach,
-    /// How many runs of each scenario must pass, out of how many.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pass: Option<PassRule>,
-    /// What one run of a task, or one running session of an agent, may use,
-    /// out of the team's allocation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocation: Option<WorkloadAllocation>,
-    /// What Tenir must ask the owner before changing. Without it, a task
-    /// asks about its image, model, tools, hosts and repositories, and an
-    /// agent about its image, model, tools, hosts, agents and callers.
-    #[serde(default = "AskFirst::defaults")]
-    #[schemars(transform = without_default)]
     pub ask_first: Vec<AskFirst>,
-    /// What runs while a decision about the workload is open.
-    #[serde(default)]
     pub while_open: WhileOpen,
 }
 
-/// A schema without a `default`: what `askFirst` is when the file does not
-/// say depends on the workload's type, which no one value can state.
-fn without_default(schema: &mut Schema) {
-    schema.remove("default");
+/// What a model's file says of the model. A declaration needs the source
+/// alone, and what it leaves out is empty here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelWorkload {
+    /// Where the model's files are.
+    pub source: ModelSource,
+    /// The name that callers send as `model`.
+    pub name: Option<Name>,
+    /// Who may call it.
+    pub callers: Vec<Caller>,
+    /// The classes of its calls, in the order of their priority.
+    pub traffic: Traffic,
+    /// The most GPUs it may hold at once, by type.
+    pub gpus: BTreeMap<Name, u32>,
 }
 
-/// A workload file as it is read: `askFirst` is what its type asks about
-/// when the file does not say, which only the type can tell.
-#[derive(Deserialize)]
+// A workload file as it is written, for each type of workload. Which fields
+// a type has is told by [`Validate::misplaced`], from the file itself.
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct WorkloadFile {
     kind: WorkloadKind,
     version: Version,
     #[serde(rename = "type")]
     workload_type: WorkloadType,
+    /// The team that owns the workload. It names the directory:
+    /// `workloads/<team>/<name>/`.
     team: Name,
-    image: ImageRef,
-    #[serde(default)]
+    /// The image of a task or an agent, which must have one. A declaration
+    /// may name a tag; an accepted workload is pinned by digest. Where the
+    /// charter names a registry, an accepted agent's image is under it: Tenir
+    /// copies a declared image there by its digest, and the gate refuses an
+    /// agent's file that names an image outside it. A model has `model`
+    /// instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image: Option<ImageRef>,
+    /// The model to serve. Only a model has it, and must.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<ModelFile>,
+    /// How a task runs. An agent and a model have `serve` instead.
+    #[serde(default, skip_serializing_if = "Run::is_empty")]
     run: Run,
-    #[serde(default)]
-    serve: Option<Serve>,
-    #[serde(default)]
+    /// How an agent is called, per session or per tenant, or who may call a
+    /// model, which has `callers` here and nothing else. A task has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Serve>")]
+    serve: Option<ServeFile>,
+    /// The classes of a model's calls, by their names. The order is their
+    /// priority: when there is no room for all, the first class with an `slo`
+    /// is served first, and a sheddable one after all of those. A model has at
+    /// least one class with an `slo`, and only a model has any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Traffic")]
+    traffic: Option<Traffic>,
+    /// What each session of an agent keeps. Only an agent has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     keep: Option<Keep>,
-    #[serde(default)]
-    reach: WorkloadReach,
-    #[serde(default)]
+    /// What a task or an agent may reach. A model reaches nothing.
+    #[serde(
+        default,
+        deserialize_with = "said",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "WorkloadReach")]
+    reach: Option<WorkloadReach>,
+    /// How many runs of each scenario must pass, out of how many.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pass: Option<PassRule>,
-    #[serde(default)]
-    allocation: Option<WorkloadAllocation>,
-    #[serde(default)]
+    /// What the workload may use, out of the team's allocation: one run of a
+    /// task, one running session of an agent, or the whole of a model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allocation: Option<AllocationFile>,
+    /// What Tenir must ask the owner before changing. Without it, a task
+    /// asks about its image, model, tools, hosts and repositories, and an
+    /// agent about its image, model, tools, hosts, agents and callers. A
+    /// model has none: its team accepts each change of its file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<AskFirst>")]
     ask_first: Option<Vec<AskFirst>>,
-    #[serde(default)]
-    while_open: WhileOpen,
+    /// What runs while a decision about the workload is open. A model has
+    /// none: it goes on answering.
+    #[serde(
+        default,
+        deserialize_with = "said",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "WhileOpen")]
+    while_open: Option<WhileOpen>,
+}
+
+/// A field that is there: an empty one is an error, as for a field that is
+/// not optional.
+fn said<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// The model to serve.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "the model with its source, such as { source: hf://Qwen/Qwen3-8B }"
+)]
+#[schemars(rename = "Model")]
+struct ModelFile {
+    /// Where the model's files are. A declaration may leave the revision of
+    /// one on Hugging Face out, or name a branch; an accepted model names
+    /// the full commit.
+    source: ModelSource,
+    /// The name that callers send as `model`: at most 30 lowercase letters,
+    /// digits and inner hyphens, starting with a letter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<Name>,
+}
+
+/// `serve`, as each type of workload writes it. It is read as an agent's,
+/// which holds a model's.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ServeFile {
+    Agent(Serve),
+    Model { callers: Vec<Caller> },
+}
+
+impl<'de> Deserialize<'de> for ServeFile {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Serve::deserialize(d).map(ServeFile::Agent)
+    }
+}
+
+/// What a workload may use: `cpu`, `memory` and `atOnce` for a task or an
+/// agent, and `gpus` for a model.
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(rename = "WorkloadShare")]
+enum AllocationFile {
+    Runs(WorkloadAllocation),
+    Model(ModelAllocation),
+}
+
+/// What a model may use, out of the team's allocation.
+#[derive(Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ModelAllocation {
+    /// The most GPUs that the model may hold at once, by type, those that
+    /// prove a change of it included. Its CPU and memory are what the
+    /// charter gives with each GPU.
+    gpus: BTreeMap<Name, u32>,
+}
+
+impl<'de> Deserialize<'de> for AllocationFile {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            deny_unknown_fields,
+            rename_all = "camelCase",
+            expecting = "what the workload may use: { cpu: 500m, memory: 1Gi, atOnce: 1 }, or { gpus: { nvidia-h100-80gb: 1 } } for a model"
+        )]
+        struct Any {
+            cpu: Option<Quantity>,
+            memory: Option<Quantity>,
+            at_once: Option<u32>,
+            gpus: Option<BTreeMap<Name, u32>>,
+        }
+        let any = Any::deserialize(d)?;
+        match any {
+            Any {
+                cpu: None,
+                memory: None,
+                at_once: None,
+                gpus: Some(gpus),
+            } => Ok(AllocationFile::Model(ModelAllocation { gpus })),
+            Any { gpus: Some(_), .. } => Err(D::Error::custom(
+                "a task and an agent have cpu, memory and atOnce, and a model has gpus alone",
+            )),
+            Any {
+                cpu,
+                memory,
+                at_once,
+                gpus: None,
+            } => Ok(AllocationFile::Runs(WorkloadAllocation {
+                cpu: cpu.ok_or_else(|| D::Error::missing_field("cpu"))?,
+                memory: memory.ok_or_else(|| D::Error::missing_field("memory"))?,
+                at_once: at_once.ok_or_else(|| D::Error::missing_field("atOnce"))?,
+            })),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for Workload {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let file = WorkloadFile::deserialize(d)?;
+        // From a file, [`Validate::misplaced`] has said which field it is.
+        let mixed = || D::Error::custom("a task or an agent has an image, and a model has model");
+        let serve = file.serve.map(|serve| match serve {
+            ServeFile::Agent(serve) => serve,
+            ServeFile::Model { callers } => Serve {
+                callers,
+                ..Serve::default()
+            },
+        });
+        let (image, model, serve, allocation) = match file.workload_type {
+            WorkloadType::Task | WorkloadType::Agent => {
+                if file.model.is_some() || file.traffic.is_some() {
+                    return Err(mixed());
+                }
+                let image = file.image.ok_or_else(|| D::Error::missing_field("image"))?;
+                let allocation = match file.allocation {
+                    None => None,
+                    Some(AllocationFile::Runs(allocation)) => Some(allocation),
+                    Some(AllocationFile::Model(_)) => return Err(mixed()),
+                };
+                (Some(image), None, serve, allocation)
+            }
+            WorkloadType::Model => {
+                let said = file.model.ok_or_else(|| D::Error::missing_field("model"))?;
+                let serve = serve.unwrap_or_default();
+                let callers = serve.callers.clone();
+                let its_own = serve
+                    == Serve {
+                        callers: callers.clone(),
+                        ..Serve::default()
+                    };
+                let gpus = match file.allocation {
+                    None => BTreeMap::new(),
+                    Some(AllocationFile::Model(allocation)) => allocation.gpus,
+                    Some(AllocationFile::Runs(_)) => return Err(mixed()),
+                };
+                if !its_own
+                    || file.image.is_some()
+                    || !file.run.is_empty()
+                    || file.keep.is_some()
+                    || file.reach.is_some()
+                    || file.ask_first.is_some()
+                    || file.while_open.is_some()
+                {
+                    return Err(mixed());
+                }
+                let model = ModelWorkload {
+                    source: said.source,
+                    name: said.name,
+                    callers,
+                    traffic: file.traffic.unwrap_or_default(),
+                    gpus,
+                };
+                (None, Some(model), None, None)
+            }
+        };
         Ok(Workload {
             kind: file.kind,
             version: file.version,
@@ -156,15 +371,87 @@ impl<'de> Deserialize<'de> for Workload {
                 .unwrap_or_else(|| AskFirst::defaults_for(file.workload_type)),
             workload_type: file.workload_type,
             team: file.team,
-            image: file.image,
+            image,
+            model,
             run: file.run,
-            serve: file.serve,
+            serve,
             keep: file.keep,
-            reach: file.reach,
+            reach: file.reach.unwrap_or_default(),
             pass: file.pass,
-            allocation: file.allocation,
-            while_open: file.while_open,
+            allocation,
+            while_open: file.while_open.unwrap_or_default(),
         })
+    }
+}
+
+impl From<Workload> for WorkloadFile {
+    fn from(w: Workload) -> Self {
+        let file = WorkloadFile {
+            kind: w.kind,
+            version: w.version,
+            workload_type: w.workload_type,
+            team: w.team,
+            image: w.image,
+            model: None,
+            run: w.run,
+            serve: w.serve.map(ServeFile::Agent),
+            traffic: None,
+            keep: w.keep,
+            reach: None,
+            pass: w.pass,
+            allocation: w.allocation.map(AllocationFile::Runs),
+            ask_first: None,
+            while_open: None,
+        };
+        match w.model {
+            None => WorkloadFile {
+                reach: Some(w.reach),
+                ask_first: Some(w.ask_first),
+                while_open: Some(w.while_open),
+                ..file
+            },
+            Some(model) => WorkloadFile {
+                model: Some(ModelFile {
+                    source: model.source,
+                    name: model.name,
+                }),
+                serve: (!model.callers.is_empty()).then_some(ServeFile::Model {
+                    callers: model.callers,
+                }),
+                traffic: (!model.traffic.is_empty()).then_some(model.traffic),
+                allocation: (!model.gpus.is_empty())
+                    .then_some(AllocationFile::Model(ModelAllocation { gpus: model.gpus })),
+                ..file
+            },
+        }
+    }
+}
+
+impl Serialize for Workload {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        WorkloadFile::from(self.clone()).serialize(s)
+    }
+}
+
+impl JsonSchema for Workload {
+    fn schema_name() -> Cow<'static, str> {
+        "Workload".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = WorkloadFile::json_schema(generator);
+        // Both are read as optional, since each type must have its own.
+        for (key, value) in [
+            (
+                "if",
+                serde_json::json!({ "properties": { "type": { "const": "model" } } }),
+            ),
+            ("then", serde_json::json!({ "required": ["model"] })),
+            ("else", serde_json::json!({ "required": ["image"] })),
+        ] {
+            schema.insert(key.into(), value);
+        }
+        schema
     }
 }
 
@@ -729,10 +1016,12 @@ impl JsonSchema for Schedule {
 pub enum Completeness {
     /// What the owner pointed at. Tenir still has to draft the rest.
     Declared,
-    /// Everything but scenarios. Accepted like this, it runs as a draft
-    /// and expires unless its owner adds scenarios.
+    /// Everything but the scenarios of a task or an agent. Accepted like
+    /// this, it runs as a draft and expires unless its owner adds scenarios.
     Draft,
-    /// Everything, with scenarios. Accepted like this, it can be kept.
+    /// Everything, with the scenarios of a task or an agent. Accepted like
+    /// this, it can be kept. A model needs no scenario: its classes say what
+    /// is kept, and a draft holds no GPU.
     Complete,
 }
 
@@ -741,11 +1030,16 @@ impl Workload {
     /// many scenarios sit next to it.
     pub fn missing(&self, scenarios: usize) -> Vec<&'static str> {
         let mut missing = Vec::new();
-        if self.image.digest().is_none() {
-            missing.push("an image pinned by digest");
-        }
-        if self.allocation.is_none() {
-            missing.push("an allocation");
+        match self.workload_type {
+            WorkloadType::Task | WorkloadType::Agent => {
+                if self.image.as_ref().is_none_or(|i| i.digest().is_none()) {
+                    missing.push("an image pinned by digest");
+                }
+                if self.allocation.is_none() {
+                    missing.push("an allocation");
+                }
+            }
+            WorkloadType::Model => {}
         }
         match self.workload_type {
             WorkloadType::Task => {
@@ -782,8 +1076,27 @@ impl Workload {
                     missing.push("a caller");
                 }
             }
-            // The file cannot name one yet, so no model is ever accepted.
-            WorkloadType::Model => missing.push("the model to serve"),
+            WorkloadType::Model => match &self.model {
+                None => missing.push("the model to serve (model.source)"),
+                Some(model) => {
+                    if model.source.unpinned().is_some() {
+                        missing.push("the full commit of the model (model.source)");
+                    }
+                    if model.name.is_none() {
+                        missing.push("the name that its callers send (model.name)");
+                    }
+                    // A model that nobody may call holds its GPUs for nobody.
+                    if model.callers.is_empty() {
+                        missing.push("a caller (serve.callers)");
+                    }
+                    if model.traffic.is_empty() {
+                        missing.push("a class of calls (traffic)");
+                    }
+                    if model.gpus.is_empty() {
+                        missing.push("the GPUs it may hold (allocation.gpus)");
+                    }
+                }
+            },
         }
         if scenarios > 0 && self.pass.is_none() {
             missing.push("a pass rule for the scenarios");
@@ -793,11 +1106,13 @@ impl Workload {
 
     pub fn completeness(&self, scenarios: usize) -> Completeness {
         if !self.missing(scenarios).is_empty() {
-            Completeness::Declared
-        } else if scenarios == 0 {
-            Completeness::Draft
-        } else {
-            Completeness::Complete
+            return Completeness::Declared;
+        }
+        match self.workload_type {
+            WorkloadType::Task | WorkloadType::Agent if scenarios == 0 => Completeness::Draft,
+            WorkloadType::Task | WorkloadType::Agent | WorkloadType::Model => {
+                Completeness::Complete
+            }
         }
     }
 
@@ -851,6 +1166,39 @@ impl Workload {
 }
 
 impl Validate for Workload {
+    fn misplaced(document: &Value) -> Vec<FieldError> {
+        let mut errors = Errors::default();
+        match document
+            .get("type")
+            .and_then(|kind| WorkloadType::deserialize(kind).ok())
+        {
+            Some(kind @ (WorkloadType::Task | WorkloadType::Agent)) => {
+                not_a_model(&mut errors, document, kind);
+            }
+            Some(WorkloadType::Model) => a_model(&mut errors, document),
+            None => {}
+        }
+        errors.into_vec()
+    }
+
+    /// The classes of a model's calls stand in the order of their priority,
+    /// which the map they were read from has lost.
+    fn restore(&mut self, text: &str) -> Result<(), FieldError> {
+        #[derive(Deserialize)]
+        struct Ordered {
+            traffic: Keys,
+        }
+        if let Some(model) = &mut self.model
+            && model.traffic.len() > 1
+        {
+            let Ordered { traffic } = serde_saphyr::from_str(text).map_err(|e| {
+                FieldError::new("traffic", format!("its order cannot be read: {e}"))
+            })?;
+            model.traffic.in_order(&traffic.0);
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Vec<FieldError> {
         let mut errors = Errors::default();
         if let Some(allocation) = &self.allocation {
@@ -879,13 +1227,204 @@ impl Validate for Workload {
         match self.workload_type {
             WorkloadType::Task => self.validate_task(&mut errors),
             WorkloadType::Agent => self.validate_agent(&mut errors),
-            WorkloadType::Model => {}
+            WorkloadType::Model => self.validate_model(&mut errors),
         }
         errors.into_vec()
     }
 }
 
+/// The keys of a map, in the order they are written.
+struct Keys(Vec<String>);
+
+impl<'de> Deserialize<'de> for Keys {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct InOrder;
+        impl<'de> serde::de::Visitor<'de> for InOrder {
+            type Value = Keys;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a map")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Keys, A::Error> {
+                let mut keys = Vec::new();
+                while let Some((key, serde::de::IgnoredAny)) = map.next_entry()? {
+                    keys.push(key);
+                }
+                Ok(Keys(keys))
+            }
+        }
+        d.deserialize_map(InOrder)
+    }
+}
+
+/// What the file of a task or an agent has of a model's.
+fn not_a_model(errors: &mut Errors, document: &Value, kind: WorkloadType) {
+    if document.get("model").is_some() {
+        errors.push(
+            "model",
+            format!("only a workload of type model has it: write type: model to serve a model, or name the credential of the one that this {kind} calls under reach.model"),
+        );
+    }
+    if document.get("traffic").is_some() {
+        errors.push(
+            "traffic",
+            format!("only a model has classes of calls: remove it from this {kind}"),
+        );
+    }
+    if document.pointer("/allocation/gpus").is_some() {
+        errors.push(
+            "allocation.gpus",
+            format!(
+                "only a model holds GPUs: remove it, since this {kind} has cpu, memory and atOnce"
+            ),
+        );
+    }
+}
+
+/// What the file of a model has that a model has not, and what it must say.
+fn a_model(errors: &mut Errors, document: &Value) {
+    if document.get("model").is_none_or(Value::is_null) {
+        errors.push(
+            "model",
+            "must say which model to serve: write model: { source: hf://Qwen/Qwen3-8B }, or your own",
+        );
+    } else if document
+        .get("model")
+        .and_then(Value::as_object)
+        .is_some_and(|model| model.get("source").is_none_or(Value::is_null))
+    {
+        errors.push(
+            "model.source",
+            "must say where the model's files are: write source: hf://Qwen/Qwen3-8B, or your own",
+        );
+    }
+    for key in keys(document) {
+        let why = match key {
+            "kind" | "version" | "type" | "team" | "model" | "serve" | "traffic" | "pass"
+            | "allocation" => continue,
+            "image" => {
+                "a model has no image, since Tenir brings the server that runs it: remove image, and say where the model's files are under model.source"
+            }
+            "run" => {
+                "a model has no schedule and no finish time, since it answers whenever it is called: remove run"
+            }
+            "keep" => {
+                "a model keeps no files, since each call brings all that it needs: remove keep"
+            }
+            "reach" => {
+                "a model reaches nothing, since it only answers: remove reach, and say who may call it under serve.callers"
+            }
+            "askFirst" => {
+                "a model has no such list, since its team accepts each change of its file: remove askFirst"
+            }
+            "whileOpen" => {
+                "a model goes on answering while a decision about it is open: remove whileOpen"
+            }
+            _ => {
+                "a model has no such field: it has model, serve, traffic, pass and allocation, and Tenir chooses how it runs"
+            }
+        };
+        errors.push(key, why);
+    }
+    for key in document.get("serve").into_iter().flat_map(keys) {
+        if key != "callers" {
+            errors.push(
+                format!("serve.{key}"),
+                "a model has no sessions and none of their settings, since each call stands alone: serve has callers and nothing else",
+            );
+        }
+    }
+    if document
+        .get("traffic")
+        .and_then(Value::as_object)
+        .is_some_and(serde_json::Map::is_empty)
+    {
+        errors.push("traffic", NO_CLASS);
+    }
+    let Some(allocation) = document.get("allocation") else {
+        return;
+    };
+    for key in keys(allocation) {
+        let why = match key {
+            "cpu" | "memory" => {
+                "a model takes its CPU and memory with its GPUs, as much for each as the charter says: remove it, and write gpus: { nvidia-h100-80gb: 1 }, with a type that the charter has"
+            }
+            "atOnce" => {
+                "a model answers many calls at once, and Tenir chooses how many copies of it run: remove it, since gpus is the limit"
+            }
+            _ => continue,
+        };
+        errors.push(format!("allocation.{key}"), why);
+    }
+    let named = |gpus: &Value| gpus.as_object().is_some_and(|types| !types.is_empty());
+    if allocation.is_object() && !allocation.get("gpus").is_some_and(named) {
+        errors.push(
+            "allocation.gpus",
+            "must say the most GPUs that the model may hold, by type: write gpus: { nvidia-h100-80gb: 1 }, with a type that the charter has",
+        );
+    }
+}
+
+fn keys(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_object()
+        .into_iter()
+        .flat_map(|map| map.keys().map(String::as_str))
+}
+
+/// Each caller is in the list once, in a workload's file and in what is
+/// placed of it.
+pub(crate) fn callers_once(errors: &mut Errors, field: &str, callers: &[Caller]) {
+    for (i, caller) in callers.iter().enumerate() {
+        if callers[..i].contains(caller) {
+            errors.push(
+                format!("{field}[{i}]"),
+                format!("{caller} appears more than once"),
+            );
+        }
+    }
+}
+
+/// What is wrong with a list of callers, of an agent or of a model.
+fn validate_callers(errors: &mut Errors, callers: &[Caller]) {
+    callers_once(errors, "serve.callers", callers);
+    // A team's trial account is Tenir's, for a draft version on trial alone:
+    // an agent that named it would let a trial's Job reach it.
+    for (i, caller) in callers.iter().enumerate() {
+        if let Caller::Pod { namespace, account } = caller
+            && account == crate::agent::TRIAL_ACCOUNT
+            && namespace.as_str().starts_with("tenir-runs-")
+        {
+            errors.push(
+                format!("serve.callers[{i}]"),
+                "names a team's trial account, which Tenir keeps for a draft version on trial alone",
+            );
+        }
+    }
+}
+
 impl Workload {
+    fn validate_model(&self, errors: &mut Errors) {
+        let Some(model) = &self.model else {
+            errors.push("model", "must say which model to serve");
+            return;
+        };
+        for why in model.name.iter().flat_map(name_problems) {
+            errors.push("model.name", why);
+        }
+        validate_callers(errors, &model.callers);
+        if !model.traffic.is_empty() {
+            model.traffic.validate(errors);
+        }
+        for (gpu, count) in &model.gpus {
+            if *count == 0 {
+                errors.push(
+                    format!("allocation.gpus.{gpu}"),
+                    "must be at least 1: leave out a type that the model may not hold",
+                );
+            }
+        }
+    }
+
     fn validate_task(&self, errors: &mut Errors) {
         if self.serve.is_some() {
             errors.push("serve", "only an agent serves: a task has run");
@@ -920,21 +1459,7 @@ impl Workload {
                 }
                 longer_than_zero(errors, "serve.sessions.expireAfter", &sessions.expire_after);
             }
-            duplicates(errors, "serve.callers", &serve.callers);
-            // A team's trial account is Tenir's, for a draft version on
-            // trial alone: an agent that named it would let a trial's Job
-            // reach it.
-            for (i, caller) in serve.callers.iter().enumerate() {
-                if let crate::agent::Caller::Pod { namespace, account } = caller
-                    && account == crate::agent::TRIAL_ACCOUNT
-                    && namespace.as_str().starts_with("tenir-runs-")
-                {
-                    errors.push(
-                        format!("serve.callers[{i}]"),
-                        "names a team's trial account, which Tenir keeps for a draft version on trial alone",
-                    );
-                }
-            }
+            validate_callers(errors, &serve.callers);
             duplicates(errors, "serve.tenantsFrom", &serve.tenants_from);
             if serve.per == Per::Session && !serve.tenants_from.is_empty() {
                 errors.push(
