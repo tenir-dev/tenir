@@ -369,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn an_image_that_cannot_be_pulled_is_named_with_the_registrys_words() {
+    fn an_image_that_cannot_be_pulled_is_named_with_what_the_registry_says() {
         let pods = json!({ "items": [{
             "metadata": { "namespace": "argocd", "name": "argocd-redis-1" },
             "status": { "containerStatuses": [{
