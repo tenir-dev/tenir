@@ -14,6 +14,7 @@
 //! file ([`complete`]) and says it all in its card, or asks for what only
 //! the team knows ([`card`]). [`declared`] does so on every tick.
 
+pub mod blanks;
 mod cache;
 pub mod card;
 pub mod complete;

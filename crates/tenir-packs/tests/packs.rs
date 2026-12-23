@@ -2439,7 +2439,7 @@ fn the_keeper_reads_only_the_secrets_the_charter_names() {
     // The Secret for the models that ask for a sign-in, and that one alone.
     let models = format!("{without}checkpoints: {{ readSecret: hf-token }}\n");
     let rules = secrets(&role(models.into_bytes()));
-    assert_eq!(rules.len(), 1, "{rules:#?}");
+    assert_eq!(rules.len(), 1);
     assert_eq!(rules[0]["resourceNames"], serde_json::json!(["hf-token"]));
     assert_eq!(rules[0]["verbs"], serde_json::json!(["get"]));
 }

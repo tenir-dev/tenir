@@ -19,9 +19,6 @@ use crate::draft::shown;
 /// its servers reads the same one.
 pub const TOKEN_KEY: &str = "HF_TOKEN";
 
-/// The namespace of the Secret that Tenir itself reads.
-const NAMESPACE: &str = "tenir-system";
-
 /// A model on Hugging Face, and how to read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wanted {
@@ -50,6 +47,8 @@ pub enum CannotRead {
     NoToken {
         refusal: Refusal,
         secret: String,
+        /// Where Tenir reads the Secret: its own namespace.
+        namespace: String,
         why: NoToken,
     },
     NotUsable(NotUsable),
@@ -64,7 +63,7 @@ pub enum NoToken {
     NotGiven(String),
 }
 
-/// Who can change what the answer rests on, when it is not the file.
+/// Who can change what the answer rests on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cure {
     /// The team, in the workload's file.
@@ -73,21 +72,41 @@ pub enum Cure {
     AnotherName,
     /// Ops or the model's owner, elsewhere: Tenir looks again by itself.
     Elsewhere,
+    /// The team in the file, or somebody else elsewhere: the sentence says
+    /// both, and Tenir cannot tell which of them it is.
+    Either,
     /// Nobody: it passes.
     Time,
+}
+
+impl Cure {
+    /// Who can mend what `refusal` says, by what its sentence asks for.
+    pub fn of(refusal: &Refusal) -> Self {
+        match refusal {
+            Refusal::NoAnswer { .. } => Self::Time,
+            Refusal::Gated { .. } | Refusal::TokenRefused { .. } | Refusal::NoGpu { .. } => {
+                Self::Elsewhere
+            }
+            Refusal::NoRepository { .. }
+            | Refusal::NotSafetensors { .. }
+            | Refusal::DoesNotFit(_)
+            | Refusal::Unreadable { .. } => Self::Either,
+            Refusal::NoRevision { .. }
+            | Refusal::NeedsItsCode { .. }
+            | Refusal::Unclear { .. }
+            | Refusal::TooManyFiles { .. }
+            | Refusal::PromptTooLong { .. } => Self::TheFile,
+        }
+    }
 }
 
 impl CannotRead {
     pub fn cure(&self) -> Cure {
         match self {
-            Self::Refused(refusal) if refusal.can_pass() => Cure::Time,
-            Self::Refused(
-                Refusal::NoRepository { .. } | Refusal::Gated { .. } | Refusal::TokenRefused { .. },
-            )
-            | Self::NoToken { .. }
-            | Self::NotUsable(NotUsable::Token) => Cure::Elsewhere,
+            Self::Refused(refusal) | Self::NoToken { refusal, .. } => Cure::of(refusal),
+            Self::NotUsable(NotUsable::Token) => Cure::Elsewhere,
             Self::NotUsable(NotUsable::Client(_)) => Cure::Time,
-            Self::Refused(_) | Self::NotUsable(NotUsable::Name(_)) => Cure::TheFile,
+            Self::NotUsable(NotUsable::Name(_)) => Cure::TheFile,
         }
     }
 
@@ -106,20 +125,21 @@ impl CannotRead {
 
 impl std::fmt::Display for CannotRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (refusal, secret, why) = match self {
+        let (refusal, secret, namespace, why) = match self {
             Self::Refused(refusal) => return refusal.fmt(f),
             Self::NotUsable(why) => return why.fmt(f),
             Self::NoToken {
                 refusal,
                 secret,
+                namespace,
                 why,
-            } => (refusal, secret, why),
+            } => (refusal, secret, namespace, why),
         };
         let secret = shown(secret);
         let (state, ask) = match why {
             NoToken::NotThere => (
-                format!("is not in `{NAMESPACE}`"),
-                format!("make it, with the token under `{TOKEN_KEY}`"),
+                format!("is not in `{namespace}`"),
+                format!("make the Secret, with the token under `{TOKEN_KEY}`"),
             ),
             NoToken::NoKey => (
                 format!("holds no `{TOKEN_KEY}`"),
@@ -127,7 +147,7 @@ impl std::fmt::Display for CannotRead {
             ),
             NoToken::NotGiven(_) => (
                 "could not be read".to_owned(),
-                format!("check that Tenir may read it in `{NAMESPACE}`"),
+                format!("check that Tenir may read it in `{namespace}`"),
             ),
         };
         match refusal {
@@ -138,7 +158,7 @@ impl std::fmt::Display for CannotRead {
             ),
             Refusal::NoRepository { model, .. } => write!(
                 f,
-                "Hugging Face shows Tenir no model {}: either it does not exist, or it is private and the Secret {secret}, which the charter names for the token to see it with, {state}; check the name, and if it is private, ask ops to {ask}",
+                "Hugging Face shows Tenir no model {}: either it does not exist, or it is private and the Secret {secret}, which the charter names for the token to see it with, {state}; correct `model.source` in this pull request, or, if it is right and the model is private, ask ops to {ask}",
                 shown(model)
             ),
             other => other.fmt(f),
@@ -183,20 +203,20 @@ impl Reads for ClusterReads {
         Box::pin(async move {
             let open =
                 |token: Option<&str>| Hub::new(&wanted.model, token).map_err(CannotRead::NotUsable);
-            read_with(
-                wanted,
-                open,
-                |secret| async move { self.token(&secret).await },
-            )
+            read_with(wanted, &self.namespace, open, |secret| async move {
+                self.token(&secret).await
+            })
             .await
         })
     }
 }
 
 /// Reads `wanted` from what `open` gives for a token or none, with the token
-/// that `token` finds in the Secret when the model asks for one.
+/// that `token` finds in the Secret when the model asks for one. The Secret
+/// is in `namespace`.
 pub(super) async fn read_with<S, T, F>(
     wanted: &Wanted,
+    namespace: &str,
     open: impl Fn(Option<&str>) -> Result<S, CannotRead>,
     token: T,
 ) -> Result<Found, CannotRead>
@@ -226,6 +246,7 @@ where
         .map_err(|why| CannotRead::NoToken {
             refusal,
             secret,
+            namespace: namespace.to_owned(),
             why,
         })?;
     let checkpoint = read(&open(Some(&token))?, &wanted.revision)

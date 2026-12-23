@@ -230,9 +230,12 @@ impl What {
 }
 
 pub fn run(args: &Declare) -> anyhow::Result<ExitCode> {
-    if args.model.is_some() {
-        // Nothing serves a model yet, so nothing is opened for one.
-        bail!(tenir_charter::models::NOT_READY);
+    if args.model.is_some() && !tenir_keeper::model::declared::served() {
+        // The gate would refuse it, so nothing is opened for one.
+        bail!(
+            "{} does not serve models yet, so nothing was opened",
+            concat!("Tenir ", env!("CARGO_PKG_VERSION"))
+        );
     }
     let what = What::read(args)?;
     let change = what.change()?;

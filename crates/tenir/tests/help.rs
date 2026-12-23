@@ -55,7 +55,7 @@ fn a_model_is_not_declared_until_models_are_ready() {
         assert!(out.stdout.is_empty());
         let said = String::from_utf8(out.stderr).expect("utf-8 output");
         assert!(
-            said.contains(tenir_charter::models::NOT_READY),
+            said.contains("does not serve models yet, so nothing was opened"),
             "{more:?}: {said}"
         );
     }

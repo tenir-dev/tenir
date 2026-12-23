@@ -2950,6 +2950,12 @@ where
                 }
                 None => (None, false),
             };
+            // A model is not drafted from an image, and says so itself.
+            let said = if card.is_some() {
+                self.declared.said(status.change.number, &status.head)
+            } else {
+                self.said_of_model(&status).await
+            };
             open.push(state::OpenWorkload {
                 workload,
                 change: status.change.number,
@@ -2960,7 +2966,7 @@ where
                         .map(|u| draft::hold_line(&u.why))
                 }),
                 drafted: card.is_some(),
-                said: self.declared.said(status.change.number, &status.head),
+                said,
                 card: card.unwrap_or_default(),
                 agent,
             });

@@ -185,7 +185,7 @@ impl fmt::Display for Refusal {
                 };
                 write!(
                     f,
-                    "Hugging Face shows Tenir no model {}: either it does not exist, or it is private {cannot}; check the name, and if it is private, ask ops to give Tenir {ask}",
+                    "Hugging Face shows Tenir no model {}: either it does not exist, or it is private {cannot}; correct `model.source` in this pull request, or, if it is right and the model is private, ask ops to give Tenir {ask}",
                     shown(model)
                 )
             }

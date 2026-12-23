@@ -4,7 +4,8 @@
 //! The workload file of a declared model with what Tenir fills in: the
 //! commit, the name its callers send, the GPUs it may hold, and how many
 //! runs of its scenarios must pass. All the rest is the team's, and stays as
-//! they wrote it, comments included.
+//! they wrote it, comments included, wherever their text can take what is
+//! filled in. Where it cannot, the card says that the file was written anew.
 
 use tenir_record::parse::from_yaml;
 use tenir_record::values::{ModelSource, WorkloadRef};
@@ -14,6 +15,22 @@ use super::size::Choice;
 use crate::draft;
 
 const HEADER: &str = "# Completed by Tenir from the model's files. Change what you know better; what you write stays.";
+/// How the first line of a file begins that `tenir declare` wrote.
+const DECLARED: &str = "# Declared with tenir declare.";
+/// How each of Tenir's marks begins: none may be in a file that a card
+/// carries.
+const OURS: &str = "<!-- tenir:";
+
+/// What the completed file keeps of the text that the team wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// All of it: nothing was missing.
+    Whole,
+    /// All of it, beside what Tenir filled in.
+    Beside,
+    /// What it says and not how, and none of its comments, if it had some.
+    Anew { comments: bool },
+}
 
 /// The completed file, and what Tenir filled in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +39,7 @@ pub struct Completed {
     pub text: String,
     /// In a few words each, such as `the commit`.
     pub filled: Vec<&'static str>,
+    pub kept: Kept,
 }
 
 /// Completes `declared`, the file of `workload` that reads as `text`, with
@@ -75,28 +93,51 @@ pub fn complete(
         filled.push("how many runs of a scenario must pass");
     }
 
-    let edited = edit(text, &before, &after, name.map(|n| n.to_string()), &added);
+    // What a card can carry, and gives back as it was.
+    let can_carry = |text: &str| !text.contains(OURS) && !text.contains('\r');
+    let theirs = text.replace("\r\n", "\n");
+    if filled.is_empty() && can_carry(&theirs) {
+        return Ok(Completed {
+            workload: whole,
+            text: theirs,
+            filled,
+            kept: Kept::Whole,
+        });
+    }
+    let edited = edit(
+        &theirs,
+        &before,
+        &after,
+        name.map(|n| n.to_string()),
+        &added,
+    );
     // The team's text is kept only while it says what is meant, whatever
     // way they wrote it.
-    let text = edited
-        .filter(|text| {
-            from_yaml::<Workload>(text).is_ok_and(|read| read == whole)
-                && !text.contains("<!-- tenir:")
-                && !text.contains('\r')
-        })
-        .unwrap_or_else(|| {
-            let body = serde_saphyr::to_string(&whole).unwrap_or_default();
-            format!("{HEADER}\n{body}")
-        });
+    let edited = edited.filter(|text| {
+        can_carry(text) && from_yaml::<Workload>(text).is_ok_and(|read| read == whole)
+    });
+    let (text, kept) = match edited {
+        Some(text) => (text, Kept::Beside),
+        None => {
+            let body = serde_saphyr::to_string(&whole).map_err(|e| e.to_string())?;
+            let comments = theirs
+                .lines()
+                .filter(|l| !l.starts_with(DECLARED))
+                .any(|l| l.starts_with('#') || l.contains(" #"));
+            (format!("{HEADER}\n{body}"), Kept::Anew { comments })
+        }
+    };
     Ok(Completed {
         workload: whole,
         text,
         filled,
+        kept,
     })
 }
 
-/// The team's text with these changes, when it is written the way they need:
-/// `source:` on a line of its own.
+/// The team's text with these changes, when it is written in a way that
+/// takes them: `source:` with its value on one line, by itself or between
+/// braces. Whoever asks reads it back.
 fn edit(
     text: &str,
     before: &str,
@@ -107,20 +148,29 @@ fn edit(
     let mut out = String::new();
     let mut placed = false;
     for (n, line) in text.lines().enumerate() {
-        if n == 0 && line.starts_with("# Declared with tenir declare.") {
+        if n == 0 && line.starts_with(DECLARED) {
             out.push_str(HEADER);
             out.push('\n');
             continue;
         }
-        let key = line.trim_start();
-        if !placed && key.starts_with("source:") && key.contains(before) {
-            let indent = &line[..line.len() - key.len()];
-            out.push_str(&line.replacen(before, after, 1));
-            out.push('\n');
-            if let Some(name) = &name {
-                out.push_str(&format!("{indent}name: {name}\n"));
-            }
+        let value = line
+            .find("source:")
+            .filter(|_| !placed && !line.trim_start().starts_with('#'))
+            .and_then(|key| Some((key, key + line[key..].find(before)?)));
+        if let Some((key, at)) = value {
             placed = true;
+            let (start, rest) = (&line[..at], &line[at + before.len()..]);
+            let alone = line[..key].trim().is_empty();
+            let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''));
+            let (quote, rest) = rest.split_at(quote.map_or(0, char::len_utf8));
+            out.push_str(&format!("{start}{after}{quote}"));
+            match &name {
+                Some(name) if alone => {
+                    out.push_str(&format!("{rest}\n{}name: {name}\n", &line[..key]));
+                }
+                Some(name) => out.push_str(&format!(", name: {name}{rest}\n")),
+                None => out.push_str(&format!("{rest}\n")),
+            }
             continue;
         }
         out.push_str(line);

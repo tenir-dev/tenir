@@ -18,10 +18,21 @@ use super::{Checkpoint, Fit, Node, Refusal, Traffic, fit};
 pub enum Room {
     /// The team's share has this many left beside its other models.
     Left(u32),
-    /// The share has some, and too few of them are left for one copy.
-    Taken,
+    /// The share has some, and only this many are left beside the team's
+    /// other models: too few for one copy.
+    Taken(u32),
     /// The charter gives the team none of this type.
     NoShare,
+}
+
+/// GPUs of another type that the team wrote beside those of a choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Beside {
+    pub gpu: Name,
+    pub hold: u32,
+    pub share: u32,
+    /// They are enough for one copy.
+    pub enough: bool,
 }
 
 /// The GPUs of a model.
@@ -37,6 +48,8 @@ pub struct Choice {
     /// The fit leaves room to work in by all that the files say. When it is
     /// false, only a run on the GPU can tell.
     pub roomy: bool,
+    /// The other types that the team wrote, which it may hold as well.
+    pub beside: Vec<Beside>,
 }
 
 impl Choice {
@@ -53,7 +66,7 @@ pub enum NoChoice {
     NoGpuInCharter,
     /// The team wrote GPUs that the charter does not describe.
     Unknown(Name),
-    /// The team wrote fewer than one copy needs.
+    /// The team wrote fewer than one copy needs, of every type it wrote.
     TooFew { gpu: Name, wrote: u32, needs: u32 },
     /// It fits no GPU of the charter, or none of those the team wrote. The
     /// refusal is for the type that holds the most on one node.
@@ -115,13 +128,13 @@ pub fn choose(
         let left = share.saturating_sub(held);
         let room = match share {
             0 => Room::NoShare,
-            _ if left < fit.gpus => Room::Taken,
+            _ if left < fit.gpus => Room::Taken(left),
             _ => Room::Left(left),
         };
         let hold = match (wrote.get(name), room) {
             (Some(wrote), _) => *wrote,
             (None, Room::Left(left)) => (left / fit.gpus).min(2) * fit.gpus,
-            (None, Room::Taken | Room::NoShare) => fit.gpus,
+            (None, Room::Taken(_) | Room::NoShare) => fit.gpus,
         };
         let choice = Choice {
             gpu: name.clone(),
@@ -130,18 +143,50 @@ pub fn choose(
             hold,
             roomy: roomy(checkpoint, &fit),
             fit,
+            beside: Vec::new(),
         };
         fits.push((choice, gpu.memory.millis()));
     }
     let first = |room: Room| match room {
         Room::Left(_) => 0,
-        Room::Taken => 1,
+        Room::Taken(_) => 1,
         Room::NoShare => 2,
     };
+    let others = |chosen: &Name| -> Vec<Beside> {
+        wrote
+            .iter()
+            .filter(|(name, _)| *name != chosen)
+            .map(|(name, hold)| Beside {
+                gpu: name.clone(),
+                hold: *hold,
+                share: shares.and_then(|s| s.get(name)).copied().unwrap_or(0),
+                enough: fits
+                    .iter()
+                    .any(|(c, _)| c.gpu == *name && c.hold >= c.fit.gpus),
+            })
+            .collect()
+    };
+    // One that surely fits goes before one that may, whatever each takes.
     // The types come by name, and the first of equals stays.
-    let best = fits.into_iter().min_by_key(|(choice, memory)| {
-        (first(choice.room), choice.fit.gpus, !choice.roomy, *memory)
-    });
+    let best = fits
+        .iter()
+        .min_by_key(|(choice, memory)| {
+            (
+                choice.hold < choice.fit.gpus,
+                first(choice.room),
+                !choice.roomy,
+                choice.fit.gpus,
+                *memory,
+            )
+        })
+        .map(|(choice, memory)| {
+            let beside = others(&choice.gpu);
+            let choice = Choice {
+                beside,
+                ..choice.clone()
+            };
+            (choice, *memory)
+        });
     match best {
         Some((choice, _)) if choice.hold < choice.fit.gpus => Err(NoChoice::TooFew {
             wrote: choice.hold,

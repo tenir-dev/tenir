@@ -796,10 +796,14 @@ fn tenir_card<'a>(comments: &'a [Value], bot: &str) -> Option<&'a Value> {
 /// Whether a comment of GitHub's REST API is a card that `bot` posted,
 /// edited since or not.
 fn bot_card(comment: &Value, bot: &str) -> bool {
+    by_bot(comment, bot) && comment["body"].as_str().is_some_and(drafted::is_card)
+}
+
+/// Whether `bot` posted a comment of GitHub's REST API.
+fn by_bot(comment: &Value, bot: &str) -> bool {
     comment["user"]["login"]
         .as_str()
         .is_some_and(|login| login.eq_ignore_ascii_case(bot))
-        && comment["body"].as_str().is_some_and(drafted::is_card)
 }
 
 /// Whether a comment of GitHub's REST API was edited after it was posted.
@@ -1670,6 +1674,13 @@ async fn commit_draft(
             break;
         }
     }
+    let at = format!("pull request #{number}");
+    let newest = comments
+        .iter()
+        .rev()
+        .filter(|c| by_bot(c, acceptance.bot) && !edited(c))
+        .filter_map(|c| c["body"].as_str())
+        .find(|body| drafted::is_answer(body));
     let Some(card) = tenir_card(&comments, acceptance.bot) else {
         // Every card of Tenir's was edited after it was posted: none holds,
         // and the keeper posts a new one.
@@ -1678,7 +1689,16 @@ async fn commit_draft(
                 "Tenir's card on pull request #{number} was edited after Tenir posted it, and anyone who may write to the repository may edit a comment, so it holds nothing and tenir accept commits nothing: Tenir posts a new card by itself; read it, then accept again"
             )));
         }
-        return Ok(None);
+        // A model is accepted on its card alone.
+        let now = read_at(client, base, acceptance.path, head).await?;
+        let file = drafted::Accepting {
+            head: now.as_ref().map(|(b, _)| b.as_slice()),
+            ..drafted::Accepting::default()
+        };
+        return match drafted::model_waits(&at, newest, file) {
+            Some(why) => Err(Error::Host(why)),
+            None => Ok(None),
+        };
     };
     // A card from before Tenir put its drafts in its cards holds none: the
     // draft is on the pull request already.
@@ -1697,10 +1717,9 @@ async fn commit_draft(
     let mut lacking = Vec::new();
     for (path, bytes) in &draft.files {
         let now = read_at(client, base, path, head).await?;
-        if now.as_ref().is_some_and(|(b, _)| b == bytes) {
-            continue;
-        }
-        let then = if drafted::is_revision(&draft.on.0) {
+        let has = now.as_ref().map(|(b, _)| b.as_slice());
+        let same = has == Some(bytes.as_slice());
+        let then = if !same && drafted::is_revision(&draft.on.0) {
             read_at(client, base, path, &draft.on.0)
                 .await
                 .ok()
@@ -1708,14 +1727,28 @@ async fn commit_draft(
         } else {
             None
         };
-        let has = now.as_ref().map(|(b, _)| b.as_slice());
+        if path == acceptance.path {
+            let file = drafted::Accepting {
+                head: has,
+                drafted: Some(bytes),
+                drafted_on: then.as_ref().map(Option::as_deref),
+            };
+            if let Some(why) = drafted::model_waits(&at, newest, file) {
+                return Err(Error::Host(why));
+            }
+        }
+        if same {
+            continue;
+        }
         if drafted::lacks(bytes, has, then.as_ref().map(Option::as_deref)) {
             lacking.push((path, bytes, now.map(|(_, sha)| sha)));
-        } else if let Some(why) = has.and_then(|has| {
-            drafted::differs_words(&format!("pull request #{number}'s head"), bytes, has)
-        }) {
+        } else if let Some((now, tried)) = has.and_then(|has| drafted::image_differs(bytes, has)) {
             // What is accepted is what the card tried.
-            return Err(Error::Host(why));
+            return Err(Error::Host(drafted::image_differs_words(
+                &format!("pull request #{number}'s head"),
+                &now,
+                &tried,
+            )));
         }
     }
     if lacking.is_empty() {

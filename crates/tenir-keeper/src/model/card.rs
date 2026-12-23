@@ -20,7 +20,8 @@ use tenir_record::traffic::{Promise, Traffic};
 use tenir_record::values::WorkloadRef;
 use tenir_record::workload::{ModelWorkload, PassRule};
 
-use super::complete::Completed;
+use super::blanks::Blank;
+use super::complete::{Completed, Kept};
 use super::reads::{CannotRead, Cure, Found};
 use super::refusal::{Refusal, grouped, needed};
 use super::size::{Choice, NoChoice, Room};
@@ -28,15 +29,22 @@ use crate::draft::shown;
 
 /// How each of Tenir's comments on a model's declaration is marked, but for
 /// its card.
-pub const MARK: &str = "<!-- tenir:model ";
+pub const MARK: &str = tenir_githost::drafted::MODEL;
 /// On what stops a model, whoever can mend it.
 pub const CANNOT: &str = "<!-- tenir:model cannot -->";
 /// On what stops it for now, and passes.
 pub const WAITS: &str = "<!-- tenir:model waits -->";
+/// On what is still blank of the lines to paste.
+pub const BLANK: &str = "<!-- tenir:model blank -->";
 /// On the answer that what stopped it is gone, while a question is open.
 pub const READS: &str = "<!-- tenir:model reads -->";
 /// Before what the question asks for, one word each.
 const ASKS: &str = "<!-- tenir:model asks";
+
+/// Whether a comment is a question, or says that one is still open.
+pub fn is_question(comment: &str) -> bool {
+    comment.contains(ASKS) || comment.contains(READS)
+}
 
 /// What only the team knows, and its file does not say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +104,9 @@ pub struct Longest {
     pub traffic: super::Traffic,
     /// The turns of the conversation that it ends, when it ends one.
     pub turns: Option<u32>,
+    /// The file says what each turn adds to the prompt, so nothing is left
+    /// out of the count.
+    pub whole: bool,
 }
 
 impl Longest {
@@ -120,6 +131,7 @@ impl Longest {
                     .as_ref()
                     .map(|c| c.turns)
                     .filter(|turns| *turns > 1),
+                whole: of.shape.shared_prefix.is_some(),
             };
             longest = Some((whole, this));
         }
@@ -135,7 +147,12 @@ pub struct Cannot {
     /// What else helps, in sentences of their own.
     more: Option<String>,
     cure: Cure,
+    /// The whole comment, when it is on what is still blank.
+    blank: Option<String>,
 }
+
+/// The most blanks that one comment names.
+const BLANKS_SHOWN: usize = 12;
 
 impl Cannot {
     fn new(sentence: impl Into<String>, cure: Cure) -> Self {
@@ -143,6 +160,7 @@ impl Cannot {
             sentence: sentence.into().trim_end_matches('.').to_owned(),
             more: None,
             cure,
+            blank: None,
         }
     }
 
@@ -186,6 +204,58 @@ impl Cannot {
                 "`{workload}` is accepted already, and Tenir cannot change an accepted model yet: what is accepted stays as it is"
             ),
             Cure::AnotherName,
+        )
+    }
+
+    /// The lines to paste were pasted, and `blanks` are still blank in it.
+    pub fn blank(workload: &WorkloadRef, blanks: &[Blank]) -> Option<Self> {
+        let first = blanks.first()?;
+        let more = match blanks.len() {
+            1 => String::new(),
+            n => format!(", and {} more", n - 1),
+        };
+        let mut list: Vec<String> = blanks
+            .iter()
+            .take(BLANKS_SHOWN)
+            .map(|b| format!("- {}: {}", shown(&b.field), b.what))
+            .collect();
+        if blanks.len() > BLANKS_SHOWN {
+            list.push(format!("- and {} more", blanks.len() - BLANKS_SHOWN));
+        }
+        let mut cannot = Self::new(
+            format!("{}, {}{more}", shown(&first.field), first.what),
+            Cure::TheFile,
+        );
+        cannot.blank = Some(format!(
+            "Still blank in `workloads/{workload}/workload.yaml`:\n\n{}\n\nFill in what is blank in this pull request, and Tenir goes on.\n\n{BLANK}",
+            list.join("\n")
+        ));
+        Some(cannot)
+    }
+
+    /// The card is longer than the Git host takes.
+    pub fn too_long(card: &str) -> Self {
+        Self::new(
+            format!(
+                "its card would be {} characters, and the Git host takes at most {} in a comment: make the file shorter, starting with the longest lines, {}",
+                grouped(card.chars().count() as u64),
+                grouped(tenir_githost::COMMENT_CHARS_MAX as u64),
+                crate::draft::longest_lines(card)
+            ),
+            Cure::TheFile,
+        )
+    }
+
+    pub fn passes(&self) -> bool {
+        self.cure == Cure::Time
+    }
+
+    /// For the status of the pull request `number`, while Tenir cannot read
+    /// the model and what it said there of it stands.
+    pub fn stands(&self, number: u64) -> String {
+        format!(
+            "Tenir's last answer in #{number} stands for now: {}",
+            self.sentence
         )
     }
 
@@ -235,7 +305,7 @@ impl Cannot {
                 Cure::TheFile,
             ),
             NoChoice::Refused { refusal, gpu } => {
-                let cannot = Self::new(refusal.to_string(), Cure::TheFile);
+                let cannot = Self::new(refusal.to_string(), Cure::of(refusal));
                 match (refusal, longest) {
                     (Refusal::DoesNotFit(_), _) => {
                         let per_node = charter.gpus.get(gpu).map_or(1, |g| g.per_node);
@@ -261,6 +331,9 @@ impl Cannot {
 
     /// The comment on the pull request.
     pub fn comment(&self) -> String {
+        if let Some(blank) = &self.blank {
+            return blank.clone();
+        }
         let (next, mark) = match self.cure {
             Cure::TheFile => (
                 "Change the file in this pull request, and Tenir looks again.",
@@ -268,6 +341,10 @@ impl Cannot {
             ),
             Cure::Elsewhere => (
                 "Tenir looks again by itself once that is done: there is nothing to push here.",
+                CANNOT,
+            ),
+            Cure::Either => (
+                "Tenir looks again by itself once one of these is done.",
                 CANNOT,
             ),
             Cure::AnotherName => (
@@ -293,20 +370,68 @@ impl Cannot {
     /// For the status of the pull request `number`.
     pub fn status(&self, number: u64) -> String {
         let sentence = &self.sentence;
+        if self.blank.is_some() {
+            return format!("Tenir waits in #{number} for its team to fill in {sentence}");
+        }
         match self.cure {
             Cure::Time => format!("Tenir has not read it yet in #{number}: {sentence}"),
-            Cure::TheFile | Cure::Elsewhere | Cure::AnotherName => {
+            Cure::TheFile | Cure::Elsewhere | Cure::Either | Cure::AnotherName => {
                 format!("Tenir cannot serve it as #{number} declares it: {sentence}")
             }
         }
     }
 }
 
+/// `n` left of something, in words where there is none.
+fn left(n: u32) -> String {
+    match n {
+        0 => "none".to_owned(),
+        n => n.to_string(),
+    }
+}
+
+/// What the team's share lacks for one copy, and who can change that, when
+/// somebody has to.
+fn lacks_share(team: &Name, choice: &Choice, charter: &Charter) -> Option<String> {
+    let Choice {
+        gpu, share, room, ..
+    } = choice;
+    let lacks = match room {
+        Room::Left(_) => return None,
+        Room::Taken(n) if n == share => {
+            format!("{team}'s share has {share} `{gpu}`, too few for one copy")
+        }
+        Room::Taken(n) => format!(
+            "Of {team}'s {share} `{gpu}`, its other models leave {}",
+            left(*n)
+        ),
+        Room::NoShare => format!("The charter gives {team} no `{gpu}`"),
+    };
+    let field = format!("`allocations.{team}.gpus`");
+    match charter.authority(AuthorityClass::Allocation) {
+        Authority::Alone => None,
+        Authority::Ask => Some(format!(
+            "{lacks}: ops can approve this model all the same, once its card is here, or give {team} more under {field} in the charter."
+        )),
+        Authority::Never => Some(format!(
+            "{lacks}: only ops can change that, under {field} in the charter."
+        )),
+    }
+}
+
 /// The question for what only the team knows, with the lines to paste. No
 /// number is in it: each of them is the team's.
-pub fn asks(workload: &WorkloadRef, unsaid: Unsaid, model: &str, choice: &Choice) -> String {
+pub fn asks(
+    workload: &WorkloadRef,
+    unsaid: Unsaid,
+    model: &str,
+    choice: &Choice,
+    charter: &Charter,
+) -> String {
+    let share = lacks_share(&workload.team, choice, charter)
+        .map_or_else(|| " ".to_owned(), |lacks| format!(" {lacks}\n\n"));
     let mut out = format!(
-        "Tenir read {}: its weights fit on {} `{}`. Only your team can say the rest: {}. Fill in the blanks below, add the lines to `workloads/{workload}/workload.yaml` in this pull request, and Tenir's card follows.\n\n```yaml\n",
+        "Tenir read {}: its weights fit on {} `{}`.{share}Only your team can say the rest: {}. Fill in the blanks below, add the lines to `workloads/{workload}/workload.yaml` in this pull request, and Tenir's card follows.\n\n```yaml\n",
         shown(model),
         choice.fit.gpus,
         choice.gpu,
@@ -341,7 +466,7 @@ pub fn asks(workload: &WorkloadRef, unsaid: Unsaid, model: &str, choice: &Choice
             "
 A token is about four characters of English. Repeat `chat` for each kind of call, the one that matters most first. A kind of call can also say:
 
-- `sheddable: true` instead of `slo`: it can wait, and is refused first when there is no room.
+- `sheddable: true` instead of `slo`: it can wait, and is refused first when there is no room. At least one kind of call needs an `slo`.
 - `sharedPrefix` in `shape`: how many tokens at the start of the prompt are the same in every call, such as instructions.
 - `turns` and `gap` in `shape`: the calls are a conversation of so many turns, with so long between them.
 ",
@@ -414,23 +539,17 @@ impl Card<'_> {
         &self.workload.team
     }
 
-    fn may_use(&self) -> String {
+    fn may_use(&self) -> Vec<String> {
         let Choice {
             gpu,
             share,
             room,
             hold,
             fit,
+            beside,
             ..
         } = self.choice;
         let (team, copy) = (self.team(), fit.gpus);
-        let of = match room {
-            Room::Left(_) => format!("up to {hold} {gpu} of {team}'s {share}"),
-            Room::Taken => {
-                format!("up to {hold} {gpu}, more than {team}'s other models leave of its {share}")
-            }
-            Room::NoShare => format!("up to {hold} {gpu}, and the charter gives {team} none"),
-        };
         let split = match self.choice.copies() {
             0 | 1 if matches!(room, Room::Left(_)) => {
                 format!("{copy} to serve, and none to try a new version beside it")
@@ -439,7 +558,77 @@ impl Card<'_> {
             2 => format!("{copy} to serve, {copy} to try a new version beside it"),
             _ => format!("{copy} for each copy of it"),
         };
-        format!("{of}: {split}")
+        let mut lines = vec![match room {
+            Room::Left(_) => format!("up to {hold} {gpu} of {team}'s {share}: {split}"),
+            Room::Taken(n) if n == share => {
+                format!("up to {hold} {gpu}: {split}; {team}'s share is {share}")
+            }
+            Room::Taken(n) => format!(
+                "up to {hold} {gpu}: {split}; of {team}'s {share}, its other models leave {}",
+                left(*n)
+            ),
+            Room::NoShare => {
+                format!("up to {hold} {gpu}: {split}; the charter gives {team} none")
+            }
+        }];
+        for other in beside {
+            let of = match other.share {
+                0 => format!("the charter gives {team} none"),
+                share => format!("{team} has {share}"),
+            };
+            let enough = if other.enough {
+                ""
+            } else {
+                ", too few for one copy"
+            };
+            lines.push(format!(
+                "or up to {} {}{enough}; {of}",
+                other.hold, other.gpu
+            ));
+        }
+        if !beside.is_empty() {
+            lines.push(format!("Tenir starts with {gpu}"));
+        }
+        lines
+    }
+
+    /// The longest call that is served, and how it was counted.
+    fn longest_call(&self) -> Vec<String> {
+        let super::Traffic {
+            prompt_tokens,
+            answer_tokens,
+        } = self.longest.traffic;
+        let reads = self.choice.fit.max_model_len;
+        let class = &self.longest.class;
+        let up = if reads > prompt_tokens.saturating_add(answer_tokens) {
+            ", rounded up"
+        } else {
+            ""
+        };
+        let counted = match self.longest.turns {
+            None => format!(
+                "{} of prompt and {} of answer",
+                grouped(prompt_tokens),
+                grouped(answer_tokens)
+            ),
+            Some(turns) if self.longest.whole => {
+                format!("the last of {turns} turns, with every prompt and answer before it")
+            }
+            Some(turns) => {
+                format!("the last of {turns} turns, with one prompt and {turns} answers")
+            }
+        };
+        let mut lines = vec![format!(
+            "{} tokens for {class}: {counted}{up}; a longer one is refused",
+            grouped(reads)
+        )];
+        if self.longest.turns.is_some() && !self.longest.whole {
+            lines.push(
+                "what each turn adds to the prompt is not counted: write sharedPrefix, and it is"
+                    .to_owned(),
+            );
+        }
+        lines
     }
 
     fn still_to_prove(&self) -> Vec<String> {
@@ -495,7 +684,7 @@ impl Card<'_> {
                     "approve {team}'s first model: its namespace and its GPU quota"
                 )),
                 Authority::Never => lines.push(format!(
-                    "change `team` in the charter: it lets nobody bring {team}'s first model"
+                    "change authority.team in the charter: it lets nobody bring {team}'s first model"
                 )),
             }
         }
@@ -505,7 +694,7 @@ impl Card<'_> {
             .is_none_or(|a| a.proofs.is_none())
         {
             lines.push(format!(
-                "approve the GPU time of each proof: the charter gives {team} none for them"
+                "approve each version that is proven: the charter gives {team} no GPU time for proofs"
             ));
         }
         let secret = self
@@ -557,15 +746,8 @@ impl Card<'_> {
                 .map(|(class, of)| format!("{class}: {}", promised(&of.promise)))
                 .collect(),
         ));
-        rows.push((
-            "Longest call",
-            vec![format!(
-                "{} tokens, prompt and answer together, for {}; a longer one is refused",
-                grouped(fit.max_model_len),
-                self.longest.class
-            )],
-        ));
-        rows.push(("May use", vec![self.may_use()]));
+        rows.push(("Longest call", self.longest_call()));
+        rows.push(("May use", self.may_use()));
         if let (1.., Some(PassRule { passes, runs })) =
             (self.scenarios, self.completed.workload.pass)
         {
@@ -623,6 +805,32 @@ impl Card<'_> {
         rows
     }
 
+    /// What Tenir filled in, and what it kept of the team's text.
+    fn completed_words(&self) -> String {
+        let filled = &self.completed.filled;
+        let did = match filled.as_slice() {
+            [] => String::new(),
+            filled => format!("Tenir filled in {}", listed(filled, "and")),
+        };
+        match self.completed.kept {
+            Kept::Whole => "Nothing was missing: the file stays as you wrote it.".to_owned(),
+            Kept::Beside => format!("{did}. The rest is as you wrote it."),
+            Kept::Anew { comments } => {
+                let did = if filled.is_empty() {
+                    "Tenir wrote the file anew".to_owned()
+                } else {
+                    format!("{did}, and wrote the file anew to do so")
+                };
+                let gone = if comments {
+                    ", and your comments are gone"
+                } else {
+                    ""
+                };
+                format!("{did}: it says what yours says{gone}.")
+            }
+        }
+    }
+
     /// The card as a comment, with the drafted files that `tenir accept`
     /// commits. `None` when a comment cannot hold them.
     pub fn comment(&self, drafted: &tenir_githost::drafted::Draft) -> Option<String> {
@@ -637,19 +845,20 @@ impl Card<'_> {
             }
         }
         out.push_str("```\n\n");
-        if !self.completed.filled.is_empty() {
-            let _ = writeln!(
-                out,
-                "Tenir filled in {}. The rest is as you wrote it.\n",
-                listed(&self.completed.filled, "and")
-            );
-        }
+        out.push_str(&self.completed_words());
+        out.push_str("\n\n");
         let refused = self.needs.iter().any(|(label, _)| *label == "In the way");
         out.push_str(&if refused {
             "It cannot be accepted while something is in the way. Once that is settled, or the file changes in this pull request, Tenir posts a new card.\n\n".to_owned()
         } else {
+            let does = match self.completed.kept {
+                Kept::Whole => "approves and merges this pull request in your name",
+                Kept::Beside | Kept::Anew { .. } => {
+                    "commits the drafted file to this pull request in your name, then approves and merges it"
+                }
+            };
             format!(
-                "Accept it with `tenir accept {}`: it commits the drafted file to this pull request in your name, then approves and merges it once the gate has passed. Or change the file in this pull request, and Tenir posts a new card.\n\n",
+                "Accept it with `tenir accept {}`: it {does} once the gate has passed. Or change the file in this pull request, and Tenir posts a new card.\n\n",
                 self.workload
             )
         });

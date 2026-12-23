@@ -66,31 +66,57 @@ pub fn draft_lacking(
 ) -> anyhow::Result<tenir_githost::Files> {
     use tenir_githost::drafted;
     let mut lacking = tenir_githost::Files::new();
+    let newest = comments
+        .iter()
+        .rev()
+        .find(|c| c.author.eq_ignore_ascii_case(bot) && drafted::is_answer(&c.body))
+        .map(|c| c.body.as_str());
+    let (now, _) = Snapshot::from_git(repository, &head.0)?;
+    let at_head = |file: &str| now.files.get(file).map(Vec::as_slice);
+    // A model is accepted only on the card of its file as it is.
+    let model_waits = |drafted, drafted_on| {
+        let file = drafted::Accepting {
+            head: at_head(path),
+            drafted,
+            drafted_on,
+        };
+        match drafted::model_waits("the pull request", newest, file) {
+            Some(why) => Err(anyhow::anyhow!(why)),
+            None => Ok(()),
+        }
+    };
     let Some(draft) = drafted::latest(comments, bot).and_then(|c| drafted::Draft::read(&c.body))
     else {
+        model_waits(None, None)?;
         return Ok(lacking);
     };
     let dir = path.rsplit_once('/').map_or(path, |(dir, _)| dir);
     if !drafted::within(&draft, dir) {
         bail!("Tenir's card holds files outside {dir}/: nothing is committed");
     }
-    let (now, _) = Snapshot::from_git(repository, &head.0)?;
     let then = drafted::is_revision(&draft.on.0)
         .then(|| Snapshot::from_git(repository, &draft.on.0).ok())
         .flatten()
         .map(|(snapshot, _)| snapshot);
+    model_waits(
+        draft.files.get(path).map(Vec::as_slice),
+        then.as_ref()
+            .map(|then| then.files.get(path).map(Vec::as_slice)),
+    )?;
     for (file, bytes) in draft.files {
-        let has = now.files.get(&file).map(Vec::as_slice);
+        let has = at_head(&file);
         let had = then
             .as_ref()
             .map(|then| then.files.get(&file).map(Vec::as_slice));
         if drafted::lacks(&bytes, has, had) {
             lacking.insert(file, Some(bytes));
-        } else if let Some(why) =
-            has.and_then(|has| drafted::differs_words("the pull request's head", &bytes, has))
-        {
+        } else if let Some((now, tried)) = has.and_then(|has| drafted::image_differs(&bytes, has)) {
             // What is accepted is what the card tried.
-            bail!(why);
+            bail!(drafted::image_differs_words(
+                "the pull request's head",
+                &now,
+                &tried
+            ));
         }
     }
     Ok(lacking)
