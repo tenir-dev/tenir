@@ -77,6 +77,23 @@ An error of the model's own server passes as it is, and a streamed answer that b
 
 The routes and clusters are the ConfigMap `door-routes`, which the record holds under `models/door/` and Tenir renders from `models` in `platform.yaml`. Every pod takes a new version of it without a restart. The rest is the pack's own, and a change of it rolls the pods. A pod that stops finishes the answers in flight for at most 315 seconds.
 
+### What a model is in the cluster
+
+With the component `kserve` on the platform, Tenir renders each model of `platform.yaml` from its entry there and from the charter: `gpus`, the team's `allocations`, `checkpoints` and `mustReuse.prometheus`. No charter can allow a model yet, so no record holds these files.
+
+| File under `platform/<cluster>/` | What it holds |
+| --- | --- |
+| `system/tenir-models-<team>/models.yaml` | The namespace of the team's models, which enforces the restricted Pod Security level. Its quota: the team's GPUs with the CPU and memory that the charter gives with each, their routers, and one Job that fetches a model. The right of KServe's controller to write there. The account `tenir-proof`, which has no right in Kubernetes. |
+| `models/<team>/<model>/<id>-server.yaml` | One version's model server, an `LLMInferenceService` without a router of KServe's; the Service of its pods; who may reach them; and, from two copies on, a PodDisruptionBudget. |
+| `models/<team>/<model>/<id>-router.yaml` | The version's router, llm-d's endpoint picker, with its right to read the pods, its profile, the `InferencePool` and one `InferenceObjective` for each class. |
+| `models/<team>/<model>/checkpoints.yaml` | The volume of the model's files, when the charter names `checkpoints.storageClass` and the source is not a volume already. |
+
+- **GPUs.** A copy asks for its GPUs and for nodes with the labels that the charter gives the type, so it waits rather than start elsewhere. A restart stops one copy before it starts the next, and needs no GPU more. With one copy, the version answers nobody meanwhile.
+- **Where the files come from.** With `checkpoints.storageClass`, a model is fetched once into `<model>-checkpoints`, in a folder named by the first 12 characters of its commit, or of the SHA-256 of its address when it has no commit. The server waits for the file `.tenir-complete` there and reaches no network. The volume holds twice the memory of the GPUs of the largest node in the charter's `gpus`. A volume cannot shrink, so a charter whose largest node gets smaller asks for less than the volume has, and Argo CD reports that the change is refused. Without the class, KServe fetches the files into each pod, which may then reach DNS and port 443. Only safetensors, JSON, text, chat templates and tokenizers are fetched, never code.
+- **Who reaches a server.** The door, the version's router, and Prometheus when `mustReuse.prometheus` is a Service of the cluster, `http://<name>.<namespace>.svc:<port>`.
+- **The classes.** Those with an `slo` have the priorities 100, 90, 80 and so on, in the order they are written. Those that are `sheddable` have -10, -20 and so on, and the router refuses them first.
+- **A stop.** A server finishes its answers for up to 315 seconds, as long as the door waits for them, within a grace period of 320 seconds. A router has the same, since an answer passes through it.
+
 The end-to-end suite keeps two packs of its own under `suite/packs/`: `suite-fault`, whose check never passes, and `previous/ax`, the AX pack of the previous Tenir release, for the upgrade scenario. Neither is part of a release.
 
 ## Directory layout
@@ -887,6 +904,7 @@ The tests in `crates/tenir-packs/tests/` render the shipped packs against fixtur
 | --- | --- |
 | `packs.rs` | Snapshots of what each shipped pack renders, for cases such as Agent Substrate on kind, with the settings a charter passes on, on GCS with settings alone, and with a charter of 0.8.0 or 0.8.1's bucket, the worker pool at three sizes, AX from the charter's registry, Argo CD's projects, and a first build's waves, with the `WorkerPool`'s dry-run mark and `tenir-system`'s retry limit, which the build's end takes out. Besides the snapshots: steps render in order with rising sync waves, every image is pinned by digest, Argo CD's objects get their namespace, the copies list each image once, pack images come from the charter's mirror alone, the keeper reads only the webhook Secrets the charter names, the keeper and Tenir's service accounts use the registry Secrets the charter names, and AX reads Secrets only in its own namespace and the runs namespaces. |
 | `models.rs` | The packs for models. cert-manager and KServe: every image their manifests name is pinned by digest, in arguments and settings too, and comes from the charter's mirror when it names one; each webhook is proven before what it admits; the kinds too large for a client-side apply are applied by the server; KServe's controller gets no right that upstream's manifest does not give it, and writes a model's objects only in the namespaces that hold models. The door: a snapshot of its files, which CI's job `door` runs Envoy on, objects that Kubernetes accepts, one name in the renderer, the pack and the certificate, and that only the routes move with a model. |
+| `placed_models.rs` | A placed model: snapshots of the smallest one and of two versions at once beside a second model; every object held to its Kubernetes type or to the schema that the `kserve` pack installs; the names and ports that the door calls; GPUs, quota, policies, both ways of fetching, and what is refused with its reason. |
 | `classes.rs` | Every parameter of every shipped pack has a `change`, and removing one stops the packs from loading. |
 | `render.rs` | The renderer's rules: an install renders its steps so far, a removal keeps the install's files and adds its own, an upgrade renders at the target, the same input gives the same bytes, every error names its file, and a patch names one object. |
 | `upgrade_together.rs` | In a release that moves several components, one whose turn has not come keeps its files, every step renders and passes the gate, an undo brings back what was there, and no version comes in that neither the release pins nor the record runs. |

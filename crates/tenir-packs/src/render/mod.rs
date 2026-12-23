@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod argo;
 pub mod door;
+pub mod model;
 pub mod model_door;
 mod patch;
 mod rebuild;
@@ -256,19 +257,26 @@ fn rendered(
         cluster, platform, &patches, mirror, &charted, packs, marks, &kept, &waiting,
     );
     let workloads = workload::render(cluster, platform, charter, packs, marks);
-    let models = model_door::render(cluster, &charted.model_door, marks);
-    let mut tree = match (system, workloads, models) {
-        (Ok(mut tree), Ok(workloads), Ok(models)) => {
+    let model_door = model_door::render(cluster, &charted.model_door, marks);
+    let models = model::render(cluster, platform, charter, mirror, packs, marks);
+    let mut tree = match (system, workloads, model_door, models) {
+        (Ok(mut tree), Ok(workloads), Ok(model_door), Ok(models)) => {
             tree.files.extend(workloads.files);
+            tree.files.extend(model_door.files);
             tree.files.extend(models.files);
             tree
         }
-        (system, workloads, models) => {
-            return Err([system.err(), workloads.err(), models.err()]
-                .into_iter()
-                .flatten()
-                .flatten()
-                .collect());
+        (system, workloads, model_door, models) => {
+            return Err([
+                system.err(),
+                workloads.err(),
+                model_door.err(),
+                models.err(),
+            ]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect());
         }
     };
     let notes_path = RecordPath::Rebuild {

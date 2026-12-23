@@ -47,7 +47,12 @@ fn platform(files: &mut BTreeMap<String, Vec<u8>>, edit: impl Fn(&str) -> String
 
 /// Every object of a component, with its file.
 fn objects(tree: &Generated, component: &str) -> Vec<(String, Value)> {
-    let root = format!("platform/lab/system/{component}/");
+    under(tree, &format!("system/{component}/"))
+}
+
+/// Every object of the files under `folder`, with its file.
+fn under(tree: &Generated, folder: &str) -> Vec<(String, Value)> {
+    let root = format!("platform/lab/{folder}");
     tree.files
         .iter()
         .filter_map(|(path, bytes)| Some((path.to_string().strip_prefix(&root)?.to_owned(), bytes)))
@@ -92,9 +97,13 @@ fn images(value: &Value, found: &mut BTreeSet<String>) {
     }
 }
 
-/// The images of both packs' objects, but the text of the kinds' schemas.
+/// The images of both packs' objects, but the text of the kinds' schemas,
+/// and of the models, which run KServe's.
 fn all_images(tree: &Generated) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
+    for (_, object) in under(tree, "models/support/") {
+        images(&object, &mut found);
+    }
     for component in ["cert-manager", "kserve"] {
         for (_, object) in objects(tree, component) {
             if object["kind"] != "CustomResourceDefinition" {
@@ -163,12 +172,7 @@ fn a_removal_leaves_the_namespace_that_holds_issuers_keys() {
 #[test]
 fn with_a_mirror_every_image_comes_from_it() {
     let tree = rendered(|files| {
-        let charter = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../fixtures/records/charters/valid/lab.yaml"),
-        )
-        .unwrap()
-        .replace("  registry: ghcr.io/acme/agents\n", "");
+        let charter = String::from_utf8(files["charter/lab.yaml"].clone()).unwrap();
         files.insert(
             "charter/lab.yaml".to_owned(),
             format!("{charter}registry: {{ wraps: registry.example.com/acme/agents, mirror: registry.example.com/acme/mirror, pushSecret: acme-registry-push }}\n")
@@ -620,7 +624,7 @@ fn door(tree: &Generated) -> Vec<(String, Value)> {
     all.extend(
         tree.files
             .iter()
-            .filter(|(path, _)| path.to_string().starts_with("platform/lab/models/"))
+            .filter(|(path, _)| path.to_string().starts_with("platform/lab/models/door/"))
             .flat_map(|(path, bytes)| {
                 serde_saphyr::from_multiple::<Value>(std::str::from_utf8(bytes).unwrap())
                     .unwrap()
@@ -637,7 +641,7 @@ fn the_door_in_front_of_models() {
     let mut tree = rendered(|_| {});
     tree.files.retain(|path, _| {
         let path = path.to_string();
-        path.contains("/system/model-door/") || path.contains("/models/")
+        path.contains("/system/model-door/") || path.contains("/models/door/")
     });
     let paths: Vec<String> = tree.files.keys().map(ToString::to_string).collect();
     assert_eq!(
