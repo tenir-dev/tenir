@@ -1,0 +1,66 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared.rs
+expression: desk.only(&change).await
+---
+```text
+support-assistant · proposed
+Serves:          Qwen/Qwen3.6-27B-FP8 from Hugging Face, at commit a56219b8202864dc6d3e565be5ff1eea01f54cb4
+Called by:       growth/triage · pods of support-apps/assistant · nobody else
+Called at:       https://door.tenir-models.svc/support/support-assistant/v1, as the model support-assistant
+                 with the header Tenir-Class: chat, documents or batch
+Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+                 documents: the first token within 5 s, then one every 80 ms, for 95% of calls
+                 batch: answered when there is room, refused first when there is not
+Longest call:    100,352 tokens with its answer, for documents; a longer one is refused
+May use:         up to 2 nvidia-h100-80gb of support's 6: 1 to serve, 1 to try a new version beside it
+Read:            28.8 GiB of weights, from the model's files; no GPU was used
+Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
+Still to prove:  every promise above, on 1 GPU, before a caller is let in
+                 within the 12 GPU-hours a week that the charter gives support for proofs
+Ops later:       approve the install of what serves models: the platform has none yet
+Asks you first:  before it changes the model, its revision, a promise or who may call it
+Not covered:     whether its answers are good: add scenarios to have that checked
+                 calls without the header: they are answered, and promised nothing
+Runs on:         KServe · llm-d router · vLLM · Tenir's door · no sandbox
+```
+
+Tenir filled in the commit, the name its callers send and the GPUs it may hold. The rest is as you wrote it.
+
+Accept it with `tenir accept support/support-assistant`: it commits the drafted file to this pull request in your name, then approves and merges it once the gate has passed. Or change the file in this pull request, and Tenir posts a new card.
+
+<!-- tenir:card-main <main> -->
+<!-- tenir:declaration drafted -->
+
+<details>
+<summary>The drafted files, which <code>tenir accept</code> commits to this pull request in your name</summary>
+
+<!-- tenir:drafted-on <head> -->
+
+`workloads/support/support-assistant/workload.yaml`:
+
+<!-- tenir:drafted-file workloads/support/support-assistant/workload.yaml -->
+```yaml
+# Completed by Tenir from the model's files. Change what you know better; what you write stays.
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model:
+  source: hf://Qwen/Qwen3.6-27B-FP8:a56219b8202864dc6d3e565be5ff1eea01f54cb4
+  name: support-assistant
+serve:
+  callers: ["growth/triage", "pod:support-apps/assistant"]
+traffic:
+  chat:
+    shape: { prompt: 2300, sharedPrefix: 2000, output: 250, turns: 8, gap: 60s }
+    slo: { ttft: 1s, tpot: 50ms, goodput: 99% }
+  documents:
+    shape: { prompt: 30000-100000, output: 300 }
+    slo: { ttft: 5s, tpot: 80ms, goodput: 95% }
+  batch:
+    shape: { prompt: 1500, sharedPrefix: 400, output: 120 }
+    sheddable: true
+allocation: { gpus: { nvidia-h100-80gb: 2 } }
+```
+
+</details>

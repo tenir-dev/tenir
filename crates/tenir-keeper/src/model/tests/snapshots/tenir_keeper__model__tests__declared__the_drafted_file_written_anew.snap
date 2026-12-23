@@ -1,0 +1,45 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared.rs
+expression: "String::from_utf8_lossy(&drafted.files[FILE])"
+---
+# Completed by Tenir from the model's files. Change what you know better; what you write stays.
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model:
+  source: hf://Qwen/Qwen3.6-27B-FP8:a56219b8202864dc6d3e565be5ff1eea01f54cb4
+  name: support-assistant
+serve:
+  callers:
+  - growth/triage
+  - pod:support-apps/assistant
+traffic:
+  chat:
+    shape:
+      prompt: 2300
+      sharedPrefix: 2000
+      output: 250
+      turns: 8
+      gap: 60s
+    slo:
+      ttft: 1s
+      tpot: 50ms
+      goodput: 99%
+  documents:
+    shape:
+      prompt: 30000-100000
+      output: 300
+    slo:
+      ttft: 5s
+      tpot: 80ms
+      goodput: 95%
+  batch:
+    shape:
+      prompt: 1500
+      sharedPrefix: 400
+      output: 120
+    sheddable: true
+allocation:
+  gpus:
+    nvidia-h100-80gb: 2

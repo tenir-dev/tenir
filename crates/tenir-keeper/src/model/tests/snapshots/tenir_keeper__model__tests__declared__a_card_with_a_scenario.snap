@@ -1,0 +1,29 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared.rs
+expression: above_the_file(&card)
+---
+```text
+support-assistant · proposed
+Serves:          Qwen/Qwen3.6-27B-FP8 from Hugging Face, at commit a56219b8202864dc6d3e565be5ff1eea01f54cb4
+Called by:       growth/triage · pods of support-apps/assistant · nobody else
+Called at:       https://door.tenir-models.svc/support/support-assistant/v1, as the model support-assistant
+                 with the header Tenir-Class: chat, documents or batch
+Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+                 documents: the first token within 5 s, then one every 80 ms, for 95% of calls
+                 batch: answered when there is room, refused first when there is not
+Longest call:    100,352 tokens with its answer, for documents; a longer one is refused
+May use:         up to 2 nvidia-h100-80gb of support's 6: 1 to serve, 1 to try a new version beside it
+Answers well:    1 scenario, each passed in 1 of 1 run
+Read:            28.8 GiB of weights, from the model's files; no GPU was used
+Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
+Still to prove:  every promise above, on 1 GPU, before a caller is let in
+                 within the 12 GPU-hours a week that the charter gives support for proofs
+Ops later:       approve the install of what serves models: the platform has none yet
+Asks you first:  before it changes the model, its revision, a promise or who may call it
+Not covered:     calls without the header: they are answered, and promised nothing
+Runs on:         KServe · llm-d router · vLLM · Tenir's door · no sandbox
+```
+
+Tenir filled in the commit, the name its callers send, the GPUs it may hold and how many runs of a scenario must pass. The rest is as you wrote it.
+
+Accept it with `tenir accept support/support-assistant`: it commits the drafted file to this pull request in your name, then approves and merges it once the gate has passed. Or change the file in this pull request, and Tenir posts a new card.

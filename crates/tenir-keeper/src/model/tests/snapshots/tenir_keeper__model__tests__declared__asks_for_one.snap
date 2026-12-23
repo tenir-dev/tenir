@@ -1,0 +1,41 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared.rs
+expression: said
+---
+Tenir waits in #1 for its team to say who calls it
+
+Tenir read `Qwen/Qwen3.6-27B-FP8`: its weights fit on 1 `nvidia-h100-80gb`. The rest only support knows: who calls it. Put these lines in `workloads/support/support-assistant/workload.yaml` in this pull request, with the blanks filled in, and Tenir's card follows.
+
+```yaml
+serve:
+  callers:
+    -            # who may call it, one on each line: a task or an agent as team/name,
+                 # or the service account of a pod as pod:namespace/account
+```
+
+<!-- tenir:model asks callers -->
+
+----
+Tenir waits in #1 for its team to say what its calls look like and are promised
+
+Tenir read `Qwen/Qwen3.6-27B-FP8`: its weights fit on 1 `nvidia-h100-80gb`. The rest only support knows: what its calls look like and are promised. Put these lines in `workloads/support/support-assistant/workload.yaml` in this pull request, with the blanks filled in, and Tenir's card follows.
+
+```yaml
+traffic:
+  chat:          # a kind of call, under a name you choose
+    shape:
+      prompt:    # how many tokens it sends, as a number or a range
+      output:    # how many tokens it gets back
+    slo:
+      ttft:      # how soon the first token comes, in s or ms
+      tpot:      # how soon each one after it comes, in ms
+      goodput:   # how many of the calls get both, in %
+```
+
+A token is about four characters of English. Repeat `chat` for each kind of call, the one that matters most first. A kind of call can also say:
+
+- `sheddable: true` instead of `slo`: it can wait, and is refused first when there is no room.
+- `sharedPrefix` in `shape`: how many tokens at the start of the prompt are the same in every call, such as instructions.
+- `turns` and `gap` in `shape`: the calls are a conversation of so many turns, with so long between them.
+
+<!-- tenir:model asks traffic -->

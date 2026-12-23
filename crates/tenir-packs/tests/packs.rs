@@ -2433,7 +2433,14 @@ fn the_keeper_reads_only_the_webhook_secrets_the_charter_names() {
     assert_eq!(rules[0]["verbs"], serde_json::json!(["get"]));
     let without = String::from_utf8(charter).unwrap();
     let without = without[..without.find("notify:").unwrap()].to_owned();
-    assert!(secrets(&role(without.into_bytes())).is_empty());
+    assert!(secrets(&role(without.clone().into_bytes())).is_empty());
+
+    // The Secret for the models that ask for a sign-in, and that one alone.
+    let models = format!("{without}checkpoints: {{ readSecret: hf-token }}\n");
+    let rules = secrets(&role(models.into_bytes()));
+    assert_eq!(rules.len(), 1, "{rules:#?}");
+    assert_eq!(rules[0]["resourceNames"], serde_json::json!(["hf-token"]));
+    assert_eq!(rules[0]["verbs"], serde_json::json!(["get"]));
 }
 
 /// Tenir's Slack process and its agent run only when the charter puts

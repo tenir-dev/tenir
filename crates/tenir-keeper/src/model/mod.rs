@@ -8,15 +8,25 @@
 //!
 //! A checkpoint that cannot be served ends in a [`Refusal`], whose text is
 //! for the team that declared the model.
+//!
+//! What Tenir does with one is in four parts: it reads the checkpoint of an
+//! open declaration ([`reads`]), chooses the GPUs ([`size`]), fills in the
+//! file ([`complete`]) and says it all in its card, or asks for what only
+//! the team knows ([`card`]). [`declared`] does so on every tick.
 
 mod cache;
+pub mod card;
+pub mod complete;
 mod config;
+pub mod declared;
 pub mod hub;
 #[cfg(test)]
 mod in_memory;
 pub mod inspect;
 mod known;
+pub mod reads;
 pub mod refusal;
+pub mod size;
 pub mod source;
 #[cfg(test)]
 mod tests;
@@ -24,6 +34,7 @@ mod tokenizer;
 mod weights;
 
 pub use cache::{CacheType, Kept, KvCache};
+pub use declared::Declared;
 pub use hub::Hub;
 pub use inspect::{Checkpoint, Fit, Node, Traffic, fit, read};
 pub use refusal::{Code, Missing, Refusal};

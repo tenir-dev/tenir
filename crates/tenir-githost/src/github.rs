@@ -1711,13 +1711,11 @@ async fn commit_draft(
         let has = now.as_ref().map(|(b, _)| b.as_slice());
         if drafted::lacks(bytes, has, then.as_ref().map(Option::as_deref)) {
             lacking.push((path, bytes, now.map(|(_, sha)| sha)));
-        } else if let Some((now, tried)) = has.and_then(|has| drafted::image_differs(bytes, has)) {
+        } else if let Some(why) = has.and_then(|has| {
+            drafted::differs_words(&format!("pull request #{number}'s head"), bytes, has)
+        }) {
             // What is accepted is what the card tried.
-            return Err(Error::Host(drafted::image_differs_words(
-                &format!("pull request #{number}'s head"),
-                &now,
-                &tried,
-            )));
+            return Err(Error::Host(why));
         }
     }
     if lacking.is_empty() {

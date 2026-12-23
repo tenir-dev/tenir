@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use super::in_memory::InMemory;
 use super::*;
 
+mod declared;
+
 const GIB: u64 = 1 << 30;
 
 /// A fixture as its hub serves it: every file is listed, and only those

@@ -440,6 +440,8 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// What declared agents' trials need of the platform, from this tick's
     /// drafting (`trying`).
     trying: Mutex<trying::Trying>,
+    /// The models that teams declare.
+    pub declared: model::Declared,
 }
 
 /// A draft that waits for its image to be read.
@@ -559,6 +561,7 @@ impl<H, S> Keeper<H, S> {
             on_main: Mutex::new(BTreeMap::new()),
             declines: Mutex::new(BTreeMap::new()),
             trying: Mutex::new(trying::Trying::default()),
+            declared: model::Declared::default(),
         }
     }
 }
@@ -695,6 +698,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             on_main: self.on_main,
             declines: self.declines,
             trying: self.trying,
+            declared: self.declared,
             ask_again_for: self.ask_again_for,
             judge_again_after: self.judge_again_after,
             refused: self.refused,
@@ -2956,6 +2960,7 @@ where
                         .map(|u| draft::hold_line(&u.why))
                 }),
                 drafted: card.is_some(),
+                said: self.declared.said(status.change.number, &status.head),
                 card: card.unwrap_or_default(),
                 agent,
             });
@@ -3162,6 +3167,7 @@ where
         if let Some(trials) = &self.trials {
             self.draft(&record, &head, charter, trials.as_ref()).await?;
         }
+        self.draft_models(&record, &head, charter).await?;
         // Every step of a change rewrites platform.yaml, so Tenir's open
         // changes for the cluster are the ones that touch it.
         let platform_path = RecordPath::Platform {

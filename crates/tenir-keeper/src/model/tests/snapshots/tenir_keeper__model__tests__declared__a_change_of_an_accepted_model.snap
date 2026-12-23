@@ -1,0 +1,9 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared.rs
+expression: desk.only(&change).await
+---
+`support/search` is accepted already, and Tenir cannot change an accepted model yet: what is accepted stays as it is, and you can declare this one beside it under another name.
+
+Change the file in this pull request, and Tenir looks again.
+
+<!-- tenir:model cannot -->

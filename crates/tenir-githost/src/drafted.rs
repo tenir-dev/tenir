@@ -335,6 +335,26 @@ pub fn image_differs_words(at: &str, now: &str, tried: &str) -> String {
     )
 }
 
+/// What `tenir accept` says when what a person kept in the workload file is
+/// not what the card was made for: another image than the card's, or
+/// another model or revision than the one it read. `at` names the head.
+pub fn differs_words(at: &str, drafted: &[u8], head: &[u8]) -> Option<String> {
+    if let Some((now, tried)) = image_differs(drafted, head) {
+        return Some(image_differs_words(at, &now, &tried));
+    }
+    let source = |bytes: &[u8]| {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let read = tenir_record::parse::from_yaml::<tenir_record::workload::Workload>(text).ok()?;
+        read.model.map(|model| model.source)
+    };
+    let (read, now) = (source(drafted)?, source(head)?);
+    (read != now).then(|| {
+        format!(
+            "the workload file at {at} names the model {now}, and Tenir's card is of {read}. Tenir posts a new card for the file at the head; read it, then accept again"
+        )
+    })
+}
+
 /// Whether `revision` is a full commit id, as Tenir's card names the head
 /// it drafted from.
 pub fn is_revision(revision: &str) -> bool {

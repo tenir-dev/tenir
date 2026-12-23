@@ -180,7 +180,7 @@ tenir decide upgrade-ax-28c414720e32-prove-check retry
 Declare an image as a team's workload, in a pull request in your name.
 
 ```text
-tenir declare [OPTIONS] --team <TEAM> <IMAGE>
+tenir declare [OPTIONS] --team <TEAM> <IMAGE|--model <SOURCE>>
 ```
 
 It opens a pull request from `declare/<team>/<name>` that adds a minimal `workloads/<team>/<name>/workload.yaml`. The keeper picks it up, drafts the rest of the file and posts it in its card on the pull request. For a task it wraps the image and runs it once. For an agent it copies the image into the charter's registry by its digest with [`tenir stage`](#tenir-stage), reads the ports it exposes, its volumes and its health check's path, and tries it once, as one session of a draft version that serves nobody, through the door's candidate route, where the trial needs nothing a person must approve: the platform for agents is built (Agent Substrate, the worker pool and the door, none waiting for a change), the team has an agent placed already, the charter lets Tenir place the draft version alone and has a `draft` allocation, the guard on the keeper's right to start the trial's Job is on the cluster, and the worker pool has room for the one session. Otherwise the card says the image was not tried, and which of these was missing. The trial runs at the charter's `draft` allocation, as the team's trial account, with no model credential and only the declared hosts the charter already lets the team reach. An image whose ready path does not answer 200 on port 80, or whose session never comes up within the wakeup probe's time, is not proposed, and the pull request says why. A start that comes to more than 8 seconds at the declared CPU is said on the card, with what to do, and proposed all the same: the trial's start may include the image's pull. The trial tells a session driver's refusal from an agent's own answer by the driver's words, since the driver puts no mark of its own on a refusal that reaches a caller: an agent whose own error answer holds those words gets a card that says its trial told nothing of the image, not a refusal. Tenir pushes nothing onto the pull request: [`tenir accept`](#tenir-accept) commits the draft in your name and accepts it.
@@ -188,10 +188,12 @@ It opens a pull request from `declare/<team>/<name>` that adds a minimal `worklo
 | Argument or flag | Meaning |
 | --- | --- |
 | `<IMAGE>` | The image, such as `ghcr.io/acme/agent:1.4`. |
+| `--model <SOURCE>` | Instead of an image: a model on Hugging Face, `hf://owner/model`, with `:revision` or without. [Not ready yet](#a-model). |
 | `--team <TEAM>` | The team that owns the workload. |
-| `--name <NAME>` | The workload's name. Without it, the image's last name: `notes-agent` for `ghcr.io/acme/notes-agent:1.0`. At most 42 characters, and at most 40 for an agent. |
+| `--name <NAME>` | The workload's name. Without it, the image's last name: `notes-agent` for `ghcr.io/acme/notes-agent:1.0`. At most 42 characters, and at most 40 for an agent. For a model, the model's last name: at most 30 characters, starting with a letter. |
 | `--agent` | The image serves HTTP on port 80 as an agent, rather than running as a task. |
-| `--caller <CALLER>` | With `--agent`: who may call it, `team/name` for a Tenir task or agent or `pod:namespace/account` for a pod's service account. Repeat it for each caller. Tenir does not guess callers: an agent with none cannot be accepted. |
+| `--caller <CALLER>` | With `--agent` or `--model`: who may call it, `team/name` for a Tenir task or agent or `pod:namespace/account` for a pod's service account. Repeat it for each caller. Tenir does not guess callers: an agent or a model with none cannot be accepted. |
+| `--traffic <FILE>` | With `--model`: a file with the classes of its calls and what each is promised, as the workload file has them under `traffic:`. |
 | `--dry-run` | Print the file instead of opening the pull request. It needs no sign-in. |
 | `--as`, `--repo`, `--api`, `--token`, `--local` | See [Acting in your name](#acting-in-your-name). |
 
@@ -226,6 +228,20 @@ serve:
 ```
 
 [Your first agent](../guides/first-agent.md) goes on from there.
+
+### A model
+
+Models are not ready in this release: with `--model` the command says so and opens nothing. This is what it will do.
+
+The pull request adds a file of `type: model` with the source, and with the callers and the classes when you give them. The keeper reads the model's files on Hugging Face, and no weights: it uses no GPU and starts nothing. Then the pull request gets one of three answers:
+
+- **Its card.** It says who is served and how fast, on how many GPUs, what is still to prove, what ops approve, and what is not covered. It holds the workload file with the rest filled in: the commit that a branch or no revision stands for today, the name that callers send, and the GPUs. Tenir takes the type in the team's share that holds the model with the fewest GPUs, with room for one version to serve and one to be tried beside it, as far as the share goes. `tenir accept` commits the file in your name.
+- **One question,** when the file does not say who calls the model, or what its calls look like and are promised. The comment has the lines to paste, with a blank for each number: Tenir fills in none of them.
+- **Why it cannot be served,** in one sentence with what to do, such as a model that no GPU of the charter holds. `tenir status` says it too.
+
+When you change the file, Tenir answers again. When what stops the model is not in the file, such as a token that ops have to give, or Hugging Face that does not answer, Tenir looks again by itself.
+
+A model that asks for a sign-in is read with the token in the Secret that the charter names as `checkpoints.readSecret`, under the key `HF_TOKEN`. A model in an object store or in a volume cannot be read yet.
 
 ## `tenir follows`
 

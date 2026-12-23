@@ -1,0 +1,46 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared.rs
+expression: all
+---
+## an object store
+
+Tenir can read a model only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`.
+
+Change the file in this pull request, and Tenir looks again.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: Tenir can read a model only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`
+
+
+## a volume
+
+Tenir can read a model only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`.
+
+Change the file in this pull request, and Tenir looks again.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: Tenir can read a model only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`
+
+
+## too few GPUs
+
+One copy of `Qwen/Qwen3.6-27B-FP8` needs 2 `nvidia-l4`, and `allocation.gpus` allows 1: write 2 or more, or leave `allocation` out and Tenir chooses.
+
+Change the file in this pull request, and Tenir looks again.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: One copy of `Qwen/Qwen3.6-27B-FP8` needs 2 `nvidia-l4`, and `allocation.gpus` allows 1: write 2 or more, or leave `allocation` out and Tenir chooses
+
+
+## a GPU nobody described
+
+`allocation.gpus` names `nvidia-a100`, which the charter of lab does not describe: name one that it does (`nvidia-h100-80gb`, `nvidia-l4`), or leave `allocation` out and Tenir chooses.
+
+Change the file in this pull request, and Tenir looks again.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: `allocation.gpus` names `nvidia-a100`, which the charter of lab does not describe: name one that it does (`nvidia-h100-80gb`, `nvidia-l4`), or leave `allocation` out and Tenir chooses
