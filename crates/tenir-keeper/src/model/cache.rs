@@ -11,7 +11,7 @@
 
 use std::fmt;
 
-use super::inspect::BATCH_TOKENS;
+use tenir_record::model::BATCH_TOKENS;
 
 /// The type of the cache's numbers. Tenir leaves the choice to the server
 /// (`auto`), which takes the type that the checkpoint declares, and 16 bits

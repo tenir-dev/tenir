@@ -415,8 +415,23 @@ fn proving(version: &ModelVersion) -> bool {
 }
 
 /// What a version's objects are called: `<model>-<id>`.
-fn version_name(model: &PlacedModel, version: &ModelVersion) -> String {
+pub fn version_name(model: &PlacedModel, version: &ModelVersion) -> String {
     format!("{}-{}", model.name, version.id)
+}
+
+/// The Service of a version's router, in the namespace of its team's models.
+pub fn router_service(model: &PlacedModel, version: &ModelVersion) -> String {
+    format!("{}-router", version_name(model, version))
+}
+
+/// The headless Service of a version's pods, there too.
+pub fn pods_service(model: &PlacedModel, version: &ModelVersion) -> String {
+    format!("{}-pods", version_name(model, version))
+}
+
+/// The InferenceObjective of one class of a version, there too.
+pub fn objective_name(model: &PlacedModel, version: &ModelVersion, class: &str) -> String {
+    format!("{}-{class}", version_name(model, version))
 }
 
 fn pods_cluster_name(model: &PlacedModel, version: &ModelVersion) -> String {
@@ -1142,7 +1157,7 @@ fn set_objective(model: &PlacedModel, version: &ModelVersion) -> Value {
         "mutations": { "request_mutations": [{ "append": {
             "header": {
                 "key": OBJECTIVE_HEADER,
-                "value": format!("{}-%REQ({CLASS_HEADER})%", version_name(model, version)),
+                "value": objective_name(model, version, &format!("%REQ({CLASS_HEADER})%")),
             },
             "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
         } }] },
@@ -1151,8 +1166,8 @@ fn set_objective(model: &PlacedModel, version: &ModelVersion) -> Value {
 
 fn router_host(model: &PlacedModel, version: &ModelVersion) -> String {
     format!(
-        "{}-router.{}.svc",
-        version_name(model, version),
+        "{}.{}.svc",
+        router_service(model, version),
         models_namespace(&model.team)
     )
 }
@@ -1199,8 +1214,8 @@ fn named_cluster(name: &str, endpoint: Value) -> Value {
 /// with the fewest requests of two.
 fn pods_cluster(model: &PlacedModel, version: &ModelVersion) -> Value {
     let host = format!(
-        "{}-pods.{}.svc",
-        version_name(model, version),
+        "{}.{}.svc",
+        pods_service(model, version),
         models_namespace(&model.team)
     );
     let mut cluster = named_cluster(
