@@ -33,7 +33,7 @@ Packs ship inside the Tenir release: the `tenir` binary carries them, and one re
 
 Only models need `cert-manager`, `kserve`, `model-door` and `prometheus`, and no charter can allow a model yet, so nothing installs them. Preflight does not judge a cluster against what they ask, and `tenir copy-images` does not copy their images.
 
-Their files are in a tree of their own, `platform/<cluster>/serving/`, which Argo CD applies through an application of its own, `tenir-serving`. One of the four that is unhealthy, or that Argo CD cannot apply, then holds up nothing else on the platform. The application's project, of the same name, admits the kinds and the namespaces of the four and no other. Both come with the first of the four. They go once a removal has ended and none of the four is left.
+Their files are in a tree of their own, `platform/<cluster>/serving/`, which Argo CD applies through an application of its own, `tenir-serving`. A step of any other component does not wait for that application, so one of the four that is unhealthy, or that Argo CD cannot apply, does not hold it up. The application's project, of the same name, admits the kinds and the namespaces of the four and no other. Both come with the first of the four. They go once a removal has ended and none of the four is left.
 
 The keeper installs none of `cert-manager`, `kserve` and `prometheus` over what the cluster has:
 

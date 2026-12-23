@@ -79,7 +79,7 @@ pub enum Tree {
     /// Shared components, applied by the GitOps engine with cluster-wide rights.
     System,
     /// The components that only models need, applied by the GitOps engine
-    /// apart from `system`, so that one that fails holds up nothing else.
+    /// apart from `system`, so that no step of another component waits for them.
     Serving,
     /// Per-workload objects, namespaced only, applied by the GitOps engine.
     Apps,

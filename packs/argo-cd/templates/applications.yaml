@@ -76,12 +76,12 @@ spec:
 ---
 {%- if serving %}
 {#- What only models need is apart from tenir-system, so that one of them that
-    is unhealthy, or that Argo CD cannot apply, holds up nothing else. It comes
-    with the first of them, and it has no finalizer: it leaves the record once
-    a removal has ended, when Argo CD has deleted all that it applied. It
-    starts at the record's branch, and the keeper pins it at its next tick, as
-    it does the others: until then it applies what is on the branch, judged or
-    not, within what its project admits. #}
+    is unhealthy, or that Argo CD cannot apply, holds up no step of another
+    component. It comes with the first of them, and it has no finalizer: it
+    leaves the record once a removal has ended, when Argo CD has deleted all
+    that it applied. It starts at the record's branch, and the keeper pins it at
+    its next tick, as it does the others: until then it applies what is on the
+    branch, judged or not, within what its project admits. #}
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
