@@ -1,0 +1,7 @@
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/release-notes:1.4
+# Left empty, it is not said: Tenir asks about what it always asks.
+askFirst:

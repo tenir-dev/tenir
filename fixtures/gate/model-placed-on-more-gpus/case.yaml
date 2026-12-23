@@ -1,0 +1,9 @@
+# Three copies of one H100 each, where the accepted file allows two.
+base: models-accepted
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }
+errors: ["places growth/answers on 3 nvidia-h100-80gb, all its versions and copies together, and its accepted file allows 2"]

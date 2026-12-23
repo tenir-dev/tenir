@@ -1,0 +1,9 @@
+# The task is declared in the same pull request, by a tag, and nobody has accepted it.
+base: models
+modelsServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers declared", outcome: refused, why: "and growth/contract-eval is only declared: the task comes first. Have growth/contract-eval accepted" }
+  - { change: "workload growth/contract-eval declared", outcome: refused, why: "an image pinned by digest" }

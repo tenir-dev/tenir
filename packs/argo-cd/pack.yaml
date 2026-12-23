@@ -15,8 +15,15 @@ images:
 # Two projects with different rights. tenir-system takes platform/<cluster>/system/
 # with cluster-wide kinds. tenir-apps takes platform/<cluster>/apps/ with
 # namespaced kinds in the teams' runs namespaces only, never in tenir-install,
-# whose account is cluster-admin. Both applications sync only what is out of
-# sync, so that a Job is created again only when its own manifest changes.
+# whose account is cluster-admin. A platform with KServe has a third,
+# tenir-models, which takes platform/<cluster>/models/ with the kinds a model is
+# served with, in the models' namespaces only. Every application syncs only what
+# is out of sync, so that a Job is created again only when its own manifest
+# changes.
+#
+# Argo CD v3.6.1 judges the health of an LLMInferenceService itself
+# (resource_customizations/serving.kserve.io/LLMInferenceService), so the pack
+# sets no rule for it. It rates one Degraded while its Ready condition is False.
 parameters:
   - name: namespace
     default: argocd

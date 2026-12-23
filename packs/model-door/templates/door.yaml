@@ -1,0 +1,169 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+apiVersion: v1
+kind: ServiceAccount
+{%- if registry.pullSecret %}
+# The pull Secret the charter names for Tenir's image, which the key relay
+# runs. Tenir writes no Secret and copies none: the user makes it in this
+# namespace, as in Tenir's own.
+imagePullSecrets:
+  - name: {{ registry.pullSecret }}
+{%- endif %}
+metadata:
+  name: door
+  namespace: tenir-models
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: door
+  namespace: tenir-models
+  labels:
+    app.kubernetes.io/name: door
+    app.kubernetes.io/managed-by: tenir
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: door
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: door
+      annotations:
+        tenir.dev/config: {{ modelDoor.digest }}
+    spec:
+      serviceAccountName: door
+      # Only the key relay mounts the account's token, below.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: {{ modelDoor.stopGrace }}
+      # Two nodes that can take the pod get one each. A node that is drained, or
+      # that keeps other pods away, does not count, and one node gets both.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          matchLabelKeys: [pod-template-hash]
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: door
+      # The key relay of the agents' door: Tenir's image, which reads the API
+      # server's signing keys and serves them to Envoy on the pod's loopback
+      # address. A sidecar, so it starts before Envoy and stops after it.
+      initContainers:
+        - name: key-relay
+          image: {{ modelDoor.relayImage }}
+          args: {{ modelDoor.relay | tojson }}
+          restartPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 64Mi }
+          volumeMounts:
+            - { name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+      containers:
+        - name: envoy
+          image: {{ images.envoy }}
+          command: [/usr/local/bin/envoy, -c, /etc/door/bootstrap.yaml, --log-level, warn, --concurrency, "2", --drain-strategy, immediate]
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities:
+              drop: [ALL]
+          ports:
+            - { name: https, containerPort: 8443 }
+            - { name: ready, containerPort: 8081 }
+            - { name: status, containerPort: 8090 }
+          # Ready while Envoy serves, whether or not a model does.
+          readinessProbe:
+            httpGet: { path: /ready, port: 8081 }
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 3
+          # Envoy drains, and the pod waits for the answers in flight, ten minutes
+          # at most. An answer that takes longer is cut (model_door.rs,
+          # STOP_MOST_SECONDS).
+          lifecycle:
+            preStop:
+              exec:
+                command: {{ modelDoor.stop | tojson }}
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 1Gi }
+          volumeMounts:
+            - { name: config, mountPath: /etc/door, readOnly: true }
+            - { name: routes, mountPath: /etc/door-routes, readOnly: true }
+            - { name: serving, mountPath: /run/door/serving, readOnly: true }
+            # Envoy's admin socket, in a volume that no other container mounts.
+            - { name: admin, mountPath: /run/door/admin }
+      volumes:
+        - name: config
+          configMap:
+            name: door-config
+        - name: routes
+          configMap:
+            name: door-routes
+        - name: serving
+          secret:
+            secretName: door-serving
+            items:
+              - { key: tls.crt, path: tls.crt }
+              - { key: tls.key, path: tls.key }
+        - name: admin
+          emptyDir: {}
+        - name: api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - { key: ca.crt, path: ca.crt }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: door
+  namespace: tenir-models
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: door
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: door
+  namespace: tenir-models
+spec:
+  selector:
+    app.kubernetes.io/name: door
+  ports:
+    - { name: https, port: 443, targetPort: 8443 }
+---
+# The door's status, for the keeper's checks.
+apiVersion: v1
+kind: Service
+metadata:
+  name: door-status
+  namespace: tenir-models
+spec:
+  selector:
+    app.kubernetes.io/name: door
+  ports:
+    - { name: status, port: 8090, targetPort: 8090 }

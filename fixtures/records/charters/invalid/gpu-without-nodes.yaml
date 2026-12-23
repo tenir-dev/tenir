@@ -1,0 +1,28 @@
+# expect: gpus.nvidia-h100-80gb.nodes | must name at least one label
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams: { support: [sam] }
+mayRun: [{ type: model, sandbox: none }]
+gpus:
+  nvidia-h100-80gb:
+    nodes: {}
+    memory: 80Gi
+    perNode: 1
+    cpuPerGpu: "20"
+    memoryPerGpu: 200Gi
+allocations:
+  support: { cpu: "4", memory: 8Gi, atOnce: 2, gpus: { nvidia-h100-80gb: 6 } }
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask

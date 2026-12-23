@@ -1569,6 +1569,18 @@ fn ax_from_the_charter_s_registry() {
     );
 }
 
+/// Tenir knows the runner's own log lines by their messages, read from AX's
+/// code at the pinned commit. When the pin moves, read them again there, and
+/// name the new commit beside them.
+#[test]
+fn the_runner_s_messages_were_read_at_the_pinned_commit() {
+    let packs = Index::builtin().unwrap();
+    assert_eq!(
+        packs.get("ax").unwrap().pin.commit.as_deref(),
+        Some(tenir_substrate::RUNNER_MESSAGES_AT)
+    );
+}
+
 #[test]
 fn only_labelled_clients_in_tenir_s_namespaces_reach_ax() {
     let policy = &objects(
@@ -1783,6 +1795,185 @@ fn argo_cd_s_projects_and_applications() {
         }
     }
     insta::assert_snapshot!(both.to_text());
+}
+
+/// The tree under `system/` of a platform with Argo CD, Tenir and a pack
+/// named kserve, whose install is under way at its one step, or done. The
+/// pack stands in for the real one: only its name matters here.
+fn with_kserve(installing: bool) -> Generated {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if let Ok(text) = std::fs::read_to_string(&path) {
+                let relative = path.strip_prefix(root).unwrap().to_string_lossy();
+                out.push((relative.into_owned(), text));
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs");
+    let mut files = Vec::new();
+    walk(&root, &root, &mut files);
+    files.retain(|(path, _)| !path.starts_with("kserve/"));
+    files.push((
+        "kserve/pack.yaml".into(),
+        "kind: Pack\nname: kserve\npin: { release: v0.0.1 }\n\
+         moves:\n  patch: { class: platform-patch, undo: revert }\n  other: { class: platform-upgrade, undo: restore }\n\
+         steps:\n  install:\n    - { id: controller, class: platform-install, undo: revert, renders: [controller.yaml] }\n"
+            .into(),
+    ));
+    files.push((
+        "kserve/templates/controller.yaml".into(),
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: kserve\n".into(),
+    ));
+    let packs = Index::from_files(files).expect("the packs load");
+    let change = if installing {
+        "\n    change: { phase: install, step: controller, entry: 2026-12-22-kserve }"
+    } else {
+        ""
+    };
+    let platform = format!(
+        "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: {release}\ncomponents:\n\
+         \x20 - name: argo-cd\n    pack: argo-cd\n    version: v3.6.1\n    reason: The cluster has no GitOps engine.\n\
+         \x20   parameters: {{ recordRepository: \"https://github.com/acme/record.git\" }}\n\
+         \x20 - name: tenir\n    pack: tenir\n    version: v{release}\n    reason: Tenir keeps this cluster.\n\
+         \x20   parameters: {{ recordRepository: \"https://github.com/acme/record.git\" }}\n\
+         \x20 - name: kserve\n    pack: kserve\n    version: v0.0.1\n    reason: Models need it.{change}\n",
+        release = env!("CARGO_PKG_VERSION"),
+    );
+    let (record, _) = Snapshot::from_files(BTreeMap::from([(
+        "platform/lab/platform.yaml".to_owned(),
+        platform.into_bytes(),
+    )]));
+    let lab = Name::new("lab").unwrap();
+    assert!(
+        record.platforms.contains_key(&lab),
+        "the platform file reads"
+    );
+    render(&record, &lab, &packs, &ArgoCd).unwrap_or_else(|e| panic!("{e:#?}"))
+}
+
+/// Only a platform that has KServe can serve a model, so only that one gets
+/// the models' project, their application, the keeper's right to pin it and
+/// its right to read their kinds. They come once KServe's install is done.
+#[test]
+fn models_have_a_project_and_an_application_once_kserve_is_installed() {
+    let files = [
+        "platform/lab/system/argo-cd/projects.yaml",
+        "platform/lab/system/argo-cd/applications.yaml",
+        "platform/lab/system/tenir/rbac.yaml",
+    ];
+    let before = with_kserve(true);
+    for file in files {
+        let text = serde_json::to_string(&objects(&before, file)).unwrap();
+        for word in ["tenir-models", "kserve"] {
+            assert!(
+                !text.contains(word),
+                "{file} names {word} before KServe is there"
+            );
+        }
+    }
+
+    let tree = with_kserve(false);
+    let projects = objects(&tree, files[0]);
+    let project = object(&projects, "AppProject", "tenir-models");
+    assert_eq!(
+        project["spec"]["destinations"],
+        serde_json::json!([
+            { "server": "https://kubernetes.default.svc", "namespace": "tenir-models" },
+            { "server": "https://kubernetes.default.svc", "namespace": "tenir-models-*" },
+        ])
+    );
+    assert_eq!(
+        project["spec"]["clusterResourceWhitelist"],
+        serde_json::json!([])
+    );
+    let admitted = project["spec"]["namespaceResourceWhitelist"]
+        .as_array()
+        .unwrap();
+    for refused in [
+        "Secret",
+        "Job",
+        "CronJob",
+        "Namespace",
+        "ResourceQuota",
+        "*",
+    ] {
+        assert!(admitted.iter().all(|k| k["kind"] != refused), "{refused}");
+    }
+
+    let applications = objects(&tree, files[1]);
+    let application = object(&applications, "Application", "tenir-models");
+    assert_eq!(application["spec"]["project"], "tenir-models");
+    // A record without a model has no models/, and Argo CD reports an error
+    // for a path that is missing: the path is one that is always there.
+    assert_eq!(
+        application["spec"]["source"]["path"], "platform/lab",
+        "{application:#}"
+    );
+    assert_eq!(
+        application["spec"]["source"]["directory"],
+        serde_json::json!({ "recurse": true, "include": "models/**" })
+    );
+    assert_eq!(
+        application["spec"]["syncPolicy"]["automated"],
+        serde_json::json!({ "prune": true, "selfHeal": true, "allowEmpty": true })
+    );
+    assert_eq!(
+        object(&applications, "Role", "tenir-keeper-pin")["rules"][0]["resourceNames"],
+        serde_json::json!(["tenir-system", "tenir-apps", "tenir-models"])
+    );
+
+    let rights = objects(&tree, files[2]);
+    let reader = object(&rights, "ClusterRole", "tenir-reader");
+    // Each kind by name: another kind of these groups can hold a credential.
+    let mut read = BTreeMap::new();
+    for rule in reader["rules"].as_array().unwrap() {
+        for group in rule["apiGroups"].as_array().into_iter().flatten() {
+            read.insert(group.as_str().unwrap(), rule);
+        }
+    }
+    for (group, kinds) in [
+        ("cert-manager.io", &["certificates", "issuers"][..]),
+        ("inference.networking.k8s.io", &["inferencepools"]),
+        ("keda.sh", &["scaledobjects"]),
+        ("llm-d.ai", &["inferenceobjectives"]),
+        (
+            "serving.kserve.io",
+            &["llminferenceserviceconfigs", "llminferenceservices"],
+        ),
+    ] {
+        assert_eq!(
+            read[group]["resources"],
+            serde_json::json!(kinds),
+            "{group}"
+        );
+        assert_eq!(
+            read[group]["verbs"],
+            serde_json::json!(["get", "list", "watch"])
+        );
+    }
+
+    // Nothing else of the three files changes.
+    let without = |objects: Vec<Value>| -> Vec<Value> {
+        objects
+            .into_iter()
+            .filter(|o| {
+                !matches!(
+                    o["metadata"]["name"].as_str(),
+                    Some("tenir-models" | "tenir-keeper-pin" | "tenir-reader")
+                ) || o["kind"].as_str().is_some_and(|k| k.ends_with("Binding"))
+            })
+            .collect()
+    };
+    for file in files {
+        assert_eq!(
+            without(objects(&tree, file)),
+            without(objects(&before, file)),
+            "{file}"
+        );
+    }
 }
 
 #[test]

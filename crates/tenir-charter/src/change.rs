@@ -10,6 +10,7 @@ use std::fmt;
 use serde::Serialize;
 use serde_json::Value;
 use tenir_record::layout::{PathError, RecordPath, RelPath};
+use tenir_record::model::PlacedModel;
 use tenir_record::platform::{Component, Phase, Placed, PlacedAgent, Platform};
 use tenir_record::snapshot::{Snapshot, WorkloadDir};
 use tenir_record::values::WorkloadRef;
@@ -220,8 +221,19 @@ pub enum Change {
         workload: WorkloadRef,
         version: Name,
     },
+    /// The first version of a placed model passed its proof and answers the
+    /// model's callers: it goes from `proving` to `serving` with every call
+    /// its own, and nothing else of the entry changes. Tenir's own, as the
+    /// change that lets an agent's callers in is: the version was placed
+    /// with the charter's approval, and [`crate::placement::placements`]
+    /// holds the change to the proof it records.
+    ModelServes {
+        cluster: Name,
+        workload: WorkloadRef,
+        version: String,
+    },
 
-    /// A file under `system/`, `apps/` or `ax/`, or `REBUILD.md`.
+    /// A file under `system/`, `apps/`, `ax/` or `models/`, or `REBUILD.md`.
     Generated {
         path: String,
         how: FileChange,
@@ -381,6 +393,14 @@ impl fmt::Display for Change {
                 f,
                 "agent {workload} drops its version {version} on {cluster}"
             ),
+            Change::ModelServes {
+                cluster,
+                workload,
+                version,
+            } => write!(
+                f,
+                "model {workload} lets its callers in to its version {version} on {cluster}"
+            ),
             Change::Generated { path, how } => write!(f, "generated {path} {how}"),
             Change::Patch { cluster, file, how } => write!(f, "patch {cluster}/{file} {how}"),
             Change::Gate { path, how } => write!(f, "gate {path} {how}"),
@@ -528,7 +548,7 @@ fn pairs<'a, K: Ord + Clone, V>(
 
 /// The fields of two values that differ, as dotted paths. Fields listed in
 /// `nested` are compared one level deeper.
-fn changed_fields<T: Serialize>(base: &T, head: &T, nested: &[&str]) -> Vec<String> {
+pub(crate) fn changed_fields<T: Serialize>(base: &T, head: &T, nested: &[&str]) -> Vec<String> {
     let as_map = |value: &T| match serde_json::to_value(value) {
         Ok(Value::Object(map)) => map,
         _ => serde_json::Map::new(),
@@ -559,7 +579,15 @@ fn workload_fields(
     base: &Snapshot,
     head: &Snapshot,
 ) -> Vec<String> {
-    let mut fields = changed_fields(&b.workload, &h.workload, &["run", "reach"]);
+    // `allocation` alone is what Tenir may resize by itself. A model's GPUs are
+    // its team's to accept, up or down, so they are a field of their own.
+    let is_model = b.workload.model.is_some() || h.workload.model.is_some();
+    let nested: &[&str] = if is_model {
+        &["run", "reach", "allocation"]
+    } else {
+        &["run", "reach"]
+    };
+    let mut fields = changed_fields(&b.workload, &h.workload, nested);
     let prefix = format!("workloads/{workload}/scenarios/");
     let starting_files = |s: &Snapshot| -> Vec<(String, Vec<u8>)> {
         s.files
@@ -568,6 +596,15 @@ fn workload_fields(
             .map(|(path, bytes)| (path.clone(), bytes.clone()))
             .collect()
     };
+    // The fields are compared as JSON, which forgets the order of a model's
+    // classes, and that order is their priority.
+    let classes = |dir: &WorkloadDir| -> Vec<Name> {
+        let model = dir.workload.model.as_ref();
+        model.map_or_else(Vec::new, |m| m.traffic.names().cloned().collect())
+    };
+    if classes(b) != classes(h) && !fields.iter().any(|f| f == "traffic") {
+        fields.push("traffic".into());
+    }
     if b.scenarios != h.scenarios || starting_files(base) != starting_files(head) {
         fields.push("scenarios".into());
     }
@@ -704,6 +741,39 @@ fn platform_changes(
                 workload,
                 fields: changed_fields(before, after, &[]),
             }),
+            _ => {}
+        }
+    }
+    // A model is placed as a task and an agent are, and a team's first model
+    // brings a namespace and GPUs of its own, whatever else the team has.
+    let placed_models = |p: Option<&Platform>| -> BTreeMap<WorkloadRef, PlacedModel> {
+        p.map(|p| p.models.iter().map(|m| (m.workload(), m.clone())).collect())
+            .unwrap_or_default()
+    };
+    let (models_before, models_after) = (placed_models(b), placed_models(h));
+    for (workload, before, after) in pairs(&models_before, &models_after) {
+        let cluster = cluster.clone();
+        match (before, after) {
+            (None, Some(_)) => out.push(Change::WorkloadPlaced {
+                cluster,
+                new_team: !models_before.keys().any(|w| w.team == workload.team),
+                workload,
+            }),
+            (Some(_), None) => out.push(Change::WorkloadUnplaced { cluster, workload }),
+            (Some(before), Some(after)) if before != after => {
+                out.push(match crate::model::opened(before, after) {
+                    Some(version) => Change::ModelServes {
+                        cluster,
+                        workload,
+                        version,
+                    },
+                    None => Change::WorkloadReplaced {
+                        cluster,
+                        workload,
+                        fields: changed_fields(before, after, &[]),
+                    },
+                });
+            }
             _ => {}
         }
     }

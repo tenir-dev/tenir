@@ -24,10 +24,15 @@
 //! once their verdict kept it, and drops an earlier version alone, each in
 //! a change that changes nothing else. An earlier version serves again,
 //! without a trial, when its form is accepted again.
+//!
+//! A model is held to its accepted file, to the moves its versions may make
+//! and to its proof by the rules of `model.rs`.
 
 use tenir_record::platform::Placed;
 use tenir_record::workload::Completeness;
 use tenir_record::{RecordError, Snapshot};
+
+use crate::model::listed_elsewhere;
 
 pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
     let mut errors = Vec::new();
@@ -61,6 +66,10 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
                 continue;
             };
             let accepted = &dir.workload;
+            if accepted.model.is_some() {
+                wrong(listed_elsewhere(w, "workloads"));
+                continue;
+            }
             if accepted.completeness(dir.scenarios.len()) == Completeness::Declared {
                 wrong(format!(
                     "places {w}, which is not accepted: it lacks {}",
@@ -69,7 +78,7 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
                 continue;
             }
             let mut differs = Vec::new();
-            if placed.original != accepted.image {
+            if Some(&placed.original) != accepted.image.as_ref() {
                 differs.push("image");
             }
             if placed.schedule != accepted.run.schedule {
@@ -116,7 +125,11 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
                 continue;
             };
             let accepted = &dir.workload;
-            if !accepted.is_agent() {
+            if accepted.model.is_some() {
+                wrong(listed_elsewhere(w, "agents"));
+                continue;
+            }
+            if !accepted.workload_type.has_sessions() {
                 wrong(format!("places {w} as an agent, and its file is not one"));
                 continue;
             }
@@ -198,6 +211,7 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
             }
         }
     }
+    errors.extend(crate::model::placements(base, head));
     errors
 }
 
@@ -368,7 +382,6 @@ fn trial_faults(
     head: &Snapshot,
     charter: Option<&tenir_record::charter::Charter>,
 ) -> Vec<String> {
-    use tenir_record::charter::WorkloadType;
     let w = &entry.workload;
     let mut faults = Vec::new();
     // `trial` names the declaration's pull request, and a pull request's
@@ -394,7 +407,7 @@ fn trial_faults(
     // past the gate that way, and is kept for it.
     let declared = match head.workload(w.team.as_str(), w.name.as_str()) {
         None => None,
-        Some(dir) if !dir.workload.is_agent() => {
+        Some(dir) if !dir.workload.workload_type.has_sessions() => {
             faults.push(format!(
                 "places a trial of {w}, whose file in the record is not an agent's: a trial runs a declared agent's image"
             ));
@@ -451,11 +464,7 @@ fn trial_faults(
             "places a trial of {w} on a cluster that has no charter"
         )),
         Some(charter) => {
-            if !charter
-                .may_run
-                .iter()
-                .any(|m| m.kind == WorkloadType::Agent)
-            {
+            if !charter.may_run.iter().any(|m| m.kind.has_sessions()) {
                 faults.push(format!(
                     "places a trial of {w}: the charter does not allow agents (mayRun has no type agent)"
                 ));
@@ -511,7 +520,7 @@ fn trial_faults(
                             entry.image,
                             registry.wraps()
                         ));
-                    } else if let Some(declared) = declared {
+                    } else if let Some(declared) = declared.and_then(|d| d.image.as_ref()) {
                         // The stage copies the declared image, for the
                         // nodes' architecture, to the registry under the
                         // last part of its name, by that image's digest.
@@ -519,12 +528,12 @@ fn trial_faults(
                         // declaration pins a single image: a tag, or an
                         // index's digest, gives the gate, which reads no
                         // registry, nothing to compare it with.
-                        let last = declared.image.name().rsplit('/').next().unwrap_or_default();
+                        let last = declared.name().rsplit('/').next().unwrap_or_default();
                         let staged = format!("{under}{last}");
                         if entry.image.name() != staged {
                             faults.push(format!(
                                 "places a trial of {w} with the image {}, which is not its declared image {} as Tenir stages it, at {staged}: a trial runs the declared agent's own image",
-                                entry.image, declared.image
+                                entry.image, declared
                             ));
                         }
                     }
@@ -907,7 +916,7 @@ mod tests {
         for (edit, fields) in [
             (
                 &(|f: &mut Workload| {
-                    f.image = ImageRef::parse(&HELPER.replace("4be1", "5be1")).unwrap();
+                    f.image = Some(ImageRef::parse(&HELPER.replace("4be1", "5be1")).unwrap());
                     f.reach.hosts.clear();
                 }) as &dyn Fn(&mut Workload),
                 "image",
@@ -961,7 +970,7 @@ mod tests {
         let other = ImageRef::parse(&HELPER.replace("4be1", "5be1")).unwrap();
         let mut record = record(&[], &same);
         let w = WorkloadRef::parse("growth/release-helper").unwrap();
-        record.workloads.get_mut(&w).unwrap().workload.image = other;
+        record.workloads.get_mut(&w).unwrap().workload.image = Some(other);
         let entries = agents
             .iter()
             .map(|name| {
@@ -1532,7 +1541,7 @@ mod tests {
             "docker.io/acme/tools/release-helper@sha256:0000000000000000000000000000000000000000000000000000000000000000",
         ] {
             let image = |f: &mut tenir_record::workload::Workload| {
-                f.image = ImageRef::parse(declared).unwrap();
+                f.image = Some(ImageRef::parse(declared).unwrap());
             };
             assert_eq!(
                 faults(
@@ -1545,7 +1554,7 @@ mod tests {
         }
         // Another declared image: refused.
         let other = |f: &mut tenir_record::workload::Workload| {
-            f.image = ImageRef::parse("ghcr.io/acme/notes:1.0").unwrap();
+            f.image = Some(ImageRef::parse("ghcr.io/acme/notes:1.0").unwrap());
         };
         assert_eq!(
             faults(

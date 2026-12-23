@@ -1,0 +1,8 @@
+# The version on trial goes, and the one that serves stays as it is.
+base: models-beside
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, class: workload-same-version }

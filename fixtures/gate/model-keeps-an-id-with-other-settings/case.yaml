@@ -1,0 +1,13 @@
+# The entry names another source under the id of the version that serves. The id is right for
+# both: it is short, and these settings were searched for. What was accepted and proven is not
+# what would run.
+base: models-serving
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, class: workload-same-version }
+errors:
+  - "places growth/answers with another model.source than its accepted file"
+  - "changes the source of version 5e4673b0 of growth/answers and keeps its id: an id stands for the settings that its version came with. Other settings are another version"

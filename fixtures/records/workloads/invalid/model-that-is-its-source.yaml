@@ -1,0 +1,6 @@
+# expect: model | the model with its source, such as { source:
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: hf://Qwen/Qwen3-8B

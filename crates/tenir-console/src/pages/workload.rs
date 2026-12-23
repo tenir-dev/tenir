@@ -13,6 +13,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use serde::Serialize;
+use tenir_record::charter::WorkloadType;
 use tenir_record::values::WorkloadRef;
 use tenir_record::workload::{AskFirst, WhileOpen, Workload};
 
@@ -177,8 +178,11 @@ pub fn card(
     scenarios: &[String],
     command: Option<&[String]>,
 ) -> (Vec<Row>, Vec<Row>) {
-    if workload.is_agent() {
-        return agent_card(workload, scenarios);
+    match workload.workload_type {
+        WorkloadType::Agent => return agent_card(workload, scenarios),
+        WorkloadType::Task => {}
+        // The gate accepts no model yet, so there is no card to show.
+        WorkloadType::Model => return (Vec::new(), Vec::new()),
     }
     let when = workload
         .run
@@ -231,7 +235,11 @@ pub fn card(
             )
         },
     );
-    let image = workload.image.to_string();
+    let image = workload
+        .image
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
     let card = vec![
         row("Runs", format!("{} as a task, {when}", image_name(&image))),
         row("Keeps true", keeps),
@@ -262,7 +270,11 @@ fn agent_card(workload: &Workload, scenarios: &[String]) -> (Vec<Row>, Vec<Row>)
         tenir_record::agent::Per::Session => "session",
         tenir_record::agent::Per::Tenant => "tenant",
     };
-    let image = workload.image.to_string();
+    let image = workload
+        .image
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
     let callers = if serve.callers.is_empty() {
         "nobody yet".to_owned()
     } else {
@@ -434,9 +446,10 @@ pub fn runs_part(facts: &Facts<'_>, workload: &str, runs: &Result<Vec<Run>, Keep
             }
         });
     // An agent serves sessions, and no run starts or ends: the page says so.
-    let agent = facts
-        .file(workload)
-        .is_some_and(|dir| dir.workload.is_agent());
+    let agent = match facts.file(workload).map(|dir| dir.workload.workload_type) {
+        Some(WorkloadType::Agent) => true,
+        Some(WorkloadType::Task | WorkloadType::Model) | None => false,
+    };
     let placed = WorkloadRef::parse(workload).is_ok_and(|w| {
         facts
             .platform()

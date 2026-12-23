@@ -1,0 +1,9 @@
+# The team gives one of its GPUs back.
+base: models-accepted
+head: model-gpus-lowered-by-tenir
+modelsServed: true
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/answers changed: allocation.gpus", outcome: allowed, why: "alice is the author" }

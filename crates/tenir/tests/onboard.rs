@@ -186,12 +186,33 @@ async fn github_with(scopes: &str) -> MockServer {
     server
 }
 
+/// The recorded responses, with none of the workloads and the pods of Agent
+/// Substrate and AX that ran on the cluster recorded: onboarding starts
+/// without them.
+fn responses_without_the_platform() -> serde_json::Map<String, Value> {
+    let mut responses: serde_json::Map<String, Value> =
+        serde_json::from_str(RECORDED_CLUSTER).expect("recorded responses");
+    let theirs = ["ate-system", "ax-system"];
+    for (at, body) in &mut responses {
+        if theirs
+            .iter()
+            .any(|ns| at.starts_with(&format!("/apis/apps/v1/namespaces/{ns}/")))
+        {
+            body["items"] = json!([]);
+        } else if at.starts_with("/api/v1/pods?") {
+            body["items"].as_array_mut().expect("pods").retain(|pod| {
+                !theirs.contains(&pod["metadata"]["namespace"].as_str().expect("a namespace"))
+            });
+        }
+    }
+    responses
+}
+
 /// A cluster that answers the recorded responses of a kind cluster, to
 /// GETs alone.
 async fn cluster() -> MockServer {
     let server = MockServer::start().await;
-    let responses: serde_json::Map<String, Value> =
-        serde_json::from_str(RECORDED_CLUSTER).expect("recorded responses");
+    let responses = responses_without_the_platform();
     for (key, body) in responses {
         if key.starts_with('_') {
             continue;
@@ -319,10 +340,19 @@ async fn discover_only_reads_and_writes_nothing() {
         "github.owner",
         "github.rulesets",
         "cluster.context",
-        "cluster.preflight",
     ] {
         assert_eq!(finding(&report, id)["status"], "found", "{id}: {report:#}");
     }
+    // What preflight could not check is no pass, and holds no step back.
+    let preflight = finding(&report, "cluster.preflight");
+    assert_eq!(preflight["status"], "unknown", "{report:#}");
+    // The database's volume is a choice, with its size and its flag.
+    let volume = finding(&report, "cluster.database-volume");
+    assert_eq!(volume["status"], "choose", "{report:#}");
+    assert_eq!(
+        volume["choice"],
+        json!({ "flag": "--database-volume-size", "default": "500Gi", "options": [] })
+    );
     // The stand-in registry is on this machine, which GitHub's runners
     // cannot reach and need not: the keeper reads the images.
     let named = finding(&report, "registry.named");
@@ -368,7 +398,22 @@ async fn discover_only_reads_and_writes_nothing() {
     let output = machine.tenir(&args, Some(&kubeconfig));
     let text = stdout(&output);
     assert!(
-        text.contains("  found    tenir preflight on gke_acme_prod: "),
+        text.contains("  unknown  tenir preflight on gke_acme_prod: ")
+            && text.contains(" unknown: Tenir could not check ")
+            && text.contains("agent-substrate/default-storage-class")
+            && text.contains("\n           next: tenir preflight --context gke_acme_prod says how to check each; onboarding goes on without it\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  choose   Agent Substrate's database will ask for a volume of 500Gi. Tenir cannot know whether the quota on the cluster's disks allows it.\n           --database-volume-size: 500Gi by default\n"),
+        "{text}"
+    );
+    // A size given is told as the one chosen.
+    let mut sized = args.to_vec();
+    sized.extend(["--database-volume-size", "100Gi"]);
+    let text = stdout(&machine.tenir(&sized, Some(&kubeconfig)));
+    assert!(
+        text.contains("  found    Agent Substrate's database will ask for a volume of 100Gi. Tenir cannot know whether the quota on the cluster's disks allows it. You chose this size.\n"),
         "{text}"
     );
     assert!(text.contains("  missing  alice/tenir-record is not there yet.\n           next: the step record creates it, private\n"), "{text}");
@@ -580,8 +625,7 @@ impl Host {
 /// nodes Ready.
 async fn cluster_stand_in() -> MockServer {
     let server = MockServer::start().await;
-    let mut responses: serde_json::Map<String, Value> =
-        serde_json::from_str(RECORDED_CLUSTER).expect("recorded responses");
+    let mut responses = responses_without_the_platform();
     for node in responses["/api/v1/nodes"]["items"]
         .as_array_mut()
         .expect("nodes")
@@ -670,7 +714,8 @@ async fn the_context_named_is_taken_and_no_cluster_is_made() {
     let note = state["done"]["preflight"]["note"].as_str().expect("note");
     assert!(
         note.starts_with(&format!("tenir preflight on {CONTEXT}: "))
-            && note.contains(" met, 0 not met, "),
+            && note.contains(" met, 0 not met, ")
+            && note.contains("agent-substrate/default-storage-class"),
         "{note}"
     );
     // Reading the cluster asks nothing, and agrees to nothing.
@@ -692,7 +737,7 @@ async fn the_context_named_is_taken_and_no_cluster_is_made() {
         "found",
         "{report:#}"
     );
-    assert_eq!(finding(&report, "cluster.preflight")["status"], "found");
+    assert_eq!(finding(&report, "cluster.preflight")["status"], "unknown");
     assert_eq!(finding(&report, "registry.named")["status"], "found");
     assert_eq!(report["observed"]["cluster"]["context"], CONTEXT);
     assert!(report["observed"].get("kind").is_none(), "{report:#}");
@@ -3249,6 +3294,8 @@ enum From {
     /// The declaration is open, with Tenir's card on it.
     Declared,
     /// The build merged and failed, and its undo is open.
+    /// The first build has merged, and its steps are under way.
+    Building,
     Undoing,
     /// The undo merged, and its decision is open.
     Undone,
@@ -3452,6 +3499,16 @@ impl World {
                     needs_ops(&["component lab/ax removed [platform-remove, undo none]"]),
                 ));
                 world.pulls.insert(3, undo);
+            }
+            From::Building => {
+                world.accepted();
+                world
+                    .main
+                    .insert("platform/lab/platform.yaml".into(), BUILDING.into());
+                world.main.insert(
+                    "changelog/lab/build-lab-0-6-2.yaml".into(),
+                    BUILD_ENTRY.into(),
+                );
             }
             From::Undone => {
                 world.accepted();
@@ -4912,10 +4969,49 @@ async fn once_the_undo_has_merged_the_run_stops_at_its_decision() {
     let text = both(&output);
     assert_eq!(output.status.code(), Some(2), "{text}");
     assert!(
-        text.contains("the platform's first build build-lab-0-6-2 failed and is undone, and its decision build-lab-0-6-2-ax-server-check asks you, as ops: The server step of ax 28c414720e32 failed its checks in the platform's first build, which is undone whole. Answer it with tenir decide build-lab-0-6-2-ax-server-check <option>, one of: retry, Build the platform again whole.; leave, Leave ax out of the next build."),
+        text.contains("the platform's first build build-lab-0-6-2 is undone, and its decision build-lab-0-6-2-ax-server-check asks you, as ops: The server step of ax 28c414720e32 failed its checks in the platform's first build, which is undone whole. Answer it with tenir decide build-lab-0-6-2-ax-server-check <option>, one of: retry, Build the platform again whole.; leave, Leave ax out of the next build."),
         "{text}"
     );
     assert!(sample.approvals().is_empty(), "{:?}", sample.approvals());
+}
+
+/// While the build waits for something that waiting does not cure, the run
+/// says what, in the keeper's words, before any time is up.
+#[tokio::test]
+async fn a_build_that_needs_the_person_says_so_while_it_waits() {
+    let sample = Sample::new(KeepWrong {
+        from: From::Building,
+        ..KeepWrong::default()
+    })
+    .await;
+    let keeper = MockServer::start().await;
+    let world = sample.world.clone();
+    Mock::given(method("GET"))
+        .and(path("/status"))
+        .respond_with(move |_: &wiremock::Request| {
+            // The build is undone by the time onboarding reads the record next.
+            world.lock().expect("the world").undone();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "cluster": "lab", "version": "0.9.1", "ticks": 3, "at": "2026-12-22T17:40:00Z",
+                "last": { "status": "applying", "revision": "c0ffee", "why": "it waits" },
+                "buildWaits": {
+                    "step": "agent-substrate-install",
+                    "about": "volume claim ate-system/data-postgres-0 was refused",
+                    "why": "volume claim ate-system/data-postgres-0 asks for 500Gi, and was refused. The cluster says: `Quota 'SSD_TOTAL_GB' exceeded`",
+                    "toDo": "Have the quota raised: the cluster tries again by itself, and the build goes on",
+                    "cure": "someone",
+                    "until": "2026-12-22T18:04:11Z",
+                },
+            }))
+        })
+        .mount(&keeper)
+        .await;
+    sample.change_state(|state| state["keeper"] = json!(keeper.uri()));
+    let output = sample.run(&["--yes", "--approve", "build,placement"]);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    let line = "The build needs you, at its step agent-substrate-install: volume claim ate-system/data-postgres-0 asks for 500Gi, and was refused. The cluster says: `Quota 'SSD_TOTAL_GB' exceeded`. Have the quota raised: the cluster tries again by itself, and the build goes on. Waiting alone does not cure it: at 18:04 UTC Tenir undoes the build and asks ops what to do.";
+    assert_eq!(text.matches(line).count(), 1, "{text}");
 }
 
 // The context beside the sign-in: what onboarding keeps so that the other
@@ -6389,7 +6485,12 @@ async fn down_removes_only_what_tenir_installed_and_a_run_again_installs_it() {
     .expect("context");
     std::fs::set_permissions(&context, std::fs::Permissions::from_mode(0o600)).expect("chmod");
     let reader = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/tenir-reader";
-    deleting(&sample._cluster, &[reader]).await;
+    // A platform without KServe has no project and no application for models.
+    let models = [
+        "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/tenir-models",
+        "/apis/argoproj.io/v1alpha1/namespaces/argocd/appprojects/tenir-models",
+    ];
+    deleting(&sample._cluster, &[reader, models[0], models[1]]).await;
 
     // It asks first, and removes nothing without the person's word.
     let output = sample.run(&["down"]);
@@ -6431,8 +6532,10 @@ async fn down_removes_only_what_tenir_installed_and_a_run_again_installs_it() {
         [
             format!("DELETE {argo}/applications/tenir-system"),
             format!("DELETE {argo}/applications/tenir-apps"),
+            format!("DELETE {argo}/applications/tenir-models"),
             format!("DELETE {argo}/appprojects/tenir-system"),
             format!("DELETE {argo}/appprojects/tenir-apps"),
+            format!("DELETE {argo}/appprojects/tenir-models"),
             "DELETE /api/v1/namespaces/tenir-system".to_owned(),
             format!("DELETE {reader}"),
             "DELETE /apis/rbac.authorization.k8s.io/v1/clusterroles/tenir-reader".to_owned(),

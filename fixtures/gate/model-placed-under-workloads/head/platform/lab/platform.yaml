@@ -1,0 +1,11 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.9.0
+workloads:
+  - workload: growth/answers
+    image: ghcr.io/acme/agents/answers:wrap-9f2c1b7e4a3d5f60-8a9764c86e3131b2@sha256:2222222222222222222222222222222222222222222222222222222222222222
+    original: ghcr.io/acme/agents/answers@sha256:9f2c1b7e4a3d5f6081726354a5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e
+    command: [/answers]
+    finishWithin: 10m
+    allocation: { cpu: "1", memory: 2Gi, atOnce: 1 }

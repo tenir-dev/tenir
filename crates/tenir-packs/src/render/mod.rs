@@ -7,6 +7,8 @@
 pub mod agent;
 pub mod argo;
 pub mod door;
+pub mod model;
+pub mod model_door;
 mod patch;
 mod rebuild;
 pub mod session_driver;
@@ -86,7 +88,7 @@ pub struct Mismatch {
     pub message: String,
 }
 
-/// Every generated file under `system/`, `apps/` and `ax/`, and `REBUILD.md`,
+/// Every generated file under `system/`, `apps/`, `ax/` and `models/`, and `REBUILD.md`,
 /// that differs from the render of the record's sources, is missing, or has
 /// no source; and everything that cannot be rendered. Empty when the
 /// generated tree is exactly the render.
@@ -165,6 +167,7 @@ fn check_against(
 pub fn renders_from(pack: &str, entry: &str, parameter: &str) -> bool {
     match (pack, parameter) {
         ("door", door::ISSUER_PARAMETER) => door::ISSUER_RENDERS.contains(&entry),
+        (model_door::PACK, door::ISSUER_PARAMETER) => model_door::ISSUER_RENDERS.contains(&entry),
         _ => false,
     }
 }
@@ -243,6 +246,8 @@ fn rendered(
         slack: charter.is_some_and(|c| c.slack.is_some()),
         console: charter.and_then(|c| c.console.clone()),
         door: door::config_of(platform, packs),
+        model_door: model_door::config_of(platform, packs),
+        prometheus: model::numbers_namespace(platform, charter).map(str::to_owned),
         registry: charter
             .and_then(|c| c.registry.clone())
             .or_else(|| bootstrap.cloned()),
@@ -253,18 +258,26 @@ fn rendered(
         cluster, platform, &patches, mirror, &charted, packs, marks, &kept, &waiting,
     );
     let workloads = workload::render(cluster, platform, charter, packs, marks);
-    let mut tree = match (system, workloads) {
-        (Ok(mut tree), Ok(workloads)) => {
+    let model_door = model_door::render(cluster, &charted.model_door, marks);
+    let models = model::render(cluster, platform, charter, mirror, packs, marks);
+    let mut tree = match (system, workloads, model_door, models) {
+        (Ok(mut tree), Ok(workloads), Ok(model_door), Ok(models)) => {
             tree.files.extend(workloads.files);
+            tree.files.extend(model_door.files);
+            tree.files.extend(models.files);
             tree
         }
-        (system, workloads) => {
-            return Err(system
-                .err()
-                .into_iter()
-                .flatten()
-                .chain(workloads.err().into_iter().flatten())
-                .collect());
+        (system, workloads, model_door, models) => {
+            return Err([
+                system.err(),
+                workloads.err(),
+                model_door.err(),
+                models.err(),
+            ]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect());
         }
     };
     let notes_path = RecordPath::Rebuild {

@@ -15,7 +15,7 @@ use serde_json::Value;
 use tenir_chat::open::Open;
 use tenir_keeper::decisions::Item;
 use tenir_keeper::runs::RunSummary;
-use tenir_keeper::state::{ComponentView, WorkloadState, WorkloadView};
+use tenir_keeper::state::{BuildWaits, ComponentView, WorkloadState, WorkloadView};
 use tenir_record::values::WorkloadRef;
 
 #[derive(Debug, clap::Args)]
@@ -275,11 +275,17 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
         serde_json::from_value(report["workloads"].clone()).unwrap_or_default();
     let closed: Vec<tenir_keeper::branch::ClosedLine> =
         serde_json::from_value(report["closed"].clone()).unwrap_or_default();
+    let waits: Option<BuildWaits> =
+        serde_json::from_value(report["buildWaits"].clone()).unwrap_or_default();
     let decisions: Vec<Item> =
         serde_json::from_value(report["decisions"].clone()).unwrap_or_default();
     let status = &report["last"];
     let idle = status["status"].as_str() == Some("idle");
-    let mut said = waiting_on_a_person(status, &closed).unwrap_or_else(|| last(status));
+    let mut said = match &waits {
+        // What it waits for has a line of its own.
+        Some(waits) => format!("building the platform, at its step {}", waits.step),
+        None => waiting_on_a_person(status, &closed).unwrap_or_else(|| last(status)),
+    };
     let mut open = open(&decisions, &workloads, &closed).beside(
         status["status"].as_str().unwrap_or(""),
         status["change"].as_u64(),
@@ -290,7 +296,7 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
         open.closed.clear();
     }
     let open = open.words();
-    if idle && closed.is_empty() && open.is_some() {
+    if idle && waits.is_none() && closed.is_empty() && open.is_some() {
         said = format!(
             "with nothing to do on its own at {}",
             short(status["revision"].as_str().unwrap_or(""))
@@ -307,6 +313,9 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
         report["ticks"].as_u64().unwrap_or_default(),
         to_the_second(report["at"].as_str().unwrap_or("-")),
     );
+    if let Some(waits) = &waits {
+        let _ = writeln!(out, "The build waits: {}.", waits.text());
+    }
     if let Some(open) = open {
         let _ = writeln!(out, "{open}.");
     }
@@ -551,6 +560,46 @@ mod tests {
             "{out}"
         );
         assert!(!platform(&report(None)).unwrap().contains("rate limit"));
+    }
+
+    /// What a build waits for has a line of its own, under the first, which
+    /// says no more than the step; a build that waits for nothing reads as
+    /// before.
+    #[test]
+    fn what_the_build_waits_for_is_named() {
+        let mut report = report(None);
+        report["last"] = json!({ "status": "applying", "revision": "aba5d6d", "why": "ax-server: the same words" });
+        report["buildWaits"] = json!({
+            "step": "ax-server",
+            "about": "container server of pod ax-system/ax-server-0 keeps crashing",
+            "why": "container server of pod ax-system/ax-server-0 keeps crashing: it was started again 4 times",
+            "toDo": "Its log says why: `kubectl -n ax-system logs ax-server-0 -c server --previous`",
+            "cure": "mayPass",
+        });
+        let out = platform(&report).unwrap();
+        assert_eq!(
+            out.lines().take(2).collect::<Vec<_>>(),
+            [
+                "lab: Tenir 0.6.2, building the platform, at its step ax-server; 3 ticks, the last at 2026-11-30T10:30:00Z",
+                "The build waits: container server of pod ax-system/ax-server-0 keeps crashing: it was started again 4 times. Its log says why: `kubectl -n ax-system logs ax-server-0 -c server --previous`. It may still pass by itself.",
+            ],
+            "{out}"
+        );
+        // What is open comes after it, on a line of its own.
+        report["workloads"] = json!([
+            { "workload": "growth/echo", "state": "unmet", "because": "its scenarios failed" },
+        ]);
+        let out = platform(&report).unwrap();
+        let lines: Vec<&str> = out.lines().take(3).collect();
+        assert!(lines[1].starts_with("The build waits: "), "{out}");
+        assert_eq!(lines[2], "1 workload is unmet.", "{out}");
+        report.as_object_mut().unwrap().remove("workloads");
+        report.as_object_mut().unwrap().remove("buildWaits");
+        assert!(
+            platform(&report).unwrap().starts_with(
+                "lab: Tenir 0.6.2, applying aba5d6d: ax-server: the same words; 3 ticks"
+            )
+        );
     }
 
     /// A workload kept with no run of its own names its proof among its

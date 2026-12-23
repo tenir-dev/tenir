@@ -1,0 +1,8 @@
+# Nobody is served yet: another way of running the model takes the place of the one that was tried.
+base: models-proving
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, class: workload-same-version }

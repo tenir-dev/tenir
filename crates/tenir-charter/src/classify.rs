@@ -184,12 +184,13 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
                 // class of the charter's authority table, since nothing is
                 // placed that was not placed with the charter's approval;
                 // the entry loses its mark alone, which the placement rules
-                // hold it to.
+                // hold it to. A model that passed its proof is the same.
                 Change::PlatformAdded { cluster }
                 | Change::ComponentNoted { cluster, .. }
                 | Change::AgentServes { cluster, .. }
                 | Change::AgentVersionServes { cluster, .. }
-                | Change::AgentVersionDropped { cluster, .. } => (
+                | Change::AgentVersionDropped { cluster, .. }
+                | Change::ModelServes { cluster, .. } => (
                     Subject::PlatformNote {
                         cluster: cluster.clone(),
                     },

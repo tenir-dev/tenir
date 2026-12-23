@@ -1,0 +1,7 @@
+# expect: messages[1].role | must be user
+kind: Scenario
+version: v1alpha1
+messages:
+  - { role: user, content: "How do I reset my VPN token?" }
+  - { role: assistant, content: "Open the portal." }
+check: { output: token }

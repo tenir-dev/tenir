@@ -194,7 +194,10 @@ mod tests {
         .unwrap();
         let workload: Workload = from_yaml(&text).unwrap();
         assert_eq!(workload.completeness(0), Completeness::Declared);
-        assert_eq!(workload.image.to_string(), "ghcr.io/acme/notes-agent:1.0");
+        assert_eq!(
+            workload.image.unwrap().to_string(),
+            "ghcr.io/acme/notes-agent:1.0"
+        );
     }
 
     #[test]
@@ -215,7 +218,7 @@ mod tests {
         )
         .unwrap();
         let workload: Workload = from_yaml(&text).unwrap();
-        assert!(workload.is_agent());
+        assert!(workload.workload_type.has_sessions());
         assert_eq!(workload.completeness(0), Completeness::Declared);
         let serve = workload.serve.unwrap();
         assert_eq!(serve.callers, callers);

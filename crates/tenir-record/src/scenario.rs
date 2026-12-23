@@ -31,6 +31,20 @@
 //!   - request: { method: GET, path: /v1/summaries/latest }
 //!     check: { answer: { status: 200, body: "acme/app" } }
 //! ```
+//!
+//! A model's scenario is a check that it still answers well: messages to
+//! send, with an expression that the answer must match, or a task of the
+//! same team that puts its own questions and exits with 0 when it is
+//! content:
+//!
+//! ```yaml
+//! kind: Scenario
+//! version: v1alpha1
+//! messages:
+//!   - { role: system, content: "You are the internal support assistant." }
+//!   - { role: user, content: "How do I reset my VPN token?" }
+//! check: { output: "(?i)token" }    # or { task: support/contract-eval }, without messages
+//! ```
 
 use std::collections::BTreeMap;
 
@@ -41,14 +55,17 @@ use crate::Version;
 use crate::agent::UrlPath;
 use crate::charter::WorkloadType;
 use crate::parse::{Errors, FieldError, Validate};
+use crate::values::WorkloadRef;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Scenario {
     pub kind: ScenarioKind,
     pub version: Version,
-    /// What the agent is asked to achieve.
-    pub goal: String,
+    /// What the agent is asked to achieve. The scenario of a task or an
+    /// agent must have it. For a model it is a note that nobody sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
     /// Environment variables for the run of a task.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, String>,
@@ -66,8 +83,13 @@ pub struct Scenario {
     /// candidate route of the version under proof.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<Step>,
-    /// How a run of a task is judged, or the answer to an agent's single
-    /// request. An agent's steps carry a check each.
+    /// The messages that a model's scenario sends, the last one a user's.
+    /// Its `check` is `output`, on the answer to them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<Message>")]
+    pub messages: Option<Vec<Message>>,
+    /// How a run of a task is judged, the answer to an agent's single
+    /// request, or a model's answer. An agent's steps carry a check each.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<Check>,
 }
@@ -83,13 +105,38 @@ pub enum ScenarioKind {
 pub enum Check {
     /// The agent's exit code.
     ExitCode(u8),
-    /// A regular expression that the agent's output must match.
+    /// A regular expression that the output of a task's agent, or a model's
+    /// answer, must match.
     Output(String),
     /// A command that runs inside the sandbox when the run ends and must
     /// exit with 0.
     Command(Vec<String>),
     /// The answer to an agent's request.
     Answer(AnswerCheck),
+    /// A task of the model's own team, as `team/name`, that puts its own
+    /// questions to the model and exits with 0 when the answers are good.
+    Task(WorkloadRef),
+}
+
+/// One message of a conversation with a model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Message {
+    /// Who says it.
+    pub role: Role,
+    pub content: String,
+}
+
+/// Who says a message to a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// The instructions that the conversation starts with.
+    System,
+    /// Whoever asks.
+    User,
+    /// The model, in an answer it gave before.
+    Assistant,
 }
 
 /// What an answer must look like.
@@ -155,18 +202,38 @@ impl Scenario {
         self.request.is_some() || !self.steps.is_empty()
     }
 
+    /// Whether the scenario is for a model: it sends messages, or names a
+    /// task that puts questions to the model.
+    pub fn is_for_model(&self) -> bool {
+        self.messages.is_some() || matches!(self.check, Some(Check::Task(_)))
+    }
+
     /// Why the scenario does not suit a workload of this type, if it does
     /// not. Which type a scenario suits is not in its own file: it is the
     /// type of the workload it sits next to.
     pub fn misfit(&self, workload: WorkloadType) -> Option<&'static str> {
-        match (workload, self.is_for_agent()) {
-            (WorkloadType::Task, true) => {
+        match (workload, self.is_for_model(), self.is_for_agent()) {
+            (WorkloadType::Task, true, _) => Some(
+                "it asks a model, and a task's scenario judges a run: give it a goal, and a check of exitCode, output or command",
+            ),
+            (WorkloadType::Agent, true, _) => Some(
+                "it asks a model, and an agent's scenario makes requests: give it a goal, and request or steps",
+            ),
+            (WorkloadType::Task, false, true) => {
                 Some("it makes requests, and a task's scenario judges a run, not answers")
             }
-            (WorkloadType::Agent, false) => Some(
+            (WorkloadType::Agent, false, false) => Some(
                 "it judges a run, and an agent's scenario makes requests and checks the answers",
             ),
-            _ => None,
+            (WorkloadType::Task, false, false)
+            | (WorkloadType::Agent, false, true)
+            | (WorkloadType::Model, true, _) => None,
+            (WorkloadType::Model, false, true) => Some(
+                "it makes requests to an agent's session, and a model has none: write messages, and check: { output: … } on the answer",
+            ),
+            (WorkloadType::Model, false, false) => Some(
+                "it judges a run, and a model runs nothing of its team's: write messages, and check: { output: … } on the answer",
+            ),
         }
     }
 }
@@ -174,8 +241,10 @@ impl Scenario {
 impl Validate for Scenario {
     fn validate(&self) -> Vec<FieldError> {
         let mut errors = Errors::default();
-        if self.goal.trim().is_empty() {
-            errors.push("goal", "must not be empty");
+        match &self.goal {
+            Some(goal) if goal.trim().is_empty() => errors.push("goal", "must not be empty"),
+            None if !self.is_for_model() => errors.push("", "missing field `goal`"),
+            _ => {}
         }
         for name in self.settings.keys() {
             let ok = name
@@ -197,7 +266,9 @@ impl Validate for Scenario {
         {
             errors.push("runs", "must be between 1 and 100");
         }
-        if self.is_for_agent() {
+        if self.is_for_model() {
+            self.validate_model(&mut errors);
+        } else if self.is_for_agent() {
             self.validate_agent(&mut errors);
         } else {
             match &self.check {
@@ -218,6 +289,62 @@ impl Validate for Scenario {
 }
 
 impl Scenario {
+    fn validate_model(&self, errors: &mut Errors) {
+        if !self.settings.is_empty() {
+            errors.push(
+                "settings",
+                "a model has no environment to set: remove settings",
+            );
+        }
+        for (field, there) in [
+            ("request", self.request.is_some()),
+            ("steps", !self.steps.is_empty()),
+        ] {
+            if there {
+                errors.push(
+                    field,
+                    "only an agent's scenario has it: a model gets messages",
+                );
+            }
+        }
+        match (&self.messages, &self.check) {
+            (Some(_), Some(Check::Task(_))) => errors.push(
+                "messages",
+                "the task named in check puts its own questions: remove messages, or check the answer with output",
+            ),
+            (None, _) => {}
+            (Some(messages), check) => {
+                match messages.last() {
+                    None => errors.push(
+                        "messages",
+                        "must have at least one, such as { role: user, content: \"How do I reset my token?\" }",
+                    ),
+                    Some(last) if last.role != Role::User => errors.push(
+                        format!("messages[{}].role", messages.len() - 1),
+                        "must be user: the model answers the last message",
+                    ),
+                    Some(_) => {}
+                }
+                for (i, message) in messages.iter().enumerate() {
+                    if message.content.trim().is_empty() {
+                        errors.push(format!("messages[{i}].content"), "must not be empty");
+                    }
+                }
+                match check {
+                    Some(check @ Check::Output(_)) => check_valid(errors, "check", check),
+                    None => errors.push(
+                        "check",
+                        "the messages need a check on the answer: write check: { output: … }, an expression that it must match",
+                    ),
+                    Some(_) => errors.push(
+                        "check",
+                        "a model's answer is checked with output, an expression that it must match",
+                    ),
+                }
+            }
+        }
+    }
+
     fn validate_agent(&self, errors: &mut Errors) {
         if !self.settings.is_empty() {
             errors.push(
@@ -317,7 +444,7 @@ fn check_valid(errors: &mut Errors, field: &str, check: &Check) {
                 errors.push(format!("{field}.command"), "must name a program to run");
             }
         }
-        Check::ExitCode(_) | Check::Answer(_) => {}
+        Check::ExitCode(_) | Check::Answer(_) | Check::Task(_) => {}
     }
 }
 

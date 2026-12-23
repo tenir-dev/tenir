@@ -8,6 +8,8 @@ pub mod build;
 pub mod change;
 pub mod classify;
 pub mod evaluate;
+mod model;
+pub mod models;
 pub mod placement;
 pub mod report;
 pub mod settings;

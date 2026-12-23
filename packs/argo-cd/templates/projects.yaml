@@ -44,3 +44,44 @@ spec:
   namespaceResourceWhitelist:
     - { group: "", kind: ConfigMap }
     - { group: batch, kind: CronJob }
+{%- if "kserve" in installed %}
+---
+{#- Only a platform that has KServe can serve a model, so the project comes
+    when KServe is installed and goes with it. Nothing keeps Argo CD from
+    pruning it, unlike the two above. #}
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: tenir-models
+  namespace: {{ params.namespace }}
+spec:
+  description: What serves the models, from platform/{{ cluster }}/models/, namespaced only, in the models' namespaces.
+  sourceRepos:
+    - {{ params.recordRepository | tojson }}
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: tenir-models
+    - server: https://kubernetes.default.svc
+      namespace: tenir-models-*
+  clusterResourceWhitelist: []
+  # The kinds a model is served with, and no other. No Secret, since the
+  # record holds none, and no Job, since the keeper creates those itself. The
+  # namespaces, their quotas and what Tenir and KServe may do there are under
+  # system/.
+  namespaceResourceWhitelist:
+    - { group: "", kind: ConfigMap }
+    - { group: "", kind: PersistentVolumeClaim }
+    - { group: "", kind: Service }
+    - { group: "", kind: ServiceAccount }
+    - { group: apps, kind: Deployment }
+    - { group: cert-manager.io, kind: Certificate }
+    - { group: cert-manager.io, kind: Issuer }
+    - { group: inference.networking.k8s.io, kind: InferencePool }
+    - { group: keda.sh, kind: ScaledObject }
+    - { group: llm-d.ai, kind: InferenceObjective }
+    - { group: networking.k8s.io, kind: NetworkPolicy }
+    - { group: policy, kind: PodDisruptionBudget }
+    - { group: rbac.authorization.k8s.io, kind: Role }
+    - { group: rbac.authorization.k8s.io, kind: RoleBinding }
+    - { group: serving.kserve.io, kind: LLMInferenceService }
+{%- endif %}

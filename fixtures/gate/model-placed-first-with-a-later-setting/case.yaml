@@ -1,0 +1,10 @@
+# A router that reads the prompts is a better way to run a model that serves, and comes with the
+# proof that it is better. No first version has it.
+base: models-accepted
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }
+errors: ["brings version 34942485 of growth/answers with router cacheAware, and no version of it serves: a model starts with router blind and without cpuTier, kvCache and mtp"]

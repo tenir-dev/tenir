@@ -1,0 +1,8 @@
+# More H100s, no L4 and one namespace more: no accepted model loses anything.
+base: models-accepted
+modelsServed: true
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: allocations, callers", outcome: allowed, why: "ops: avery is the author" }

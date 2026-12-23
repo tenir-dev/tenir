@@ -1,0 +1,5 @@
+# expect: model | must say which model to serve
+kind: Workload
+version: v1alpha1
+type: model
+team: support

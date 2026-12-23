@@ -276,6 +276,8 @@ mod tests {
             at_once,
             expires_after: None,
             sessions: None,
+            gpus: std::collections::BTreeMap::new(),
+            proofs: None,
         }
     }
 

@@ -1,0 +1,14 @@
+# expect: rule.field | must name a charter field under authority, allocations, reach, gpus, checkpoints or mustReuse
+kind: ChangelogEntry
+version: v1alpha1
+summary: Run a model's files from a volume of its team
+reason: The charter names a StorageClass that many nodes can mount.
+class: model-climb
+undo: revert
+rule: { field: people.ops, authority: alone }
+openedAt: 2026-12-20T03:00:00Z
+steps:
+  - id: prove
+    summary: Measure the version beside the one that serves
+    change: acme/record#31
+    startedAt: 2026-12-20T03:00:00Z

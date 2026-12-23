@@ -163,6 +163,25 @@ impl Index {
             .map(|(_, text)| text.as_str())
     }
 
+    /// These packs but the ones named.
+    pub fn without(&self, names: &[&str]) -> Self {
+        let kept = |name: &Name| !names.contains(&name.as_str());
+        Self {
+            packs: self
+                .packs
+                .iter()
+                .filter(|(name, _)| kept(name))
+                .map(|(name, pack)| (name.clone(), pack.clone()))
+                .collect(),
+            files: self
+                .files
+                .iter()
+                .filter(|((name, _), _)| kept(name))
+                .map(|(file, text)| (file.clone(), text.clone()))
+                .collect(),
+        }
+    }
+
     /// Every pack, by name.
     pub fn packs(&self) -> impl Iterator<Item = &Pack> {
         self.packs.values()
@@ -171,6 +190,12 @@ impl Index {
 
 /// The pack of the workers that the runs run on.
 pub const WORKER_POOL: &str = "worker-pool";
+
+/// The packs that only models need. No charter can allow a model yet, so no
+/// platform has them: what is judged or copied for every pack of the release,
+/// a cluster's requirements and the images of a mirror, leaves them out. It
+/// ends once a charter can allow models.
+pub const MODELS: &[&str] = &["cert-manager", "kserve", "model-door", "prometheus"];
 
 /// A pack this release does not carry: ops decide, and nothing undoes it.
 const UNKNOWN: (ChangeClass, UndoKind) = (ChangeClass::PlatformUpgrade, UndoKind::None);
@@ -339,7 +364,11 @@ mod tests {
                 "agent-substrate",
                 "argo-cd",
                 "ax",
+                "cert-manager",
                 "door",
+                "kserve",
+                "model-door",
+                "prometheus",
                 "tenir",
                 "worker-pool"
             ]
@@ -351,6 +380,33 @@ mod tests {
             "AX is pinned by a 12-digit commit, not {commit}"
         );
         assert!(ax.requires.iter().all(|r| !r.source.is_empty()));
+    }
+
+    #[test]
+    fn an_index_without_some_packs_keeps_the_others_whole() {
+        let index = Index::builtin().expect("builtin");
+        let rest = index.without(MODELS);
+        for name in MODELS {
+            assert!(index.get(name).is_some(), "{name} is a pack");
+            assert!(rest.get(name).is_none(), "{name} is left out");
+        }
+        assert_eq!(rest.packs.len() + MODELS.len(), index.packs.len());
+        assert_eq!(
+            rest.file("argo-cd", "upstream/install.yaml"),
+            index.file("argo-cd", "upstream/install.yaml")
+        );
+        assert_eq!(rest.file("kserve", "upstream/controller.yaml"), None);
+        // None of the others needs one of these.
+        for pack in rest.packs() {
+            assert!(
+                pack.pin
+                    .needs
+                    .keys()
+                    .all(|n| rest.get(n.as_str()).is_some()),
+                "{}",
+                pack.name
+            );
+        }
     }
 
     #[test]
