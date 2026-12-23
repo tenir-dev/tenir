@@ -597,8 +597,8 @@ pub struct OpenWorkload {
     pub drafted: bool,
     /// Why Tenir's draft waits, when it could not read the image.
     pub waits: Option<String>,
-    /// What Tenir says of a declared model that has no card: why it cannot be
-    /// served, or what it waits for.
+    /// What Tenir says where it has no card of the files as they are: why a
+    /// model cannot be served, or what the pull request waits for.
     pub said: Option<String>,
     /// The rows of that card, as Tenir posted them.
     pub card: Vec<CardLine>,
@@ -1079,7 +1079,7 @@ pub fn workload_views(
                 } else {
                     format!("Tenir is drafting it in #{}", o.change)
                 },
-                // A card from before what is said now is of another file.
+                // A card from before what is said now is of other files.
                 card: if o.said.is_some() {
                     Vec::new()
                 } else {

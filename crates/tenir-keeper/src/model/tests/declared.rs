@@ -22,6 +22,7 @@ use tenir_record::{Name, Snapshot};
 
 use super::super::reads::{NoToken, Reading, Reads, Wanted, read_with};
 use super::*;
+use crate::model::card::without_what_it_rests_on;
 use crate::model::declared::served;
 use crate::{GitDir, Keeper, RecordSource};
 
@@ -139,6 +140,8 @@ struct Fake {
     models: Mutex<BTreeMap<String, (InMemory, InMemory)>>,
     token: Mutex<Result<String, NoToken>>,
     reads: Mutex<usize>,
+    /// Held by each read that goes on now.
+    going: Arc<()>,
     hangs: Mutex<bool>,
 }
 
@@ -155,6 +158,7 @@ impl Fake {
             models: Mutex::new(models),
             token: Mutex::new(Err(NoToken::NotThere)),
             reads: Mutex::new(0),
+            going: Arc::default(),
             hangs: Mutex::new(false),
         })
     }
@@ -172,6 +176,11 @@ impl Fake {
     fn reads(&self) -> usize {
         *self.reads.lock().unwrap()
     }
+
+    /// How many reads go on now.
+    fn going(&self) -> usize {
+        Arc::strong_count(&self.going) - 1
+    }
 }
 
 impl Reads for Fake {
@@ -183,7 +192,9 @@ impl Reads for Fake {
             let none = InMemory::new(&wanted.model, "c0").failing(SourceError::NoRepository);
             (none.clone(), none.with_credential())
         });
+        let going = self.going.clone();
         Box::pin(async move {
+            let _going = going;
             if hangs {
                 std::future::pending::<()>().await;
             }
@@ -337,8 +348,14 @@ impl Desk {
             files: [(path.to_owned(), Some(text.as_bytes().to_vec()))].into(),
         };
         let host = &self.keeper.host;
-        let change = host.open_change_as(change, "sam").unwrap();
-        host.approve(&change, "sam").unwrap();
+        // What the charter says is for ops to change.
+        let who = if path.starts_with("charter/") {
+            "avery"
+        } else {
+            "sam"
+        };
+        let change = host.open_change_as(change, who).unwrap();
+        host.approve(&change, who).unwrap();
         host.merge(&change).await.unwrap();
     }
 
@@ -366,14 +383,36 @@ impl Desk {
         let open = self.keeper.host.all_open_changes().await.unwrap();
         assert!(open.iter().all(|c| c.author != "tenir[bot]"), "{open:#?}");
 
+        self.status().await
+    }
+
+    /// The status of the assistant, before Tenir answers anything new: what
+    /// it says first after a push or a restart.
+    async fn status(&self) -> String {
+        self.view("support/support-assistant").await.0
+    }
+
+    /// The status of a workload, and the rows of the card beside it.
+    async fn view(&self, workload: &str) -> (String, usize) {
+        self.keeper.forget_open();
+        let head = self.keeper.host.head().await.unwrap();
+        let (record, _) = self.keeper.source.record(&head).await.unwrap();
         self.keeper.observe(&record).await;
         let views = self.keeper.views.lock().unwrap();
         let views = &views.as_ref().unwrap().workloads;
-        views
-            .iter()
-            .find(|v| v.workload == "support/support-assistant")
-            .map(|v| v.because.clone())
+        let view = views.iter().find(|v| v.workload == workload);
+        view.map(|v| (v.because.clone(), v.card.len()))
             .unwrap_or_default()
+    }
+
+    /// What `tenir accept` commits for the workload of `path`, or why it
+    /// accepts nothing.
+    async fn accept(&self, change: &ChangeRef, path: &str) -> Result<Files, String> {
+        let host = &self.keeper.host;
+        let head = host.change(change).await.unwrap().head;
+        let comments = host.comments(change).await.unwrap();
+        tenir_api::host::draft_lacking(host.repository(), &comments, "tenir[bot]", &head, path)
+            .map_err(|e| e.to_string())
     }
 
     /// Tenir's comments on the pull request, with the commits of this
@@ -386,6 +425,7 @@ impl Desk {
             .into_iter()
             .filter(|c| c.author == "tenir[bot]")
             .map(|c| c.body.replace(&head.0, "<head>").replace(&main.0, "<main>"))
+            .map(|body| without_what_it_rests_on(&body))
             .collect()
     }
 
@@ -397,6 +437,8 @@ impl Desk {
 }
 
 const FILE: &str = "workloads/support/support-assistant/workload.yaml";
+const VPN: &str = "workloads/support/support-assistant/scenarios/vpn/scenario.yaml";
+const SCENARIO: &str = "kind: Scenario\nversion: v1alpha1\nmessages:\n  - { role: user, content: \"How do I reset my VPN token?\" }\ncheck: { output: \"(?i)token\" }\n";
 const CALLERS: [&str; 2] = ["growth/triage", "pod:support-apps/assistant"];
 
 /// The card without the drafted file, which other tests read.
@@ -848,12 +890,7 @@ async fn a_sign_in_that_works_is_on_the_card_only_where_ops_have_more_to_do() {
 async fn scenarios_are_on_the_card_with_how_many_must_pass() {
     let desk = Desk::new(CHARTER, Fake::qwen());
     let change = desk.assistant();
-    let scenario = "kind: Scenario\nversion: v1alpha1\nmessages:\n  - { role: user, content: \"How do I reset my VPN token?\" }\ncheck: { output: \"(?i)token\" }\n";
-    desk.push(
-        &change,
-        "workloads/support/support-assistant/scenarios/vpn/scenario.yaml",
-        scenario,
-    );
+    desk.push(&change, VPN, SCENARIO);
     desk.tick().await;
     let card = desk.only(&change).await;
     insta::assert_snapshot!("a_card_with_a_scenario", above_the_file(&card));

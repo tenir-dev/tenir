@@ -21,17 +21,18 @@ use tenir_record::values::WorkloadRef;
 use tenir_record::workload::{ModelWorkload, PassRule};
 
 use super::blanks::Blank;
-use super::complete::{Completed, Kept};
+use super::complete::{Completed, Ends, GPUS, Kept};
 use super::reads::{CannotRead, Cure, Found};
 use super::refusal::{Refusal, grouped, needed};
 use super::size::{Choice, NoChoice, Room};
-use crate::draft::shown;
+use crate::draft::{shown, unmarked};
 
 /// How each of Tenir's comments on a model's declaration is marked, but for
 /// its card.
 pub const MARK: &str = tenir_githost::drafted::MODEL;
-/// On what stops a model, whoever can mend it.
-pub const CANNOT: &str = "<!-- tenir:model cannot -->";
+/// On what stops a model, whoever can mend it. What it rests on follows,
+/// where that was read from Hugging Face.
+const CANNOT: &str = "<!-- tenir:model cannot";
 /// On what stops it for now, and passes.
 pub const WAITS: &str = "<!-- tenir:model waits -->";
 /// On what is still blank of the lines to paste.
@@ -40,6 +41,31 @@ pub const BLANK: &str = "<!-- tenir:model blank -->";
 pub const READS: &str = "<!-- tenir:model reads -->";
 /// Before what the question asks for, one word each.
 const ASKS: &str = "<!-- tenir:model asks";
+
+/// The end of a comment on what stops a model, which rests on `rests_on`.
+fn cannot_mark(rests_on: Option<&str>) -> String {
+    rests_on.map_or_else(
+        || format!("{CANNOT} -->"),
+        |on| format!("{CANNOT} {on} -->"),
+    )
+}
+
+/// Whether `comment` says what stops a model, by what is there of
+/// `rests_on`.
+pub fn is_refusal(comment: &str, rests_on: &str) -> bool {
+    comment.contains(&cannot_mark(Some(rests_on)))
+}
+
+/// `comment` without what its refusal rests on, which nobody reads.
+pub fn without_what_it_rests_on(comment: &str) -> String {
+    let Some((before, rest)) = comment.rsplit_once(CANNOT) else {
+        return comment.to_owned();
+    };
+    match rest.split_once("-->") {
+        Some((_, after)) => format!("{before}{}{after}", cannot_mark(None)),
+        None => comment.to_owned(),
+    }
+}
 
 /// Whether a comment is a question, or says that one is still open.
 pub fn is_question(comment: &str) -> bool {
@@ -147,12 +173,26 @@ pub struct Cannot {
     /// What else helps, in sentences of their own.
     more: Option<String>,
     cure: Cure,
-    /// The whole comment, when it is on what is still blank.
-    blank: Option<String>,
+    /// The whole comment and the status, where they are not of one form with
+    /// the others.
+    whole: Option<(String, Whole)>,
+    /// What was read of the model and of the charter, when it rests on that.
+    rests_on: Option<String>,
+}
+
+/// How a status goes on to the sentence of a [`Cannot`] with a comment of its
+/// own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whole {
+    Blank,
+    Unread,
+    Together,
 }
 
 /// The most blanks that one comment names.
 const BLANKS_SHOWN: usize = 12;
+/// The most characters of why a file does not read, which may quote it.
+const REASON_CHARS_MAX: usize = 600;
 
 impl Cannot {
     fn new(sentence: impl Into<String>, cure: Cure) -> Self {
@@ -160,13 +200,57 @@ impl Cannot {
             sentence: sentence.into().trim_end_matches('.').to_owned(),
             more: None,
             cure,
-            blank: None,
+            whole: None,
+            rests_on: None,
         }
     }
 
     fn with(mut self, more: String) -> Self {
         self.more = Some(more);
         self
+    }
+
+    /// The same, which stands while `rests_on` stays as it is.
+    #[must_use]
+    pub fn resting_on(mut self, rests_on: &str) -> Self {
+        self.rests_on = Some(rests_on.to_owned());
+        self
+    }
+
+    /// The pull request changes other workloads beside the model. `words`
+    /// says so, of "This pull request".
+    pub fn together(words: &str) -> Self {
+        let mut cannot = Self::new(
+            words.trim_start_matches("This pull request "),
+            Cure::TheFile,
+        );
+        cannot.whole = Some((
+            format!(
+                "{words}.\n\nOnce one is left here, Tenir answers it.\n\n{}",
+                cannot_mark(None)
+            ),
+            Whole::Together,
+        ));
+        cannot
+    }
+
+    /// A file of the pull request does not read, for `why`.
+    pub fn unread(why: &str) -> Self {
+        let mut why = unmarked(why);
+        if let Some((at, _)) = why.char_indices().nth(REASON_CHARS_MAX) {
+            why.truncate(at);
+            why.push('…');
+        }
+        let mut cannot = Self::new(why, Cure::TheFile);
+        cannot.whole = Some((
+            format!(
+                "Tenir waits for a file that it can read: {}.\n\nMend it in this pull request, and Tenir goes on.\n\n{}",
+                cannot.sentence,
+                cannot_mark(None)
+            ),
+            Whole::Unread,
+        ));
+        cannot
     }
 
     pub fn read(why: &CannotRead) -> Self {
@@ -217,18 +301,30 @@ impl Cannot {
         let mut list: Vec<String> = blanks
             .iter()
             .take(BLANKS_SHOWN)
-            .map(|b| format!("- {}: {}", shown(&b.field), b.what))
+            .map(|b| {
+                let take = if b.out { "take it out, " } else { "" };
+                format!("- {}: {take}{}", shown(&b.field), b.what)
+            })
             .collect();
         if blanks.len() > BLANKS_SHOWN {
             list.push(format!("- and {} more", blanks.len() - BLANKS_SHOWN));
         }
+        let to = if first.out { "take out" } else { "fill in" };
         let mut cannot = Self::new(
-            format!("{}, {}{more}", shown(&first.field), first.what),
+            format!("{to} {}, {}{more}", shown(&first.field), first.what),
             Cure::TheFile,
         );
-        cannot.blank = Some(format!(
-            "Still blank in `workloads/{workload}/workload.yaml`:\n\n{}\n\nFill in what is blank in this pull request, and Tenir goes on.\n\n{BLANK}",
-            list.join("\n")
+        let next = if blanks.iter().all(|b| b.out) {
+            "Take it out in this pull request"
+        } else {
+            "Fill in what is blank in this pull request"
+        };
+        cannot.whole = Some((
+            format!(
+                "Still blank in `workloads/{workload}/workload.yaml`:\n\n{}\n\n{next}, and Tenir goes on.\n\n{BLANK}",
+                list.join("\n")
+            ),
+            Whole::Blank,
         ));
         Some(cannot)
     }
@@ -252,11 +348,8 @@ impl Cannot {
 
     /// For the status of the pull request `number`, while Tenir cannot read
     /// the model and what it said there of it stands.
-    pub fn stands(&self, number: u64) -> String {
-        format!(
-            "Tenir's last answer in #{number} stands for now: {}",
-            self.sentence
-        )
+    pub fn stands(number: u64) -> String {
+        format!("Hugging Face does not answer now; what Tenir last said in #{number} holds")
     }
 
     /// Its files ask for a sign-in, and nothing on the cluster can keep them.
@@ -331,29 +424,30 @@ impl Cannot {
 
     /// The comment on the pull request.
     pub fn comment(&self) -> String {
-        if let Some(blank) = &self.blank {
-            return blank.clone();
+        if let Some((whole, _)) = &self.whole {
+            return whole.clone();
         }
+        let stops = cannot_mark(self.rests_on.as_deref());
         let (next, mark) = match self.cure {
             Cure::TheFile => (
                 "Change the file in this pull request, and Tenir looks again.",
-                CANNOT,
+                stops,
             ),
             Cure::Elsewhere => (
                 "Tenir looks again by itself once that is done: there is nothing to push here.",
-                CANNOT,
+                stops,
             ),
             Cure::Either => (
                 "Tenir looks again by itself once one of these is done.",
-                CANNOT,
+                stops,
             ),
             Cure::AnotherName => (
                 "To serve this one beside it, declare it under another name.",
-                CANNOT,
+                stops,
             ),
             Cure::Time => (
                 "Nothing is wrong with what you declared. Tenir asks again by itself: there is nothing for you to do.",
-                WAITS,
+                WAITS.to_owned(),
             ),
         };
         let mut letters = self.sentence.chars();
@@ -370,8 +464,15 @@ impl Cannot {
     /// For the status of the pull request `number`.
     pub fn status(&self, number: u64) -> String {
         let sentence = &self.sentence;
-        if self.blank.is_some() {
-            return format!("Tenir waits in #{number} for its team to fill in {sentence}");
+        match &self.whole {
+            Some((_, Whole::Blank)) => {
+                return format!("Tenir waits in #{number} for its team to {sentence}");
+            }
+            Some((_, Whole::Unread)) => {
+                return format!("Tenir waits in #{number} for a file that it can read: {sentence}");
+            }
+            Some((_, Whole::Together)) => return format!("#{number} {sentence}"),
+            None => {}
         }
         match self.cure {
             Cure::Time => format!("Tenir has not read it yet in #{number}: {sentence}"),
@@ -482,12 +583,27 @@ A token is about four characters of English. Repeat `chat` for each kind of call
 
 /// The comment that follows one of [`Cannot`]'s when it holds no longer, and
 /// the question above it is still open.
-pub fn reads_now(model: &str, unsaid: Unsaid) -> String {
-    format!(
-        "Nothing stops {} now, and it waits only for what Tenir asked above: {}.\n\n{READS}",
-        shown(model),
-        unsaid.in_words()
-    )
+pub fn reads_now(
+    workload: &WorkloadRef,
+    unsaid: Unsaid,
+    model: &str,
+    choice: &Choice,
+    charter: &Charter,
+) -> String {
+    let (model, asked) = (shown(model), unsaid.in_words());
+    // Where the share lacks it, and the gate lets nobody approve that, the
+    // team's words alone do not bring the model on.
+    let only_ops = lacks_share(&workload.team, choice, charter)
+        .filter(|_| charter.authority(AuthorityClass::Allocation) == Authority::Never);
+    let now = match only_ops {
+        Some(lacks) => format!(
+            "Tenir read {model}. {lacks}\n\nIt waits for that, and for what Tenir asked above: {asked}."
+        ),
+        None => format!(
+            "Nothing stops {model} now, and it waits only for what Tenir asked above: {asked}."
+        ),
+    };
+    format!("{now}\n\n{READS}")
 }
 
 /// All that a model's card says.
@@ -562,19 +678,40 @@ impl Card<'_> {
             2 => format!("{copy} to serve, {copy} to try a new version beside it"),
             _ => format!("{copy} for each copy of it"),
         };
-        let mut lines = vec![match room {
-            Room::Left(_) => format!("up to {hold} {gpu} of {team}'s {share}: {split}"),
-            Room::Taken(n) if n == share => {
-                format!("up to {hold} {gpu}: {split}; {team}'s share is {share}")
-            }
-            Room::Taken(n) => format!(
-                "up to {hold} {gpu}: {split}; of {team}'s {share}, its other models leave {}",
-                left(*n)
-            ),
-            Room::NoShare => {
-                format!("up to {hold} {gpu}: {split}; the charter gives {team} none")
-            }
-        }];
+        let there = match room {
+            Room::Left(n) | Room::Taken(n) => *n,
+            Room::NoShare => 0,
+        };
+        // What the team wrote stays, also where it is more than there is.
+        let wrote = !self.completed.filled.contains(&GPUS);
+        let mut lines = if wrote && *hold > there {
+            let has = match room {
+                Room::NoShare => format!("the charter gives {team} none"),
+                Room::Left(n) | Room::Taken(n) if n == share => format!("{team} has {share}"),
+                Room::Left(n) | Room::Taken(n) => {
+                    let are = if *n > 1 { "are" } else { "is" };
+                    format!("{team} has {share}, and {} {are} left", left(*n))
+                }
+            };
+            vec![
+                format!("up to {hold} {gpu}, as the file says; {has}"),
+                split,
+            ]
+        } else {
+            vec![match room {
+                Room::Left(_) => format!("up to {hold} {gpu} of {team}'s {share}: {split}"),
+                Room::Taken(n) if n == share => {
+                    format!("up to {hold} {gpu}: {split}; {team}'s share is {share}")
+                }
+                Room::Taken(n) => format!(
+                    "up to {hold} {gpu}: {split}; of {team}'s {share}, its other models leave {}",
+                    left(*n)
+                ),
+                Room::NoShare => {
+                    format!("up to {hold} {gpu}: {split}; the charter gives {team} none")
+                }
+            }]
+        };
         for other in beside {
             let of = match other.share {
                 0 => format!("the charter gives {team} none"),
@@ -628,8 +765,7 @@ impl Card<'_> {
         )];
         if self.longest.turns.is_some() && !self.longest.whole {
             lines.push(
-                "what each turn adds to the prompt is not counted: write sharedPrefix, and it is"
-                    .to_owned(),
+                "later turns may be longer and refused: add sharedPrefix to count them".to_owned(),
             );
         }
         lines
@@ -698,7 +834,7 @@ impl Card<'_> {
             .is_none_or(|a| a.proofs.is_none())
         {
             lines.push(format!(
-                "approve each version that is proven: the charter gives {team} no GPU time for proofs"
+                "approve each version before Tenir proves it: the charter gives {team} no GPU time for proofs"
             ));
         }
         let secret = self
@@ -816,14 +952,23 @@ impl Card<'_> {
             [] => String::new(),
             filled => format!("Tenir filled in {}", listed(filled, "and")),
         };
-        match self.completed.kept {
-            Kept::Whole => "Nothing was missing: the file stays as you wrote it.".to_owned(),
-            Kept::LineEnds => {
-                "Nothing was missing: only the ends of the lines change, from CRLF to LF."
-                    .to_owned()
+        const LINES: &str = "the ends of the lines change, from CRLF to LF";
+        const NEWLINE: &str = "a newline is added at the end";
+        let Ends { crlf, last } = self.completed.ends;
+        let ends = match (crlf, last) {
+            (false, false) => None,
+            (true, false) => Some(LINES.to_owned()),
+            (false, true) => Some(NEWLINE.to_owned()),
+            (true, true) => Some(format!("{LINES}, and {NEWLINE}")),
+        };
+        match (self.completed.kept, ends) {
+            (Kept::Whole, None) => {
+                "Nothing was missing: the file stays as you wrote it.".to_owned()
             }
-            Kept::Beside => format!("{did}. The rest is as you wrote it."),
-            Kept::Anew { comments } => {
+            (Kept::Whole, Some(ends)) => format!("Nothing was missing: only {ends}."),
+            (Kept::Beside, None) => format!("{did}. The rest is as you wrote it."),
+            (Kept::Beside, Some(ends)) => format!("{did}. Of the rest, only {ends}."),
+            (Kept::Anew { comments }, _) => {
                 let did = if filled.is_empty() {
                     "Tenir wrote the file anew".to_owned()
                 } else {
@@ -859,11 +1004,11 @@ impl Card<'_> {
         out.push_str(&if refused {
             "It cannot be accepted while something is in the way. Once that is settled, or the file changes in this pull request, Tenir posts a new card.\n\n".to_owned()
         } else {
-            let does = match self.completed.kept {
-                Kept::Whole => "approves and merges this pull request in your name",
-                Kept::LineEnds | Kept::Beside | Kept::Anew { .. } => {
-                    "commits the drafted file to this pull request in your name, then approves and merges it"
-                }
+            let Ends { crlf, last } = self.completed.ends;
+            let does = if self.completed.kept == Kept::Whole && !crlf && !last {
+                "approves and merges this pull request in your name"
+            } else {
+                "commits the drafted file to this pull request in your name, then approves and merges it"
             };
             format!(
                 "Accept it with `tenir accept {}`: it {does} once the gate has passed. Or change the file in this pull request, and Tenir posts a new card.\n\n",

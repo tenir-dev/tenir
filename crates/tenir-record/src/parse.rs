@@ -81,7 +81,8 @@ pub fn from_yaml<T: DeserializeOwned + Validate>(text: &str) -> Result<T, Vec<Fi
     }
 }
 
-pub(crate) fn yaml_value(text: &str) -> Result<serde_json::Value, FieldError> {
+/// One YAML document, whatever its shape.
+pub fn yaml_value(text: &str) -> Result<serde_json::Value, FieldError> {
     serde_saphyr::from_str(text).map_err(|e| FieldError::new("", format!("not valid YAML: {e}")))
 }
 

@@ -66,30 +66,13 @@ pub fn draft_lacking(
 ) -> anyhow::Result<tenir_githost::Files> {
     use tenir_githost::drafted;
     let mut lacking = tenir_githost::Files::new();
-    let newest = comments
-        .iter()
-        .rev()
-        .find(|c| c.author.eq_ignore_ascii_case(bot) && drafted::is_answer(&c.body))
-        .map(|c| c.body.as_str());
-    let (now, _) = Snapshot::from_git(repository, &head.0)?;
-    let at_head = |file: &str| now.files.get(file).map(Vec::as_slice);
-    // A model is accepted only on the card of its file as it is.
-    let model_waits = |drafted, drafted_on| {
-        let file = drafted::Accepting {
-            head: at_head(path),
-            drafted,
-            drafted_on,
-        };
-        match drafted::model_waits("the pull request", newest, file) {
-            Some(why) => Err(anyhow::anyhow!(why)),
-            None => Ok(()),
-        }
-    };
+    accepts_a_model(repository, comments, bot, head, path)?;
     let Some(draft) = drafted::latest(comments, bot).and_then(|c| drafted::Draft::read(&c.body))
     else {
-        model_waits(None, None)?;
         return Ok(lacking);
     };
+    let (now, _) = Snapshot::from_git(repository, &head.0)?;
+    let at_head = |file: &str| now.files.get(file).map(Vec::as_slice);
     let dir = path.rsplit_once('/').map_or(path, |(dir, _)| dir);
     if !drafted::within(&draft, dir) {
         bail!("Tenir's card holds files outside {dir}/: nothing is committed");
@@ -98,11 +81,6 @@ pub fn draft_lacking(
         .then(|| Snapshot::from_git(repository, &draft.on.0).ok())
         .flatten()
         .map(|(snapshot, _)| snapshot);
-    model_waits(
-        draft.files.get(path).map(Vec::as_slice),
-        then.as_ref()
-            .map(|then| then.files.get(path).map(Vec::as_slice)),
-    )?;
     for (file, bytes) in draft.files {
         let has = at_head(&file);
         let had = then
@@ -120,6 +98,80 @@ pub fn draft_lacking(
         }
     }
     Ok(lacking)
+}
+
+/// Tenir's newest answer, when the workload of `path` is a model that may be
+/// accepted on it. `None` for a task and an agent, and an error that says why
+/// for a model that may not be.
+fn accepts_a_model(
+    repository: &std::path::Path,
+    comments: &[tenir_githost::Comment],
+    bot: &str,
+    head: &tenir_githost::Revision,
+    path: &str,
+) -> anyhow::Result<Option<String>> {
+    use tenir_githost::{drafted, local};
+    let at = "the pull request";
+    let newest = comments
+        .iter()
+        .rev()
+        .find(|c| c.author.eq_ignore_ascii_case(bot) && drafted::is_answer(&c.body))
+        .map(|c| c.body.as_str());
+    let said = newest.map_or(drafted::Newest::Nothing, drafted::Newest::Said);
+    let changed = local::changed(repository, local::MAIN, &head.0)?;
+    let (now, _) = Snapshot::from_git(repository, &head.0)?;
+    let (main, _) = Snapshot::from_git(repository, local::MAIN)?;
+    let touched = drafted::folders(&changed)
+        .into_iter()
+        .map(|folder| {
+            let file = format!("{folder}/workload.yaml");
+            let file = now.files.get(&file).or_else(|| main.files.get(&file));
+            (folder, file.cloned())
+        })
+        .collect();
+    if let Some(why) = drafted::together_words(at, &touched, said) {
+        bail!(why);
+    }
+    let folder = drafted::folder_of(path).unwrap_or(path);
+    if !drafted::accepts_a_model(folder, &touched, said) {
+        return Ok(None);
+    }
+    let own = |record: Snapshot| -> drafted::Folder {
+        let files = record.files.into_iter();
+        files
+            .filter(|(path, _)| drafted::folder_of(path) == Some(folder))
+            .collect()
+    };
+    let on = newest
+        .and_then(drafted::Draft::read)
+        .filter(|draft| drafted::is_revision(&draft.on.0))
+        .and_then(|draft| Snapshot::from_git(repository, &draft.on.0).ok())
+        .map(|(record, _)| own(record));
+    match drafted::model_waits(at, folder, said, &own(now), on.as_ref()) {
+        Some(why) => bail!(why),
+        None => Ok(newest.map(str::to_owned)),
+    }
+}
+
+/// Reads Tenir's newest answer again right before a merge on the local host:
+/// a model is merged only on the one that it was accepted on. `before` are
+/// the comments that it was accepted on, `now` the pull request's as it is
+/// merged, and `head` its head then.
+pub fn still_accepted(
+    repository: &std::path::Path,
+    before: &[tenir_githost::Comment],
+    now: &[tenir_githost::Comment],
+    bot: &str,
+    head: &tenir_githost::Revision,
+    path: &str,
+) -> anyhow::Result<()> {
+    let on = accepts_a_model(repository, before, bot, head, path)?;
+    if on.is_some() && accepts_a_model(repository, now, bot, head, path)? != on {
+        bail!(tenir_githost::drafted::answered_again_words(
+            "the pull request"
+        ));
+    }
+    Ok(())
 }
 
 /// The record repository on GitHub, and the person's own token.

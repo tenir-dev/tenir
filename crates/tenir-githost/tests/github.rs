@@ -1160,104 +1160,331 @@ async fn accept_stops_when_the_image_at_the_head_is_not_the_card_s() {
     );
 }
 
-/// A model is accepted only on Tenir's newest answer, which is a card, and
-/// with the file that the card is of: every line of the file is in what the
-/// card says. Anything else commits nothing and merges nothing, though the
-/// gate has passed.
-#[tokio::test]
-async fn accept_takes_a_model_only_on_the_card_of_its_own_file() {
-    use base64::Engine as _;
-    const BOT: &str = "tenir-dev[bot]";
-    let file = |prompt: u32| {
-        format!(
-            "kind: Workload\nversion: v1alpha1\ntype: model\nteam: growth\nmodel:\n  source: hf://x/y\nserve:\n  callers: [growth/triage]\ntraffic:\n  chat:\n    shape: {{ prompt: {prompt}, output: 300 }}\n    slo: {{ ttft: 1s, tpot: 50ms, goodput: 99% }}\n"
-        )
-    };
+const NOTES: &str = "workloads/growth/notes/workload.yaml";
+const SAYS: &str = "workloads/growth/notes/scenarios/says/scenario.yaml";
+const HELPER: &str = "workloads/growth/helper/workload.yaml";
+const TASK: &str =
+    "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/helper:1.0\n";
+
+/// A model's file whose longest prompt has so many tokens.
+fn model(prompt: u32) -> String {
+    format!(
+        "kind: Workload\nversion: v1alpha1\ntype: model\nteam: growth\nmodel:\n  source: hf://x/y\nserve:\n  callers: [growth/triage]\ntraffic:\n  chat:\n    shape: {{ prompt: {prompt}, output: 300 }}\n    slo: {{ ttft: 1s, tpot: 50ms, goodput: 99% }}\n"
+    )
+}
+
+fn scenario(says: &str) -> String {
+    format!(
+        "kind: Scenario\nversion: v1alpha1\nmessages:\n  - {{ role: user, content: \"{says}\" }}\ncheck: {{ output: \"(?i)token\" }}\n"
+    )
+}
+
+/// A comment of `by`, edited since or not.
+fn comment(id: u64, by: &str, body: &str, edited: bool) -> serde_json::Value {
+    let at = "2026-11-21T09:00:00Z";
+    json!({ "id": id, "user": { "login": by }, "body": body, "created_at": at,
+        "updated_at": if edited { "2026-11-21T10:00:00Z" } else { at } })
+}
+
+/// Tenir's card of `file`, made from the head `aaaa…`.
+fn model_card(id: u64, file: &str) -> serde_json::Value {
     let draft = tenir_githost::drafted::Draft {
         on: Revision("a".repeat(40)),
-        files: [(
-            "workloads/growth/notes/workload.yaml".to_owned(),
-            file(2000).into_bytes(),
-        )]
-        .into(),
+        files: [(NOTES.to_owned(), file.as_bytes().to_vec())].into(),
     };
-    let at = "2026-11-21T09:00:00Z";
-    let said = |by: &str, body: &str| json!({ "user": { "login": by }, "body": body, "created_at": at, "updated_at": at });
-    let card = said(BOT, &format!("The card.\n\n{}", draft.section().unwrap()));
-    let cannot = "It does not fit.\n\n<!-- tenir:model cannot -->";
-    let asks = "Only your team can say the rest.\n\n<!-- tenir:model asks traffic -->";
-    let not_a_card = Some("Tenir's newest answer on pull request #7 is not a card");
-    let cases = [
-        (json!([card]), 2000, None),
-        // What anyone else says of it stops nothing.
-        (json!([card, said("mallory", cannot)]), 2000, None),
-        (
-            json!([card]),
-            300_000,
-            Some("it changed after the card. Wait for Tenir's answer"),
-        ),
-        (json!([card, said(BOT, cannot)]), 2000, not_a_card),
-        (json!([card, said(BOT, asks)]), 2000, not_a_card),
-        (json!([said(BOT, asks)]), 2000, not_a_card),
-        (
-            json!([]),
-            2000,
-            Some("Tenir has posted no card on pull request #7 yet"),
-        ),
-    ];
-    for (comments, prompt, refused) in cases {
-        let server = MockServer::start().await;
+    let body = format!("The card.\n\n{}", draft.section().unwrap());
+    comment(id, "tenir-dev[bot]", &body, false)
+}
+
+/// alice's pull request #7 with a model, whose gate has passed.
+struct Declares {
+    /// The comments as `tenir accept` first reads them, and then again.
+    comments: serde_json::Value,
+    again: Option<serde_json::Value>,
+    /// The files that it changes, as GitHub lists them.
+    changed: Vec<serde_json::Value>,
+    /// What each revision holds.
+    draft_on: Vec<(&'static str, String)>,
+    head: Vec<(&'static str, String)>,
+    main: Vec<(&'static str, String)>,
+    /// The head as it is read right before the merge.
+    head_then: &'static str,
+}
+
+impl Declares {
+    /// With `comments`, the file that the card drafted, and one scenario.
+    fn new(comments: serde_json::Value) -> Self {
+        let files = |prompt| vec![(NOTES, model(prompt)), (SAYS, scenario("Reset it"))];
+        Self {
+            comments,
+            again: None,
+            changed: vec![json!({ "filename": NOTES }), json!({ "filename": SAYS })],
+            draft_on: files(1000),
+            head: files(2000),
+            main: Vec::new(),
+            head_then: "draft123",
+        }
+    }
+
+    async fn mount(&self, server: &MockServer) {
+        use base64::Engine as _;
         declarations(
-            &server,
+            server,
             json!([{ "status": "completed", "conclusion": "success",
                 "app": { "id": 424242, "slug": "tenir-verify" } }]),
         )
         .await;
-        Mock::given(method("GET"))
-            .and(path(format!("{REPO}/issues/7/comments")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&comments))
-            .with_priority(1)
-            .mount(&server)
-            .await;
-        for (at, prompt) in [("a".repeat(40), 1000), ("draft123".to_owned(), prompt)] {
+        let comments = |comments: &serde_json::Value| {
             Mock::given(method("GET"))
-                .and(path(format!(
-                    "{REPO}/contents/workloads/growth/notes/workload.yaml"
-                )))
-                .and(query_param("ref", at.as_str()))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "content": base64::engine::general_purpose::STANDARD.encode(file(prompt)),
-                    "sha": "blob" })))
-                .mount(&server)
+                .and(path(format!("{REPO}/issues/7/comments")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(comments))
+        };
+        if let Some(again) = &self.again {
+            let first = comments(&self.comments).with_priority(1);
+            first.up_to_n_times(1).mount(server).await;
+            comments(again).with_priority(2).mount(server).await;
+        } else {
+            let all = comments(&self.comments).with_priority(1);
+            all.mount(server).await;
+        }
+        // In pages of a hundred.
+        for (n, page) in self.changed.chunks(100).enumerate() {
+            Mock::given(method("GET"))
+                .and(path(format!("{REPO}/pulls/7/files")))
+                .and(query_param("page", (n + 1).to_string()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                .with_priority(1)
+                .mount(server)
                 .await;
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("{REPO}/pulls/7")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "number": 7, "state": "open", "head": { "sha": self.head_then } })))
+            .mount(server)
+            .await;
+        for (at, files) in [
+            ("a".repeat(40), &self.draft_on),
+            ("draft123".to_owned(), &self.head),
+            ("main".to_owned(), &self.main),
+        ] {
+            let tree: Vec<_> = files
+                .iter()
+                .map(|(path, text)| json!({ "path": path, "type": "blob", "size": text.len() }))
+                .collect();
+            Mock::given(method("GET"))
+                .and(path(format!("{REPO}/git/trees/{at}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "tree": tree })))
+                .mount(server)
+                .await;
+            for (file, text) in files {
+                Mock::given(method("GET"))
+                    .and(path(format!("{REPO}/contents/{file}")))
+                    .and(query_param("ref", at.as_str()))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "content": base64::engine::general_purpose::STANDARD.encode(text),
+                        "sha": "blob" })))
+                    .mount(server)
+                    .await;
+            }
         }
         Mock::given(method("PUT"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
             .expect(0)
             .named("committing a draft")
-            .mount(&server)
+            .mount(server)
             .await;
-        let accepted = match refused {
-            Some(_) => {
-                no_merge(&server, "PR_seven", "merging pull request #7").await;
-                accept(&server, &notes(Some(424242))).await
-            }
-            None => {
-                Mock::given(method("POST"))
-                    .and(path("/graphql"))
-                    .respond_with(ResponseTemplate::new(200).set_body_json(merged(7)))
-                    .expect(1)
-                    .mount(&server)
-                    .await;
-                accept(&server, &notes(Some(424242))).await
-            }
-        };
-        match (accepted, refused) {
-            (Ok(7), None) => {}
-            (Err(why), Some(refused)) if why.to_string().contains(refused) => {}
-            (other, _) => panic!("{comments}: {other:?}"),
+    }
+
+    async fn is_accepted(&self) {
+        let server = MockServer::start().await;
+        self.mount(&server).await;
+        merge_at(&server, "draft123").await;
+        assert_eq!(accept(&server, &notes(Some(424242))).await.unwrap(), 7);
+        let said = std::sync::Mutex::new(Vec::new());
+        let server = MockServer::start().await;
+        self.mount(&server).await;
+        merge_at(&server, "draft123").await;
+        accept_waiting(&server, &said, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+
+    /// It commits nothing and merges nothing, though the gate has passed,
+    /// whether or not it waits for the gate, and says `why`.
+    async fn is_refused(&self, why: &str) {
+        for waits in [false, true] {
+            let server = MockServer::start().await;
+            self.mount(&server).await;
+            no_merge(&server, "PR_seven", "merging pull request #7").await;
+            let refused = if waits {
+                let said = std::sync::Mutex::new(Vec::new());
+                accept_waiting(&server, &said, std::time::Duration::from_secs(5))
+                    .await
+                    .unwrap_err()
+            } else {
+                accept(&server, &notes(Some(424242))).await.unwrap_err()
+            };
+            assert!(refused.to_string().contains(why), "{refused}");
         }
     }
+}
+
+const TENIR: &str = "tenir-dev[bot]";
+const CANNOT: &str = "It does not fit.\n\n<!-- tenir:model cannot -->";
+
+/// A model is accepted only on Tenir's newest answer, which is a card that
+/// nobody edited.
+#[tokio::test]
+async fn accept_takes_a_model_only_on_the_newest_answer() {
+    let card = model_card(1, &model(2000));
+    Declares::new(json!([card])).is_accepted().await;
+    // What anyone else says of it stops nothing.
+    Declares::new(json!([card, comment(2, "mallory", CANNOT, false)]))
+        .is_accepted()
+        .await;
+
+    let asks = "Only your team can say the rest.\n\n<!-- tenir:model asks traffic -->";
+    let not_a_card = "Tenir's newest answer on pull request #7 is not a card";
+    for answer in [CANNOT, asks] {
+        let answer = comment(2, TENIR, answer, false);
+        let after = Declares::new(json!([card, answer]));
+        after.is_refused(not_a_card).await;
+        Declares::new(json!([answer])).is_refused(not_a_card).await;
+    }
+    Declares::new(json!([]))
+        .is_refused("Tenir has posted no card on pull request #7 yet")
+        .await;
+
+    // Whatever somebody made of the refusal after the card, its marks too.
+    let edited = "Tenir's newest answer on pull request #7 was edited after Tenir posted it";
+    for body in [CANNOT, "All fine."] {
+        Declares::new(json!([card, comment(2, TENIR, body, true)]))
+            .is_refused(edited)
+            .await;
+    }
+    let mut touched = card.clone();
+    touched["updated_at"] = json!("2026-11-21T10:00:00Z");
+    Declares::new(json!([touched])).is_refused(edited).await;
+    // An older one that was edited says nothing of the card after it.
+    let after = model_card(2, &model(2000));
+    Declares::new(json!([comment(1, TENIR, CANNOT, true), after]))
+        .is_accepted()
+        .await;
+
+    // A card whose draft cannot be read back holds nothing to accept.
+    let none = "The card.\n\n<!-- tenir:declaration drafted -->\n";
+    Declares::new(json!([comment(1, TENIR, none, false)]))
+        .is_refused("Tenir's card on pull request #7 holds no draft that can be read back")
+        .await;
+}
+
+/// The card is of every file in the model's folder.
+#[tokio::test]
+async fn accept_takes_a_model_only_with_the_files_of_its_card() {
+    let declares = || Declares::new(json!([model_card(1, &model(2000))]));
+    let changed = |path: &str| format!("{path} changed after the card. Wait for Tenir's answer");
+
+    let mut other = declares();
+    other.head[0].1 = model(300_000);
+    other.is_refused(&changed(NOTES)).await;
+    let mut other = declares();
+    other.head[1].1 = scenario("Something else");
+    other.is_refused(&changed(SAYS)).await;
+    let mut added = declares();
+    added.draft_on.pop();
+    added.is_refused(&changed(SAYS)).await;
+    let mut removed = declares();
+    removed.head.pop();
+    removed.is_refused(&changed(SAYS)).await;
+
+    // One that cannot be read promises no answer.
+    let mut broken = declares();
+    broken.head[0].1 = model(2000).replace("prompt: 2000", "prompt: many");
+    broken
+        .is_refused("a file on pull request #7 does not read: workloads/growth/notes/workload.yaml: traffic.chat.shape.prompt:")
+        .await;
+    // By its line `type: model`, or by what Tenir said of it before.
+    for text in ["type: model\n: [\n", "type model\n: [\n"] {
+        broken.head[0].1 = text.to_owned();
+        broken
+            .is_refused("Tenir makes none while one does not read: mend it in the pull request")
+            .await;
+    }
+}
+
+/// A model comes alone, whichever workload is named and whatever Tenir said
+/// of it.
+#[tokio::test]
+async fn accept_takes_a_model_only_by_itself() {
+    let card = json!([model_card(1, &model(2000))]);
+    let words = "pull request #7 changes `growth/notes` and `growth/helper`, and a model is answered and accepted by itself, on a card of its own: give each of them its own pull request";
+    let beside = |text: &str| {
+        let mut two = Declares::new(card.clone());
+        two.head.push((HELPER, text.to_owned()));
+        two.changed.push(json!({ "filename": HELPER }));
+        two
+    };
+    beside(TASK).is_refused(words).await;
+    // The model is the other one.
+    let mut two = beside(&model(2000));
+    two.head[0].1 = TASK.to_owned();
+    let words = "pull request #7 changes `growth/helper` and `growth/notes`, and a model";
+    two.is_refused(words).await;
+    // It is taken out, or it moved out of its folder.
+    let mut gone = Declares::new(json!([]));
+    gone.head[0].1 = TASK.to_owned();
+    gone.main = vec![(HELPER, model(2000))];
+    gone.changed.push(json!({ "filename": HELPER }));
+    gone.is_refused(words).await;
+    gone.changed.pop();
+    gone.changed[0] = json!({ "filename": NOTES, "previous_filename": HELPER });
+    gone.is_refused(words).await;
+    // It is on the second page of what the pull request changes.
+    let mut far = beside(&model(2000));
+    far.head[0].1 = TASK.to_owned();
+    let docs = (0..150).map(|n| json!({ "filename": format!("docs/{n}.md") }));
+    far.changed.splice(1..1, docs);
+    far.is_refused(words).await;
+
+    // GitHub lists no more than three thousand of them.
+    let docs = (0..2999).map(|n| json!({ "filename": format!("docs/{n}.md") }));
+    let mut many = Declares::new(card.clone());
+    many.changed.splice(1.., docs);
+    many.is_refused("pull request #7 changes 3000 files or more, more than GitHub lists")
+        .await;
+
+    // Two tasks are none of this.
+    let mut tasks = Declares::new(json!([]));
+    tasks.head[0].1 = TASK.to_owned();
+    tasks.head.push((HELPER, TASK.to_owned()));
+    tasks.changed.push(json!({ "filename": HELPER }));
+    tasks.is_accepted().await;
+}
+
+/// While the gate judged it, Tenir found that it cannot be served, or
+/// somebody pushed: nothing is merged.
+#[tokio::test]
+async fn accept_reads_the_newest_answer_and_the_head_again_before_it_merges() {
+    let card = model_card(1, &model(2000));
+    let again =
+        "Tenir answered again on pull request #7 while it was being accepted, so nothing is merged";
+    let mut edited = card.clone();
+    edited["updated_at"] = json!("2026-11-21T10:00:00Z");
+    for now in [
+        json!([card, comment(2, TENIR, CANNOT, false)]),
+        json!([card, model_card(2, &model(2000))]),
+        json!([edited]),
+    ] {
+        let mut answered = Declares::new(json!([card]));
+        answered.again = Some(now);
+        answered.is_refused(again).await;
+    }
+    let mut pushed = Declares::new(json!([card]));
+    pushed.head_then = "pushed1";
+    pushed
+        .is_refused("pull request #7 changed while it was being accepted, so nothing is merged")
+        .await;
 }
 
 /// A card that only someone other than the charter's bot wrote gives

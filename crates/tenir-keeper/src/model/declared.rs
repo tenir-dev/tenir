@@ -20,22 +20,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use tenir_api::card::{model_needs, needs, over_main};
 use tenir_charter::models::{NOT_READY, refusals};
 use tenir_cluster::gitops::GitOpsEngine;
-use tenir_githost::drafted::Draft;
+use tenir_githost::drafted::{self, Draft, Newest};
 use tenir_githost::{COMMENT_CHARS_MAX, ChangeStatus, Comment, GitHost, Revision};
 use tenir_record::charter::{Charter, WorkloadType};
 use tenir_record::snapshot::WorkloadDir;
 use tenir_record::values::WorkloadRef;
-use tenir_record::workload::Completeness;
+use tenir_record::workload::{Completeness, ModelWorkload};
 use tenir_record::{RecordPath, Snapshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::blanks::{blanks, is_model};
+use super::blanks::blanks;
 use super::card::{
-    CANNOT, Cannot, Card, Longest, MARK, Unsaid, WAITS, asks, is_question, reads_now,
+    Cannot, Card, Longest, MARK, Unsaid, WAITS, asks, is_question, is_refusal, reads_now,
+    without_what_it_rests_on,
 };
 use super::complete::complete;
 use super::reads::{CannotRead, Cure, Found, Reads, Wanted};
@@ -51,7 +53,8 @@ pub(super) const WAIT: Duration = Duration::from_secs(5);
 pub(super) const FRESH_FOR: Duration = Duration::from_secs(3600);
 
 /// Ends the last comment on one head, before its mark.
-const LAST: &str = "This is Tenir's last word here on the file as it is: it goes on looking, and `tenir status` has the latest. It answers again once the file changes or its card is ready.";
+const LAST: &str =
+    "Tenir says no more until the file changes or its card is ready: see `tenir status`.";
 
 /// Whether the gate takes models. It says so itself, of a record that holds
 /// one: what it refuses, no command declares and the keeper does not answer.
@@ -81,8 +84,8 @@ type Read = Result<Found, CannotRead>;
 /// What the keeper knows of one open declaration.
 #[derive(Default)]
 pub(super) struct Memory {
-    /// What its status says, and the head that it is said of.
-    said: Option<(Revision, String)>,
+    /// What its status says beside its card, and the head that it is said of.
+    said: Option<(Revision, Option<String>)>,
     /// How many comments it got on this head since its last card, but for
     /// that card and the question.
     comments: Option<(Revision, u32)>,
@@ -171,9 +174,9 @@ impl Declared {
             .comments = Some((status.head.clone(), now));
     }
 
-    /// What the status says of the pull request `number` at `head`, when it
-    /// declares a model that has no card.
-    pub fn said(&self, number: u64, head: &Revision) -> Option<String> {
+    /// What the status says of the pull request `number` at `head`, once
+    /// Tenir has answered for that head: nothing where its card is of it.
+    pub fn said(&self, number: u64, head: &Revision) -> Option<Option<String>> {
         let memory = self.memory();
         let (at, said) = memory.get(&number)?.said.as_ref()?;
         (at == head).then(|| said.clone())
@@ -181,7 +184,7 @@ impl Declared {
 
     fn say(&self, status: &ChangeStatus, said: Option<String>) {
         self.memory().entry(status.change.number).or_default().said =
-            said.map(|said| (status.head.clone(), said));
+            Some((status.head.clone(), said));
     }
 
     /// The checkpoint that the pull request of `status` wants. `None` while it
@@ -236,29 +239,41 @@ impl Declared {
     }
 }
 
-/// Whether a comment of Tenir's stands while the model cannot be read: a
-/// question that is still open, or why it cannot be served.
-fn stands(comment: &str, unsaid: Option<Unsaid>) -> bool {
-    if is_question(comment) {
-        unsaid.is_some()
-    } else {
-        comment.contains(CANNOT)
-    }
+/// How a comment counts among the few that Tenir writes on one head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Counts {
+    /// What stops a model.
+    Yes,
+    /// The question, and that it is still open: they come once.
+    No,
+    /// The card, which is always posted, and what ends it too.
+    Anew,
 }
 
 /// What Tenir has to say of a declaration.
 enum Answer {
     /// Its files are being read.
     Reading,
-    Cannot(Cannot),
+    /// With what a refusal would rest on now, where that is read.
+    Cannot(Cannot, String),
     Asks {
         unsaid: Unsaid,
         model: String,
         choice: Choice,
     },
     Card(String),
-    /// The file does not read, and the gate says why on the pull request.
-    Unread(String),
+}
+
+impl Answer {
+    /// What stops a model, whatever Hugging Face says of it.
+    fn cannot(cannot: Cannot) -> Self {
+        Self::Cannot(cannot, String::new())
+    }
+
+    /// What stops a model by what was read of it: it rests on `on`.
+    fn cannot_by(on: &str, cannot: Cannot) -> Self {
+        Self::Cannot(cannot.resting_on(on), on.to_owned())
+    }
 }
 
 /// A model that a pull request declares.
@@ -270,35 +285,42 @@ struct Subject<'a> {
     dir: Option<&'a WorkloadDir>,
 }
 
-/// The first of `workloads` that is a model at `head`.
-fn subject<'a>(workloads: &'a [WorkloadRef], head: &'a Snapshot) -> Option<Subject<'a>> {
-    workloads.iter().find_map(|workload| {
-        let bytes = head
-            .files
-            .get(&format!("workloads/{workload}/workload.yaml"))?;
-        let text = String::from_utf8_lossy(bytes).into_owned();
-        let dir = head.workloads.get(workload);
-        let model = match dir {
-            Some(dir) => dir.workload.model.is_some(),
-            None => is_model(&text),
-        };
-        model.then_some(Subject {
-            workload,
-            text,
-            dir,
+/// The workloads whose folders a pull request touches, with the file of each
+/// at `head`, or on `main` where the head has none.
+fn touched(status: &ChangeStatus, head: &Snapshot, main: &Snapshot) -> drafted::Touched {
+    let folders = drafted::folders(&status.paths).into_iter();
+    folders
+        .map(|folder| {
+            let file = format!("{folder}/workload.yaml");
+            let file = head.files.get(&file).or_else(|| main.files.get(&file));
+            (folder, file.cloned())
         })
-    })
+        .collect()
 }
 
-/// The workloads whose files a pull request changes.
-fn declares(status: &ChangeStatus) -> Vec<WorkloadRef> {
-    status
-        .paths
-        .iter()
-        .filter_map(|p| match RecordPath::parse(p) {
-            Ok(RecordPath::Workload { team, name }) => Some(WorkloadRef { team, name }),
-            _ => None,
-        })
+/// The workload of a folder.
+fn workload_of(folder: &str) -> Option<WorkloadRef> {
+    match RecordPath::parse(&format!("{folder}/workload.yaml")) {
+        Ok(RecordPath::Workload { team, name }) => Some(WorkloadRef { team, name }),
+        _ => None,
+    }
+}
+
+/// What a refusal rests on that was made of what Hugging Face said, in a few
+/// letters: the source, how it is read, and all that the choice of the GPUs
+/// is made by.
+fn rests_on(wanted: &Wanted, model: &ModelWorkload, charter: &Charter) -> String {
+    let on = format!(
+        "{wanted:?} {:?} {:?} {:?} {:?}",
+        model.gpus,
+        Longest::of(&model.traffic),
+        charter.gpus,
+        charter.checkpoints,
+    );
+    let sum = Sha256::digest(on.as_bytes());
+    sum.iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
         .collect()
 }
 
@@ -318,11 +340,23 @@ fn last<'a>(comments: &'a [Comment], charter: &Charter) -> Option<&'a str> {
         .map(|c| c.body.as_str())
 }
 
+fn newest(last: Option<&str>) -> Newest<'_> {
+    last.map_or(Newest::Nothing, Newest::Said)
+}
+
+/// What stops a pull request that changes other workloads beside a model.
+/// `last` is what Tenir said there last.
+fn together(touched: &drafted::Touched, last: Option<&str>) -> Option<Cannot> {
+    drafted::together_words("This pull request", touched, newest(last))
+        .map(|words| Cannot::together(&words))
+}
+
 /// Whether a comment is `body`, as the Git host gives it back, whether or
 /// not it was the last one on its head.
 fn same(comment: &str, body: &str) -> bool {
     let comment = comment.replace("\r\n", "\n");
-    comment.replacen(&format!("{LAST}\n\n"), "", 1).trim() == body.trim()
+    let comment = comment.replacen(&format!("{LAST}\n\n"), "", 1);
+    without_what_it_rests_on(comment.trim()) == without_what_it_rests_on(body.trim())
 }
 
 /// `body` as the last comment on its head.
@@ -349,21 +383,95 @@ where
     G: GitOpsEngine + Sync,
     C: Checker + Sync,
 {
-    /// What the status says of an open pull request that declares a model
-    /// and has no card, `None` for one that declares none.
-    pub(crate) async fn said_of_model(&self, status: &ChangeStatus) -> Option<String> {
-        let number = status.change.number;
-        if let Some(said) = self.declared.said(number, &status.head) {
-            return Some(said);
+    /// The pull requests of `open` that hold no model beside other
+    /// workloads: each of those waits until it is one of its own.
+    pub(crate) async fn each_by_itself(
+        &self,
+        open: Vec<ChangeStatus>,
+        main: &Snapshot,
+        charter: &Charter,
+    ) -> Result<Vec<ChangeStatus>, Error> {
+        let mut kept = Vec::with_capacity(open.len());
+        for status in open {
+            if self.declared.serves() && drafted::folders(&status.paths).len() > 1 {
+                let (head, _) = self.source.record(&status.head).await?;
+                let comments = self.host.comments(&status.change).await?;
+                let touched = touched(&status, &head, main);
+                if together(&touched, last(&comments, charter)).is_some() {
+                    continue;
+                }
+            }
+            kept.push(status);
         }
-        let workloads = declares(status);
-        let (head, _) = self.source.record(&status.head).await.ok()?;
-        subject(&workloads, &head)?;
-        Some(if self.declared.serves() {
-            format!("Tenir is reading the model's files in #{number}")
+        Ok(kept)
+    }
+
+    /// The workloads of an open pull request that the status shows, and what
+    /// it says of them where that is not that Tenir drafts them or has:
+    /// `None` too where the newest answer is a card of the files as they are.
+    pub(crate) async fn said_of(
+        &self,
+        status: &ChangeStatus,
+        main: &Snapshot,
+        charter: Option<&Charter>,
+        comments: &[Comment],
+    ) -> (Vec<WorkloadRef>, Option<String>) {
+        let number = status.change.number;
+        let declared = |p: &String| match RecordPath::parse(p) {
+            Ok(RecordPath::Workload { team, name }) => Some(WorkloadRef { team, name }),
+            _ => None,
+        };
+        let first: Vec<_> = status.paths.iter().find_map(declared).into_iter().collect();
+        let Ok((head, errors)) = self.source.record(&status.head).await else {
+            return (first, None);
+        };
+        let touched = touched(status, &head, main);
+        let last = charter.and_then(|charter| last(comments, charter));
+        // Tenir answers none of its own.
+        let own = charter.is_some_and(|charter| charter.bot.matches(&status.author));
+        let serves = self.declared.serves() && !own;
+        if serves && let Some(cannot) = together(&touched, last) {
+            let all = touched.keys().filter_map(|folder| workload_of(folder));
+            return (all.collect(), Some(cannot.status(number)));
+        }
+        let Some(workload) = first.first() else {
+            return (first, None);
+        };
+        if let Some(said) = self.declared.said(number, &status.head) {
+            return (first, said);
+        }
+        let folder = format!("workloads/{workload}");
+        let model = !own && drafted::models(&touched, newest(last)).contains(&folder.as_str());
+        let refusal = |charter| declare::refusal(charter, workload, &status.author);
+        if model
+            && serves
+            && let Some(reason) = charter.and_then(refusal)
+        {
+            return (first, Some(reason));
+        }
+        if let Some(why) = drafted::why_unread(&errors, &folder) {
+            let text = touched.get(&folder).cloned().flatten().unwrap_or_default();
+            let blanks = blanks(&String::from_utf8_lossy(&text));
+            let cannot = Cannot::blank(workload, &blanks)
+                .filter(|_| model && serves)
+                .unwrap_or_else(|| Cannot::unread(&why));
+            let said = cannot.status(number);
+            return (first, Some(said));
+        }
+        let said = if !model {
+            None
+        } else if !serves {
+            Some(NOT_READY.to_owned())
         } else {
-            NOT_READY.to_owned()
-        })
+            let card = last.and_then(Draft::read);
+            let of_it = match &card {
+                Some(card) => self.unchanged_since(card, &head, workload).await,
+                None => Ok(false),
+            };
+            let reading = || format!("Tenir is reading the model's files in #{number}");
+            (!of_it.unwrap_or(false)).then(reading)
+        };
+        (first, said)
     }
 
     /// Answers each open declaration of a model. What goes wrong with one
@@ -414,17 +522,39 @@ where
         if charter.bot.matches(&status.author) {
             return Ok(());
         }
-        let workloads = declares(status);
-        if workloads.is_empty() {
+        let folders = drafted::folders(&status.paths);
+        if folders.is_empty() {
             return Ok(());
         }
         let (head, errors) = self.source.record(&status.head).await?;
-        let Some(subject) = subject(&workloads, &head) else {
-            self.declared.say(status, None);
+        let comments = self.host.comments(&status.change).await?;
+        let last = last(&comments, charter);
+        let touched = touched(status, &head, main);
+        if let Some(cannot) = together(&touched, last) {
+            let number = status.change.number;
+            self.declared.say(status, Some(cannot.status(number)));
+            return self.post(status, last, cannot.comment(), Counts::Yes).await;
+        }
+        let models = drafted::models(&touched, newest(last));
+        let workload = models.first().and_then(|folder| workload_of(folder));
+        let file = |w: &WorkloadRef| format!("workloads/{w}/workload.yaml");
+        let subject = workload.as_ref().and_then(|workload| {
+            let path = file(workload);
+            let text = head
+                .files
+                .get(&path)
+                .filter(|_| status.paths.contains(&path))?;
+            Some(Subject {
+                workload,
+                text: String::from_utf8_lossy(text).into_owned(),
+                dir: head.workloads.get(workload),
+            })
+        });
+        let Some(subject) = subject else {
+            self.declared.memory().remove(&status.change.number);
             return Ok(());
         };
         let workload = subject.workload;
-        let comments = self.host.comments(&status.change).await?;
         let refused = declare::marked(&comments, charter, declare::REFUSED);
         if let Some(reason) = declare::refusal(charter, workload, &status.author) {
             if !refused {
@@ -434,7 +564,6 @@ where
             self.declared.say(status, Some(reason));
             return Ok(());
         }
-        let last = last(&comments, charter);
         let accepted = main.workloads.get(workload).is_some_and(is_accepted);
         if let Some(card) = last.filter(|_| !accepted)
             && let Some(drafted) = Draft::read(card)
@@ -447,42 +576,42 @@ where
 
         let blanks = blanks(&subject.text);
         let answer = if accepted {
-            Answer::Cannot(Cannot::accepted(workload))
+            Answer::cannot(Cannot::accepted(workload))
         } else if let Some(blank) = Cannot::blank(workload, &blanks) {
-            Answer::Cannot(blank)
+            Answer::cannot(blank)
         } else if let (Some(dir), None) = (subject.dir, errors.first()) {
             self.answer_for(status, &subject, dir, &head, main, charter, reads, left)
                 .await?
         } else {
-            Answer::Unread(errors.first().map(ToString::to_string).unwrap_or_default())
+            let folder = format!("workloads/{workload}");
+            let why = drafted::why_unread(&errors, &folder).unwrap_or_default();
+            Answer::cannot(Cannot::unread(&why))
         };
         let number = status.change.number;
         let unsaid = subject
             .dir
             .and_then(|dir| Unsaid::of(dir.workload.model.as_ref()?));
-        // What stops a model counts on its head, and its card and the
-        // question do not: they come once each.
-        let mut counts = true;
-        let (said, body) = match answer {
+        // The question that is still open, when Tenir asks one.
+        let asked = unsaid.filter(|_| last.is_some_and(is_question));
+        let (said, body, counts) = match answer {
             Answer::Reading => (
                 Some(format!("Tenir is reading the model's files in #{number}")),
                 None,
+                Counts::No,
             ),
-            Answer::Unread(why) => (
-                Some(format!(
-                    "Tenir waits in #{number} for a file that it can read: {why}"
-                )),
-                None,
-            ),
-            // What Tenir said last stands while Hugging Face does not answer.
-            Answer::Cannot(cannot)
-                if cannot.passes() && last.is_some_and(|l| stands(l, unsaid)) =>
+            // What Tenir said last stands while Hugging Face does not answer,
+            // as long as it is about what is there now.
+            Answer::Cannot(cannot, on)
+                if cannot.passes()
+                    && (asked.is_some() || last.is_some_and(|last| is_refusal(last, &on))) =>
             {
-                let asked = unsaid.filter(|_| last.is_some_and(is_question));
-                let said = asked.map_or_else(|| cannot.stands(number), |u| u.status(number));
-                (Some(said), None)
+                let said = asked.map_or_else(|| Cannot::stands(number), |u| u.status(number));
+                (Some(said), None, Counts::No)
             }
-            Answer::Cannot(cannot) => (Some(cannot.status(number)), Some(cannot.comment())),
+            Answer::Cannot(cannot, _) => {
+                let status = cannot.status(number);
+                (Some(status), Some(cannot.comment()), Counts::Yes)
+            }
             Answer::Asks {
                 unsaid,
                 model,
@@ -497,35 +626,49 @@ where
                     .any(|c| charter.bot.matches(&c.author) && unsaid.asked_in(&c.body));
                 let body = match last {
                     Some(body) if asked && is_question(body) => None,
-                    Some(body) if asked && !body.contains(WAITS) => Some(reads_now(&model, unsaid)),
-                    _ => {
-                        counts = false;
-                        Some(asks(workload, unsaid, &model, &choice, charter))
+                    Some(body) if asked && !body.contains(WAITS) => {
+                        Some(reads_now(workload, unsaid, &model, &choice, charter))
                     }
+                    _ => Some(asks(workload, unsaid, &model, &choice, charter)),
                 };
-                (Some(unsaid.status(number)), body)
+                (Some(unsaid.status(number)), body, Counts::No)
             }
             Answer::Card(body) => {
                 let body = with_main(&body, main_at);
                 if body.chars().count() > COMMENT_CHARS_MAX {
                     let cannot = Cannot::too_long(&body, &subject.text);
-                    (Some(cannot.status(number)), Some(cannot.comment()))
+                    let status = cannot.status(number);
+                    (Some(status), Some(cannot.comment()), Counts::Yes)
                 } else {
-                    counts = false;
-                    (None, Some(body))
+                    (None, Some(body), Counts::Anew)
                 }
             }
         };
-        let is_card = said.is_none();
         self.declared.say(status, said);
-        let Some(mut body) = body.filter(|body| !last.is_some_and(|last| same(last, body))) else {
+        match body {
+            Some(body) => self.post(status, last, body, counts).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Posts `body` on a pull request, unless it is what Tenir said there
+    /// last, or Tenir has said enough on this head.
+    async fn post(
+        &self,
+        status: &ChangeStatus,
+        last: Option<&str>,
+        mut body: String,
+        counts: Counts,
+    ) -> Result<(), Error> {
+        if last.is_some_and(|last| same(last, &body)) {
             return Ok(());
-        };
+        }
+        let number = status.change.number;
         let commented = self.declared.commented(number, &status.head);
-        if counts {
+        if counts == Counts::Yes {
             if commented >= HOLD_COMMENTS_MAX {
                 self.say_once(format!(
-                    "#{number} still stops {workload}, and says nothing more on this head"
+                    "#{number} still waits, and Tenir says nothing more on this head"
                 ));
                 return Ok(());
             }
@@ -534,10 +677,10 @@ where
             }
         }
         self.host.comment(&status.change, &body).await?;
-        if is_card {
-            self.declared.comments(status, 0);
-        } else if counts {
-            self.declared.comments(status, commented + 1);
+        match counts {
+            Counts::Yes => self.declared.comments(status, commented + 1),
+            Counts::Anew => self.declared.comments(status, 0),
+            Counts::No => {}
         }
         Ok(())
     }
@@ -560,10 +703,10 @@ where
         };
         let kind = WorkloadType::Model;
         if !charter.allows(kind, kind.sandbox()) {
-            return Ok(Answer::Cannot(Cannot::not_allowed(charter)));
+            return Ok(Answer::cannot(Cannot::not_allowed(charter)));
         }
         if !tenir_api::actions::is_readable(&model.source) {
-            return Ok(Answer::Cannot(Cannot::elsewhere()));
+            return Ok(Answer::cannot(Cannot::elsewhere()));
         }
         let source = model.source.as_str().trim_start_matches("hf://");
         let checkpoints = charter.checkpoints.as_ref();
@@ -575,6 +718,7 @@ where
                 .map(ToString::to_string),
         };
         let number = status.change.number;
+        let on = rests_on(&wanted, model, charter);
         let read = self
             .declared
             .checkpoint(reads, status, wanted, self.draft_again_after, left)
@@ -585,12 +729,15 @@ where
                 if let Some(detail) = why.detail() {
                     self.say_once(format!("#{number}, {workload}: {detail}"));
                 }
-                return Ok(Answer::Cannot(Cannot::read(&why)));
+                return Ok(Answer::cannot_by(&on, Cannot::read(&why)));
             }
             Some(Ok(found)) => found,
         };
         if found.signed_in && checkpoints.is_none_or(|c| c.storage_class.is_none()) {
-            return Ok(Answer::Cannot(Cannot::nowhere_to_keep(&found, charter)));
+            return Ok(Answer::cannot_by(
+                &on,
+                Cannot::nowhere_to_keep(&found, charter),
+            ));
         }
 
         let longest = Longest::of(&model.traffic);
@@ -618,13 +765,8 @@ where
             Ok(choice) => choice,
             Err(why) => {
                 let team = &workload.team;
-                return Ok(Answer::Cannot(Cannot::choice(
-                    &why,
-                    name,
-                    charter,
-                    team,
-                    longest.as_ref(),
-                )));
+                let cannot = Cannot::choice(&why, name, charter, team, longest.as_ref());
+                return Ok(Answer::cannot_by(&on, cannot));
             }
         };
         let (longest, unsaid) = (longest.as_ref(), Unsaid::of(model));

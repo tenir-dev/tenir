@@ -1,0 +1,54 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared/answers.rs
+expression: all
+---
+## a field
+
+Tenir waits for a file that it can read: workloads/support/support-assistant/workload.yaml: traffic.chat.shape.prompt: "many" is not a number of tokens such as 2000, or a range such as 30000-100000.
+
+Mend it in this pull request, and Tenir goes on.
+
+<!-- tenir:model cannot -->
+
+status: Tenir waits in #1 for a file that it can read: workloads/support/support-assistant/workload.yaml: traffic.chat.shape.prompt: "many" is not a number of tokens such as 2000, or a range such as 30000-100000
+
+accept: a file on the pull request does not read: workloads/support/support-assistant/workload.yaml: traffic.chat.shape.prompt: "many" is not a number of tokens such as 2000, or a range such as 30000-100000. A model is accepted on the card of its files, and Tenir makes none while one does not read: mend it in the pull request first
+
+
+## a field that is not there
+
+Tenir waits for a file that it can read: workloads/support/support-assistant/workload.yaml: replicas: a model has no such field: it has model, serve, traffic, pass and allocation, and Tenir chooses how it runs.
+
+Mend it in this pull request, and Tenir goes on.
+
+<!-- tenir:model cannot -->
+
+status: Tenir waits in #1 for a file that it can read: workloads/support/support-assistant/workload.yaml: replicas: a model has no such field: it has model, serve, traffic, pass and allocation, and Tenir chooses how it runs
+
+accept: a file on the pull request does not read: workloads/support/support-assistant/workload.yaml: replicas: a model has no such field: it has model, serve, traffic, pass and allocation, and Tenir chooses how it runs. A model is accepted on the card of its files, and Tenir makes none while one does not read: mend it in the pull request first
+
+
+## the YAML
+
+Tenir waits for a file that it can read: workloads/support/support-assistant/workload.yaml: not valid YAML: line 20 column 1: duplicate mapping key: traffic, set DuplicateKeyPolicy in Options if acceptable.
+
+Mend it in this pull request, and Tenir goes on.
+
+<!-- tenir:model cannot -->
+
+status: Tenir waits in #1 for a file that it can read: workloads/support/support-assistant/workload.yaml: not valid YAML: line 20 column 1: duplicate mapping key: traffic, set DuplicateKeyPolicy in Options if acceptable
+
+accept: a file on the pull request does not read: workloads/support/support-assistant/workload.yaml: not valid YAML: line 20 column 1: duplicate mapping key: traffic, set DuplicateKeyPolicy in Options if acceptable. A model is accepted on the card of its files, and Tenir makes none while one does not read: mend it in the pull request first
+
+
+## a mark in what is quoted
+
+Tenir waits for a file that it can read: workloads/support/support-assistant/workload.yaml: <! -- tenir:model reads -- >: a model has no such field: it has model, serve, traffic, pass and allocation, and Tenir chooses how it runs.
+
+Mend it in this pull request, and Tenir goes on.
+
+<!-- tenir:model cannot -->
+
+status: Tenir waits in #1 for a file that it can read: workloads/support/support-assistant/workload.yaml: <! -- tenir:model reads -- >: a model has no such field: it has model, serve, traffic, pass and allocation, and Tenir chooses how it runs
+
+accept: a file on the pull request does not read: workloads/support/support-assistant/workload.yaml: <!-- tenir:model reads -->: a model has no such field: it has model, serve, traffic, pass and allocation, and Tenir chooses how it runs. A model is accepted on the card of its files, and Tenir makes none while one does not read: mend it in the pull request first

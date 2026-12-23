@@ -13,7 +13,7 @@ Longest call:    1,024 tokens for chat: 1,000 of prompt and 24 of answer; a long
 ## a conversation
 
 Longest call:    5,120 tokens for chat: the last of 8 turns, with one prompt and 8 answers, rounded up; a longer one is refused
-                 what each turn adds to the prompt is not counted: write sharedPrefix, and it is
+                 later turns may be longer and refused: add sharedPrefix to count them
 
 ## a conversation with a shared start
 

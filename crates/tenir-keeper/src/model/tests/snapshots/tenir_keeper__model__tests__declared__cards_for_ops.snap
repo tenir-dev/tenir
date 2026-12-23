@@ -79,7 +79,7 @@ Estimated:       about 40 GiB of GPU memory left for the calls it answers, until
 Still to prove:  every promise above, on 1 GPU, before a caller is let in
 Needs ops:       it may hold 1 nvidia-h100-80gb, and the charter gives support's models none (allocations.support.gpus): ops can approve it in this pull request, or give support some in the charter; authority.allocation is ask
 Ops later:       approve the install of what serves models, which the platform does not have yet
-                 approve each version that is proven: the charter gives support no GPU time for proofs
+                 approve each version before Tenir proves it: the charter gives support no GPU time for proofs
 Asks you first:  before it changes the model, its revision, a promise or who may call it
 Not covered:     whether its answers are good: add scenarios to have that checked
                  calls without the header: they are answered, and promised nothing
@@ -138,7 +138,7 @@ Read:            28.8 GiB of weights, as the model's files say
 Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
 Still to prove:  every promise above, on 1 GPU, before a caller is let in
 Ops later:       approve the install of what serves models, which the platform does not have yet
-                 approve each version that is proven: the charter gives support no GPU time for proofs
+                 approve each version before Tenir proves it: the charter gives support no GPU time for proofs
 Asks you first:  before it changes the model, its revision, a promise or who may call it
 Not covered:     whether its answers are good: add scenarios to have that checked
                  calls without the header: they are answered, and promised nothing

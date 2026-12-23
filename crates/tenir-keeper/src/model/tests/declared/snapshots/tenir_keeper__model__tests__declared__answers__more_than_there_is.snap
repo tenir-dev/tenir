@@ -1,0 +1,32 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared/answers.rs
+expression: all
+---
+## as many as are left
+
+May use:         up to 5 nvidia-h100-80gb of support's 6: 1 for each copy of it
+
+## more than are left
+
+May use:         up to 8 nvidia-h100-80gb, as the file says; support has 6, and 5 are left
+                 1 for each copy of it
+
+## one is left
+
+May use:         up to 8 nvidia-h100-80gb, as the file says; support has 2, and 1 is left
+                 1 for each copy of it
+
+## none is left
+
+May use:         up to 8 nvidia-h100-80gb, as the file says; support has 1, and none is left
+                 1 for each copy of it
+
+## no share
+
+May use:         up to 8 nvidia-h100-80gb, as the file says; the charter gives support none
+                 1 for each copy of it
+
+## no other model holds any
+
+May use:         up to 8 nvidia-h100-80gb, as the file says; support has 6
+                 1 for each copy of it

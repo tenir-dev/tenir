@@ -562,3 +562,32 @@ async fn a_conflict_bringing_main_in_leaves_the_checkout_as_it_was() {
     host.merge(&later).await.unwrap();
     assert!(host.bring_main_as(&declared, "alice").is_err());
 }
+
+/// A file that moved is both of its paths, and a name that Git would quote
+/// is itself.
+#[tokio::test]
+async fn a_change_names_every_path_it_touches() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let opened = host
+        .open_change(change("moves", "charter/le café.yaml"))
+        .await
+        .unwrap();
+    let moved = [
+        ("charter/lab.yaml".to_owned(), None),
+        (
+            "charter/other.yaml".to_owned(),
+            Some(b"kind: Charter\n".to_vec()),
+        ),
+    ];
+    host.push_to_change(&opened, moved.into()).await.unwrap();
+    let status = host.change(&opened).await.unwrap();
+    assert_eq!(
+        status.paths,
+        [
+            "charter/lab.yaml",
+            "charter/le café.yaml",
+            "charter/other.yaml"
+        ]
+    );
+}

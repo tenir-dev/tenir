@@ -12,9 +12,14 @@ use serde_json::Value;
 pub struct Blank {
     /// Such as `traffic.chat.shape.prompt`.
     pub field: String,
-    /// What it holds, as the question says it.
+    /// What it holds, as the question says it, or why it goes.
     pub what: &'static str,
+    /// It is to be taken out, and not to be filled in.
+    pub out: bool,
 }
+
+/// Why an `slo` with blanks goes.
+const SHEDDABLE: &str = "since `sheddable: true` stands in its place";
 
 const WHAT_CALLS: &str = "what its calls look like and what they are promised";
 const SHAPE: [(&str, &str); 5] = [
@@ -37,18 +42,16 @@ fn document(text: &str) -> Option<Value> {
     serde_saphyr::from_str(text).ok()
 }
 
-/// Whether `text` says that it is a model, though it may not read as one.
-pub fn is_model(text: &str) -> bool {
-    document(text).is_some_and(|doc| doc["type"] == "model")
-}
-
 /// The blanks of a model's file, in the order of the question.
 pub fn blanks(text: &str) -> Vec<Blank> {
     let mut found = Vec::new();
     let Some(doc) = document(text) else {
         return found;
     };
-    let mut push = |field: String, what| found.push(Blank { field, what });
+    let mut push = |field: String, what| {
+        let out = what == SHEDDABLE;
+        found.push(Blank { field, what, out });
+    };
     let empty = |of: &Value, key: &str| of.get(key).is_some_and(Value::is_null);
     let callers = &doc["serve"]["callers"];
     let left_out = callers
@@ -68,6 +71,11 @@ pub fn blanks(text: &str) -> Vec<Blank> {
             // A whole part left blank lacks each field that it must have.
             let whole = empty(of, part);
             let needed = if part == "shape" { 2 } else { fields.len() };
+            let blank = whole || fields.iter().any(|(field, _)| empty(&of[part], field));
+            if part == "slo" && blank && of["sheddable"] == true {
+                push(format!("traffic.{class}.slo"), SHEDDABLE);
+                continue;
+            }
             for (n, (field, what)) in fields.iter().enumerate() {
                 if (whole && n < needed) || empty(&of[part], field) {
                     push(format!("traffic.{class}.{part}.{field}"), what);

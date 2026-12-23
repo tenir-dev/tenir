@@ -14,6 +14,8 @@ use tenir_record::workload::Workload;
 use super::size::Choice;
 use crate::draft;
 
+/// What is filled in where the team wrote no GPUs.
+pub const GPUS: &str = "the GPUs it may hold";
 const HEADER: &str = "# Completed by Tenir from the model's files. Change what you know better; what you write stays.";
 /// The same, of a file that does not hold the text the team wrote.
 const ANEW: &str =
@@ -29,9 +31,6 @@ const OURS: &str = "<!-- tenir:";
 pub enum Kept {
     /// All of it: nothing was missing.
     Whole,
-    /// All of it, with lines that end in another way: a card cannot carry
-    /// the one they had.
-    LineEnds,
     /// All of it, beside what Tenir filled in.
     Beside,
     /// What it says and not how, and none of its comments, if it had some.
@@ -46,6 +45,17 @@ pub struct Completed {
     /// In a few words each, such as `the commit`.
     pub filled: Vec<&'static str>,
     pub kept: Kept,
+    pub ends: Ends,
+}
+
+/// What changes at the ends of the lines that the team wrote: a card carries
+/// only lines that end in LF, the last one too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ends {
+    /// They ended in CRLF.
+    pub crlf: bool,
+    /// The last one had no end.
+    pub last: bool,
 }
 
 /// Completes `declared`, the file of `workload` that reads as `text`, with
@@ -89,7 +99,7 @@ pub fn complete(
             "allocation: {{ gpus: {{ {}: {} }} }}",
             choice.gpu, choice.hold
         ));
-        filled.push("the GPUs it may hold");
+        filled.push(GPUS);
     }
     if scenarios > 0 && whole.pass.is_none() {
         draft::pass_for(&mut whole, scenarios, &draft::Labelled::default());
@@ -101,19 +111,25 @@ pub fn complete(
 
     // What a card can carry, and gives back as it was.
     let can_carry = |text: &str| !text.contains(OURS) && !text.contains('\r');
-    let theirs = text.replace("\r\n", "\n");
+    let mut theirs = text.replace("\r\n", "\n");
+    let mut ends = Ends {
+        crlf: theirs != text,
+        last: !theirs.ends_with('\n'),
+    };
+    if ends.last {
+        theirs.push('\n');
+    }
     if filled.is_empty() && can_carry(&theirs) {
         return Ok(Completed {
             workload: whole,
-            kept: if theirs == text {
-                Kept::Whole
-            } else {
-                Kept::LineEnds
-            },
+            kept: Kept::Whole,
             text: theirs,
             filled,
+            ends,
         });
     }
+    // What Tenir adds below it ends the last line anyway.
+    ends.last &= added.is_empty();
     let edited = edit(
         &theirs,
         &before,
@@ -142,6 +158,7 @@ pub fn complete(
         text,
         filled,
         kept,
+        ends,
     })
 }
 

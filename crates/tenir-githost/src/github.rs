@@ -292,15 +292,9 @@ impl GitHub {
                     "{base}/pulls/{number}/files?per_page=100&page={page}"
                 ))
                 .await?;
-            let names: Vec<String> = files
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|f| f["filename"].as_str().map(str::to_owned))
-                .collect();
-            let full = names.len() == 100;
-            paths.extend(names);
-            if !full {
+            let files = files.as_array().map(Vec::as_slice).unwrap_or_default();
+            paths.extend(names(files));
+            if files.len() < 100 {
                 break;
             }
         }
@@ -325,6 +319,15 @@ impl GitHub {
                 .and_then(|at| Timestamp::parse(at).ok()),
         })
     }
+}
+
+/// The paths of a pull request's changed files, as GitHub's REST API lists
+/// them. A file that moved is both of its paths.
+fn names(files: &[Value]) -> impl Iterator<Item = String> {
+    files
+        .iter()
+        .flat_map(|f| [&f["previous_filename"], &f["filename"]])
+        .filter_map(|name| name.as_str().map(str::to_owned))
 }
 
 /// What GitHub's comparison of two commits says.
@@ -793,6 +796,36 @@ fn tenir_card<'a>(comments: &'a [Value], bot: &str) -> Option<&'a Value> {
         .find(|c| bot_card(c, bot) && !edited(c))
 }
 
+/// Tenir's newest answer among comments of GitHub's REST API. An edit may
+/// have taken the mark out of it, so any comment of the bot's that somebody
+/// edited counts as one.
+fn tenir_answer<'a>(comments: &'a [Value], bot: &str) -> Option<&'a Value> {
+    comments.iter().rev().find(|c| {
+        by_bot(c, bot) && (edited(c) || c["body"].as_str().is_some_and(drafted::is_answer))
+    })
+}
+
+/// Every comment of a pull request, oldest first, from GitHub's REST API.
+async fn comments_of(client: &Octocrab, base: &str, number: u64) -> Result<Vec<Value>, Error> {
+    let mut comments: Vec<Value> = Vec::new();
+    for page in 1.. {
+        let found: Value = client
+            .get(
+                format!("{base}/issues/{number}/comments?per_page=100&page={page}"),
+                None::<&()>,
+            )
+            .await
+            .map_err(host)?;
+        let found = found.as_array().cloned().unwrap_or_default();
+        let full = found.len() == 100;
+        comments.extend(found);
+        if !full {
+            break;
+        }
+    }
+    Ok(comments)
+}
+
 /// Whether a comment of GitHub's REST API is a card that `bot` posted,
 /// edited since or not.
 fn bot_card(comment: &Value, bot: &str) -> bool {
@@ -1146,7 +1179,14 @@ pub async fn accept_as_person(
             });
         }
     }
-    merge_prepared(&client, &prepared, signature.as_ref()).await?;
+    merge_prepared(
+        &client,
+        &base,
+        &prepared,
+        acceptance.bot,
+        signature.as_ref(),
+    )
+    .await?;
     Ok(number)
 }
 
@@ -1231,7 +1271,14 @@ pub async fn accept_as_person_waiting(
         {
             match verdict(run) {
                 Gate::Passed => {
-                    merge_prepared(&client, &prepared, signature.as_ref()).await?;
+                    merge_prepared(
+                        &client,
+                        &base,
+                        &prepared,
+                        acceptance.bot,
+                        signature.as_ref(),
+                    )
+                    .await?;
                     return Ok(Accepted::Merged(number));
                 }
                 Gate::Failed { .. } if prepared.approved && stale.is_none() => {
@@ -1287,6 +1334,8 @@ struct Prepared {
     number: u64,
     /// The head it leaves: the draft's commit, or the head as it was.
     head: String,
+    /// The card that a model is accepted on, as GitHub's REST API gives it.
+    answer: Option<Value>,
     /// Whether it committed the draft, which starts a run of the gate.
     committed: bool,
     /// Whether GitHub took the approval. It takes none on a person's own
@@ -1358,18 +1407,32 @@ async fn prepare(
             "pull request #{number} was opened by {author:?}, who is not on the workload's team"
         )));
     }
-    let files: Value = client
-        .get(
-            format!("{base}/pulls/{number}/files?per_page=100"),
-            None::<&()>,
-        )
-        .await
-        .map_err(host)?;
-    let holds = files
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|f| f["filename"].as_str() == Some(acceptance.path));
+    let mut changed = Vec::new();
+    let mut listed = 0;
+    for page in 1.. {
+        let files: Value = client
+            .get(
+                format!("{base}/pulls/{number}/files?per_page=100&page={page}"),
+                None::<&()>,
+            )
+            .await
+            .map_err(host)?;
+        let files = files.as_array().map(Vec::as_slice).unwrap_or_default();
+        changed.extend(names(files));
+        listed += files.len();
+        if files.len() < 100 {
+            break;
+        }
+    }
+    // GitHub lists no more of them than this: past it, tenir accept cannot
+    // tell which other workloads the pull request changes.
+    const CHANGED_FILES_MAX: usize = 3000;
+    if listed >= CHANGED_FILES_MAX {
+        return Err(Error::Host(format!(
+            "pull request #{number} changes {CHANGED_FILES_MAX} files or more, more than GitHub lists, so tenir accept cannot read it whole: split it"
+        )));
+    }
+    let holds = changed.iter().any(|path| path == acceptance.path);
     if !holds {
         return Err(Error::Host(format!(
             "pull request #{number} does not hold {}",
@@ -1461,22 +1524,7 @@ async fn prepare(
     // since in what the card reads, Tenir posts a new card, and the person
     // accepts that one. The card is Tenir's latest that nobody edited, the
     // one the keeper reads and the draft is committed from.
-    let mut comments: Vec<Value> = Vec::new();
-    for page in 1.. {
-        let found: Value = client
-            .get(
-                format!("{base}/issues/{number}/comments?per_page=100&page={page}"),
-                None::<&()>,
-            )
-            .await
-            .map_err(host)?;
-        let found = found.as_array().cloned().unwrap_or_default();
-        let full = found.len() == 100;
-        comments.extend(found);
-        if !full {
-            break;
-        }
-    }
+    let comments = comments_of(client, base, number).await?;
     let card_main = tenir_card(&comments, acceptance.bot)
         .and_then(|c| crate::drafted::card_main(c["body"].as_str().unwrap_or_default()));
     if let Some(card_main) = card_main
@@ -1533,7 +1581,11 @@ async fn prepare(
             .map_err(|what| Error::Host(what.words(number, &paths)))?;
         }
     }
-    let committed = commit_draft(client, base, &pull, &head, acceptance, signature).await?;
+    let answer = accepts_a_model(client, base, &pull, &head, &comments, &changed, acceptance)
+        .await?
+        .cloned();
+    let committed =
+        commit_draft(client, base, &pull, &head, &comments, acceptance, signature).await?;
     if let Some(committed) = &committed {
         head.clone_from(committed);
     }
@@ -1573,6 +1625,7 @@ async fn prepare(
         pull,
         number,
         head,
+        answer,
         committed: committed.is_some(),
         approved,
         app,
@@ -1598,12 +1651,33 @@ async fn check_runs(
 
 /// Merges the prepared pull request, in the person's name, while its head
 /// is still the one the gate passed.
+///
+/// A model is merged only on the card that it was accepted on: while the
+/// gate judged it, Tenir may have found that it cannot be served.
 async fn merge_prepared(
     client: &Octocrab,
+    base: &str,
     prepared: &Prepared,
+    bot: &str,
     signature: Option<&Value>,
 ) -> Result<(), Error> {
     let number = prepared.number;
+    if let Some(answer) = &prepared.answer {
+        let stops = |why| Err(Error::NotMergeable { number, why });
+        let at = format!("pull request #{number}");
+        let comments = comments_of(client, base, number).await?;
+        let same = |now: &Value| now["id"] == answer["id"] && now["body"] == answer["body"];
+        if !tenir_answer(&comments, bot).is_some_and(|now| same(now) && !edited(now)) {
+            return stops(drafted::answered_again_words(&at));
+        }
+        let pull: Value = client
+            .get(format!("{base}/pulls/{number}"), None::<&()>)
+            .await
+            .map_err(host)?;
+        if pull["head"]["sha"].as_str() != Some(&prepared.head) {
+            return stops(drafted::head_moved_words(&at));
+        }
+    }
     let id = prepared.pull["node_id"]
         .as_str()
         .ok_or_else(|| Error::Host(format!("GitHub gave pull request #{number} no node id")))?;
@@ -1654,34 +1728,12 @@ async fn commit_draft(
     base: &str,
     pull: &Value,
     head: &str,
+    comments: &[Value],
     acceptance: &Acceptance<'_>,
     signature: Option<&Value>,
 ) -> Result<Option<String>, Error> {
     let number = pull["number"].as_u64().unwrap_or_default();
-    let mut comments: Vec<Value> = Vec::new();
-    for page in 1.. {
-        let found: Value = client
-            .get(
-                format!("{base}/issues/{number}/comments?per_page=100&page={page}"),
-                None::<&()>,
-            )
-            .await
-            .map_err(host)?;
-        let found = found.as_array().cloned().unwrap_or_default();
-        let full = found.len() == 100;
-        comments.extend(found);
-        if !full {
-            break;
-        }
-    }
-    let at = format!("pull request #{number}");
-    let newest = comments
-        .iter()
-        .rev()
-        .filter(|c| by_bot(c, acceptance.bot) && !edited(c))
-        .filter_map(|c| c["body"].as_str())
-        .find(|body| drafted::is_answer(body));
-    let Some(card) = tenir_card(&comments, acceptance.bot) else {
+    let Some(card) = tenir_card(comments, acceptance.bot) else {
         // Every card of Tenir's was edited after it was posted: none holds,
         // and the keeper posts a new one.
         if comments.iter().any(|c| bot_card(c, acceptance.bot)) {
@@ -1689,16 +1741,7 @@ async fn commit_draft(
                 "Tenir's card on pull request #{number} was edited after Tenir posted it, and anyone who may write to the repository may edit a comment, so it holds nothing and tenir accept commits nothing: Tenir posts a new card by itself; read it, then accept again"
             )));
         }
-        // A model is accepted on its card alone.
-        let now = read_at(client, base, acceptance.path, head).await?;
-        let file = drafted::Accepting {
-            head: now.as_ref().map(|(b, _)| b.as_slice()),
-            ..drafted::Accepting::default()
-        };
-        return match drafted::model_waits(&at, newest, file) {
-            Some(why) => Err(Error::Host(why)),
-            None => Ok(None),
-        };
+        return Ok(None);
     };
     // A card from before Tenir put its drafts in its cards holds none: the
     // draft is on the pull request already.
@@ -1727,16 +1770,6 @@ async fn commit_draft(
         } else {
             None
         };
-        if path == acceptance.path {
-            let file = drafted::Accepting {
-                head: has,
-                drafted: Some(bytes),
-                drafted_on: then.as_ref().map(Option::as_deref),
-            };
-            if let Some(why) = drafted::model_waits(&at, newest, file) {
-                return Err(Error::Host(why));
-            }
-        }
         if same {
             continue;
         }
@@ -1790,6 +1823,69 @@ async fn commit_draft(
     committed
         .map(Some)
         .ok_or_else(|| Error::Host("GitHub gave no commit for Tenir's draft".into()))
+}
+
+/// The card that the workload of `acceptance` is accepted on, when it is a
+/// model that may be accepted now. `None` for a task and an agent, and an
+/// error that says why for a model that may not be. `changed` is what the
+/// pull request changes.
+async fn accepts_a_model<'a>(
+    client: &Octocrab,
+    base: &str,
+    pull: &Value,
+    head: &str,
+    comments: &'a [Value],
+    changed: &[String],
+    acceptance: &Acceptance<'_>,
+) -> Result<Option<&'a Value>, Error> {
+    let at = format!(
+        "pull request #{}",
+        pull["number"].as_u64().unwrap_or_default()
+    );
+    let answer = tenir_answer(comments, acceptance.bot);
+    let newest = match answer {
+        None => drafted::Newest::Nothing,
+        Some(answer) if edited(answer) => drafted::Newest::Edited,
+        Some(answer) => drafted::Newest::Said(answer["body"].as_str().unwrap_or_default()),
+    };
+    let main = pull["base"]["ref"].as_str().unwrap_or(MAIN);
+    let mut touched = drafted::Touched::new();
+    for folder in drafted::folders(changed) {
+        let path = format!("{folder}/workload.yaml");
+        let file = match read_at(client, base, &path, head).await? {
+            Some(found) => Some(found),
+            None => read_at(client, base, &path, main).await?,
+        };
+        touched.insert(folder, file.map(|(bytes, _)| bytes));
+    }
+    if let Some(why) = drafted::together_words(&at, &touched, newest) {
+        return Err(Error::Host(why));
+    }
+    let folder = drafted::folder_of(acceptance.path).unwrap_or(acceptance.path);
+    if !drafted::accepts_a_model(folder, &touched, newest) {
+        return Ok(None);
+    }
+    let own = |path: &str| drafted::folder_of(path) == Some(folder);
+    let now = files_at(client, base, head, own).await?;
+    let draft = match newest {
+        drafted::Newest::Said(said) => drafted::Draft::read(said),
+        drafted::Newest::Nothing | drafted::Newest::Edited => None,
+    };
+    let on = match draft.filter(|draft| drafted::is_revision(&draft.on.0)) {
+        Some(draft) => {
+            let on = files_at(client, base, &draft.on.0, own).await;
+            Some(on.map_err(|e| {
+                Error::Host(format!(
+                    "what Tenir's card on {at} was made from cannot be read, so nothing is accepted on it: {e}"
+                ))
+            })?)
+        }
+        None => None,
+    };
+    match drafted::model_waits(&at, folder, newest, &now, on.as_ref()) {
+        Some(why) => Err(Error::Host(why)),
+        None => Ok(answer),
+    }
 }
 
 /// Whether a path is of the record that the gate's dry run of a card reads:

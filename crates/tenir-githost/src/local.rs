@@ -20,7 +20,7 @@ use crate::{
     State, is_under,
 };
 
-const MAIN: &str = "main";
+pub const MAIN: &str = "main";
 
 /// What the gate sees of a change.
 pub struct GateInput<'a> {
@@ -114,6 +114,18 @@ struct Seen {
     paths: Vec<String>,
     author: String,
     pushers: Vec<String>,
+}
+
+/// The paths that a pull request of `head` into `base` changes. A file that
+/// moved is both of its paths.
+pub fn changed(repository: &Path, base: &str, head: &str) -> Result<Vec<String>, Error> {
+    let range = format!("{base}...{head}");
+    let diff = run(
+        repository,
+        &["diff", "--name-only", "--no-renames", "-z", &range],
+    )?;
+    let paths = diff.split('\0').filter(|path| !path.is_empty());
+    Ok(paths.map(str::to_owned).collect())
 }
 
 impl LocalHost {
@@ -469,11 +481,7 @@ impl LocalHost {
             (Err(_), Some(head)) if pull.state != State::Open => head.clone(),
             (head, _) => head?,
         };
-        let diff = run(
-            &self.bare,
-            &["diff", "--name-only", &format!("{}...{}", base.0, head.0)],
-        )?;
-        let paths: Vec<String> = diff.lines().map(str::to_owned).collect();
+        let paths = changed(&self.bare, &base.0, &head.0)?;
         let author = if pull.author.is_empty() {
             self.actor.clone()
         } else {

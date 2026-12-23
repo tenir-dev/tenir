@@ -6,6 +6,6 @@ expression: "said[2]"
 
 Tenir looks again by itself once that is done: there is nothing to push here.
 
-This is Tenir's last word here on the file as it is: it goes on looking, and `tenir status` has the latest. It answers again once the file changes or its card is ready.
+Tenir says no more until the file changes or its card is ready: see `tenir status`.
 
 <!-- tenir:model cannot -->

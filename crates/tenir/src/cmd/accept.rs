@@ -199,6 +199,15 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
                         bail!("pull request #{number} is approved, and waits on the gate: {gate:?}")
                     }
                 }
+                // Tenir may have answered again since the draft was read.
+                tenir_api::host::still_accepted(
+                    host.repository(),
+                    &comments,
+                    &host.comments(&found.change).await?,
+                    &bot,
+                    &status.head,
+                    &path,
+                )?;
                 host.merge(&found.change).await?;
                 Ok(Accepted::Merged(number))
             })

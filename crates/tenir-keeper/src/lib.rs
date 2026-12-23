@@ -1065,7 +1065,7 @@ where
                 trying.seen_open(status.change.number);
             }
         }
-        for status in open {
+        for status in self.each_by_itself(open, main, charter).await? {
             if charter.bot.matches(&status.author) {
                 continue;
             }
@@ -1077,12 +1077,26 @@ where
             {
                 continue;
             }
+            let Some(workload) = status
+                .paths
+                .iter()
+                .find_map(|p| match RecordPath::parse(p) {
+                    Ok(RecordPath::Workload { team, name }) => {
+                        Some(tenir_record::values::WorkloadRef { team, name })
+                    }
+                    _ => None,
+                })
+            else {
+                continue;
+            };
             // A card whose draft has no digest was made without reading the
             // image: it is made again.
-            let card = comments
-                .iter()
-                .rev()
-                .find(|c| charter.bot.matches(&c.author) && c.body.contains(draft::DRAFTED));
+            let folder = format!("workloads/{workload}");
+            let card = comments.iter().rev().find(|c| {
+                charter.bot.matches(&c.author)
+                    && c.body.contains(draft::DRAFTED)
+                    && tenir_githost::drafted::is_card_of(&c.body, &folder)
+            });
             // So is a card made on a main that moved since in what the card
             // reads: what it says may no longer hold, and `tenir accept`
             // waits for the new one.
@@ -1102,18 +1116,6 @@ where
                         }
                     }
                 }
-            };
-            let Some(workload) = status
-                .paths
-                .iter()
-                .find_map(|p| match RecordPath::parse(p) {
-                    Ok(RecordPath::Workload { team, name }) => {
-                        Some(tenir_record::values::WorkloadRef { team, name })
-                    }
-                    _ => None,
-                })
-            else {
-                continue;
             };
             let (head, errors) = self.source.record(&status.head).await?;
             if !errors.is_empty() {
@@ -2918,45 +2920,37 @@ where
             .collect();
         let mut open = Vec::new();
         for status in changes {
-            let Some(workload) = status
-                .paths
-                .iter()
-                .find_map(|p| match RecordPath::parse(p) {
-                    Ok(RecordPath::Workload { team, name }) => {
-                        Some(tenir_record::values::WorkloadRef { team, name })
-                    }
-                    _ => None,
-                })
-            else {
+            if tenir_githost::drafted::folders(&status.paths).is_empty() {
                 continue;
-            };
+            }
             // Tenir's card on the pull request, once it has drafted it.
-            let (card, agent) = match record.charters.get(&self.cluster) {
-                Some(charter) => {
-                    let comments = self.host.comments(&status.change).await.ok();
-                    let card = comments.as_ref().and_then(|comments| {
-                        comments
-                            .iter()
-                            .rev()
-                            .find(|c| {
-                                charter.bot.matches(&c.author) && c.body.contains(draft::DRAFTED)
-                            })
-                            .map(|c| draft::card_lines(&c.body))
-                    });
-                    let agent = comments
-                        .as_ref()
-                        .is_some_and(|c| declare::marked(c, charter, declare::AGENT));
-                    (card, agent)
-                }
-                None => (None, false),
+            let charter = record.charters.get(&self.cluster);
+            let comments = match charter {
+                Some(_) => self.host.comments(&status.change).await.unwrap_or_default(),
+                None => Vec::new(),
             };
-            // A model is not drafted from an image, and says so itself.
-            let said = if card.is_some() {
-                self.declared.said(status.change.number, &status.head)
-            } else {
-                self.said_of_model(&status).await
+            let agent =
+                charter.is_some_and(|charter| declare::marked(&comments, charter, declare::AGENT));
+            // A model is not drafted from an image, and says so itself, as a
+            // file that does not read does.
+            let (workloads, said) = self.said_of(&status, record, charter, &comments).await;
+            let of_it = |card: &str| {
+                workloads.iter().any(|workload| {
+                    let folder = format!("workloads/{workload}");
+                    tenir_githost::drafted::is_card_of(card, &folder)
+                })
             };
-            open.push(state::OpenWorkload {
+            let card = charter.and_then(|charter| {
+                let mut comments = comments.iter().rev();
+                comments
+                    .find(|c| {
+                        charter.bot.matches(&c.author)
+                            && c.body.contains(draft::DRAFTED)
+                            && of_it(&c.body)
+                    })
+                    .map(|c| draft::card_lines(&c.body))
+            });
+            open.extend(workloads.into_iter().map(|workload| state::OpenWorkload {
                 workload,
                 change: status.change.number,
                 waits: self.unread.lock().ok().and_then(|unread| {
@@ -2966,10 +2960,10 @@ where
                         .map(|u| draft::hold_line(&u.why))
                 }),
                 drafted: card.is_some(),
-                said,
-                card: card.unwrap_or_default(),
+                said: said.clone(),
+                card: card.clone().unwrap_or_default(),
                 agent,
-            });
+            }));
         }
         let mut runs = match (&self.run_checks, record.platforms.get(&self.cluster)) {
             (Some(checks), Some(platform)) => checks.latest(&platform.workloads).await,
@@ -3164,9 +3158,12 @@ where
                 *last = Some(synced);
             }
         }
-        let picked =
-            declare::pick_up_from(self.open_now().await?, &self.host, &self.source, charter)
-                .await?;
+        // A model beside other workloads holds them all up: each is answered
+        // once it has a pull request of its own.
+        let alone = self
+            .each_by_itself(self.open_now().await?, &record, charter)
+            .await?;
+        let picked = declare::pick_up_from(alone, &self.host, &self.source, charter).await?;
         if let Ok(mut last) = self.picked_up.lock() {
             last.extend(picked);
         }

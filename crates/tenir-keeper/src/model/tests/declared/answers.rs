@@ -8,7 +8,7 @@
 use tokio::time::Instant;
 
 use super::*;
-use crate::model::card::{CANNOT, WAITS};
+use crate::model::card::WAITS;
 use crate::model::declared::{FRESH_FOR, WAIT};
 use crate::model::size::choose;
 
@@ -24,6 +24,12 @@ traffic:
     shape: { prompt: 2300, output: 250 }
     slo: { ttft: 1s, tpot: 50ms, goodput: 99% }
 ";
+
+const CANNOT: &str = "<!-- tenir:model cannot -->";
+const TASK: &str = "kind: Workload\nversion: v1alpha1\ntype: task\nteam: support\nimage: ghcr.io/acme/triage:1.0\n";
+const TRIAGE: &str = "workloads/support/triage/workload.yaml";
+const DRAFTED: &str = "Tenir drafted it in #1; nobody has accepted it";
+const READING: &str = "Tenir is reading the model's files in #1";
 
 fn away() -> InMemory {
     qwen_27b().failing(SourceError::NoAnswer("503".into()))
@@ -47,6 +53,11 @@ impl Desk {
         let change = self.declare(QWEN, &[], "");
         let file = self.file(&change).await;
         (change, file)
+    }
+
+    async fn main(&self) -> Snapshot {
+        let head = self.keeper.host.head().await.unwrap();
+        self.keeper.source.record(&head).await.unwrap().0
     }
 
     fn hand_written(&self, branch: &str, path: &str, text: &str) -> ChangeRef {
@@ -118,9 +129,123 @@ async fn a_refusal_stands_while_hugging_face_is_away() {
     let status = desk.tick().await;
     assert_eq!(
         status,
-        "Tenir's last answer in #1 stands for now: Hugging Face gave no answer about `Qwen/Qwen3.6-27B-FP8` that Tenir can use"
+        "Hugging Face does not answer now; what Tenir last said in #1 holds"
     );
     assert_eq!(desk.said(&change).await.len(), 1);
+}
+
+/// In an outage a refusal stands only for what it was about, while the
+/// reason for it is there.
+#[tokio::test]
+async fn a_refusal_that_was_mended_does_not_stand_in_an_outage() {
+    let waits = "Tenir has not read it yet in #1: Hugging Face gave no answer about";
+    let secret = |name: &str| {
+        let with = WITH_SECRET.replace("hf-token", name);
+        charter(&[("authority:", &with)])
+    };
+    // Ops name a Secret, or another one, or a GPU that holds it.
+    let small = charter(&[("memory: 80Gi", "memory: 24Gi")]);
+    let missing = || Fake::with(&[(NAME, gated(), gated())]);
+    // Or a place to keep it.
+    let there = Fake::with(&[(NAME, gated(), qwen_27b())]);
+    *there.token.lock().unwrap() = Ok("hf_x".into());
+    let nowhere = secret("hf-token").replace("storageClass: standard-rwx, ", "");
+    for (before, after, fake) in [
+        (CHARTER.to_owned(), secret("hf-token"), missing()),
+        (secret("hf-token"), secret("hf-other"), missing()),
+        (nowhere, secret("hf-token"), there),
+        (small, CHARTER.to_owned(), Fake::qwen()),
+    ] {
+        let mut desk = Desk::new(&before, fake);
+        let change = desk.assistant();
+        let status = desk.tick().await;
+        assert!(status.starts_with("Tenir cannot serve it"), "{status}");
+        desk.fake.set(NAME, away());
+        desk.restart();
+        assert!(desk.tick().await.contains("what Tenir last said"));
+        assert_eq!(desk.said(&change).await.len(), 1);
+        desk.on_main("charter/lab.yaml", &after).await;
+        desk.restart();
+        let status = desk.tick().await;
+        assert!(status.starts_with(waits), "{status}");
+        let said = desk.said(&change).await;
+        assert_eq!(said.len(), 2, "{said:#?}");
+        assert!(said[1].contains(WAITS));
+    }
+
+    // The team corrects the source, the GPUs, or a conversation too long.
+    let long = "chat:\n  shape: { prompt: 300000, output: 300 }\n  slo: { ttft: 5s, tpot: 80ms, goodput: 95% }\n";
+    let few = "allocation: { gpus: { nvidia-l4: 1 } }\n";
+    let declared = |source: &str, traffic: &str, more: &str| {
+        let desk = Desk::new(CHARTER, Fake::qwen());
+        let change = desk.declare(source, &CALLERS, traffic);
+        let more = more.to_owned();
+        async move {
+            let file = desk.file(&change).await;
+            desk.push(&change, FILE, &format!("{file}{more}"));
+            (desk, change, file)
+        }
+    };
+    for (source, traffic, more, from, to) in [
+        ("hf://Qwen/Qwen3.6-27B-FP8:v2", TRAFFIC, "", ":v2", ""),
+        (QWEN, TRAFFIC, few, "", ""),
+        (QWEN, long, "", "300000", "3000"),
+    ] {
+        let (mut desk, change, file) = declared(source, traffic, more).await;
+        let status = desk.tick().await;
+        assert!(status.starts_with("Tenir cannot serve it"), "{status}");
+        desk.fake.set(NAME, away());
+        desk.restart();
+        // What changes nothing of it leaves it standing.
+        desk.push(&change, FILE, &format!("{file}{more}# a comment\n"));
+        assert!(desk.tick().await.contains("what Tenir last said"));
+        desk.push(&change, FILE, &file.replace(from, to));
+        let status = desk.tick().await;
+        assert!(status.starts_with(waits), "{status}");
+        assert_eq!(desk.said(&change).await.len(), 2);
+    }
+
+    // What no read was asked for is no answer of an outage: the charter let
+    // no model run, and does now.
+    let mut desk = Desk::new(
+        &charter(&[("  - { type: model, sandbox: none }\n", "")]),
+        Fake::with(&[(NAME, away(), away())]),
+    );
+    desk.assistant();
+    let status = desk.tick().await;
+    assert!(status.contains("lets no model run"), "{status}");
+    desk.on_main("charter/lab.yaml", CHARTER).await;
+    desk.restart();
+    let status = desk.tick().await;
+    assert!(status.starts_with(waits), "{status}");
+}
+
+/// A refusal is not said twice where what it rests on changed, and it did
+/// not.
+#[tokio::test]
+async fn a_refusal_that_a_change_did_not_mend_is_said_once() {
+    let desk = Desk::new(CHARTER, Fake::with(&[(NAME, gated(), gated())]));
+    let change = desk.assistant();
+    let status = desk.tick().await;
+    let more = charter(&[("perNode: 1", "perNode: 2")]);
+    desk.on_main("charter/lab.yaml", &more).await;
+    assert_eq!(desk.tick().await, status);
+    assert_eq!(desk.said(&change).await.len(), 1);
+}
+
+/// A read of the model that the file named before ends with it.
+#[tokio::test(start_paused = true)]
+async fn the_read_of_another_source_is_stopped() {
+    let desk = Desk::new(CHARTER, Fake::qwen());
+    *desk.fake.hangs.lock().unwrap() = true;
+    let change = desk.assistant();
+    desk.tick().await;
+    assert_eq!(desk.fake.going(), 1);
+    let file = desk.file(&change).await;
+    desk.push(&change, FILE, &file.replace(QWEN, "hf://x/y"));
+    desk.tick().await;
+    tokio::task::yield_now().await;
+    assert_eq!((desk.fake.reads(), desk.fake.going()), (2, 1));
 }
 
 /// What was read is used for an hour, and through an outage for as long as
@@ -260,6 +385,27 @@ async fn what_does_not_answer_is_asked_less_and_less_often() {
     }
 }
 
+/// A new head is asked about as often as the first one was.
+#[tokio::test(start_paused = true)]
+async fn a_new_head_starts_the_waits_again() {
+    let desk = Desk::patient(CHARTER, Fake::with(&[(NAME, away(), away())]));
+    let change = desk.assistant();
+    desk.tick().await;
+    for wait in [30, 60] {
+        tokio::time::advance(Duration::from_secs(wait)).await;
+        desk.tick().await;
+    }
+    assert_eq!(desk.fake.reads(), 3);
+    let file = desk.file(&change).await;
+    desk.push(&change, FILE, &format!("{file}# again\n"));
+    tokio::time::advance(Duration::from_secs(120)).await;
+    desk.tick().await;
+    assert_eq!(desk.fake.reads(), 4);
+    tokio::time::advance(AGAIN).await;
+    desk.tick().await;
+    assert_eq!(desk.fake.reads(), 5);
+}
+
 /// The wait for Hugging Face is for all the models of one tick together.
 #[tokio::test(start_paused = true)]
 async fn all_the_models_of_a_tick_share_one_wait() {
@@ -317,7 +463,7 @@ async fn reasons_that_take_turns_are_not_said_for_ever() {
         assert_eq!(said.len(), 3.min(n + 1), "{said:#?}");
     }
     let said = desk.said(&change).await;
-    let last = |said: &str| said.contains("This is Tenir's last word here");
+    let last = |said: &str| said.contains("Tenir says no more until");
     assert_eq!(
         said.iter().map(|s| last(s)).collect::<Vec<_>>(),
         [false, false, true]
@@ -339,6 +485,65 @@ async fn reasons_that_take_turns_are_not_said_for_ever() {
     assert_eq!(said.len(), 5, "{said:#?}");
     assert!(!last(&said[3]));
     assert!(said[4].starts_with("```text\nsupport-assistant · proposed\n"));
+}
+
+/// Neither the question nor that it is still open counts among the three, so
+/// the last word is on what stops the model, never on what its team can say.
+#[tokio::test(start_paused = true)]
+async fn the_question_is_never_the_last_word() {
+    let desk = Desk::new(CHARTER, Fake::with(&[(NAME, gated(), gated())]));
+    let (change, _) = desk.bare().await;
+    for n in 0..8 {
+        let now = if n % 2 == 0 { gated() } else { qwen_27b() };
+        desk.fake.set(NAME, now);
+        tokio::time::advance(FRESH_FOR).await;
+        desk.tick().await;
+    }
+    let said = desk.said(&change).await;
+    let short: Vec<&str> = said
+        .iter()
+        .map(|s| match s {
+            s if s.contains("Tenir says no more until") => "last",
+            s if s.contains(CANNOT) => "stops",
+            s if s.starts_with("Nothing stops") => "open",
+            _ => "asks",
+        })
+        .collect();
+    assert_eq!(short, ["stops", "asks", "stops", "open", "last", "open"]);
+}
+
+/// The three are for the head, whatever ops change meanwhile.
+#[tokio::test]
+async fn another_secret_does_not_start_the_count_again() {
+    let secret = |n: u32| {
+        let with = WITH_SECRET.replace("hf-token", &format!("hf-token-{n}"));
+        charter(&[("authority:", &with)])
+    };
+    let desk = Desk::new(&secret(0), Fake::with(&[(NAME, gated(), gated())]));
+    let change = desk.assistant();
+    for n in 1..6 {
+        let status = desk.tick().await;
+        let now = format!("the Secret `hf-token-{}`", n - 1);
+        assert!(status.contains(&now), "{status}");
+        desk.on_main("charter/lab.yaml", &secret(n)).await;
+    }
+    assert_eq!(desk.said(&change).await.len(), 3);
+}
+
+/// A Git host may give a comment back with Windows line ends.
+#[tokio::test]
+async fn a_comment_with_other_line_ends_is_the_same_one() {
+    let desk = Desk::new(CHARTER, Fake::with(&[(NAME, gated(), gated())]));
+    let change = desk.assistant();
+    desk.tick().await;
+    let comments = desk.keeper.host.comments(&change).await.unwrap();
+    let fresh = Desk::new(CHARTER, Fake::with(&[(NAME, gated(), gated())]));
+    let change = fresh.assistant();
+    let body = comments[0].body.replace('\n', "\r\n");
+    let host = &fresh.keeper.host;
+    host.comment_as(&change, "tenir[bot]", &body).unwrap();
+    fresh.tick().await;
+    assert_eq!(fresh.said(&change).await.len(), 1);
 }
 
 /// A card is not Tenir's last word once it holds no longer, however often
@@ -425,6 +630,23 @@ async fn only_tenirs_own_comments_count() {
     );
 }
 
+/// Nor does it count for `tenir accept`, for the model or against it.
+#[tokio::test]
+async fn only_tenirs_own_answers_count_when_a_model_is_accepted() {
+    let desk = Desk::new(CHARTER, Fake::qwen());
+    let change = desk.assistant();
+    desk.tick().await;
+    let host = &desk.keeper.host;
+    let card = host.comments(&change).await.unwrap()[0].body.clone();
+    let refusal = format!("Not so fast.\n\n{CANNOT}");
+    host.comment_as(&change, "mallory", &refusal).unwrap();
+    assert_eq!(desk.accept(&change, FILE).await.unwrap().len(), 1);
+    host.comment_as(&change, "tenir[bot]", &refusal).unwrap();
+    host.comment_as(&change, "mallory", &card).unwrap();
+    let why = desk.accept(&change, FILE).await.unwrap_err();
+    assert!(why.contains("is not a card: read it there"), "{why}");
+}
+
 /// The lines of the question, pasted and filled in one at a time.
 #[tokio::test]
 async fn what_is_left_blank_is_named() {
@@ -463,21 +685,378 @@ async fn what_is_left_blank_is_named() {
     assert!(file.contains("# the longest wait for each token after it, in ms"));
 }
 
-/// A file that does not read for another reason: the gate says why on the
-/// pull request, and the status does too.
+/// An `slo` that was left blank beside `sheddable: true` is to be taken out.
 #[tokio::test]
-async fn a_file_that_does_not_read_is_named_in_the_status() {
+async fn a_blank_slo_of_calls_that_can_wait_goes() {
     let desk = Desk::new(CHARTER, Fake::qwen());
     let (change, file) = desk.bare().await;
-    let odd = ANSWERED.replace("prompt: 2300", "prompt: many");
-    desk.push(&change, FILE, &format!("{file}{odd}"));
+    let waits = |slo: &str| {
+        let batch = "  batch:\n    shape: { prompt: 1500, output: 120 }\n    sheddable: true\n";
+        format!("{file}{ANSWERED}{batch}{slo}")
+    };
+    let mut all = String::new();
+    for text in [
+        waits("    slo:\n"),
+        waits("    slo:\n      ttft:\n"),
+        waits("    slo:\n").replace("goodput: 99%", "goodput:"),
+    ] {
+        desk.push(&change, FILE, &text);
+        let status = desk.tick().await;
+        let said = desk.said(&change).await.pop().unwrap();
+        let _ = write!(all, "{said}\n\nstatus: {status}\n\n\n");
+    }
+    // The first two are said alike, and so once.
+    assert_eq!(desk.said(&change).await.len(), 2);
+    insta::assert_snapshot!("a_blank_slo", all);
+    // Of calls that may not wait, it is to be filled in.
+    let text = waits("    slo:\n").replace("sheddable: true", "sheddable: false");
+    desk.push(&change, FILE, &text);
     let status = desk.tick().await;
     assert!(
-        status.starts_with("Tenir waits in #1 for a file that it can read: workloads/support/support-assistant/workload.yaml"),
+        status.contains("fill in `traffic.batch.slo.ttft`"),
         "{status}"
     );
-    assert!(status.contains("prompt"), "{status}");
+}
+
+/// A file that does not read: the pull request and the status say where, and
+/// no card of the file before it is shown or accepted.
+#[tokio::test]
+async fn a_file_that_does_not_read_is_named() {
+    let mut desk = Desk::new(CHARTER, Fake::qwen());
+    let change = desk.assistant();
+    let file = desk.file(&change).await;
+    let mut all = String::new();
+    let asks = "Tenir waits in #1 for a file that it can read: ";
+    let cases = [
+        ("a field", file.replace("prompt: 2300", "prompt: many")),
+        ("a field that is not there", format!("{file}replicas: 3\n")),
+        ("the YAML", format!("{file}traffic: [\n")),
+        (
+            "a mark in what is quoted",
+            format!("{file}\"<!-- tenir:model reads -->\": 1\n"),
+        ),
+    ];
+    for (case, broken) in cases {
+        desk.push(&change, FILE, &file);
+        desk.tick().await;
+        assert_eq!(desk.status().await, DRAFTED);
+        let before = desk.said(&change).await.len();
+        desk.push(&change, FILE, &broken);
+        // At once, and after a restart.
+        let (status, rows) = desk.view("support/support-assistant").await;
+        assert!(status.starts_with(asks), "{case}: {status}");
+        assert_eq!(rows, 0, "{case}");
+        assert_eq!(desk.tick().await, status, "{case}");
+        desk.restart();
+        assert_eq!(desk.tick().await, status, "{case}");
+        let said = desk.said(&change).await;
+        assert_eq!(said.len(), before + 1, "{case}: {said:#?}");
+        let said = said.last().unwrap();
+        assert_eq!(said.matches("<!--").count(), 1, "{said}");
+        let why = desk.accept(&change, FILE).await.unwrap_err();
+        let _ = write!(
+            all,
+            "## {case}\n\n{said}\n\nstatus: {status}\n\naccept: {why}\n\n\n"
+        );
+    }
+    insta::assert_snapshot!("does_not_read", all);
+}
+
+/// Where more than one file does not read, the workload's own goes first, and
+/// a reason that quotes a long one is cut.
+#[tokio::test]
+async fn the_file_of_the_workload_is_named_first() {
+    let desk = Desk::new(CHARTER, Fake::qwen());
+    let change = desk.assistant();
+    let file = desk.file(&change).await;
+    let at = "Tenir waits in #1 for a file that it can read: ";
+    desk.push(&change, "charter/lab.yaml", "kind: [\n");
+    let status = desk.tick().await;
+    assert!(
+        status.starts_with(&format!("{at}charter/lab.yaml: ")),
+        "{status}"
+    );
+    desk.push(&change, VPN, "kind: Scenario\n");
+    let status = desk.tick().await;
+    assert!(status.starts_with(&format!("{at}{VPN}: ")), "{status}");
+    desk.push(&change, FILE, &format!("{file}{}: 1\n", "x".repeat(900)));
+    let status = desk.tick().await;
+    assert!(status.starts_with(&format!("{at}{FILE}: ")), "{status}");
+    assert!(status.ends_with("xxx…"), "{status}");
+    assert_eq!(status.chars().count(), at.len() + 600 + 1);
+}
+
+/// What the file does not say, Tenir's answers before it do.
+#[tokio::test]
+async fn a_file_that_says_nothing_of_its_type() {
+    let broken = "kind: Workload\n: [\n";
+    let waits = "Tenir waits in #1 for a file that it can read: workloads/support/support-assistant/workload.yaml: not valid YAML";
+    // Nobody can tell what it is: the status says what is wrong with it.
+    let desk = Desk::new(CHARTER, Fake::qwen());
+    let change = desk.hand_written("by-hand", FILE, broken);
+    let status = desk.tick().await;
+    assert!(status.starts_with(waits), "{status}");
     assert!(desk.said(&change).await.is_empty());
+    // Tenir answered it as a model's.
+    let mut desk = Desk::new(CHARTER, Fake::qwen());
+    let change = desk.assistant();
+    desk.tick().await;
+    desk.push(&change, FILE, broken);
+    let status = desk.tick().await;
+    assert!(status.starts_with(waits), "{status}");
+    let said = desk.said(&change).await;
+    assert_eq!(said.len(), 2, "{said:#?}");
+    assert!(said[1].starts_with("Tenir waits for a file that it can read: "));
+    let why = desk.accept(&change, FILE).await.unwrap_err();
+    assert!(why.contains("does not read"), "{why}");
+    desk.restart();
+    desk.tick().await;
+    assert_eq!(desk.said(&change).await.len(), 2);
+
+    // A task's is said in the status too, and nothing on the pull request.
+    let desk = Desk::new(CHARTER, Fake::qwen());
+    let change = desk.hand_written("by-hand", FILE, &format!("{TASK}replicas: 3\n"));
+    let status = desk.tick().await;
+    assert!(
+        status.starts_with("Tenir waits in #1 for a file"),
+        "{status}"
+    );
+    assert!(desk.said(&change).await.is_empty());
+}
+
+/// What the status says before the answer to a new head, or after a restart,
+/// goes by the newest answer and not by a card that is there.
+#[tokio::test]
+async fn the_status_goes_by_the_newest_answer_at_once() {
+    let mut desk = Desk::new(CHARTER, Fake::qwen());
+    let change = desk.assistant();
+    let model = "support/support-assistant";
+    assert_eq!(desk.view(model).await, (READING.to_owned(), 0));
+    desk.tick().await;
+    let (status, rows) = desk.view(model).await;
+    assert_eq!(status, DRAFTED);
+    assert!(rows > 0);
+    desk.restart();
+    assert_eq!(desk.view(model).await, (status, rows));
+
+    // A push after the card, of its file or of a scenario.
+    let file = desk.file(&change).await;
+    desk.push(&change, FILE, &file.replace("ttft: 1s", "ttft: 2s"));
+    assert_eq!(desk.view(model).await, (READING.to_owned(), 0));
+    desk.tick().await;
+    assert_eq!(desk.status().await, DRAFTED);
+    desk.push(&change, VPN, SCENARIO);
+    assert_eq!(desk.view(model).await, (READING.to_owned(), 0));
+
+    // A refusal after the card.
+    desk.push(&change, FILE, &file.replace("30000-100000", "30000-300000"));
+    let refused = desk.tick().await;
+    assert!(refused.starts_with("Tenir cannot serve it"), "{refused}");
+    desk.restart();
+    assert_eq!(desk.view(model).await, (READING.to_owned(), 0));
+    assert_eq!(desk.tick().await, refused);
+
+    // The lines of the question, pasted as they are.
+    let blank = file.replace("goodput: 99%", "goodput:");
+    desk.push(&change, FILE, &blank);
+    let status = desk.status().await;
+    assert!(
+        status.contains("fill in `traffic.chat.slo.goodput`"),
+        "{status}"
+    );
+    assert_eq!(desk.tick().await, status);
+
+    // Someone outside the team is not read at all.
+    let desk = Desk::new(CHARTER, Fake::qwen());
+    desk.declare_as("mallory", QWEN, &CALLERS, TRAFFIC);
+    let status = desk.status().await;
+    assert!(status.starts_with("mallory is not a member"), "{status}");
+    assert_eq!(desk.tick().await, status);
+}
+
+// One model, one pull request.
+
+/// The trials of a keeper in a cluster, which count what they are asked.
+#[derive(Default)]
+struct Trials(std::sync::atomic::AtomicUsize);
+
+impl crate::trial::Trials for Trials {
+    fn wrap<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a Snapshot,
+        _: &'a Name,
+    ) -> std::pin::Pin<Box<dyn Future<Output = crate::trial::Wrap> + Send + 'a>> {
+        Box::pin(std::future::pending())
+    }
+    fn clean_wrap<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+    fn advance<'a>(
+        &'a self,
+        _: &'a crate::declare::Declaration,
+        _: &'a Snapshot,
+        _: &'a Name,
+    ) -> std::pin::Pin<Box<dyn Future<Output = crate::trial::Progress> + Send + 'a>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async { crate::trial::Progress::Running })
+    }
+    fn clean<'a>(
+        &'a self,
+        _: &'a crate::declare::Declaration,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+}
+
+#[tokio::test]
+async fn a_model_beside_other_workloads_gets_a_pull_request_of_its_own() {
+    // Without a platform there is nothing rendered that a tick would mend
+    // first.
+    let mut record = files(CHARTER);
+    record.retain(|path, _| path.starts_with("charter/"));
+    let mut desk = Desk::on(&record, Fake::qwen());
+    let change = desk.assistant();
+    let trials = Trials::default();
+    desk.tick().await;
+    assert_eq!(desk.accept(&change, FILE).await.unwrap().len(), 1);
+    desk.push(&change, TRIAGE, TASK);
+
+    // Said once, in the status of both, and neither is drafted.
+    for restarted in [false, true] {
+        if restarted {
+            desk.restart();
+        }
+        desk.keeper.forget_open();
+        let status = desk.keeper.tick().await;
+        let failed = matches!(status, crate::Status::Failed { .. });
+        assert!(!failed, "{status:?}");
+        let main = desk.main().await;
+        let charter = main.charters.values().next().unwrap();
+        let head = desk.keeper.host.head().await.unwrap();
+        desk.keeper
+            .draft(&main, &head, charter, &trials)
+            .await
+            .unwrap();
+    }
+    let said = desk.said(&change).await;
+    assert_eq!(said.len(), 2, "{said:#?}");
+    let (status, rows) = desk.view("support/support-assistant").await;
+    assert_eq!(rows, 0);
+    assert_eq!(desk.view("support/triage").await, (status.clone(), 0));
+    desk.restart();
+    assert_eq!(desk.view("support/triage").await, (status.clone(), 0));
+    let why = desk.accept(&change, FILE).await.unwrap_err();
+    assert_eq!(desk.accept(&change, TRIAGE).await.unwrap_err(), why);
+    insta::assert_snapshot!(
+        "one_model_one_pull_request",
+        format!("{}\n\nstatus: {status}\n\naccept: {why}", said[1])
+    );
+
+    // Another model is no better, nor is a file that no longer reads.
+    let other = SERVES.replace("search", "triage");
+    let broken = format!("{TASK}: [\n");
+    for file in [other.as_str(), &broken] {
+        desk.push(&change, TRIAGE, file);
+        assert_eq!(desk.tick().await, status);
+        let why = desk.accept(&change, TRIAGE).await.unwrap_err();
+        assert!(why.contains("each of them its own pull request"), "{why}");
+    }
+    assert_eq!(desk.said(&change).await.len(), 2);
+
+    // Once the task is left alone, Tenir goes on with it as it does with any.
+    let gone = [(FILE.to_owned(), None)].into();
+    desk.push(&change, TRIAGE, TASK);
+    let host = &desk.keeper.host;
+    host.push_to_change_as(&change, gone, "sam").unwrap();
+    desk.keeper.forget_open();
+    desk.keeper.tick().await;
+    let said = desk.said(&change).await;
+    assert_eq!(said.len(), 3, "{said:#?}");
+    assert!(said[2].starts_with("Tenir is drafting `support/triage`"));
+    // The card of the model that left is not shown as the task's.
+    let drafting = ("Tenir is drafting it in #1".to_owned(), 0);
+    assert_eq!(desk.view("support/triage").await, drafting);
+    let asked = || trials.0.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(asked(), 0);
+    let main = desk.main().await;
+    let charter = main.charters.values().next().unwrap();
+    let head = desk.keeper.host.head().await.unwrap();
+    desk.keeper.forget_open();
+    desk.keeper
+        .draft(&main, &head, charter, &trials)
+        .await
+        .unwrap();
+    assert_eq!(asked(), 1);
+    // And a model that joins it stops that.
+    for (path, comments) in [(FILE, 3), ("workloads/support/voice/workload.yaml", 4)] {
+        desk.push(&change, path, SERVES);
+        desk.keeper.forget_open();
+        desk.keeper
+            .draft(&main, &head, charter, &trials)
+            .await
+            .unwrap();
+        assert_eq!(asked(), 1, "{path}");
+        // What Tenir said of the first two is still there, and it is not
+        // said again.
+        desk.tick().await;
+        let said = desk.said(&change).await;
+        assert_eq!(said.len(), comments, "{said:#?}");
+        let gone = [(path.to_owned(), None)].into();
+        let host = &desk.keeper.host;
+        host.push_to_change_as(&change, gone, "sam").unwrap();
+    }
+}
+
+/// Tenir answers none of its own pull requests.
+#[tokio::test]
+async fn a_pull_request_of_tenirs_own_waits_for_nothing() {
+    for path in [TRIAGE, FILE] {
+        let desk = Desk::new(CHARTER, Fake::qwen());
+        let file = SERVES.replace("ttft: 1s", "ttft: 2s");
+        let change = tenir_githost::NewChange {
+            branch: "by-tenir".into(),
+            title: "A change of Tenir's".into(),
+            body: String::new(),
+            files: [(FILE, file.as_str()), (path, &file)]
+                .map(|(path, text)| (path.to_owned(), Some(text.as_bytes().to_vec())))
+                .into(),
+        };
+        desk.keeper.host.open_change(change).await.unwrap();
+        assert_eq!(desk.status().await, "Tenir is drafting it in #1");
+    }
+}
+
+/// A model that main holds and the pull request takes out, or whose
+/// scenarios it changes, counts as one of them.
+#[tokio::test]
+async fn a_change_of_a_model_beside_a_task_waits_too() {
+    let theirs = "workloads/support/search/workload.yaml";
+    let scenario = "workloads/support/search/scenarios/vpn/scenario.yaml";
+    for (path, text) in [(theirs, None), (scenario, Some(SCENARIO))] {
+        let desk = Desk::new(CHARTER, Fake::qwen());
+        let change = desk.hand_written("by-hand", TRIAGE, TASK);
+        let files = [(path.to_owned(), text.map(|t| t.as_bytes().to_vec()))].into();
+        let host = &desk.keeper.host;
+        host.push_to_change_as(&change, files, "sam").unwrap();
+        desk.tick().await;
+        let said = desk.only(&change).await;
+        let words = "This pull request changes `support/search` and `support/triage`, and a model";
+        assert!(said.starts_with(words), "{said}");
+        let why = desk.accept(&change, TRIAGE).await.unwrap_err();
+        assert!(why.contains("each of them its own pull request"), "{why}");
+    }
+    // Two tasks go on as they did.
+    let desk = Desk::new(CHARTER, Fake::qwen());
+    let change = desk.hand_written("by-hand", TRIAGE, TASK);
+    desk.push(&change, "workloads/support/other/workload.yaml", TASK);
+    desk.tick().await;
+    assert!(desk.said(&change).await.is_empty());
+    assert!(desk.accept(&change, TRIAGE).await.unwrap().is_empty());
 }
 
 /// What the team's share lacks is said with the question, before they do the
@@ -523,7 +1102,67 @@ async fn the_question_says_what_the_share_lacks() {
     insta::assert_snapshot!("the_question_and_the_share", all);
 }
 
+/// What stopped the model is gone, and the question is still open: where the
+/// share lacks the GPUs and only ops can give them, Tenir says that again.
+#[tokio::test]
+async fn what_only_ops_can_give_is_said_again() {
+    let mut all = String::new();
+    let taken = "gpus: { nvidia-h100-80gb: 1, nvidia-l4: 1 }";
+    let never = ("allocation: ask", "allocation: never");
+    for (case, charter) in [
+        ("enough", CHARTER.to_owned()),
+        ("enough, and only ops can give more", charter(&[never])),
+        ("no share, and ops can approve it", charter(&[NO_SHARE])),
+        ("no share", charter(&[NO_SHARE, never])),
+        ("none left", charter(&[(SHARE, taken), never])),
+    ] {
+        let desk = Desk::new(&charter, Fake::qwen());
+        let (change, _) = desk.bare().await;
+        desk.tick().await;
+        desk.fake.set(NAME, gated());
+        desk.keeper.declared.memory().clear();
+        desk.tick().await;
+        desk.fake.set(NAME, qwen_27b());
+        desk.tick().await;
+        let said = desk.said(&change).await;
+        assert_eq!(said.len(), 3, "{said:#?}");
+        let _ = write!(all, "## {case}\n\n{}\n\n\n", said[2]);
+        desk.tick().await;
+        assert_eq!(desk.said(&change).await.len(), 3);
+    }
+    insta::assert_snapshot!("open_again", all);
+}
+
 // The card.
+
+/// A file that asks for more than there is keeps what it asks for, and the
+/// card says so beside what there is.
+#[tokio::test]
+async fn more_gpus_than_there_are_is_on_the_card() {
+    let mut all = String::new();
+    let h100 = |n: u32| format!("gpus: {{ nvidia-h100-80gb: {n} }}");
+    for (case, share, wrote) in [
+        ("as many as are left", h100(6), 5),
+        ("more than are left", h100(6), 8),
+        ("one is left", h100(2), 8),
+        ("none is left", h100(1), 8),
+        ("no share", "gpus: { nvidia-l4: 1 }".to_owned(), 8),
+        ("no other model holds any", h100(6), 8),
+    ] {
+        let mut record = files(&charter(&[(SHARE, &share)]));
+        if case.starts_with("no other") {
+            record.remove("workloads/support/search/workload.yaml");
+        }
+        let desk = Desk::on(&record, Fake::qwen());
+        let (change, file) = desk.bare().await;
+        let gpus = format!("allocation: {{ {} }}\n", h100(wrote));
+        desk.push(&change, FILE, &format!("{file}{ANSWERED}{gpus}"));
+        desk.tick().await;
+        let card = desk.only(&change).await;
+        let _ = write!(all, "## {case}\n\n{}\n", row(&card, "May use:"));
+    }
+    insta::assert_snapshot!("more_than_there_is", all);
+}
 
 #[tokio::test]
 async fn a_file_of_two_gpu_types_says_what_each_may_hold() {
@@ -595,6 +1234,13 @@ async fn the_longest_call_says_how_it_was_counted() {
     insta::assert_snapshot!("longest_calls", all);
 }
 
+/// `file` with `model` in place of its own lines on the model.
+fn folded_as(file: &str, model: &str) -> String {
+    let (before, rest) = file.split_once("model:\n").unwrap();
+    let after = &rest[rest.find("serve:").unwrap()..];
+    format!("{before}{model}{after}")
+}
+
 /// The file stays the team's: untouched when nothing was missing, with their
 /// comments and in their order when Tenir fills something in, and the card
 /// says so where it had to be written anew.
@@ -625,6 +1271,19 @@ allocation: { gpus: { nvidia-h100-80gb: 2 } }
     );
     // What is added after the end of the document says nothing.
     let ended = format!("{braces}...\n");
+    let unnamed = PINNED.replace("  name: assistant # as our app sends it\n", "");
+    let trimmed = |text: &str| text.trim_end().to_owned();
+    let marked = format!("{PINNED}# <!-- tenir:model cannot -->\n");
+    let branch = PINNED.replace(":a56219b8202864dc6d3e565be5ff1eea01f54cb4", ":main");
+    let of_it = "# source: hf://Qwen/Qwen3.6-27B-FP8:main\n";
+    let above = branch.replace("model:\n", &format!("model:\n  {of_it}"));
+    let beside = branch.replace("model:\n", &format!("model: {of_it}"));
+    let bare = "model: { source:\n    hf://Qwen/Qwen3.6-27B-FP8 }\n";
+    let silent = |text: &str| -> String {
+        let lines = text.lines().filter(|l| !l.starts_with('#'));
+        let lines = lines.map(|l| l.split(" #").next().unwrap());
+        lines.map(|l| format!("{l}\n")).collect()
+    };
     let mut all = String::new();
     let cases = [
         ("nothing missing", PINNED.to_owned()),
@@ -632,6 +1291,35 @@ allocation: { gpus: { nvidia-h100-80gb: 2 } }
         ("in braces", braces),
         ("a value on a line of its own", folded),
         ("a document that ends before the file does", ended),
+        ("nothing missing, and no last newline", trimmed(PINNED)),
+        (
+            "nothing missing, with CRLF and no last newline",
+            trimmed(PINNED).replace('\n', "\r\n"),
+        ),
+        ("a name missing, with CRLF", unnamed.replace('\n', "\r\n")),
+        ("a name missing, and no last newline", trimmed(&unnamed)),
+        (
+            "GPUs missing, and no last newline",
+            trimmed(&PINNED.replace("allocation: { gpus: { nvidia-h100-80gb: 2 } }\n", "")),
+        ),
+        ("pinned, with a mark of Tenir's", marked),
+        ("the source in a comment above it", above),
+        ("the source in a comment beside a line above it", beside),
+        (
+            "written anew, with no comment to lose",
+            format!(
+                "# Declared with tenir declare.\n{}",
+                silent(&folded_as(PINNED, bare))
+            ),
+        ),
+        (
+            "written anew, with a comment beside a line",
+            folded_as(&silent(PINNED), &bare.replace(" }", " } # ours")),
+        ),
+        (
+            "written anew, with a comment on a line",
+            format!("{}# ours\n", folded_as(&silent(PINNED), bare)),
+        ),
     ];
     for (case, file) in cases {
         let desk = Desk::new(CHARTER, Fake::qwen());
@@ -643,6 +1331,9 @@ allocation: { gpus: { nvidia-h100-80gb: 2 } }
         if case.starts_with("nothing missing") {
             assert_eq!(drafted(&card), PINNED);
         }
+        // It is of the file as it is, whatever changed in it.
+        desk.tick().await;
+        assert_eq!(desk.said(&change).await.len(), 1, "{case}");
     }
     insta::assert_snapshot!("the_teams_text", all);
 }
@@ -720,6 +1411,7 @@ async fn another_pull_request_for_an_accepted_name_is_told_so() {
     );
     let head = desk.keeper.host.change(&change).await.unwrap().head;
     let status = desk.keeper.declared.said(change.number, &head).unwrap();
+    let status = status.unwrap_or_default();
     assert!(status.contains("is accepted already"), "{status}");
     let comments = desk.keeper.host.comments(&change).await.unwrap();
     let repository = desk.keeper.host.repository();
@@ -800,7 +1492,65 @@ async fn an_old_card_accepts_nothing() {
     assert!(all.contains(&accept().await.unwrap_err()));
     desk.tick().await;
     assert!(accept().await.unwrap().is_empty());
+    // The card is of the scenarios too.
+    let other = SCENARIO.replace("VPN token", "password");
+    let scenarios = [Some(SCENARIO), Some(other.as_str()), None];
+    for text in scenarios {
+        let files = [(VPN.to_owned(), text.map(|t| t.as_bytes().to_vec()))].into();
+        let host = &desk.keeper.host;
+        host.push_to_change_as(&change, files, "sam").unwrap();
+        let why = accept().await.unwrap_err();
+        assert!(
+            why.contains(&format!("{VPN} changed after the card")),
+            "{why}"
+        );
+        let before = desk.said(&change).await.len();
+        desk.tick().await;
+        assert_eq!(desk.said(&change).await.len(), before + 1);
+        assert_eq!(accept().await.unwrap().len(), usize::from(text.is_some()));
+    }
     insta::assert_snapshot!("accepts_nothing", all);
+}
+
+/// Tenir may answer again between the draft that `tenir accept` commits and
+/// the merge: a model is merged only on the card that it was accepted on.
+#[tokio::test]
+async fn an_answer_during_an_acceptance_stops_it() {
+    let desk = Desk::new(CHARTER, Fake::qwen());
+    let change = desk.assistant();
+    desk.tick().await;
+    let host = &desk.keeper.host;
+    let head = host.change(&change).await.unwrap().head;
+    let before = host.comments(&change).await.unwrap();
+    let still = |now: &[tenir_githost::Comment], head| {
+        let repository = host.repository();
+        tenir_api::host::still_accepted(repository, &before, now, "tenir[bot]", head, FILE)
+            .map_err(|e| e.to_string())
+    };
+    still(&before, &head).unwrap();
+    // Anyone may say something meanwhile, and not Tenir: not that it cannot
+    // be served, and not another card.
+    let again = "Tenir answered again on the pull request while it was being accepted, so nothing is merged: read the newest answer there, then accept again";
+    let refusal = format!("It does not fit.\n\n{CANNOT}");
+    let card = before[0].body.replacen("Serves:", "Serves: ", 1);
+    for (body, stops) in [(&refusal, "is not a card: read it there"), (&card, again)] {
+        for (who, stopped) in [("mallory", false), ("tenir[bot]", true)] {
+            let mut now = before.clone();
+            now.push(tenir_githost::Comment {
+                author: who.into(),
+                body: body.clone(),
+            });
+            let refused = still(&now, &head).err();
+            assert_eq!(refused.is_some(), stopped, "{refused:?}");
+            assert!(refused.is_none_or(|why| why.contains(stops)));
+        }
+    }
+    // And somebody may push.
+    let file = desk.file(&change).await;
+    desk.push(&change, FILE, &file.replace("30000-100000", "30000-300000"));
+    let head = host.change(&change).await.unwrap().head;
+    let why = still(&before, &head).unwrap_err();
+    assert!(why.contains("changed after the card"), "{why}");
 }
 
 // Which GPUs.
