@@ -2153,6 +2153,24 @@ mod tests {
                 }
             );
         }
+        // So is a version that comes, or that opens, though the entry takes
+        // no more than it did: that is not what the team accepts by now.
+        let (mut base, mut open, _) = opened_with("prove-growth-answers-5e4673b0-1", PROOF);
+        let mut comes = base.clone();
+        let version = &mut entry(&mut comes).versions[0];
+        version.max_model_len = 65_536;
+        version.id = version.computed_id();
+        accepted(&mut base).gpus = BTreeMap::from([(gpu(L4), 2)]);
+        for head in [&mut comes, &mut open] {
+            accepted(head).gpus = BTreeMap::from([(gpu(L4), 2)]);
+            let said = faults(&base, head);
+            assert_eq!(said.len(), 1, "{said:#?}");
+            assert!(
+                said[0]
+                    .contains("on 1 nvidia-h100-80gb, a type that its accepted file does not name"),
+                "{said:#?}"
+            );
+        }
         // Two versions of one GPU each, where the file allows one.
         let mut base = tree("models-serving");
         let mut head = tree("models-beside");
