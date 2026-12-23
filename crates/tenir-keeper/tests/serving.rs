@@ -310,10 +310,10 @@ async fn a_removal_that_takes_long_is_never_said_to_be_kept() {
         );
     }
     // One whose files stay until its removal has ended is kept as it was.
-    let files = stuck("tenir-workers", None);
+    let files = stuck("ax", None);
     let (_, record) = seen(&files, behind("tenir-system")).await;
     let decision = record.decisions.values().find(|d| d.is_open()).unwrap();
-    assert_eq!(decision.fallback, "tenir-workers stays as it is.");
+    assert_eq!(decision.fallback, "ax stays as it is.");
 }
 
 /// After `leave` the keeper waits as long as it takes, and asks nobody

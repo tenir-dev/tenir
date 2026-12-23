@@ -82,9 +82,10 @@ spec:
     applied, but for the custom resource definitions, which it does not track,
     and what is marked `Prune=false`, as cert-manager's namespace is. Its
     destination is a namespace that its project admits, since Argo CD refuses
-    an application with any other, though every object names its own. It starts at the record's branch, and the keeper pins it at
-    its next tick, as it does the others: until then it applies what is on the
-    branch, judged or not, within what its project admits. #}
+    an application with any other, though every object names its own. It starts
+    at the record's branch, and the keeper pins it at its next tick, as it does
+    the others: until then it applies what is on the branch, judged or not,
+    within what its project admits. #}
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:

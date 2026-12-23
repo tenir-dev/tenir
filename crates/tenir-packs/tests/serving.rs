@@ -137,7 +137,10 @@ fn read(bytes: &[u8]) -> Vec<Value> {
 fn under(tree: &Generated, folder: &str) -> Vec<Value> {
     tree.files
         .iter()
-        .filter(|(path, _)| path.to_string().starts_with(folder))
+        .filter(|(path, _)| {
+            let path = path.to_string();
+            path.starts_with(folder) && path.ends_with(".yaml")
+        })
         .flat_map(|(_, bytes)| read(bytes))
         .collect()
 }
@@ -594,10 +597,8 @@ fn it_goes_once_the_last_removal_has_ended() {
     }
     // What happened on another cluster of the same record says nothing here.
     let mut elsewhere = files(&[], "");
-    for (id, day, how) in [("install-cert-manager-v1-21-4", 1, "undone")] {
-        let (path, bytes) = entry(id, day, how);
-        elsewhere.insert(path.replace("changelog/lab/", "changelog/other/"), bytes);
-    }
+    let (path, bytes) = entry("install-cert-manager-v1-21-4", 1, "undone");
+    elsewhere.insert(path.replace("changelog/lab/", "changelog/other/"), bytes);
     assert_eq!(rendered(elsewhere).files, never.files);
     // The next removal that ends takes it.
     assert!(!applied(&after(&[
