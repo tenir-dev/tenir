@@ -339,10 +339,8 @@ pub(crate) fn proof_without_budget(
     };
     let team = &workload.team;
     let was = find(placed_models(base, cluster), workload);
-    let comes = |v: &&ModelVersion| {
-        v.phase == ModelPhase::Proving
-            && was.is_none_or(|was| was.versions.iter().all(|b| b.id != v.id))
-    };
+    // A version that comes is one to prove: any other is refused.
+    let comes = |v: &&ModelVersion| was.is_none_or(|was| was.versions.iter().all(|b| b.id != v.id));
     let budget = charter
         .team_allocation(team)
         .and_then(|a| a.proofs.as_ref());
@@ -360,7 +358,7 @@ pub(crate) fn proof_without_budget(
 pub(crate) fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
     let mut errors = Vec::new();
     for (cluster, platform) in &head.platforms {
-        // A change is judged with the charter that it does not touch.
+        // The charter of the base, as for every rule of the gate.
         let charter = base.charters.get(cluster);
         for (i, entry) in platform.models.iter().enumerate() {
             let was = find(placed_models(base, cluster), &entry.workload());
@@ -1340,16 +1338,20 @@ mod tests {
         // Ops approved two files that allow three together.
         let (base, head) = placed(2, 2);
         assert_eq!(faults(&base, &head), Vec::<String>::new());
-        // An entry that takes no more than it did waits for nothing: of the
-        // two, only the one that comes does.
-        let (mut base, mut head) = placed(3, 1);
-        base.platforms = head.platforms.clone();
-        entry(&mut head).versions[0].replicas = 1;
+        // Or the share has room, whatever the files say.
+        let (mut base, head) = placed(2, 1);
+        let charter = base.charters.get_mut(&lab()).unwrap();
+        let growth = Name::new("growth").unwrap();
+        let share = &mut charter.allocations.get_mut(&growth).unwrap().gpus;
+        share.insert(h100.clone(), 3);
         assert_eq!(faults(&base, &head), Vec::<String>::new());
-        entry(&mut head).versions[0].replicas = 3;
-        let models = &mut head.platforms.get_mut(&lab()).unwrap().models;
-        models[1].callers.reverse();
-        models[1].versions[0].replicas = 1;
+        // An entry that takes no more than it did waits for nothing: here it
+        // loses a caller that its file no longer names.
+        let (mut base, head) = placed(2, 1);
+        base.platforms = head.platforms.clone();
+        let models = &mut base.platforms.get_mut(&lab()).unwrap().models;
+        let gone = tenir_record::agent::Caller::parse("support/desk").unwrap();
+        models[1].callers.push(gone);
         assert_eq!(faults(&base, &head), Vec::<String>::new());
     }
 
