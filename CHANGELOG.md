@@ -10,6 +10,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 - A model is a workload: `workloads/<team>/<name>/workload.yaml` of `type: model` says where the model is (`model.source`), the name its callers send, who may call it, the classes of its calls in the order that matters, each with what it is promised, and the GPUs it may hold. Its scenarios send it messages, or name a task of the team that puts the questions. The gate still refuses one until models are ready.
 - The door in front of models, before a charter can allow one: one address for every model of the cluster, `https://door.tenir-models.svc/<team>/<model>/v1`, which checks who calls, sends each request to the pod that the model's router chooses, and still answers when that router does not. Nothing installs it yet ([Packs](docs/reference/packs.md#the-door-in-front-of-models)).
 - Tenir can tell from a model's files on Hugging Face whether it can serve it, before it fetches the weights: how many GPUs of one node it needs and how long a request it takes. A model that does not fit, is not there, is gated, needs its own code or has no safetensors weights gets one sentence that says so and what to do. No command uses it until models are ready.
+- Tenir can write what serves a model: a folder for each version, with its server, the router that picks a pod for each call, its limits and its NetworkPolicies. Nothing places one until models are ready.
 
 ### Fixed
 

@@ -1,0 +1,45 @@
+# A charter that lets support serve models on two types of GPU, says what a
+# week of proofs may cost, and where the models' files are.
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams: { support: [sam] }
+mayRun: [{ type: task, sandbox: gvisor }, { type: agent, sandbox: gvisor }, { type: model, sandbox: none }]
+gpus:
+  nvidia-h100-80gb:
+    nodes: { cloud.google.com/gke-accelerator: nvidia-h100-80gb }
+    memory: 80Gi
+    perNode: 1
+    cpuPerGpu: "20"
+    memoryPerGpu: 200Gi
+  nvidia-l4:
+    nodes: { cloud.google.com/gke-accelerator: nvidia-l4, pool: small-models }
+    memory: 24Gi
+    perNode: 4
+    cpuPerGpu: 7500m
+    memoryPerGpu: 50Gi
+allocations:
+  support:
+    cpu: "4"
+    memory: 8Gi
+    atOnce: 2
+    gpus: { nvidia-h100-80gb: 6, nvidia-l4: 4 }
+    proofs: { gpuHoursPerWeek: 12 }
+  draft: { cpu: "1", memory: 2Gi, atOnce: 1, expiresAfter: 72h }
+checkpoints: { storageClass: standard-rwx, readSecret: hf-token }
+mustReuse: { prometheus: http://prometheus.monitoring.svc:9090 }
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask
+  model-climb: alone
+  model-expose: never
