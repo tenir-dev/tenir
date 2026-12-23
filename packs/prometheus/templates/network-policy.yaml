@@ -1,0 +1,60 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{#- Prometheus asks nobody who they are, so this policy is its only guard. -#}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: prometheus
+  namespace: tenir-prometheus
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ keeperNamespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tenir-keeper
+      ports:
+        - { protocol: TCP, port: 9090 }
+  egress:
+{%- if models.namespaces %}
+    # The models' servers and their routers.
+    - to:
+        - namespaceSelector:
+            matchExpressions:
+              - { key: kubernetes.io/metadata.name, operator: In, values: {{ models.namespaces | tojson }} }
+      ports:
+        - { protocol: TCP, port: 8000 }
+        - { protocol: TCP, port: 9090 }
+{%- endif %}
+{%- if "model-door" in installed %}
+    # The status of the door in front of models.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tenir-models
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: door
+      ports:
+        - { protocol: TCP, port: 8090 }
+{%- endif %}
+    # DNS, for a cluster that gives its pods the API server by name.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # The API server, which says where the pods are. No policy can name it, since
+    # it is no pod, and its address is each cluster's own: these are its ports.
+    - ports:
+        - { protocol: TCP, port: 443 }
+        - { protocol: TCP, port: 6443 }

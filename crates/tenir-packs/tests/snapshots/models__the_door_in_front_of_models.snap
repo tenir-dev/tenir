@@ -1120,6 +1120,12 @@ spec:
     - namespaceSelector:
         matchLabels:
           kubernetes.io/metadata.name: tenir-system
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
     ports:
     - port: 8090
       protocol: TCP
