@@ -1,0 +1,9 @@
+# The charter has the L4 and growth may use it, and the accepted file names the H100.
+base: models-accepted
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }
+errors: ["places growth/answers on 1 nvidia-l4, a type that its accepted file does not name: as long as a version runs on nvidia-l4, the file names it under allocation.gpus"]

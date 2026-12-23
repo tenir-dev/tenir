@@ -1,0 +1,9 @@
+# A model comes with one version: there is nothing yet to compare a second with.
+base: models-accepted
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }
+errors: ["places growth/answers for the first time with 2 versions: a model comes with one"]

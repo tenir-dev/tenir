@@ -1,0 +1,9 @@
+# Nothing says that the version was proven.
+base: models-proving
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "model growth/answers lets its callers in to its version 5e4673b0 on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }
+errors: ["lets the callers of growth/answers in to version 5e4673b0, with no proof of it: a version serves from the change that records its passed proof, the changelog entry prove-growth-answers-5e4673b0-<number> with the outcome done and, for each class with an slo, a passed step named after the class"]

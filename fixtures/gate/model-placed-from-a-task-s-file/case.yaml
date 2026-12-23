@@ -1,0 +1,9 @@
+# A task written in the list of the models.
+base: models-accepted
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers-eval placed on lab, with its new team", outcome: needs, class: team }
+errors: ["places growth/answers-eval under models, and its file is a task's: a task is placed under workloads"]

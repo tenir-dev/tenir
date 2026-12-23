@@ -1,0 +1,9 @@
+# Half of the calls go to the version on trial: nothing judges a switch yet, so it is refused.
+base: models-beside
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, class: workload-same-version }
+errors: ["moves version 5e4673b0 of growth/answers from serving, with a weight of 100, to serving, with a weight of 50: this build of Tenir does not move callers from one version of a model to another", "moves version 34942485 of growth/answers from proving, with a weight of 0, to serving, with a weight of 50: this build of Tenir does not move callers from one version of a model to another"]

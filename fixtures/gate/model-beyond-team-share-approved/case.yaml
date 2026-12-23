@@ -1,0 +1,9 @@
+# Ops give growth the third H100 for this model.
+base: models
+head: model-beyond-team-share
+modelsServed: true
+author: alice
+approvals: [avery]
+passes: true
+expect:
+  - { change: "workload growth/answers declared", outcome: allowed, why: "ops: approved by avery" }

@@ -4,6 +4,7 @@ base: agents
 author: avery
 approvals: []
 passes: false
-expect: []
+expect:
+  - { change: "workload growth/support-assistant placed on lab, with its new team", outcome: refused, why: "Tenir writes platform.yaml" }
 errors:
   - models are not ready in this build of Tenir

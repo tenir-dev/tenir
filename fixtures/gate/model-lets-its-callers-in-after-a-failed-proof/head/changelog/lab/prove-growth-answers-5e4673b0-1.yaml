@@ -1,0 +1,16 @@
+kind: ChangelogEntry
+version: v1alpha1
+summary: Prove growth/answers
+reason: growth/answers runs its version 5e4673b0 on the platform
+class: workload-same-version
+undo: none
+rule: { field: authority.workload-same-version, authority: alone }
+workloads: [growth/answers]
+openedAt: 2026-11-21T08:00:00Z
+steps:
+  - id: chat
+    summary: "chat: 99.4% of 600 calls inside the slo at the lowest rate"
+    startedAt: 2026-11-21T08:00:00Z
+    finishedAt: 2026-11-21T08:20:00Z
+    result: failed
+outcome: failed

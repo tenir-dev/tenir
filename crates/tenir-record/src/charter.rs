@@ -349,8 +349,10 @@ pub struct Allocation {
     /// allocation has it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gpus: BTreeMap<Name, u32>,
-    /// What proving the team's models may cost. Without it, Tenir asks ops
-    /// before each proof. Only a team's allocation has it.
+    /// What proving the team's models may cost. Without it, ops approve what
+    /// is proven: each version, more copies of one on trial, and other
+    /// classes for it. Another try of the same asks nobody. Only a team's
+    /// allocation has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proofs: Option<Proofs>,
 }
