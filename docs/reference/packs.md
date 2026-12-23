@@ -84,27 +84,51 @@ The routes and clusters are the ConfigMap `door-routes`, which the record holds 
 
 A model's owner promises each class of its callers a time to the first token and a time for each one after it. The router of each version measures both, on port 9090 of its pod. Prometheus scrapes them: Tenir's own, or the one that the charter names in `mustReuse.prometheus`. The keeper does not read them yet.
 
-A Prometheus that the charter names has to scrape the routers. Add this job to it, with the namespace of each team that has a model, `tenir-models-<team>`:
+A Prometheus that the charter names has to scrape two things itself. Put the namespace of each team that has a model, `tenir-models-<team>`, in both jobs.
+
+The routers, from the first model on:
 
 ```yaml
-- job_name: tenir-models
+- job_name: tenir-routers
+  follow_redirects: false
   kubernetes_sd_configs: [{ role: pod, namespaces: { names: [tenir-models-support] } }]
   relabel_configs: [{ action: keep, source_labels: [__meta_kubernetes_pod_name, __meta_kubernetes_pod_container_port_number, __meta_kubernetes_pod_phase], regex: ".+-router-.+;9090;Running" },
     { action: labelmap, regex: "__meta_kubernetes_(?:(namespace)|(pod)_name)", replacement: "$1$2" },
     { action: replace, source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name], regex: "(.+)-router", target_label: version }]
 ```
 
-A judgment needs the labels `namespace`, `version` and `pod` that this job writes, and the router's own `model_name`, `priority`, `streaming` and `le`. Keep them. That Prometheus also needs the right to list and watch the pods of those namespaces.
+The model servers, which say why a class waits. No judgment reads them, and what Tenir will decide from them, such as a larger cache, needs a day of them:
+
+```yaml
+- job_name: tenir-servers
+  follow_redirects: false
+  kubernetes_sd_configs: [{ role: pod, namespaces: { names: [tenir-models-support] } }]
+  relabel_configs: [{ action: keep, source_labels: [__meta_kubernetes_pod_label_kserve_io_component, __meta_kubernetes_pod_container_port_number, __meta_kubernetes_pod_phase], regex: "workload;8000;Running" },
+    { action: labelmap, regex: "__meta_kubernetes_(?:(namespace)|(pod)_name)", replacement: "$1$2" },
+    { action: replace, source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name], target_label: version }]
+```
+
+- **Its pods need the label `app.kubernetes.io/name: prometheus`,** and have to run in the namespace that the address in the charter names. No other pod is let in to the routers and the servers.
+- **It needs the right** to list and watch the pods of those namespaces.
+- **Keep the labels** `namespace`, `version` and `pod` that these jobs write, and the router's own `model_name`, `priority`, `streaming` and `le`.
+- **Keep `follow_redirects: false`.** A model server that may reach nothing itself could otherwise send what it holds anywhere, through Prometheus.
+- **It stores every name a caller sends as `model`,** up to a thousand for each router. Tenir's own Prometheus drops the names that are not the model's.
 
 Tenir's own Prometheus scrapes every 15 seconds and keeps this:
 
-| From | What | Labels |
+| Job | What | Labels |
 | --- | --- | --- |
-| each version's router | the times to the first token and for each one after it, as `llm_d_epp_request_ttft_seconds` and `llm_d_epp_request_streaming_tpot_seconds`, and `llm_d_epp_request_total` | `namespace`, `version`, `pod`, `model_name`, `priority` (the class), `streaming`, `le` |
-| each version's servers | the requests that run and wait, how full the cache is, how much of it was found again, and the requests put back | `namespace`, `version`, `pod` |
-| the door | the answers of each model and of each version, by the hundreds of their status | `pod`, `envoy_route` or `envoy_cluster_name`, `envoy_response_code_class` |
+| `tenir-routers`, the router of each version | how long a class waited for the first token, `llm_d_epp_request_ttft_seconds` | `model_name`, `priority` (the class), `streaming`, `le` |
+| | the time for each token after it, `llm_d_epp_request_streaming_tpot_seconds`, and the lengths of prompts and answers, `llm_d_epp_request_input_tokens` and `llm_d_epp_request_output_tokens` | `model_name`, `priority`, `le` |
+| | the calls, `llm_d_epp_request_total`, and the tokens of their prompts that were in the cache already, `llm_d_epp_request_cached_tokens`, as a sum and a count | `model_name`, `priority` |
+| | how much of a prompt the router expected in the cache, `llm_d_epp_prefix_indexer_hit_ratio`, as a sum and a count. Only a `cacheAware` router has it | `plugin_name`, `plugin_type` |
+| `tenir-servers`, the servers of each version | the requests that run and wait, how full the cache is, how many tokens were looked up and found in it, and the requests put back | |
+| `tenir-door`, the door | the answers of each model and of each version, by the hundreds of their status | `envoy_route` or `envoy_cluster_name`, `envoy_response_code_class` |
 
-- **What it drops.** The routers' and servers' other numbers, which no judgment reads. It drops too what a router counted under a name that is not the model's: the router counts a call under any name the caller wrote, and one it refuses at once would pass for a fast answer.
+Every series has `namespace` and `pod` too, and those of a router or a server have `version`.
+
+- **What it drops.** The other numbers of the three, such as the router's queues and the time of a whole answer, which nothing in Tenir is to read. It drops too what a router counted under a name that is not the model's: the router counts a call under any name the caller wrote, and one it refuses at once would pass for a fast answer. A model has two names: its `servedName`, and `publishers/tenir-models-<team>/models/<servedName>`, which KServe adds.
+- **What one pod can do to it.** It follows no redirect, and it limits a page's size, the series it keeps of one, and their labels. A pod that goes over a limit loses its own numbers and no other's.
 - **What it may read.** The pods of the models' namespaces, through a RoleBinding in each to the ClusterRole `tenir-prometheus-models`, and nothing for the whole cluster. The pack brings the one in the door's namespace. Those in the teams' namespaces, and the policies there and at the door that let this Prometheus in, come with the release that installs it.
 - **Who reaches it.** The keeper alone. Prometheus asks nobody who they are, so on a cluster whose network plugin does not enforce NetworkPolicy, any pod can read these numbers.
 - **What it reaches.** The models' servers and routers, the door's status, the cluster's DNS, and ports 443 and 6443, where the API server listens on most clusters. A policy cannot name the API server itself. Where it listens on another port, Prometheus finds no pod.

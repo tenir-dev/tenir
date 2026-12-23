@@ -12,6 +12,9 @@ spec:
   # Two would each have a volume and numbers of their own.
   replicas: 1
   serviceName: prometheus
+  # With the default, a pod that never becomes ready is never replaced, not even
+  # by the version before it. No update can change this field.
+  podManagementPolicy: Parallel
   selector:
     matchLabels:
       app.kubernetes.io/name: prometheus

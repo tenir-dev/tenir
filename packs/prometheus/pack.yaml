@@ -29,7 +29,7 @@ requires:
     check: defaultStorageClass
     claims: 10Gi
   - id: node-architecture
-    source: "Prometheus v3.17.0's image on quay.io is built for these and three others. Tenir's own images are built for these two"
+    source: "Prometheus v3.17.0's image on quay.io is built for these and four others. Tenir's own images are built for these two"
     check:
       nodeArchitecture: [amd64, arm64]
   - id: room
@@ -38,8 +38,9 @@ requires:
       room: { cpu: 100m, memory: 256Mi, largestPod: { name: prometheus, cpu: 100m, memory: 256Mi } }
 moves:
   patch: { class: platform-patch, undo: revert }
-  # An older minor release may not read what a newer one wrote.
-  other: { class: platform-upgrade, undo: restore }
+  # Upstream does not promise that an older release reads what a newer one
+  # wrote, and no step takes a copy of the numbers. So nothing undoes the move.
+  other: { class: platform-upgrade, undo: none }
 steps:
   install:
     - id: prometheus
@@ -50,7 +51,7 @@ steps:
   upgrade:
     - id: prometheus
       class: platform-upgrade
-      undo: restore
+      undo: none
       renders: [namespace.yaml, rights.yaml, config.yaml, prometheus.yaml, network-policy.yaml]
       checks: [ready, answers]
   # The namespace goes with everything in it, the volume and its 15 days

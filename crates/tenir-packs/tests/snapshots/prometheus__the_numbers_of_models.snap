@@ -13,17 +13,29 @@ data:
       # scrape, and is lost with it, stays small.
       scrape_interval: 15s
       scrape_timeout: 10s
+      # What a pod may add to one series: a model server is not Tenir's code, and
+      # each of these has no other bound. The most in use are 10 labels, a name of
+      # 25 characters, and a pod's name, which has at most 253.
+      label_limit: 30
+      label_name_length_limit: 100
+      label_value_length_limit: 500
     storage:
       tsdb:
-        # Four fifths of the volume, so that it never fills.
+        # Four fifths of the volume, as Prometheus advises.
         retention: { time: 15d, size: 8GB }
+    # No job follows a redirect: a pod that may reach nothing itself could send
+    # what it holds anywhere through this one. A pod that answers more than its
+    # job's limits loses its own numbers and no other's.
     scrape_configs:
       # Each version's router: how long every class waited for its first token
       # and for each one after it. The class is the label `priority`.
-      - job_name: routers
-        # A caller makes this page grow with every name it makes up, up to a
-        # thousand of them. A page that is larger gives no numbers.
+      - job_name: tenir-routers
+        follow_redirects: false
+        # A page is 320 KB for a model with three classes. It grows with the names
+        # that callers write: the router keeps a thousand, of any length.
         body_size_limit: 64MB
+        # 113 series for a class, under each of the model's two names.
+        sample_limit: 10000
         kubernetes_sd_configs:
           - role: pod
             namespaces: { names: ["tenir-models-growth", "tenir-models-support"] }
@@ -39,23 +51,30 @@ data:
             replacement: $1$2
             action: labelmap
         metric_relabel_configs:
-          # No query of the live judgment reads the router's other numbers, some
-          # two thousand lines for each pod.
+          # The times that a class is judged by, the length of its prompts and
+          # answers, how much of a prompt was in the cache already, and how much of
+          # it the router expected there. Nothing reads the rest, such as the
+          # router's own queues and the time of a whole answer.
           - source_labels: [__name__]
-            regex: llm_d_epp_request_total|llm_d_epp_request_(?:ttft|streaming_tpot)_seconds_(?:bucket|count)
+            regex: llm_d_epp_request_(?:total|(?:ttft|streaming_tpot)_seconds_(?:bucket|count)|(?:input|output)_tokens_(?:bucket|sum|count)|cached_tokens_(?:sum|count))|llm_d_epp_prefix_indexer_hit_ratio_(?:sum|count)
             action: keep
           # The router counts a call under whatever name the caller wrote. One for
           # a name that the model does not have is refused at once, and would pass
-          # for a fast answer.
-          - source_labels: [namespace, version, model_name]
-            regex: tenir-models-support;assistant-[0-9a-f]{8};support-assistant|tenir-models-support;triage-[0-9a-f]{8};triage|tenir-models-growth;writer-[0-9a-f]{8};writer
+          # for a fast answer. A model has the name in the record, and the one that
+          # KServe adds. What the router expects of the cache names no model.
+          - source_labels: [__name__, namespace, version, model_name]
+            regex: llm_d_epp_prefix_indexer_.+|[^;]+;(?:tenir-models-support;assistant-[0-9a-f]{8};(?:publishers/tenir-models-support/models/)?support-assistant|tenir-models-support;triage-[0-9a-f]{8};(?:publishers/tenir-models-support/models/)?triage|tenir-models-growth;writer-[0-9a-f]{8};(?:publishers/tenir-models-growth/models/)?writer)
             action: keep
           # The same on every series left: the door shows the router no header
           # that names a flow, and no rewrite gives a model a second name.
           - regex: fairness_id|target_model_name
             action: labeldrop
       # Each version's servers: why a class waits.
-      - job_name: servers
+      - job_name: tenir-servers
+        follow_redirects: false
+        # A page is 52 KB, and six of its series are kept.
+        body_size_limit: 4MB
+        sample_limit: 50
         kubernetes_sd_configs:
           - role: pod
             namespaces: { names: ["tenir-models-growth", "tenir-models-support"] }
@@ -78,7 +97,11 @@ data:
             action: labeldrop
       # The door: how many calls each model had, those without a class among them,
       # and how each version answered. The router does not count an error apart.
-      - job_name: door
+      - job_name: tenir-door
+        follow_redirects: false
+        # A model with two versions takes some 150 KB of the page and 60 series.
+        body_size_limit: 64MB
+        sample_limit: 20000
         kubernetes_sd_configs:
           - role: pod
             namespaces: { names: [tenir-models] }
@@ -197,6 +220,7 @@ metadata:
   name: prometheus
   namespace: tenir-prometheus
 spec:
+  podManagementPolicy: Parallel
   replicas: 1
   selector:
     matchLabels:

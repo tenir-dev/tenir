@@ -231,9 +231,9 @@ fn it_looks_for_pods_only_where_models_are() {
     let config = config(&full());
     let teams = json!(["tenir-models-growth", "tenir-models-support"]);
     for (name, namespaces) in [
-        ("routers", &teams),
-        ("servers", &teams),
-        ("door", &json!(["tenir-models"])),
+        ("tenir-routers", &teams),
+        ("tenir-servers", &teams),
+        ("tenir-door", &json!(["tenir-models"])),
     ] {
         assert_eq!(
             job(&config, name)["kubernetes_sd_configs"],
@@ -250,7 +250,7 @@ fn it_looks_for_pods_only_where_models_are() {
     let door = rendered(&door(), "");
     let jobs = self::config(&door)["scrape_configs"].clone();
     assert_eq!(jobs.as_array().unwrap().len(), 1);
-    assert_eq!(jobs[0]["job_name"], "door");
+    assert_eq!(jobs[0]["job_name"], "tenir-door");
 }
 
 #[test]
@@ -260,7 +260,7 @@ fn it_scrapes_each_routers_and_each_servers_metrics_port() {
     let server = "assistant-5e4673b0";
     let space = "tenir-models-support";
 
-    let rules = &job(&config, "routers")["relabel_configs"];
+    let rules = &job(&config, "tenir-routers")["relabel_configs"];
     let name = "assistant-5e4673b0-router-6c9f7d5b8-x2v9k";
     assert_eq!(
         relabelled(rules, &pod(space, name, router, "", "9090", "Running")),
@@ -275,7 +275,7 @@ fn it_scrapes_each_routers_and_each_servers_metrics_port() {
         assert_eq!(relabelled(rules, &other), None, "{other:?}");
     }
 
-    let rules = &job(&config, "servers")["relabel_configs"];
+    let rules = &job(&config, "tenir-servers")["relabel_configs"];
     let name = "assistant-5e4673b0-kserve-7d9c5f6b4-q8w2z";
     assert_eq!(
         relabelled(
@@ -292,7 +292,7 @@ fn it_scrapes_each_routers_and_each_servers_metrics_port() {
         assert_eq!(relabelled(rules, &other), None, "{other:?}");
     }
 
-    let rules = &job(&config, "door")["relabel_configs"];
+    let rules = &job(&config, "tenir-door")["relabel_configs"];
     assert_eq!(
         relabelled(
             rules,
@@ -314,7 +314,7 @@ fn it_scrapes_each_routers_and_each_servers_metrics_port() {
 #[test]
 fn it_keeps_what_a_judgment_needs() {
     let config = config(&full());
-    let rules = &job(&config, "routers")["metric_relabel_configs"];
+    let rules = &job(&config, "tenir-routers")["metric_relabel_configs"];
     let series = |metric: &'static str, version: &'static str, model: &'static str| {
         relabelled(
             rules,
@@ -328,7 +328,7 @@ fn it_keeps_what_a_judgment_needs() {
                 ("fairness_id", "default-flow"),
                 ("priority", "100"),
                 ("streaming", "true"),
-                ("le", "1"),
+                ("le", "1.0"),
             ],
         )
     };
@@ -349,11 +349,48 @@ fn it_keeps_what_a_judgment_needs() {
                 ("model_name", "support-assistant"),
                 ("priority", "100"),
                 ("streaming", "true"),
-                ("le", "1"),
+                ("le", "1.0"),
             ])
         );
     }
     let ttft = "llm_d_epp_request_ttft_seconds_bucket";
+    // What the shape of a class and the climb read. A length has its buckets,
+    // since a shape is a median and a 99th percentile.
+    for metric in [
+        "llm_d_epp_request_input_tokens_bucket",
+        "llm_d_epp_request_input_tokens_sum",
+        "llm_d_epp_request_input_tokens_count",
+        "llm_d_epp_request_output_tokens_bucket",
+        "llm_d_epp_request_output_tokens_sum",
+        "llm_d_epp_request_output_tokens_count",
+        "llm_d_epp_request_cached_tokens_sum",
+        "llm_d_epp_request_cached_tokens_count",
+    ] {
+        assert!(
+            series(metric, "assistant-5e4673b0", "support-assistant").is_some(),
+            "{metric}"
+        );
+    }
+    // The name that KServe adds, and the one of another team's model.
+    let added = "publishers/tenir-models-support/models/support-assistant";
+    assert!(series(ttft, "assistant-5e4673b0", added).is_some());
+    let other = "publishers/tenir-models-growth/models/support-assistant";
+    assert_eq!(series(ttft, "assistant-5e4673b0", other), None);
+    // It names no model.
+    for metric in [
+        "llm_d_epp_prefix_indexer_hit_ratio_sum",
+        "llm_d_epp_prefix_indexer_hit_ratio_count",
+    ] {
+        let of = [
+            ("__name__", metric),
+            ("namespace", "tenir-models-support"),
+            ("version", "assistant-5e4673b0"),
+            ("pod", "a"),
+            ("plugin_name", "approx-prefix-cache-producer"),
+            ("plugin_type", "approx-prefix-cache-producer"),
+        ];
+        assert_eq!(relabelled(rules, &of), labels(&of));
+    }
     assert!(series(ttft, "triage-5e4673b0", "triage").is_some());
     for (metric, version, model) in [
         (ttft, "assistant-5e4673b0", "gpt-4o"),
@@ -361,7 +398,7 @@ fn it_keeps_what_a_judgment_needs() {
         // Another model's name.
         (ttft, "assistant-5e4673b0", "triage"),
         (
-            "llm_d_epp_request_sizes_bucket",
+            "llm_d_epp_request_cached_tokens_bucket",
             "assistant-5e4673b0",
             "support-assistant",
         ),
@@ -369,7 +406,7 @@ fn it_keeps_what_a_judgment_needs() {
         assert_eq!(series(metric, version, model), None, "{metric} {model}");
     }
 
-    let rules = &job(&config, "servers")["metric_relabel_configs"];
+    let rules = &job(&config, "tenir-servers")["metric_relabel_configs"];
     let of = [("pod", "a"), ("engine", "0"), ("model_name", "triage")];
     for metric in [
         "vllm:num_requests_running",
@@ -390,7 +427,7 @@ fn it_keeps_what_a_judgment_needs() {
     series.push(("__name__", "vllm:time_to_first_token_seconds_bucket"));
     assert_eq!(relabelled(rules, &series), None);
 
-    let rules = &job(&config, "door")["metric_relabel_configs"];
+    let rules = &job(&config, "tenir-door")["metric_relabel_configs"];
     let route = [
         ("__name__", "envoy_vhost_route_upstream_rq_xx"),
         ("envoy_virtual_host", "models"),
@@ -415,6 +452,28 @@ fn it_keeps_what_a_judgment_needs() {
     assert!(cluster("support/assistant-5e4673b0/router").is_none());
 }
 
+/// One pod that answers with a redirect, with no end or with a million labels
+/// takes no other's numbers with it.
+#[test]
+fn a_pod_cannot_send_it_elsewhere_or_fill_it() {
+    let config = config(&full());
+    for job in config["scrape_configs"].as_array().unwrap() {
+        assert_eq!(job["follow_redirects"], false, "{job}");
+        assert!(job["body_size_limit"].is_string(), "{job}");
+        assert!(job["sample_limit"].as_u64().is_some_and(|n| n > 0), "{job}");
+    }
+    for limit in [
+        "label_limit",
+        "label_name_length_limit",
+        "label_value_length_limit",
+    ] {
+        assert!(
+            config["global"][limit].as_u64().is_some_and(|n| n > 0),
+            "{limit}"
+        );
+    }
+}
+
 #[test]
 fn it_keeps_fifteen_days_on_the_default_storage_class() {
     let tree = full();
@@ -424,6 +483,8 @@ fn it_keeps_fifteen_days_on_the_default_storage_class() {
     );
     let set = object(&tree, "StatefulSet", "prometheus");
     assert_eq!(set["spec"]["replicas"], 1);
+    // Without it, a version that never becomes ready is there for good.
+    assert_eq!(set["spec"]["podManagementPolicy"], "Parallel");
     let claim = &set["spec"]["volumeClaimTemplates"][0]["spec"];
     assert_eq!(claim["resources"]["requests"]["storage"], "10Gi");
     assert_eq!(claim.get("storageClassName"), None);
