@@ -1,7 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `system/`: each component's pack rendered with its parameters, with the
+//! `system/` and `serving/`: each component's pack rendered with its
+//! parameters into the tree that the pack names, with the
 //! pack's own patches and the local patches applied, and the engine's marks
 //! added.
 
@@ -12,7 +13,7 @@ use minijinja::{AutoEscape, Environment, UndefinedBehavior};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tenir_record::Name;
-use tenir_record::layout::{RecordPath, RelPath, Tree};
+use tenir_record::layout::{RecordPath, RelPath};
 use tenir_record::model::PlacedModel;
 use tenir_record::patch::{LocalPatch, PatchOp};
 use tenir_record::platform::{Component, Parameter, Phase, Platform};
@@ -41,7 +42,7 @@ struct File {
     kept: Option<Vec<u8>>,
 }
 
-/// What the templates take from the charter.
+/// What the templates take from the charter and the rest of the record.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Charted {
     /// The Secrets that hold the crews' webhook addresses, as the charter
@@ -62,6 +63,8 @@ pub(super) struct Charted {
     /// The charter's `registry`, whose Secrets the keeper and its service
     /// accounts name. Without it, the Secrets of `mustReuse.registry`.
     pub registry: Option<tenir_record::charter::Registry>,
+    /// Whether the GitOps engine applies `serving/`.
+    pub serving: bool,
 }
 
 impl Charted {
@@ -122,14 +125,26 @@ pub(super) fn render(
             ));
             continue;
         };
+        let its_patches = || {
+            patches.iter().enumerate().filter_map(|(i, (_, local))| {
+                let target = local.target()?;
+                (target.component == component.name.as_str()).then_some(i)
+            })
+        };
         if let Some(files) = waiting.get(&component.name) {
             generated.files.extend(files.clone());
             // Its patches are in its committed bytes.
-            matched.extend(patches.iter().enumerate().filter_map(|(i, (_, local))| {
-                let target = local.target()?;
-                (target.component == component.name.as_str()).then_some(i)
-            }));
+            matched.extend(its_patches());
             continue;
+        }
+        if pack.leaves_first(component) {
+            // Its patches have no object left to change.
+            matched.extend(its_patches());
+            // It has no file to render, whatever its version is: a release
+            // that pins another ends its removal all the same.
+            if component.version != pack.pin.version() {
+                continue;
+            }
         }
         let mut files = match component_files(
             &env, cluster, component, pack, registry, charted, &on, packs, committed,
@@ -303,7 +318,7 @@ fn component_files(
             let path = match RelPath::new(format!("{}/{name}", component.name)) {
                 Ok(file) => RecordPath::Generated {
                     cluster: cluster.clone(),
-                    tree: Tree::System,
+                    tree: pack.tree.into(),
                     file,
                 },
                 Err(reason) => {
@@ -475,7 +490,7 @@ fn rerun_files(cluster: &Name, component: &Component, pack: &Pack) -> BTreeSet<R
             let file = RelPath::new(format!("{}/{name}", component.name)).ok()?;
             Some(RecordPath::Generated {
                 cluster: cluster.clone(),
-                tree: Tree::System,
+                tree: pack.tree.into(),
                 file,
             })
         })
@@ -570,8 +585,8 @@ impl<'a> OnPlatform<'a> {
             .flat_map(|pack| pack.defines.iter().cloned())
             .collect();
         Self {
-            installed: installed(platform),
-            serves_models: serves_models(platform),
+            installed: installed(platform, packs),
+            serves_models: serves_models(platform, packs),
             packs: on,
             building: platform.build.is_some() || tenir_charter::build::empty(Some(platform)),
             defined,
@@ -644,8 +659,9 @@ fn defined_kind(object: &Map<String, Value>) -> String {
 /// The packs of the platform's components whose install is done, for a
 /// template whose objects need what such a component provides, such as the
 /// keeper's certificate from Agent Substrate. A component that an upgrade or
-/// a removal moves is installed until it leaves the platform.
-fn installed(platform: &Platform) -> Vec<&str> {
+/// a removal moves is installed until it leaves the platform, or until its
+/// removal has taken its files.
+fn installed<'a>(platform: &'a Platform, packs: &Index) -> Vec<&'a str> {
     platform
         .components
         .iter()
@@ -653,6 +669,9 @@ fn installed(platform: &Platform) -> Vec<&str> {
             c.change
                 .as_ref()
                 .is_none_or(|change| change.phase != Phase::Install)
+                && !packs
+                    .get(c.pack.as_str())
+                    .is_some_and(|pack| pack.leaves_first(c))
         })
         .map(|c| c.pack.as_str())
         .collect()
@@ -663,8 +682,8 @@ fn installed(platform: &Platform) -> Vec<&str> {
 /// KServe says so once it is installed. A KServe that the cluster had is no
 /// component, so there the door in front of models says it, from its install
 /// on: the check of that install reads what the application brings.
-fn serves_models(platform: &Platform) -> bool {
-    installed(platform).contains(&KSERVE)
+fn serves_models(platform: &Platform, packs: &Index) -> bool {
+    installed(platform, packs).contains(&KSERVE)
         || platform
             .components
             .iter()
@@ -896,7 +915,8 @@ impl PinnedImage {
 /// steps up to the one under way. During an upgrade, every install step: the
 /// pack knows only its own version, so every file is at the target. During
 /// a removal, the install steps and the removal's steps up to the one under
-/// way, so that a removal Job still has its account.
+/// way, so that a removal Job still has its account; or that phase's alone,
+/// for a component whose files go first (`Pack::leaves_first`).
 /// The steps whose templates a component renders, numbered for their sync
 /// waves, and the templates an upgrade keeps as committed.
 type StepsAndKept<'p> = (Vec<(u32, &'p Step)>, BTreeSet<String>);
@@ -949,7 +969,11 @@ fn steps<'p>(component: &Component, pack: &'p Pack) -> Result<StepsAndKept<'p>, 
             (all, keep)
         }
         Phase::Remove => {
-            let mut all = install;
+            let mut all = if pack.leaves_first(component) {
+                Vec::new()
+            } else {
+                install
+            };
             all.extend(numbered(&steps[..=end], pack.steps.install.len()));
             (all, BTreeSet::new())
         }
@@ -1129,6 +1153,7 @@ fn context(
             "stopGrace": super::model_door::STOP_GRACE_SECONDS,
         },
         "registry": charted.registry(),
+        "serving": charted.serving,
     }))
 }
 

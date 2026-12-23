@@ -1107,7 +1107,12 @@ fn record_applications(cluster: &Cluster) -> anyhow::Result<Vec<String>> {
             "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}",
         ])?
         .lines()
-        .filter(|n| matches!(*n, "tenir-system" | "tenir-apps" | "tenir-models"))
+        .filter(|n| {
+            matches!(
+                *n,
+                "tenir-system" | "tenir-apps" | "tenir-serving" | "tenir-models"
+            )
+        })
         .map(str::to_owned)
         .collect())
 }

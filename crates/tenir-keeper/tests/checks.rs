@@ -981,7 +981,9 @@ fn nothing_for_models() -> Seen {
         kserve: There::Nothing,
         router_kinds: Vec::new(),
         default_storage_class: Some("standard".into()),
-        application: false,
+        no_application: Vec::new(),
+        unpinned: Vec::new(),
+        namespaces: Vec::new(),
         served: Served::Read(Vec::new()),
     }
 }
@@ -1049,6 +1051,24 @@ async fn the_survey_installs_no_second_cert_manager_and_no_second_kserve() {
         assert!(said.contains("is still on the cluster"), "{said}");
         let said = survey(pack, "", None).await.unwrap();
         assert!(said.contains("could not be read"), "{said}");
+    }
+    // A namespace that a removal would delete with everything in it.
+    for (pack, namespace, what) in [
+        ("kserve", "kserve", "KServe"),
+        ("model-door", "tenir-models", "the door in front of models"),
+        ("prometheus", "tenir-prometheus", "Tenir's Prometheus"),
+    ] {
+        let mut seen = nothing_for_models();
+        assert_eq!(survey(pack, "", Some(seen.clone())).await, None);
+        seen.namespaces = vec![namespace.into()];
+        assert_eq!(
+            survey(pack, "", Some(seen.clone())).await,
+            Some(format!(
+                "the cluster has a namespace {namespace} that Tenir did not make, and a removal of {what} would delete everything in it. Tenir installs nothing there: delete the namespace once nobody needs what is in it"
+            ))
+        );
+        // It is in the way of its own pack alone.
+        assert_eq!(survey("cert-manager", "", Some(seen)).await, None);
     }
     let [objectives, pools] = [
         "inferenceobjectives.llm-d.ai",

@@ -26,6 +26,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use tenir_api::said::{ACCEPT_IT, MERGE_IT_YOURSELF, Said};
 use tenir_chat::Request;
 use tenir_githost::NewChange;
 use tenir_record::Snapshot;
@@ -43,7 +44,9 @@ pub trait Hands: Send + Sync {
     fn record<'a>(&'a self, token: &'a str) -> Done<'a, Snapshot>;
     /// Opens a change as the person: its number and its address.
     fn open<'a>(&'a self, token: &'a str, change: &'a NewChange) -> Done<'a, (u64, String)>;
-    fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()>;
+    /// Whether GitHub took the approval: it takes none on a person's own
+    /// pull request.
+    fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, bool>;
     fn merge<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()>;
     /// Accepts a declaration as `tenir accept` does: its number. `bot` is
     /// the charter's, whose card holds Tenir's draft.
@@ -87,7 +90,7 @@ impl Hands for GitHubHands {
         })
     }
 
-    fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()> {
+    fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, bool> {
         Box::pin(async move {
             tenir_githost::github::approve_as_person(
                 &self.api,
@@ -312,12 +315,16 @@ impl Action {
                             d.question
                         )
                     }
-                    None => format!("You answer {decision} with {option}."),
+                    None => format!(
+                        "You answer {decision} with {option}. An answer is hard to take back: \
+                         once it merges, Tenir acts on it."
+                    ),
                 }
             }
             Action::Request(Request::Hold) => {
-                "You hold Tenir: it makes no change to this cluster until someone in ops \
-                 releases it. Runs continue."
+                "Tenir is held once the pull request merges, and not before: from then on it \
+                 makes no change to this cluster until someone in ops releases it. Scheduled runs \
+                 go on. A run that someone asks for does not start."
                     .to_owned()
             }
             Action::Request(Request::Retire { workload }) => {
@@ -443,13 +450,35 @@ pub async fn standing(console: &Console, number: u64) -> Option<(String, String)
         ("merged", _) => format!("#{number} is merged."),
         ("closed", _) => format!("#{number} was closed without a merge."),
         (_, "pending") => format!("#{number} is open and waits for the gate's checks."),
-        (_, "passed") => format!("#{number} is open, and the gate passed it."),
+        (_, "passed") => {
+            format!("#{number} is open, and the gate passed it. It is not merged yet.")
+        }
         (_, gate) => format!(
             "#{number} is open. The gate: {}.",
             gate.trim_end_matches('.')
         ),
     };
     Some((standing.title, said))
+}
+
+/// What the action's pull request leaves as it is until it is merged. A
+/// declaration has none: it is accepted, not merged as it is.
+fn state_of(action: &Action, record: &Snapshot) -> Option<Said> {
+    match action {
+        Action::Pin(pin) => Some(Said::pin(record, pin)),
+        Action::Request(request) => match request {
+            Request::Decide { decision, option } => Some(Said::decide(record, decision, option)),
+            Request::Hold => Some(Said::hold(record)),
+            Request::Release => Some(Said::release(record)),
+            Request::Retire { workload } => WorkloadRef::parse(workload)
+                .ok()
+                .map(|w| Said::retire(record, &w)),
+            Request::NewVersion { workload, .. } => WorkloadRef::parse(workload)
+                .ok()
+                .map(|w| Said::new_version(&w)),
+            _ => None,
+        },
+    }
 }
 
 fn back_to(action: &Action) -> String {
@@ -513,11 +542,11 @@ pub async fn act(
     let own_name = acts_for(&console, &reader).await;
     if action.in_own_name() && !own_name {
         let why = match &action {
-            Action::Request(r) => crate::ask::instead(r),
+            Action::Request(r) => crate::ask::instead(r, &console.config.cluster),
             Action::Pin(pin) => format!(
-                "That is done in your own name, which is off in this console: tenir pin {} {}, \
-                 or ask ops to let people act in their own name here.",
-                pin.component, pin.version
+                "That is done in your own name, which is off in this console: tenir pin {} {} \
+                 --cluster {}, or ask ops to let people act in their own name here.",
+                pin.component, pin.version, console.config.cluster
             ),
         };
         return said(
@@ -623,13 +652,22 @@ pub async fn act(
                          person the charter names approves it on GitHub.",
                         prepared.number, prepared.title
                     );
+                    // The page is read again while it follows the pull
+                    // request, so its words hold until the merge.
+                    let record = console.keeper.record().await.ok();
+                    let state = record.and_then(|r| state_of(&action, &r));
+                    let mut lines: Vec<String> = state
+                        .map(|s| s.until(prepared.number))
+                        .into_iter()
+                        .collect();
+                    lines.push(line);
                     let follow = Some(prepared.number);
                     said(
                         &console,
                         &reader,
                         StatusCode::OK,
                         "Tenir prepares it",
-                        vec![line],
+                        lines,
                         onward,
                         follow,
                     )
@@ -705,7 +743,24 @@ async fn in_own_name(
     let not = |why: String| format!("Nothing was opened: {why}");
     if let Action::Request(Request::Approve { change }) = action {
         return match hands.approve(token.expose(), *change).await {
-            Ok(()) => {
+            Ok(false) => {
+                let line = format!(
+                    "#{change} is not approved: GitHub took no approval from {login}. It takes \
+                     none from the person who opened it."
+                );
+                let onward = vec![onward_to(back)];
+                said(
+                    console,
+                    reader,
+                    StatusCode::OK,
+                    "Not approved",
+                    vec![line],
+                    onward,
+                    Some(*change),
+                )
+                .await
+            }
+            Ok(true) => {
                 let line = format!(
                     "{login} approved #{change} on GitHub, as a review of their own. It counts \
                      where the charter names {login} for it."
@@ -907,24 +962,30 @@ async fn in_own_name(
         });
     }
     onward.push(onward_to(back));
-    let mut lines = vec![format!(
+    // The state first, in words that hold until the merge: the page stays
+    // open while the line below them follows the pull request.
+    let state = state_of(action, &record);
+    let mut lines: Vec<String> = state.iter().map(|s| s.until(number)).collect();
+    lines.push(format!(
         "{login} opened #{number}, {}, in their own name.",
         change.title
-    )];
+    ));
     if merge {
-        lines.push(
-            "Once the gate passes it, the console merges it in your name. This page follows it."
-                .into(),
-        );
+        lines.push(format!(
+            "If the gate passes it within {} minutes, the console merges it in your name. If #{number} \
+             is still open after that, merge it on GitHub yourself. This page follows it.",
+            PATIENCE.as_secs() / 60
+        ));
         let console = console.clone();
         let cookie = reader.cookie.clone();
         tokio::spawn(async move { merge_once_passed(&console, &cookie, number).await });
     } else {
-        lines.push(
-            "The gate judges it, and the people the charter names approve it on GitHub. This \
-             page follows it."
-                .into(),
-        );
+        let next = if state.is_some() {
+            MERGE_IT_YOURSELF
+        } else {
+            ACCEPT_IT
+        };
+        lines.push(format!("{next} This page follows it."));
     }
     said(
         console,

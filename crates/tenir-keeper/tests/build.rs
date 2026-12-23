@@ -879,6 +879,39 @@ async fn a_step_waits_for_its_objects_and_fails_when_its_time_is_up() {
     );
 }
 
+/// Argo CD got the application again only now: Tenir was taken off in the
+/// middle of the build, and installed again long after its merge.
+struct FollowedSince(jiff::Timestamp);
+
+impl GitOpsEngine for FollowedSince {
+    async fn applied(&self, app: &AppRef, revision: &str) -> Result<Applied, tenir_cluster::Error> {
+        AppliesNothing.applied(app, revision).await
+    }
+
+    async fn since(&self, _: &AppRef) -> Result<Option<jiff::Timestamp>, tenir_cluster::Error> {
+        Ok(Some(self.0))
+    }
+}
+
+/// A build that Tenir was taken off in the middle of is not undone the
+/// moment Tenir is back: its step has all of its time again.
+#[tokio::test]
+async fn a_build_goes_on_when_tenir_is_installed_again_long_after() {
+    let dir = TempDir::new().unwrap();
+    let host =
+        LocalHost::create(dir.path(), &empty(), "tenir[bot]", identity(), gate(true)).unwrap();
+    let (_, ops) = webhook().await;
+    let followed = FollowedSince(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1));
+    let mut keeper = keeper(host, followed, Checks::default(), &ops);
+    // Every other time a step has is up.
+    keeper.apply_within = std::time::Duration::ZERO;
+    let seen = ticks(&keeper, 6).await;
+    assert!(
+        matches!(seen.last(), Some(Status::Applying { why, .. }) if why.starts_with("argo-cd-argo-cd: ")),
+        "{seen:#?}"
+    );
+}
+
 /// A step's objects are synced as soon as Argo CD has created them, a Job
 /// while it runs. So a step is checked once Argo CD is past its wave, as
 /// Argo CD moves on only once a wave's objects are healthy: here wave 0's

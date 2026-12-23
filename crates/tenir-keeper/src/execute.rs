@@ -24,7 +24,7 @@ use tenir_packs::render::{ArgoCd, render_with};
 use tenir_packs::{Index, Pack};
 use tenir_record::changelog::CheckRecord;
 use tenir_record::decision::{Crew, DecisionKind, DecisionOption};
-use tenir_record::platform::{Component, Phase, Platform};
+use tenir_record::platform::{Component, InChange, Phase, Platform};
 use tenir_record::values::Timestamp;
 use tenir_record::{ChangelogEntry, Decision, Id, Name, RecordPath, Snapshot, Version};
 
@@ -620,9 +620,77 @@ pub fn failed_decision(
     }
 }
 
+/// What it means to be without `component` while its files are gone and its
+/// objects go.
+fn without(component: &str) -> &'static str {
+    match component {
+        "kserve" => {
+            " Without KServe no model is started or changed, and an LLMInferenceService that is left does not go by itself: only KServe takes its finalizer off."
+        }
+        "cert-manager" => {
+            " Without cert-manager nobody's certificate is renewed, and each ends on its date. Its namespace and its kinds stay."
+        }
+        _ => "",
+    }
+}
+
+/// Changes `decision`, about a removal that failed, for a component whose
+/// files the removal took first (`Pack::leaves_first`): the GitOps engine
+/// deletes it whatever ops answer, so nothing here says that it stays.
+pub fn already_leaving(
+    decision: &mut Decision,
+    component: &Component,
+    evidence: &str,
+    minutes: u64,
+) {
+    let name = &component.name;
+    decision.question = format!(
+        "{name} {} is not gone yet: {evidence}. Its files have left the record, so Argo CD deletes it, whatever the answer.{}",
+        component.version,
+        without(component.pack.as_str())
+    );
+    for option in &mut decision.options {
+        let (summary, cost) = if option.id.as_str() == "retry" {
+            (
+                format!("Ask again if it is not gone in {minutes} minutes."),
+                "Until then nothing else for models changes.".to_owned(),
+            )
+        } else {
+            (
+                "Go on without asking again.".to_owned(),
+                format!(
+                    "What is left of {name} takes the cluster's resources until it is gone, and nothing else for models changes before. Only a new install brings {name} back."
+                ),
+            )
+        };
+        option.summary = summary;
+        option.cost = cost;
+    }
+    decision.fallback =
+        format!("Argo CD goes on deleting {name}. Only a new install brings it back.");
+}
+
+/// Whether ops answered `leave` to the failure of the last try of the step
+/// that `change` is at.
+pub fn left_at(record: &Snapshot, cluster: &Name, change: &InChange) -> bool {
+    let step = change.step.as_str();
+    let tries = record
+        .changelog
+        .get(&(cluster.clone(), change.entry.clone()))
+        .map_or(1, |e| tries(e, step));
+    let asked = failed_decision_id(&change.entry, step, tries);
+    record.decisions.iter().any(|(id, decision)| {
+        id.as_str() == asked
+            && decision
+                .answer
+                .as_ref()
+                .is_some_and(|a| a.option.as_str() == "leave")
+    })
+}
+
 /// The version a change moves a component to: an upgrade's target, or the
 /// version it installs or removes.
-fn moving_to(component: &Component, phase: Phase) -> &str {
+pub(crate) fn moving_to(component: &Component, phase: Phase) -> &str {
     match (
         phase,
         component.change.as_ref().and_then(|c| c.target.as_ref()),

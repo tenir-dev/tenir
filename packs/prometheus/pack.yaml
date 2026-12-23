@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 kind: Pack
 name: prometheus
+tree: serving
 pin:
   release: v3.17.0
 # The numbers that Tenir judges a model by, for a cluster that has no

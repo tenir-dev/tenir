@@ -12,6 +12,7 @@ use std::process::ExitCode;
 
 use anyhow::bail;
 use tenir_api::actions::{self, PinTo};
+use tenir_api::said::Said;
 use tenir_githost::NewChange;
 use tenir_record::Snapshot;
 use tenir_record::values::Login;
@@ -52,6 +53,7 @@ pub struct Hold {
 fn change(
     at: &Where,
     action: impl Fn(&Snapshot, &Login) -> anyhow::Result<NewChange>,
+    said: impl Fn(&Snapshot) -> Said,
 ) -> anyhow::Result<ExitCode> {
     let session: Session = at.on.session()?;
     let record = session.record()?;
@@ -60,9 +62,7 @@ fn change(
         bail!("the record's charter is {cluster}'s, not {}'s", at.cluster);
     }
     let change = action(&record, &session.login)?;
-    let title = change.title.clone();
-    let opened = session.open(change)?;
-    println!("{title}: {opened}");
+    println!("{}", session.open(change, &said(&record))?);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -73,13 +73,17 @@ pub fn pin(args: &Pin) -> anyhow::Result<ExitCode> {
         until: args.until.clone(),
         reason: args.reason.clone(),
     };
-    change(&args.at, |record, login| actions::pin(record, login, &to))
+    change(
+        &args.at,
+        |record, login| actions::pin(record, login, &to),
+        |record| Said::pin(record, &to),
+    )
 }
 
 pub fn hold(args: &Hold) -> anyhow::Result<ExitCode> {
-    change(&args.at, actions::hold)
+    change(&args.at, actions::hold, Said::hold)
 }
 
 pub fn release(args: &Hold) -> anyhow::Result<ExitCode> {
-    change(&args.at, actions::release)
+    change(&args.at, actions::release, Said::release)
 }

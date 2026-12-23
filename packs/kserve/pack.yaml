@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 kind: Pack
 name: kserve
+tree: serving
 pin:
   release: v0.21.0
   # KServe's webhook and its kinds' conversion take their certificate from

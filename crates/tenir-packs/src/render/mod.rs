@@ -21,9 +21,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
+use tenir_record::changelog::Outcome;
+use tenir_record::layout::Tree;
 use tenir_record::{Name, RecordPath, Snapshot};
 
 use crate::Index;
+use crate::model::PackTree;
 
 pub use argo::ArgoCd;
 pub use workload::{CREDENTIAL_LABEL, TEMPLATE_PATH, TaskTemplate, runs_namespace, version_name};
@@ -88,7 +91,7 @@ pub struct Mismatch {
     pub message: String,
 }
 
-/// Every generated file under `system/`, `apps/`, `ax/` and `models/`, and `REBUILD.md`,
+/// Every generated file under the trees of a cluster's platform, and `REBUILD.md`,
 /// that differs from the render of the record's sources, is missing, or has
 /// no source; and everything that cannot be rendered. Empty when the
 /// generated tree is exactly the render.
@@ -248,6 +251,7 @@ fn rendered(
         door: door::config_of(platform, packs),
         model_door: model_door::config_of(platform, packs),
         prometheus: model::numbers_namespace(platform, charter).map(str::to_owned),
+        serving: serving_is_applied(record, cluster, platform, packs),
         registry: charter
             .and_then(|c| c.registry.clone())
             .or_else(|| bootstrap.cloned()),
@@ -295,6 +299,54 @@ fn rendered(
     )?;
     tree.files.insert(notes_path, notes.into_bytes());
     Ok(tree)
+}
+
+/// Whether the GitOps engine has an application for `serving/`: while the
+/// platform has a component there, and after the last one until a removal has
+/// ended, which is once the engine has deleted all of it (`Pack::leaves_first`).
+/// An install that was undone takes its component and its files out in one
+/// commit. An application that went with them would leave on the cluster what
+/// it had applied, so it stays, with nothing to apply, for the next install.
+fn serving_is_applied(
+    record: &Snapshot,
+    cluster: &Name,
+    platform: &tenir_record::Platform,
+    packs: &Index,
+) -> bool {
+    let serving: Vec<&str> = packs
+        .packs()
+        .filter(|pack| pack.tree == PackTree::Serving)
+        .map(|pack| pack.name.as_str())
+        .collect();
+    if platform
+        .components
+        .iter()
+        .any(|c| serving.contains(&c.pack.as_str()))
+    {
+        return true;
+    }
+    // A change's entry is named after what it does, the component and its
+    // version. One that ops declined at its first step brought nothing.
+    let about = |entry: &str| {
+        let component = ["install-", "upgrade-", "remove-"]
+            .iter()
+            .find_map(|verb| entry.strip_prefix(verb));
+        component.is_some_and(|rest| {
+            serving
+                .iter()
+                .any(|pack| rest.strip_prefix(pack).is_some_and(|v| v.starts_with('-')))
+        })
+    };
+    record
+        .changelog
+        .iter()
+        .filter(|((of, id), entry)| {
+            of == cluster && about(id.as_str()) && entry.outcome != Some(Outcome::Declined)
+        })
+        .max_by_key(|(_, entry)| entry.opened_at)
+        .is_some_and(|((_, id), entry)| {
+            !(id.as_str().starts_with("remove-") && entry.outcome == Some(Outcome::Done))
+        })
 }
 
 /// The mismatches a change brings: those of `head`, less those that `base`
@@ -429,8 +481,8 @@ pub struct StepObject {
 
 /// The objects that `step` of `component` renders in `tree`: those of each
 /// file the step's `renders` names, as the renderer writes them under
-/// `system/<component>/`. A file with no object, such as Tenir's Slack
-/// files with Slack off, gives none.
+/// `system/<component>/` or `serving/<component>/`. A file with no object,
+/// such as Tenir's Slack files with Slack off, gives none.
 pub fn step_objects(
     tree: &Generated,
     cluster: &Name,
@@ -443,11 +495,16 @@ pub fn step_objects(
         let Ok(file) = tenir_record::layout::RelPath::new(format!("{component}/{name}")) else {
             continue;
         };
-        let Some(bytes) = tree.files.get(&RecordPath::Generated {
+        let at = |tree| RecordPath::Generated {
             cluster: cluster.clone(),
-            tree: tenir_record::layout::Tree::System,
-            file,
-        }) else {
+            tree,
+            file: file.clone(),
+        };
+        // A component's files are in one tree, the one its pack names.
+        let Some(bytes) = [Tree::System, Tree::Serving]
+            .into_iter()
+            .find_map(|in_tree| tree.files.get(&at(in_tree)))
+        else {
             continue;
         };
         let Ok(documents) = serde_saphyr::from_multiple::<Value>(&String::from_utf8_lossy(bytes))

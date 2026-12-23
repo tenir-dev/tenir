@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tenir_cluster::for_models::{Asked, Seen, There};
-use tenir_cluster::gitops::AppRef;
 use tenir_packs::model::{PlatformCheck, PlatformCheckKind, Step, WorkloadKind};
 use tenir_packs::needs;
 use tenir_packs::render::door;
@@ -996,15 +995,12 @@ enum PullRead {
 }
 
 impl<P: Probe + Sync> PlatformChecks<P> {
-    /// Whether `pack`, cert-manager or KServe, may still be installed: a last
-    /// look just before the install opens, by the same reading as the plan's.
+    /// Whether `pack`, one of those that only models need, may still be
+    /// installed: a last look just before the install opens, by the same reading as the plan's.
     async fn still_none(&self, component: &Component, pack: &Pack, what: &str) -> Found {
         let asked = Asked {
             kserve: pack.pin.version().to_owned(),
-            application: AppRef {
-                namespace: "argocd".to_owned(),
-                name: crate::plan::MODELS_APPLICATION.to_owned(),
-            },
+            applications: Vec::new(),
         };
         let seen = match self.probe.for_models(&asked).await {
             Ok(seen) => seen,
@@ -1014,11 +1010,16 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 };
             }
         };
+        if let Some(namespace) = crate::plan::has_its_namespace(pack.name.as_str(), &seen) {
+            return Found::Foreign {
+                difference: crate::plan::taken_namespace(pack.name.as_str(), namespace),
+            };
+        }
         let kserve = pack.name.as_str() == needs::KSERVE;
-        let there = if kserve {
-            seen.kserve
-        } else {
-            seen.cert_manager
+        let there = match pack.name.as_str() {
+            needs::KSERVE => seen.kserve,
+            needs::CERT_MANAGER => seen.cert_manager,
+            _ => There::Nothing,
         };
         let difference = match there {
             There::Nothing if kserve => {
@@ -2745,6 +2746,10 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
             }
             needs::CERT_MANAGER => self.still_none(component, pack, "cert-manager").await,
             needs::KSERVE => self.still_none(component, pack, "KServe").await,
+            needs::MODEL_DOOR | needs::PROMETHEUS => {
+                self.still_none(component, pack, "namespace of its name")
+                    .await
+            }
             _ => Found::Nothing,
         }
     }

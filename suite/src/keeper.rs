@@ -556,7 +556,15 @@ where
     G: GitOpsEngine + Sync,
     C: Checker + Sync,
 {
-    drive_watched(keeper, cluster, ops, timeout, None).await
+    drive_watched(keeper, cluster, ops, timeout, stall()).await
+}
+
+/// How long [`drive`] lets the keeper's status stay the same: without end,
+/// unless TENIR_SUITE_STALL gives the seconds, as a release's acceptance does,
+/// where a build that stands still would hold up the scenarios after it.
+fn stall() -> Option<Duration> {
+    let seconds = std::env::var("TENIR_SUITE_STALL").ok()?.parse().ok()?;
+    Some(Duration::from_secs(seconds))
 }
 
 /// [`drive`], which also fails when the keeper's status has not changed for

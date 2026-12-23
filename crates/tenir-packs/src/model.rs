@@ -17,9 +17,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use tenir_record::layout::Tree;
 use tenir_record::name::Name;
 use tenir_record::parse::{Errors, FieldError, Validate};
 use tenir_record::patch::PatchOp;
+use tenir_record::platform::{Component, Phase};
 use tenir_record::values::{ImageRef, Quantity};
 use tenir_record::{ChangeClass, UndoKind};
 
@@ -65,6 +67,60 @@ pub struct Pack {
     /// definition exists, so the GitOps engine is told not to refuse it then.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub defines: Vec<String>,
+    /// The generated tree that holds the component's files, and so the GitOps
+    /// engine's application that applies them.
+    #[serde(default, skip_serializing_if = "PackTree::is_system")]
+    pub tree: PackTree,
+}
+
+/// The generated trees that hold components.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PackTree {
+    /// `system/`, which everything on the platform waits for.
+    #[default]
+    System,
+    /// `serving/`, for what only models need.
+    Serving,
+}
+
+impl PackTree {
+    fn is_system(&self) -> bool {
+        *self == Self::System
+    }
+}
+
+impl From<PackTree> for Tree {
+    fn from(tree: PackTree) -> Self {
+        match tree {
+            PackTree::System => Tree::System,
+            PackTree::Serving => Tree::Serving,
+        }
+    }
+}
+
+impl Pack {
+    /// Where the record holds the files of `component`, an install of this
+    /// pack: a folder, with the `/` it ends with.
+    pub fn folder(&self, cluster: &Name, component: &Name) -> String {
+        format!(
+            "platform/{cluster}/{}/{component}/",
+            Tree::from(self.tree).dir()
+        )
+    }
+
+    /// Whether `component`'s files are gone while its removal is under way.
+    /// Those of `serving/` go with the removal's first step, so that the
+    /// removal ends only once the GitOps engine has deleted what they
+    /// brought. Others go once the removal has ended, since its Jobs need
+    /// them.
+    pub fn leaves_first(&self, component: &Component) -> bool {
+        self.tree == PackTree::Serving
+            && component
+                .change
+                .as_ref()
+                .is_some_and(|change| change.phase == Phase::Remove)
+    }
 }
 
 /// A change the pack makes to one of its own rendered objects: JSON Patch

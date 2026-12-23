@@ -13,7 +13,7 @@ use tenir_packs::render::{ArgoCd, Generated, render};
 use tenir_record::values::ImageRef;
 use tenir_record::{Name, Snapshot};
 
-const ROOT: &str = "platform/lab/system/prometheus/";
+const ROOT: &str = "platform/lab/serving/prometheus/";
 
 /// Three models of two teams.
 const MODELS: &str = r#"models:
@@ -777,7 +777,7 @@ fn the_door_is_where_it_looks() {
         std::str::from_utf8(bytes).unwrap()
     };
     let door =
-        serde_saphyr::from_multiple::<Value>(file("platform/lab/system/model-door/door.yaml"))
+        serde_saphyr::from_multiple::<Value>(file("platform/lab/serving/model-door/door.yaml"))
             .unwrap()
             .into_iter()
             .find(|o| o["kind"] == "Deployment")

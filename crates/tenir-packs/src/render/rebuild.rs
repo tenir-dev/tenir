@@ -46,7 +46,8 @@ pub(super) fn rebuild<'b>(
         let Some(pack) = packs.get(component.pack.as_str()) else {
             continue;
         };
-        if pack.name.as_str() != TENIR {
+        // What a removal has taken the files of already is not rebuilt.
+        if pack.name.as_str() != TENIR && !pack.leaves_first(component) {
             components.push((level(pack, packs, &on, 0), position, component, pack));
         }
     }
@@ -116,7 +117,7 @@ pub(super) fn rebuild<'b>(
                 continue;
             }
         };
-        let dir = format!("platform/{cluster}/system/{}/", component.name);
+        let dir = pack.folder(cluster, &component.name);
         let mut applied = BTreeSet::new();
         for step in &pack.steps.install {
             for entry in &step.renders {

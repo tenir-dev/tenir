@@ -8,8 +8,12 @@ expression: text
 
 # 1. Argo CD stops applying the record. Its applications carry no finalizer,
 #    so the objects they applied stay as they are.
-kubectl -n argocd delete application tenir-system tenir-apps tenir-models --ignore-not-found
-kubectl -n argocd delete appproject tenir-system tenir-apps tenir-models --ignore-not-found
+kubectl -n argocd delete application tenir-system tenir-apps tenir-serving tenir-models --ignore-not-found
+kubectl -n argocd delete appproject tenir-system tenir-apps tenir-serving tenir-models --ignore-not-found
+# The Secret Argo CD read the record with, which holds the private key of the
+# GitHub App: it goes only when it is for this record.
+# Put your record in place of <owner>/<record>, or give --repository.
+if kubectl -n argocd get secret tenir-record-repository --ignore-not-found -o go-template='{{.data.url | base64decode}}' | grep -qixF -e 'https://github.com/<owner>/<record>' -e 'https://github.com/<owner>/<record>.git'; then kubectl -n argocd delete secret tenir-record-repository --ignore-not-found; fi
 kubectl -n argocd delete rolebinding,role tenir-keeper-pin --ignore-not-found
 
 # 2. The keeper, its settings, its Secrets and its accounts.
@@ -27,13 +31,15 @@ kubectl delete clusterrolebinding,clusterrole tenir-reader --ignore-not-found
 #   and, cluster-wide, the guard on that right. The agents placed and let in
 #   keep answering their callers. Changes merged to the record no longer
 #   reach them, and an agent still marked to be tried serves nobody.
-#   docs/guides/uninstalling.md says how to take them off.
 # - Agent Substrate, AX, the worker pool and the credential provider's policy,
 #   as the record last rendered them, with one cluster-wide grant:
 #   tenir-agent-substrate-installer, which binds cluster-admin to
 #   tenir-install's agent-substrate-installer for Agent Substrate's install
 #   and upgrade Jobs. Delete it, and the tenir-install namespace, once
 #   nothing will install or upgrade Agent Substrate again.
+# - Where the platform has KServe: KServe, the models in tenir-models-<team>,
+#   the door in front of them in tenir-models, and the Prometheus and the
+#   cert-manager that Tenir installed for them.
 # - Argo CD, in argocd, which Tenir installed because the cluster had none. It no
 #   longer applies the record; remove it as Argo CD's own guide says if nothing
 #   else uses it.
@@ -42,6 +48,7 @@ kubectl delete clusterrolebinding,clusterrole tenir-reader --ignore-not-found
 #   that is gone.
 # - The record repository. Its platform/lab/REBUILD.md rebuilds the
 #   platform on an empty cluster without Tenir.
+# To remove what stays too: https://github.com/tenir-dev/tenir/blob/main/docs/guides/uninstalling.md
 #
 # What stops: proofs, repairs, decisions, notifications, drafts and their
 # retirement, and runs on demand with `tenir run`.

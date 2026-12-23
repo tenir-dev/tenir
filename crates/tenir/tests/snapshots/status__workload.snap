@@ -27,4 +27,8 @@ Recent runs
 Open decisions
   20261120t070003-release-notes-memory for team growth, opened 2026-11-20T07:00:03Z
     release-notes ends close to its memory limit. Raise it?
+    raise: Raise it to 3Gi. (1Gi more of growth's share.)
+      tenir decide 20261120t070003-release-notes-memory raise
+    keep: Keep it. (Runs may end out of memory.)
+      tenir decide 20261120t070003-release-notes-memory keep
     Until it is answered: Runs continue at 2Gi.

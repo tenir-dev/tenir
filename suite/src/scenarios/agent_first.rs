@@ -140,6 +140,7 @@ use tenir_keeper::trial::{ClusterTrials, TrialSettings};
 use tenir_record::agent::AgentFile;
 use tenir_record::changelog::CheckResult;
 
+use super::NOT_BUILT;
 use super::common::{self, lab};
 
 #[path = "agent_called_by_task.rs"]
@@ -891,7 +892,8 @@ async fn place_notes<'c>(
             .context("the fixture's declaration")?,
     )?;
     let (record, mut inputs) =
-        common::prepare_from(cluster, files, true, common::ArgoImages::Installed)?;
+        common::prepare_from(cluster, files, true, common::ArgoImages::Installed)
+            .context(NOT_BUILT)?;
     // This checkout's image goes by one name in these scenarios: the
     // release's tag it is loaded under. `prepare_from` gives the keeper the
     // name the suite built it into, and the keeper renders that name into
@@ -991,7 +993,8 @@ async fn place_notes<'c>(
         true,
     )
     .await
-    .map_err(|e| with_pods_not_ready(cluster, e))?;
+    .map_err(|e| with_pods_not_ready(cluster, e))
+    .context(NOT_BUILT)?;
     let said_of_agents = || -> Vec<String> {
         keeper
             .agents_said()
@@ -3759,6 +3762,7 @@ fn provide_tenir_image(cluster: &Cluster, trace: &Trace) -> anyhow::Result<(Stri
     let named = tenir_packs::mirror::tenir_image(&packs, tenir_packs::mirror::TENIR_REPOSITORY)
         .context("the tenir pack pins no release")?;
     let built = std::env::var("TENIR_SUITE_IMAGE").context("TENIR_SUITE_IMAGE is not set")?;
+    let built = of_this_machine(&built)?;
     command("docker", &["pull", "--quiet", &built])?;
     command("docker", &["tag", &built, &named])?;
     let nodes = cluster.kubectl(&["get", "nodes", "-o", "jsonpath={.items[*].metadata.name}"])?;
@@ -3809,6 +3813,40 @@ fn provide_tenir_image(cluster: &Cluster, trace: &Trace) -> anyhow::Result<(Stri
         ids.keys().cloned().collect::<Vec<_>>().join(", ")
     ));
     Ok((named, id))
+}
+
+/// The image a node of this machine runs of `image`. A release's image is an
+/// index of several platforms, of which Docker pulls one: what it saves then
+/// names manifests it does not hold, and a node's runtime refuses it. So the
+/// one of this machine is named by its own digest. An image built here for
+/// this machine alone stays as it is named.
+fn of_this_machine(image: &str) -> anyhow::Result<String> {
+    let index: Value = serde_json::from_str(&command("crane", &["manifest", image])?)
+        .with_context(|| format!("the manifest of {image}"))?;
+    let arch = command("docker", &["version", "--format", "{{.Server.Arch}}"])?;
+    Ok(one_platform(image, &index, arch.trim()))
+}
+
+fn one_platform(image: &str, index: &Value, arch: &str) -> String {
+    // What a build attests of itself stands in the index too, as a manifest
+    // of the platform "unknown".
+    let platforms: Vec<&Value> = index["manifests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["platform"]["os"] == "linux")
+        .collect();
+    let own = platforms
+        .iter()
+        .find(|m| m["platform"]["architecture"] == arch)
+        .and_then(|m| m["digest"].as_str());
+    match own {
+        Some(digest) if platforms.len() > 1 => {
+            let name = image.split('@').next().unwrap_or(image);
+            format!("{name}@{digest}")
+        }
+        _ => image.to_owned(),
+    }
 }
 
 /// The id of the image a node's container runtime holds under `name`, as
@@ -5362,6 +5400,29 @@ mod tests {
         assert!(
             charter.contains(&format!("  wraps: {}/tenir\n", crate::images::registry())),
             "{charter}"
+        );
+    }
+
+    #[test]
+    fn a_releases_image_is_loaded_as_this_machines_platform() {
+        let of = |os: &str, arch: &str, digest: &str| serde_json::json!({ "digest": digest, "platform": { "os": os, "architecture": arch } });
+        let index = serde_json::json!({ "manifests": [
+            of("linux", "amd64", "sha256:a"), of("linux", "arm64", "sha256:b"),
+            of("unknown", "unknown", "sha256:c"),
+        ] });
+        let image = "localhost:5001/tenir/tenir@sha256:index";
+        assert_eq!(
+            super::one_platform(image, &index, "arm64"),
+            "localhost:5001/tenir/tenir@sha256:b"
+        );
+        // Built here, for this machine alone, and a plain manifest.
+        let index = serde_json::json!({ "manifests": [
+            of("linux", "amd64", "sha256:a"), of("unknown", "unknown", "sha256:c"),
+        ] });
+        assert_eq!(super::one_platform(image, &index, "amd64"), image);
+        assert_eq!(
+            super::one_platform(image, &serde_json::json!({}), "amd64"),
+            image
         );
     }
 }

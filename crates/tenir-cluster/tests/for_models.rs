@@ -150,10 +150,12 @@ async fn cluster(
 fn asked() -> Asked {
     Asked {
         kserve: "v0.21.0".into(),
-        application: AppRef {
-            namespace: "argocd".into(),
-            name: "tenir-models".into(),
-        },
+        applications: ["tenir-serving", "tenir-models"]
+            .map(|name| AppRef {
+                namespace: "argocd".into(),
+                name: name.into(),
+            })
+            .to_vec(),
     }
 }
 
@@ -168,7 +170,9 @@ async fn an_empty_cluster_has_nothing_of_it() {
             kserve: There::Nothing,
             router_kinds: Vec::new(),
             default_storage_class: None,
-            application: false,
+            no_application: vec!["tenir-serving".into(), "tenir-models".into()],
+            unpinned: Vec::new(),
+            namespaces: Vec::new(),
             served: Served::Read(Vec::new()),
         })
     );
@@ -337,6 +341,25 @@ async fn with_theirs(preset: Option<u16>, settings: Option<u16>) -> MockServer {
         }),
     )
     .await;
+    // Someone made the one, and Tenir's record brought the other.
+    for (name, by) in [
+        ("kserve", json!({})),
+        (
+            "tenir-prometheus",
+            json!({ "argocd.argoproj.io/tracking-id": "tenir-serving:/Namespace:tenir-prometheus/tenir-prometheus" }),
+        ),
+    ] {
+        serve(
+            &server,
+            &format!("/api/v1/namespaces/{name}"),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": { "name": name, "annotations": by },
+            }),
+        )
+        .await;
+    }
 
     server
 }
@@ -356,7 +379,7 @@ async fn what_a_kserve_serves_is_read_by_name_and_never_its_spec() {
         panic!("{seen:?}");
     };
     assert!(
-        why.ends_with("That takes away what it serves: research/chat, research/scorer"),
+        why.ends_with(", which takes away what it serves: research/chat, research/scorer"),
         "{why}"
     );
     assert_eq!(seen.served, Served::Read(vec!["research/chat".into()]));
@@ -382,7 +405,9 @@ async fn someone_else_s_cert_manager_and_kserve_are_found_where_their_webhooks_r
                 "inferencepools.inference.networking.k8s.io".into(),
             ],
             default_storage_class: Some("fast".into()),
-            application: true,
+            no_application: vec!["tenir-serving".into()],
+            unpinned: Vec::new(),
+            namespaces: vec!["kserve".into()],
             served: Served::Read(vec!["research/chat".into()]),
         })
     );

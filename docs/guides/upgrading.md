@@ -9,7 +9,7 @@ This guide explains how Tenir moves itself, and the components it keeps, to newe
 - Where the charter names a mirror, ops copy the new release's images into it first, with `tenir copy-images` or their own tool. The keeper starts no move of a component until the mirror holds every image its plan pins.
 - Every move is a series of pull requests to the record, one per step. Each step is applied by Argo CD, checked, and recorded with its evidence in the changelog before the next one opens. A step that fails its checks is undone where its pack says a revert undoes it, and goes to ops as a decision.
 - With the charter that `tenir init` writes, ops approve every upgrade step.
-- `tenir pin` keeps a component where it is. `tenir hold` stops every change Tenir makes.
+- `tenir pin` keeps a component where it is. `tenir hold` stops every change Tenir makes, once you merge its pull request.
 
 ## What a release pins
 
@@ -94,7 +94,7 @@ Tenir's keeper tests run both cases against a local Git host. On a cluster, only
 
 ### Planning
 
-On each tick with nothing of Tenir's open, the keeper compares the version of each component in `platform.yaml` with the version its pack pins. A component at another version, with no change under way, gets an upgrade: the pack's upgrade steps, in the pack's order. Argo CD comes first; otherwise a component that needs others comes after them. Only one component changes at a time, and while one change waits for an approval, the keeper opens no other change. What only models need is the one exception: it changes after the rest, and nothing else waits for it.
+On each tick with nothing of Tenir's open, the keeper compares the version of each component in `platform.yaml` with the version its pack pins. A component at another version, with no change under way, gets an upgrade: the pack's upgrade steps, in the pack's order. Argo CD comes first; otherwise a component that needs others comes after them. Only one component changes at a time, and while one change waits for an approval, the keeper opens no other change. The packs that only models need are the exception. They change one at a time among themselves, and only while nothing else of the platform is under change. Nothing else waits for them: a change of the rest starts, and goes on, whatever one of theirs waits for. [Packs](../reference/packs.md) says what a new release of Tenir does with a change of theirs that it finds under way.
 
 Every move takes every step, a move within one minor release, such as `v1.0.0` to `v1.0.1`, too. A pack can mark a step `minorOnly`, which such a move then leaves out; no pack of this release does.
 
@@ -108,7 +108,7 @@ Each step is one pull request, titled `Move <component> <version>: the <step> st
 
 Once the step has merged, the keeper:
 
-1. waits until Argo CD reports the revision applied to `platform/<cluster>/system/`, synced and healthy. The step has 30 minutes from its merge for this, however long it waited for an approval; past that, it fails its checks;
+1. waits until Argo CD reports the revision applied, synced and healthy, to `platform/<cluster>/system/`, or to `platform/<cluster>/serving/` for a step of one of the packs that only models need. The step has 30 minutes from its merge for this, however long it waited for an approval; past that, it fails its checks;
 2. carries out the step's action, if the pack names one, such as waiting for running runs or wrapping images;
 3. runs the step's checks from the pack, such as a Deployment being ready or a Job having completed;
 4. writes each check's result and evidence into the changelog entry, and opens the next step.
@@ -284,13 +284,13 @@ A pin holds a component back; it never moves it to the pin's version. With `--un
 tenir hold --cluster lab
 ```
 
-`tenir hold` opens a pull request that sets the charter's `state` to `held`. Once it has merged, the keeper makes no change at all, and the gate fails every pull request from Tenir, approved or not. The merge runs the gate again for every open pull request. Scheduled runs go on. A change under way stays at the step it had reached.
+`tenir hold` opens a pull request that sets the charter's `state` to `held`. Until you merge it, Tenir is not held, and the command says so with the link. Once it has merged, the keeper makes no change at all, and the gate fails every pull request from Tenir, approved or not. The merge runs the gate again for every open pull request. Scheduled runs go on. A change under way stays at the step it had reached.
 
 ```bash
 tenir release --cluster lab
 ```
 
-`tenir release` sets the state back to `active`. Once that has merged, the keeper goes on from where it stopped: the change under way is in `platform.yaml`. The hold and the release moved the default branch, so a pull request of Tenir's that was open meanwhile is built again on its head, and ops approve it again: an approval given while it was held was of a head that no longer exists.
+`tenir release` opens the pull request that sets the state back to `active`. Once you have merged that, the keeper goes on from where it stopped: the change under way is in `platform.yaml`. The hold and the release moved the default branch, so a pull request of Tenir's that was open meanwhile is built again on its head, and ops approve it again: an approval given while it was held was of a head that no longer exists.
 
 ### Decline a move
 

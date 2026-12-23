@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use serde_json::Value;
 use tempfile::TempDir;
 use tenir_cluster::Reader;
@@ -370,17 +370,67 @@ fn charters_renamed(mut files: Files, here: &str, there: &str) -> Files {
 /// survey does not read, so they stay. Agent Substrate (`ate-system`) stays:
 /// a build takes it over, and `substrate-upgrade` removes it when it needs
 /// the cluster without it.
+///
+/// Argo CD would lay both down again from the last record while they go, so
+/// its automated sync is off until the next install applies it anew. The
+/// workers go before their namespace: deleted with its pods in it, the
+/// namespace was only gone at Kubernetes' next look at every namespace, which
+/// comes each five minutes.
 pub fn take_the_task_side_away(cluster: &Cluster) -> anyhow::Result<()> {
-    cluster.kubectl(&[
-        "delete",
+    let argo = [
+        "-n",
+        "argocd",
+        "get",
+        "applications.argoproj.io",
+        "-o",
+        "name",
+    ];
+    // On a cluster that never had Argo CD there is no such kind.
+    for application in cluster.kubectl(&argo).unwrap_or_default().lines() {
+        cluster.kubectl(&[
+            "-n",
+            "argocd",
+            "patch",
+            application,
+            "--type=merge",
+            "-p",
+            r#"{"spec":{"syncPolicy":{"automated":null}}}"#,
+        ])?;
+    }
+    let workers = ["-n", "tenir-workers"];
+    let _ = cluster.kubectl(
+        &[
+            &workers[..],
+            &["delete", "workerpools.ate.dev", "--all", "--timeout=3m"],
+        ]
+        .concat(),
+    );
+    let _ = cluster.kubectl(
+        &[
+            &workers[..],
+            &["wait", "--for=delete", "pod", "--all", "--timeout=3m"],
+        ]
+        .concat(),
+    );
+    let both = [
         "namespace",
         "ax-system",
         "tenir-workers",
         "--ignore-not-found",
-        "--timeout=10m",
-    ])?;
-    println!("  no AX and no worker pool on the cluster");
-    Ok(())
+    ];
+    // A sync that was under way may still have made one again.
+    for _ in 0..3 {
+        cluster.kubectl(&[&["delete"], &both[..], &["--timeout=10m"]].concat())?;
+        if cluster
+            .kubectl(&[&["get"], &both[..], &["-o", "name"]].concat())?
+            .trim()
+            .is_empty()
+        {
+            println!("  no AX and no worker pool on the cluster");
+            return Ok(());
+        }
+    }
+    bail!("Argo CD lays down again the AX or the worker pool that the scenario before left")
 }
 
 /// A fresh record from the build fixture, the pack images the plan needs in

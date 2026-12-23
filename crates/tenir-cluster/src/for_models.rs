@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! What a cluster already has of what models run on: its cert-manager, its
-//! KServe, the kinds of a model's router, a default StorageClass, and Argo
-//! CD's application for the models. Tenir uses what is there and never
+//! KServe, the kinds of a model's router, a default StorageClass, the
+//! namespaces that Tenir's packs bring, and Argo CD's applications. Tenir uses what is there and never
 //! installs over it, so this is read before anything is planned for a model.
 //!
 //! A cert-manager and a KServe are cluster-wide, so a cluster has one of
@@ -17,7 +17,7 @@ use k8s_openapi::api::admissionregistration::v1::{
     MutatingWebhookConfiguration, ValidatingWebhookConfiguration, WebhookClientConfig,
 };
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::{ConfigMap, Service};
+use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Service};
 use k8s_openapi::api::storage::v1::StorageClass;
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -33,8 +33,8 @@ use crate::gitops::AppRef;
 pub struct Asked {
     /// The version of KServe that this release of Tenir works with.
     pub kserve: String,
-    /// Argo CD's application for the models.
-    pub application: AppRef,
+    /// Argo CD's applications for what models run on and for the models.
+    pub applications: Vec<AppRef>,
 }
 
 /// What the cluster has of what models run on.
@@ -48,8 +48,15 @@ pub struct Seen {
     pub router_kinds: Vec<String>,
     /// The cluster's default StorageClass.
     pub default_storage_class: Option<String>,
-    /// Whether Argo CD has the models' application.
-    pub application: bool,
+    /// The applications that were asked for and that Argo CD lacks, by name.
+    pub no_application: Vec<String>,
+    /// The applications that Argo CD has and that the keeper may not pin, by
+    /// name. The keeper says so once it has tried: no read of the cluster
+    /// does.
+    pub unpinned: Vec<String>,
+    /// Those of [`OWN_NAMESPACES`] that the cluster has and Tenir did not
+    /// bring.
+    pub namespaces: Vec<String>,
     pub served: Served,
 }
 
@@ -113,10 +120,14 @@ const ROUTER_KINDS: [(&str, &str); 2] = [
 const OWN_KIND: (&str, &str) = ("app.kubernetes.io/managed-by", "tenir");
 /// The preset that a model without a router of KServe's starts from.
 const PRESET: &str = "kserve-config-llm-template";
-/// Tenir's application in Argo CD, which applies the platform's own objects.
-const TENIR_SYSTEM: &str = "tenir-system";
+/// Tenir's application in Argo CD that applies what models run on.
+const TENIR_SERVING: &str = "tenir-serving";
+/// The namespaces that KServe, the door in front of models and Tenir's
+/// Prometheus are in, and that go with everything in them when Tenir removes
+/// these. cert-manager's stays, whoever made it.
+const OWN_NAMESPACES: [&str; 3] = ["kserve", "tenir-models", "tenir-prometheus"];
 
-/// An object's name, and whether Argo CD applied it for Tenir's platform.
+/// An object's name, and whether Argo CD applied it for Tenir.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Named {
     name: String,
@@ -153,19 +164,19 @@ fn router_kind(crd: &CustomResourceDefinition) -> RouterKind {
     }
 }
 
-/// Whether Argo CD applied the object for Tenir's platform. It marks what
+/// Whether Argo CD applied the object from Tenir's record. It marks what
 /// it applies with an annotation, or with a label where it is set up so.
 fn tenirs(meta: &ObjectMeta) -> bool {
     let tracked = meta
         .annotations
         .as_ref()
         .and_then(|a| a.get("argocd.argoproj.io/tracking-id"))
-        .is_some_and(|id| id.split(':').next() == Some(TENIR_SYSTEM));
+        .is_some_and(|id| id.split(':').next() == Some(TENIR_SERVING));
     let labelled = meta
         .labels
         .as_ref()
         .and_then(|l| l.get("app.kubernetes.io/instance"))
-        .is_some_and(|name| name == TENIR_SYSTEM);
+        .is_some_and(|name| name == TENIR_SERVING);
     tracked || labelled
 }
 
@@ -455,8 +466,8 @@ impl Read {
         }
         if controllers.is_empty() {
             return There::Unusable(format!(
-                "the cluster has {which}, and Tenir finds no Deployment of its controller there, without which nothing issues a certificate. Tenir knows one by its image {}, or by its chart's labels {CHART_NAME}: cert-manager and {CHART_COMPONENT}: controller. Tenir goes on once one runs",
-                CERT_MANAGER_CONTROLLER.image
+                "cert-manager {version} in namespace {} has no controller running, so it issues no certificate. Start it",
+                first.namespace
             ));
         }
         if let Some(why) = down(&running) {
@@ -517,7 +528,7 @@ impl Read {
                 "Tenir never changes a KServe that is not its own. Leave it at {found}: models start with a release of Tenir that works with it"
             ),
             _ => format!(
-                "Tenir never changes a KServe that is not its own. Bring it to {wanted} with its controller for language models, and Tenir uses it. Or remove it, and Tenir installs its own{}",
+                "Upgrade it to {wanted} with its controller for language models, and Tenir uses it. Or remove it, and Tenir installs its own{}",
                 self.taken_away()
             ),
         };
@@ -595,14 +606,15 @@ impl Read {
         }
     }
 
-    /// Nothing of KServe runs. A kind of a model's router that someone else
-    /// brought stays as it is, so one that is not served in the version that
-    /// Tenir writes is in the way of a KServe.
+    /// Nothing of KServe runs. A kind of a model's router that is there and
+    /// not served in the version that Tenir writes is in the way of a KServe,
+    /// whoever brought it: Tenir's label on it does not say that nobody uses
+    /// it in the version that it has.
     fn kinds_in_the_way(&self, wanted: &str) -> There {
         let other: Vec<String> = ROUTER_KINDS
             .iter()
             .filter_map(|(name, version)| {
-                let kind = self.router.iter().find(|k| k.name == *name && !k.tenirs)?;
+                let kind = self.router.iter().find(|k| k.name == *name)?;
                 (!kind.serves.iter().any(|v| v == version)).then(|| {
                     format!(
                         "{name}, served in {} and not in {version}",
@@ -619,7 +631,7 @@ impl Read {
             return There::Nothing;
         }
         There::Unusable(format!(
-            "the cluster has {}. KServe {wanted} needs that version, and Tenir does not change a kind that someone else brought. Bring it to a release that serves it. Tenir then installs KServe",
+            "the cluster has {}. KServe {wanted} needs that version, and Tenir does not change a kind that others may use in another. Bring it to a release that serves it. Tenir then installs KServe",
             other.join(", and ")
         ))
     }
@@ -634,24 +646,24 @@ impl Read {
             .collect()
     }
 
-    /// What goes with a KServe that someone removes: a sentence of its own,
-    /// or nothing where it serves nothing.
+    /// What goes with a KServe that someone removes, as the end of a
+    /// sentence, or nothing where it serves nothing.
     fn taken_away(&self) -> String {
         let mut names = Vec::new();
         for served in [&self.models, &self.others] {
             match served {
                 Served::Read(found) => names.extend(found.iter().map(String::as_str)),
                 Served::Unread(_) => {
-                    return ". That takes away every model and service that it serves, and Tenir could not read which these are".to_owned();
+                    return ", which takes away every model and service that it serves, and Tenir could not read which these are".to_owned();
                 }
             }
         }
         const MOST: usize = 5;
         match names.len() {
             0 => String::new(),
-            1..=MOST => format!(". That takes away what it serves: {}", names.join(", ")),
+            1..=MOST => format!(", which takes away what it serves: {}", names.join(", ")),
             all => format!(
-                ". That takes away what it serves: {}, and {} more",
+                ", which takes away what it serves: {}, and {} more",
                 names[..MOST].join(", "),
                 all - MOST
             ),
@@ -800,20 +812,31 @@ pub async fn read(reader: &Reader, asked: &Asked) -> Result<Seen, String> {
                 .is_some_and(|v| v == "true")
         })
         .and_then(|class| class.metadata.name);
-    let application = ApiResource::from_gvk(&GroupVersionKind::gvk(
+    let kind = ApiResource::from_gvk(&GroupVersionKind::gvk(
         "argoproj.io",
         "v1alpha1",
         "Application",
     ));
-    let application = reader
-        .get_dynamic(
-            &application,
-            Some(&asked.application.namespace),
-            &asked.application.name,
-        )
-        .await
-        .map_err(failed("Argo CD's applications"))?
-        .is_some();
+    let mut no_application = Vec::new();
+    for application in &asked.applications {
+        let found = reader
+            .get_dynamic(&kind, Some(&application.namespace), &application.name)
+            .await
+            .map_err(failed("Argo CD's applications"))?;
+        if found.is_none() {
+            no_application.push(application.name.clone());
+        }
+    }
+    let mut namespaces = Vec::new();
+    for name in OWN_NAMESPACES {
+        let found = reader
+            .get::<Namespace>(name)
+            .await
+            .map_err(failed("its namespaces"))?;
+        if found.is_some_and(|namespace| !tenirs(&namespace.metadata)) {
+            namespaces.push(name.to_owned());
+        }
+    }
     if found.there(MODELS_KIND) {
         let version = kserve_version(&found);
         found.models = served(reader, &version, "LLMInferenceService").await;
@@ -826,7 +849,9 @@ pub async fn read(reader: &Reader, asked: &Asked) -> Result<Seen, String> {
         kserve: found.kserve(&asked.kserve),
         router_kinds: found.router_kinds(),
         default_storage_class,
-        application,
+        no_application,
+        unpinned: Vec::new(),
+        namespaces,
         served: found.models,
     })
 }
@@ -1105,8 +1130,9 @@ mod tests {
         read.deployments.remove(0);
         let why = unusable(read.manager());
         assert!(
-            why.contains("cert-manager v1.12.0, in namespace certs")
-                && why.contains("no Deployment of its controller"),
+            why.ends_with(
+                "cert-manager v1.12.0 in namespace certs has no controller running, so it issues no certificate. Start it"
+            ),
             "{why}"
         );
     }
@@ -1141,7 +1167,7 @@ mod tests {
         // Its chart's labels are what tells the controller.
         read.deployments[0].labels.clear();
         let why = unusable(read.manager());
-        assert!(why.contains("no Deployment of its controller"), "{why}");
+        assert!(why.contains("has no controller running"), "{why}");
     }
 
     #[test]
@@ -1240,7 +1266,7 @@ mod tests {
             assert!(why.contains(says), "{why}");
             assert!(why.contains("Tenir needs KServe v0.21.0"), "{why}");
             assert!(
-                why.contains("Tenir never changes a KServe that is not its own"),
+                why.contains("Upgrade it to v0.21.0 with its controller for language models, and Tenir uses it. Or remove it"),
                 "{why}"
             );
         }
@@ -1264,7 +1290,7 @@ mod tests {
                 "{why}"
             );
             assert_eq!(
-                why.contains("Bring it to v0.21.0") && why.contains("remove it"),
+                why.contains("Upgrade it to v0.21.0") && why.contains("remove it"),
                 !newer,
                 "{why}"
             );
@@ -1280,7 +1306,9 @@ mod tests {
         read.others = Served::Read(vec!["vision/ocr".into()]);
         let why = unusable(read.kserve(KSERVE));
         assert!(
-            why.ends_with("That takes away what it serves: research/chat, vision/ocr"),
+            why.ends_with(
+                "Tenir needs KServe v0.21.0. Upgrade it to v0.21.0 with its controller for language models, and Tenir uses it. Or remove it, and Tenir installs its own, which takes away what it serves: research/chat, vision/ocr"
+            ),
             "{why}"
         );
         read.others = Served::Read((0..6).map(|n| format!("vision/{n}")).collect());
@@ -1342,15 +1370,15 @@ mod tests {
         let id = "argocd.argoproj.io/tracking-id";
         for (meta, own) in [
             (
-                meta(id, "annotations", "tenir-system:apps/Deployment:kserve/x"),
+                meta(id, "annotations", "tenir-serving:apps/Deployment:kserve/x"),
                 true,
             ),
             (
-                meta(id, "annotations", "tenir-system-b:apps/Deployment:a/x"),
+                meta(id, "annotations", "tenir-serving-b:apps/Deployment:a/x"),
                 false,
             ),
             (
-                meta("app.kubernetes.io/instance", "labels", "tenir-system"),
+                meta("app.kubernetes.io/instance", "labels", "tenir-serving"),
                 true,
             ),
             (
@@ -1428,8 +1456,10 @@ mod tests {
             ),
             "{why}"
         );
-        // Its own, Tenir brings up to date with the pack.
+        // Tenir's label on it says nothing of who uses it in that version.
         read.router[1].tenirs = true;
+        assert_eq!(unusable(read.kserve(KSERVE)), why);
+        read.router[1].serves.push("v1".into());
         assert_eq!(read.kserve(KSERVE), There::Nothing);
     }
 

@@ -12,6 +12,12 @@
 //! themselves name. A version that only the change names is refused, and so
 //! is a change of the component's parameters or of its patches, which would
 //! need a render.
+//!
+//! What only models need moves beside the rest of the platform, so a release
+//! can come while one of these is in the middle of a change to a version that
+//! this release does not pin. It keeps its files too, as long as the change
+//! stays as the committed record has it: this release can end that change,
+//! and cannot take its next step.
 
 use std::collections::BTreeMap;
 
@@ -21,6 +27,7 @@ use tenir_record::{Name, RecordPath, Snapshot};
 
 use super::{RenderError, system};
 use crate::Index;
+use crate::model::PackTree;
 
 /// The files of every component that waits for its turn, by its name.
 pub(super) type Waiting = BTreeMap<Name, BTreeMap<RecordPath, Vec<u8>>>;
@@ -70,9 +77,11 @@ pub(super) fn waiting(
     }
 }
 
-/// The files of `component` when it waits: no change of its own is under
-/// way, its version is not the one this release pins, and `committed` has the
-/// same component, installed the same way, in files of that version.
+/// The files of `component` when it waits: its version is not the one this
+/// release pins, and `committed` has the same component, installed the same
+/// way, in files of that version. No change of its own is under way, or, for
+/// one that only models need, the same change to a version that this release
+/// does not pin.
 fn files(
     component: &Component,
     committed: &Snapshot,
@@ -80,7 +89,11 @@ fn files(
     packs: &Index,
 ) -> Option<BTreeMap<RecordPath, Vec<u8>>> {
     let pack = packs.get(component.pack.as_str())?;
-    if component.change.is_some() || component.version == pack.pin.version() {
+    let renders = system::rendering_version(component, pack);
+    if renders == pack.pin.version()
+        || pack.leaves_first(component)
+        || (component.change.is_some() && pack.tree != PackTree::Serving)
+    {
         return None;
     }
     let was = committed
@@ -90,21 +103,26 @@ fn files(
     let same = was.pack == component.pack
         && was.version == component.version
         && was.parameters == component.parameters
-        && was.change.is_none();
+        && was.change == component.change;
     if !same {
         return None;
     }
-    let header = system::generated_by(component.pack.as_str(), &component.version);
-    let dir = format!("platform/{cluster}/system/{}/", component.name);
+    // An upgrade moves each file at its own step, so some may still be of the
+    // version that it began from.
+    let headers = [component.version.as_str(), renders]
+        .map(|version| system::generated_by(component.pack.as_str(), version));
+    let dir = pack.folder(cluster, &component.name);
     let files: BTreeMap<RecordPath, Vec<u8>> = committed
         .files
         .iter()
         .filter(|(path, _)| path.starts_with(&dir))
         .filter_map(|(path, bytes)| Some((RecordPath::parse(path).ok()?, bytes.clone())))
         .collect();
-    let its_own = files
-        .values()
-        .all(|bytes| bytes.starts_with(header.as_bytes()));
+    let its_own = files.values().all(|bytes| {
+        headers
+            .iter()
+            .any(|header| bytes.starts_with(header.as_bytes()))
+    });
     (its_own && !files.is_empty()).then_some(files)
 }
 

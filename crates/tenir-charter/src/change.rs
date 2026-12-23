@@ -233,7 +233,8 @@ pub enum Change {
         version: String,
     },
 
-    /// A file under `system/`, `apps/`, `ax/` or `models/`, or `REBUILD.md`.
+    /// A file under `system/`, `serving/`, `apps/`, `ax/` or `models/`, or
+    /// `REBUILD.md`.
     Generated {
         path: String,
         how: FileChange,

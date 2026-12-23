@@ -22,6 +22,7 @@ use tenir_cluster::gitops::{GitOpsEngine, is_commit};
 use tenir_githost::{Brought, Files, Gate, GitHost, NewChange, Revision};
 use tenir_packs::Index;
 use tenir_packs::gate::{self, Asked};
+use tenir_packs::model::PackTree;
 use tenir_record::decision::{Crew, Decision, DecisionKind, DecisionOption};
 use tenir_record::values::Timestamp;
 use tenir_record::{Name, RecordError, Snapshot, Version};
@@ -121,6 +122,11 @@ pub(crate) struct Memory {
     said: BTreeSet<String>,
     /// The last commit whose record was read and holds no model.
     without_models: Option<String>,
+    /// The last commit whose record was read and holds nothing that
+    /// `tenir-serving` applies.
+    without_serving: Option<String>,
+    /// The applications for models that the keeper may not pin, by name.
+    unpinned: BTreeSet<String>,
 }
 
 impl Memory {
@@ -262,6 +268,16 @@ fn files_back(repo: &Path, from: &str, to: &str) -> Result<Files, Error> {
     Ok(files)
 }
 
+impl<H, S, G, C> Keeper<H, S, G, C> {
+    /// The applications for models that the keeper may not pin, by name.
+    pub(crate) fn unpinned(&self) -> Vec<String> {
+        self.refused
+            .lock()
+            .map(|memory| memory.unpinned.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
 impl<H, S, G, C> Keeper<H, S, G, C>
 where
     H: GitHost + Sync,
@@ -368,12 +384,28 @@ where
         if let Ok(mut memory) = self.refused.lock() {
             memory.keep(&accepted, &commits);
         }
-        for app in [&self.app, &self.apps, &self.models] {
+        let mut unpinned = BTreeSet::new();
+        for app in [&self.app, &self.apps, &self.serving_app, &self.models] {
             let at = if app == &self.app {
                 target.revision.clone()
             } else {
                 match self.gitops.target(app).await {
                     Ok(target) => target.revision,
+                    // It comes with the first component under `serving/`, in
+                    // a commit that `tenir-system` applies. Once that one has,
+                    // it is gone by another hand, and the log says so. A step
+                    // that waits for it says so too, and nothing else needs it.
+                    Err(tenir_cluster::Error::Missing(what)) if app == &self.serving_app => {
+                        if target.synced.as_ref() == Some(&accepted)
+                            && self.applies_serving(&accepted).await?
+                        {
+                            self.say_once(format!(
+                                "{what} is not on the cluster, though the record at {accepted} has it, so nothing \
+                                 applies what models run on; the keeper goes on with the rest of the platform"
+                            ));
+                        }
+                        continue;
+                    }
                     // Without the models' application, nothing of a model
                     // reaches the cluster, and tasks and agents go on. The
                     // plan tells ops what to do about it.
@@ -390,12 +422,32 @@ where
                 }
             };
             if at != accepted {
-                self.gitops.pin(app, &accepted).await.map_err(engine)?;
+                // The two for models hold models alone: where the keeper may
+                // not pin one, the plan tells ops what to apply.
+                let for_models = app == &self.serving_app || app == &self.models;
+                match self.gitops.pin(app, &accepted).await {
+                    Err(e) if for_models => {
+                        if e.refused() {
+                            unpinned.insert(app.name.clone());
+                        }
+                        self.say_once(format!(
+                            "{}/{} could not be pinned to {accepted}, so nothing new for models reaches the cluster: \
+                             {e}. The Role tenir-keeper-pin lets the keeper pin it; the keeper goes on with the rest \
+                             of the platform and tries again at each tick",
+                            app.namespace, app.name
+                        ));
+                        continue;
+                    }
+                    pinned => pinned.map_err(engine)?,
+                }
                 eprintln!(
                     "tenir keeper: {}/{} applies {accepted}, the last commit on main that passed the gate",
                     app.namespace, app.name
                 );
             }
+        }
+        if let Ok(mut memory) = self.refused.lock() {
+            memory.unpinned = unpinned;
         }
         match stopped {
             None => Ok(None),
@@ -436,7 +488,39 @@ where
         if !has && let Ok(mut memory) = self.refused.lock() {
             memory.without_models = Some(commit.to_owned());
         }
-        Ok(!has || crate::plan::brings_application(&record, &self.cluster))
+        Ok(!has || crate::plan::brings_application(&record, &self.cluster, &self.models.name))
+    }
+
+    /// Whether the record at `commit` holds a component that `tenir-serving`
+    /// applies. A commit without one is read once, not on every tick.
+    async fn applies_serving(&self, commit: &str) -> Result<bool, Error> {
+        let known = self
+            .refused
+            .lock()
+            .is_ok_and(|m| m.without_serving.as_deref() == Some(commit));
+        if known {
+            return Ok(false);
+        }
+        let (record, _) = self.source.record(&Revision(commit.to_owned())).await?;
+        let has = record.platforms.get(&self.cluster).is_some_and(|platform| {
+            platform.components.iter().any(|c| {
+                self.packs
+                    .get(c.pack.as_str())
+                    .is_some_and(|pack| pack.tree == PackTree::Serving)
+            })
+        });
+        if !has && let Ok(mut memory) = self.refused.lock() {
+            memory.without_serving = Some(commit.to_owned());
+        }
+        Ok(has)
+    }
+
+    /// What the keeper has said in the log once, and does not say again.
+    pub fn said(&self) -> Vec<String> {
+        self.refused
+            .lock()
+            .map(|memory| memory.said.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Says `line` in the log, unless the keeper said it already.

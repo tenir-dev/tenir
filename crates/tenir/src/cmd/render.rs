@@ -82,7 +82,8 @@ pub fn run(args: &Render) -> anyhow::Result<ExitCode> {
 }
 
 /// Removes the record's generated files of `cluster` under `system/`,
-/// `apps/`, `ax/` and `models/`, which the renderer produces, that the tree no longer has.
+/// `serving/`, `apps/`, `ax/` and `models/`, which the renderer produces,
+/// that the tree no longer has.
 fn remove_stale(
     record: &Snapshot,
     cluster: &Name,

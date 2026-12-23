@@ -22,12 +22,15 @@ use tenir_cluster::for_models::{Asked, Seen, Served, read};
 use tenir_cluster::gitops::{AppRef, GitOpsEngine};
 use tenir_githost::{ChangeStatus, Gate, GitHost, Revision};
 use tenir_record::Snapshot;
-use tenir_record::platform::{InChange, Phase, Platform};
+use tenir_record::changelog::{CheckRecord, CheckResult, Outcome, StepResult};
+use tenir_record::decision::Withdrawn;
+use tenir_record::platform::{Component, InChange, Phase, Platform};
 use tenir_record::values::Timestamp;
 
-use crate::execute::{self, Checker};
+use crate::branch::Branch;
+use crate::execute::{self, Checker, Transition};
 use crate::plan::{self, ForModels, Issuer, Part};
-use crate::{Error, Keeper, RecordSource, Status, now, past};
+use crate::{Before, Error, Keeper, RecordSource, Status, changelog, now, past, self_update};
 
 /// Where the keeper reads it.
 pub trait ReadForModels: Send + Sync {
@@ -46,15 +49,21 @@ impl ReadForModels for ClusterForModels {
     }
 }
 
-/// What the keeper asks the cluster for: the KServe of its release, and
-/// `application`, which applies the models.
-pub fn asked(packs: &tenir_packs::Index, application: AppRef) -> Asked {
+/// What the keeper asks the cluster for: the KServe of its release, and the
+/// applications that models need, in the namespace `argo_cd`.
+pub fn asked(packs: &tenir_packs::Index, argo_cd: &str) -> Asked {
     Asked {
         kserve: packs
             .get(tenir_packs::needs::KSERVE)
             .map(|pack| pack.pin.version().to_owned())
             .unwrap_or_default(),
-        application,
+        applications: plan::FOR_MODELS
+            .iter()
+            .map(|name| AppRef {
+                namespace: argo_cd.to_owned(),
+                name: (*name).to_owned(),
+            })
+            .collect(),
     }
 }
 
@@ -275,6 +284,9 @@ where
             .filter(|c| plan::is_for_models(c.pack.as_str()))
             .find(|c| c.change.is_some())
         {
+            if let Some(status) = self.overtaken(record, platform, component).await? {
+                return Ok(Some(status));
+            }
             if execute::held_back(record, &self.cluster, component.name.as_str()) {
                 if let Some(stale) = self.catching_up() {
                     return Ok(Some(self.waiting(stale).await));
@@ -304,6 +316,153 @@ where
                 Ok(held_by.map(|component| Status::HeldBack { component }))
             }
         }
+    }
+
+    /// Ends the change of `component` when it goes to a version that this
+    /// release of Tenir does not pin, as it does when Tenir itself moved
+    /// meanwhile: it can render none of that change's next steps. An install
+    /// is taken back, and the plan installs this release's version after it.
+    /// An upgrade goes on to this release's version from where it began. A
+    /// decision about the change that is still open has nothing left to ask,
+    /// so the same pull request withdraws it. A removal goes on, since its
+    /// files are gone already. `None` for any other change.
+    async fn overtaken(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        component: &Component,
+    ) -> Result<Option<Status>, Error> {
+        let (Some(change), Some(pack)) =
+            (&component.change, self.packs.get(component.pack.as_str()))
+        else {
+            return Ok(None);
+        };
+        let (name, pinned) = (&component.name, pack.pin.version());
+        let to = execute::moving_to(component, change.phase);
+        if change.phase == Phase::Remove || to == pinned {
+            return Ok(None);
+        }
+        let id = &change.entry;
+        let mut entry = record
+            .changelog
+            .get(&(self.cluster.clone(), id.clone()))
+            .cloned()
+            .ok_or_else(|| Error::Change(format!("the changelog entry {id} is missing")))?;
+        let at = now();
+        let release = self_update::this_release(&self.packs);
+        let why = format!("Tenir {release} brings {name} {pinned}, and not {to}");
+        changelog::finish(
+            &mut entry,
+            change.step.as_str(),
+            StepResult::Failed,
+            vec![CheckRecord {
+                name: "release".into(),
+                result: CheckResult::Failed,
+                at,
+                evidence: why.clone(),
+            }],
+            &self.host.head().await?.0,
+            at,
+        );
+        let cause = format!("check/{name}/");
+        let withdraws = record
+            .decisions
+            .iter()
+            .find(|(_, d)| d.cluster == self.cluster && d.is_open() && d.cause.starts_with(&cause))
+            .map(|(id, decision)| {
+                let mut decision = decision.clone();
+                decision.withdrawn = Some(Withdrawn {
+                    at,
+                    why: why.clone(),
+                });
+                (id.clone(), decision)
+            });
+        let mut next = platform.clone();
+        let back = change.phase == Phase::Install || component.version == pinned;
+        if change.phase == Phase::Install {
+            changelog::close(&mut entry, Outcome::Undone);
+            next.components.retain(|c| c.name != *name);
+        } else {
+            changelog::close(&mut entry, Outcome::Failed);
+            for slot in next.components.iter_mut().filter(|c| c.name == *name) {
+                slot.change = None;
+            }
+        }
+        if back {
+            let then = if change.phase == Phase::Install {
+                format!(
+                    "This takes back what it installed so far. Tenir then installs {pinned}, while a model needs it."
+                )
+            } else {
+                format!("This puts {name} back at {pinned}.")
+            };
+            return self
+                .open(
+                    record,
+                    Transition {
+                        platform: next,
+                        title: format!(
+                            "{}: ended, since this release brings {pinned}",
+                            entry.summary
+                        ),
+                        entry: (id.clone(), entry),
+                        closes: None,
+                        decision: withdraws,
+                        branch: format!("{}{id}-undo-release", self.branch_prefix),
+                        body: format!(
+                            "{why}, so it cannot take the next step of this change. {then}"
+                        ),
+                    },
+                )
+                .await
+                .map(Some);
+        }
+        let mut after = record.clone();
+        after.platforms.insert(self.cluster.clone(), next.clone());
+        after
+            .changelog
+            .insert((self.cluster.clone(), id.clone()), entry.clone());
+        let plan = self.part(Part::Models, &after);
+        let planned = plan.components.iter().find(|p| {
+            p.component.name == *name
+                && p.phase == Phase::Upgrade
+                && !execute::declined(record, &self.cluster, &execute::stem(p))
+        });
+        let Some((planned, first)) = planned.and_then(|p| Some((p, p.steps.first()?))) else {
+            let held = plan
+                .no_model
+                .or_else(|| plan.blocked.first().cloned())
+                .unwrap_or_else(|| "The plan has no change of it now".into());
+            return Ok(Some(Status::Checking {
+                component: name.to_string(),
+                step: change.step.to_string(),
+                why: format!(
+                    "{why}, so its upgrade stays where it is, with the files that the record has. {held}"
+                ),
+            }));
+        };
+        let new = execute::entry_id(record, &self.cluster, &execute::stem(planned));
+        let branch = self.step_branch(&new, &first.id);
+        if let Branch::Closed(found) = self.closed.branch(&self.host, &branch).await? {
+            return self
+                .record_declined(record, platform, planned, first, new, found)
+                .await
+                .map(Some);
+        }
+        if let Some(waiting) = self.awaiting_images(record, planned, &plan.copies).await {
+            return Ok(Some(waiting));
+        }
+        let before = Before {
+            words: format!(
+                "{}, which is under way, ends here: {why}. This pull request goes on to {pinned} from {}, over what the steps so far brought.\n\n",
+                entry.summary, component.version
+            ),
+            entry: (id.clone(), entry),
+            withdraws,
+        };
+        self.open_first(record, &next, planned, Some(before))
+            .await
+            .map(Some)
     }
 
     /// Whether `change` is still what the record and the cluster lead to. A
@@ -473,7 +632,9 @@ mod tests {
             kserve: There::Nothing,
             router_kinds: Vec::new(),
             default_storage_class: Some("standard".into()),
-            application: true,
+            no_application: Vec::new(),
+            unpinned: Vec::new(),
+            namespaces: Vec::new(),
             served: Served::Read(Vec::new()),
         };
         let mut kept = Kept::default();

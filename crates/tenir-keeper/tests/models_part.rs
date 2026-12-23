@@ -12,11 +12,12 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tempfile::TempDir;
 use tenir_cluster::for_models::{Seen, Served, There};
 use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, Target};
-use tenir_githost::local::LocalHost;
+use tenir_githost::local::{GateFn, LocalHost};
 use tenir_githost::repo::{Identity, Workdir};
 use tenir_githost::{ChangeStatus, Files, Gate, GitHost, State};
 use tenir_keeper::adopt::Found;
@@ -28,6 +29,7 @@ use tenir_keeper::plan::{Inputs, plan};
 use tenir_keeper::self_update::{Release, Releases};
 use tenir_keeper::trial::{Progress, Trials, Wrap};
 use tenir_keeper::{GitDir, Keeper, Status, now};
+use tenir_packs::gate::Said;
 use tenir_packs::model::Step;
 use tenir_packs::{Index, Pack};
 use tenir_record::changelog::{CheckRecord, CheckResult, Outcome};
@@ -44,28 +46,59 @@ fn lab() -> Name {
     Name::new("lab").unwrap()
 }
 
-/// Argo CD, which applies each commit at once.
-struct Applies;
+/// What is wrong with an application of Argo CD's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sick {
+    /// It is applied, and something of it is not healthy.
+    Unhealthy,
+    /// Its sync failed, or has something left to delete.
+    NotSynced,
+}
+
+/// Argo CD, which applies each commit at once, but for the applications that
+/// the test names.
+#[derive(Clone, Default)]
+struct Applies {
+    sick: Arc<Mutex<BTreeMap<&'static str, Sick>>>,
+    /// The application that the keeper may not pin.
+    may_not_pin: Arc<Mutex<Option<&'static str>>>,
+}
+
+impl Applies {
+    fn is(&self, app: &'static str, sick: Sick) {
+        self.sick.lock().unwrap().insert(app, sick);
+    }
+
+    fn heals(&self) {
+        self.sick.lock().unwrap().clear();
+    }
+}
 
 impl GitOpsEngine for Applies {
-    async fn applied(&self, _: &AppRef, revision: &str) -> Result<Applied, tenir_cluster::Error> {
+    async fn applied(&self, app: &AppRef, revision: &str) -> Result<Applied, tenir_cluster::Error> {
+        let sick = self.sick.lock().unwrap().get(app.name.as_str()).copied();
         Ok(Applied {
-            synced: true,
+            synced: sick != Some(Sick::NotSynced),
             revision: Some(revision.to_owned()),
-            healthy: true,
-            message: None,
+            healthy: sick != Some(Sick::Unhealthy),
+            message: sick.map(|sick| format!("{} is {sick:?}", app.name)),
         })
     }
 
     async fn target(&self, _: &AppRef) -> Result<Target, tenir_cluster::Error> {
         Ok(Target {
             revision: "main".into(),
-            keeps_a_pin: false,
+            keeps_a_pin: true,
             synced: None,
         })
     }
 
-    async fn pin(&self, _: &AppRef, _: &str) -> Result<(), tenir_cluster::Error> {
+    async fn pin(&self, app: &AppRef, _: &str) -> Result<(), tenir_cluster::Error> {
+        if *self.may_not_pin.lock().unwrap() == Some(app.name.as_str()) {
+            let why = format!("applications \"{}\" is forbidden", app.name);
+            let status = kube::core::Status::failure(&why, "Forbidden").with_code(403);
+            return Err(kube::Error::Api(Box::new(status)).into());
+        }
         Ok(())
     }
 }
@@ -105,25 +138,39 @@ impl Checker for Passes {
     }
 }
 
-/// What the cluster has of what models run on, as the test says it now.
+/// What the cluster has of what models run on, as the test says it now, and
+/// what it has once it was read again.
 #[derive(Clone)]
-struct Cluster(Arc<Mutex<Result<Seen, String>>>);
+struct Cluster {
+    now: Arc<Mutex<Result<Seen, String>>>,
+    then: Arc<Mutex<Option<Seen>>>,
+}
 
 impl Cluster {
     fn has(&self, edit: impl FnOnce(&mut Seen)) {
         let mut next = seen();
         edit(&mut next);
-        *self.0.lock().unwrap() = Ok(next);
+        *self.now.lock().unwrap() = Ok(next);
+    }
+
+    /// What it has after the next read.
+    fn has_after_a_read(&self, edit: impl FnOnce(&mut Seen)) {
+        let mut next = seen();
+        edit(&mut next);
+        *self.then.lock().unwrap() = Some(next);
     }
 
     fn fails(&self, why: &str) {
-        *self.0.lock().unwrap() = Err(why.into());
+        *self.now.lock().unwrap() = Err(why.into());
     }
 }
 
 impl ReadForModels for Cluster {
     fn read(&self) -> Pin<Box<dyn Future<Output = Result<Seen, String>> + Send + '_>> {
-        let now = self.0.lock().unwrap().clone();
+        let now = self.now.lock().unwrap().clone();
+        if let Some(then) = self.then.lock().unwrap().take() {
+            *self.now.lock().unwrap() = Ok(then);
+        }
         Box::pin(async move { now })
     }
 }
@@ -136,7 +183,9 @@ fn seen() -> Seen {
         kserve: There::Nothing,
         router_kinds: Vec::new(),
         default_storage_class: Some("standard".into()),
-        application: true,
+        no_application: Vec::new(),
+        unpinned: Vec::new(),
+        namespaces: Vec::new(),
         served: Served::Read(Vec::new()),
     }
 }
@@ -301,11 +350,16 @@ fn accepted() -> Snapshot {
 
 /// The same with everything that models run on in place.
 fn in_place() -> Snapshot {
+    with_models(&accepted())
+}
+
+/// `record` with everything that models run on in place.
+fn with_models(record: &Snapshot) -> Snapshot {
     let with_models = Inputs {
         for_models: Some(tenir_keeper::plan::ForModels::Read(Box::new(seen()))),
         ..inputs()
     };
-    let record = built(&accepted(), &with_models);
+    let record = built(record, &with_models);
     for pack in MODELS {
         assert!(record.platforms[&lab()].component(pack).is_some(), "{pack}");
     }
@@ -347,9 +401,66 @@ fn of_models(path: &str) -> bool {
         .any(|entry| path.starts_with(&entry))
 }
 
+/// A gate that passes what is not of models, and that once someone has
+/// approved it.
+fn approved() -> Box<GateFn> {
+    Box::new(|input| {
+        if input.approvals.is_empty() && input.paths.iter().any(|p| of_models(p)) {
+            Gate::Pending
+        } else {
+            Gate::Passed
+        }
+    })
+}
+
+/// The gate as `tenir verify` runs it, with the packs of one release.
+fn verified(packs: Index) -> Box<GateFn> {
+    Box::new(move |input| {
+        let asked = tenir_packs::gate::Asked {
+            actor: input.actor,
+            pushers: Some(input.pushers),
+            approvals: input.approvals,
+            now: now(),
+        };
+        let (base, head) = (&input.base.0, &input.head.0);
+        let judged =
+            tenir_packs::gate::judge(input.repository, base, head, asked, &packs, &|_, _| {
+                Vec::new()
+            });
+        match judged.as_ref().map(tenir_packs::gate::said) {
+            Ok(Said::Passed) => Gate::Passed,
+            Ok(Said::Waiting) => Gate::Pending,
+            Ok(Said::Failed(summary)) => Gate::Failed { summary },
+            Err(summary) => Gate::Failed {
+                summary: summary.clone(),
+            },
+        }
+    })
+}
+
+/// This release's packs, with these at other versions.
+fn moved(versions: &[(&str, &str)]) -> Index {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs");
+    let packs = Index::builtin().unwrap();
+    let texts = versions.iter().map(|(pack, version)| {
+        let path = format!("{pack}/pack.yaml");
+        let text = std::fs::read_to_string(root.join(&path)).unwrap();
+        let from = packs.get(pack).unwrap().pin.version();
+        let release = format!("release: {from}");
+        let text = if text.contains(&release) {
+            text.replacen(&release, &format!("release: {version}"), 1)
+        } else {
+            text.replace(from, version)
+        };
+        (path, text)
+    });
+    Index::builtin_with(texts.collect::<Vec<_>>()).unwrap()
+}
+
 struct World {
     dir: TempDir,
     bare: PathBuf,
+    argo: Applies,
     cluster: Cluster,
     keeper: Keeper<LocalHost, GitDir, Applies, Passes>,
     said: Mutex<String>,
@@ -360,9 +471,13 @@ impl World {
         Self::with(record, Passes::default())
     }
 
-    /// A keeper over `record`. Its gate passes what is not of models, and
-    /// that once someone has approved it.
     fn with(record: &Snapshot, checks: Passes) -> Self {
+        Self::judged(record, checks, Index::builtin().unwrap(), approved())
+    }
+
+    /// A keeper of the release with `packs` over `record`, whose pull
+    /// requests `gate` judges.
+    fn judged(record: &Snapshot, checks: Passes, packs: Index, gate: Box<GateFn>) -> Self {
         let dir = TempDir::new().unwrap();
         let files: Files = record
             .files
@@ -374,28 +489,122 @@ impl World {
             &files,
             "tenir[bot]",
             identity("tenir[bot]"),
-            Box::new(|input| {
-                if input.approvals.is_empty() && input.paths.iter().any(|p| of_models(p)) {
-                    Gate::Pending
-                } else {
-                    Gate::Passed
-                }
-            }),
+            gate,
         )
         .unwrap();
         let bare = host.repository().to_owned();
-        let cluster = Cluster(Arc::new(Mutex::new(Ok(seen()))));
-        let keeper = Keeper::new(lab(), host, GitDir(bare.clone()), Index::builtin().unwrap())
-            .with(Applies, checks, inputs())
-            .with_trials(Arc::new(Wraps))
-            .with_for_models(Arc::new(cluster.clone()));
+        let cluster = Cluster {
+            now: Arc::new(Mutex::new(Ok(seen()))),
+            then: Arc::default(),
+        };
+        let argo = Applies::default();
+        let keeper = Self::keeper(host, &bare, packs, &argo, checks, &cluster);
         Self {
             dir,
             bare,
+            argo,
             cluster,
             keeper,
             said: Mutex::new(String::new()),
         }
+    }
+
+    fn keeper(
+        host: LocalHost,
+        bare: &Path,
+        packs: Index,
+        argo: &Applies,
+        checks: Passes,
+        cluster: &Cluster,
+    ) -> Keeper<LocalHost, GitDir, Applies, Passes> {
+        Keeper::new(lab(), host, GitDir(bare.to_owned()), packs)
+            .with(argo.clone(), checks, inputs())
+            .with_trials(Arc::new(Wraps))
+            .with_for_models(Arc::new(cluster.clone()))
+    }
+
+    /// The keeper stops, and one of the release with `packs` starts on the
+    /// same record, whose pull requests `gate` judges.
+    fn starts_again(&mut self, checks: Passes, packs: Index, gate: Box<GateFn>) {
+        let host =
+            LocalHost::open(self.dir.path(), "tenir[bot]", identity("tenir[bot]"), gate).unwrap();
+        self.keeper = Self::keeper(host, &self.bare, packs, &self.argo, checks, &self.cluster);
+    }
+
+    /// The version of a component on main, and its change's step.
+    async fn at(&self, component: &str) -> Option<(String, Option<String>)> {
+        let record = self.main().await;
+        let found = record.platforms[&lab()].component(component)?;
+        let step = found.change.as_ref().map(|c| c.step.to_string());
+        Some((found.version.clone(), step))
+    }
+
+    /// Ticks and approves until `done` says so of a component on main.
+    async fn until(
+        &self,
+        component: &str,
+        done: impl Fn(Option<&(String, Option<String>)>) -> bool,
+    ) {
+        let mut all = Vec::new();
+        for _ in 0..60 {
+            if done(self.at(component).await.as_ref()) {
+                return;
+            }
+            all.extend(self.ticks(1).await);
+            for change in self.for_models().await {
+                self.keeper.host.approve(&change.change, "avery").unwrap();
+            }
+        }
+        panic!("{component} is not there yet: {all:#?}");
+    }
+
+    /// Ticks and approves until ops are asked something.
+    async fn until_asked(&self) {
+        let mut all = Vec::new();
+        for _ in 0..60 {
+            if self.main().await.decisions.values().any(|d| d.is_open()) {
+                return;
+            }
+            all.extend(self.ticks(1).await);
+            for change in self.for_models().await {
+                self.keeper.host.approve(&change.change, "avery").unwrap();
+            }
+        }
+        panic!("nobody is asked: {all:#?}");
+    }
+
+    /// Answers the one decision that is open, as ops do on main.
+    async fn answer(&self, option: &str) {
+        let record = self.main().await;
+        let mut open = record.decisions.iter().filter(|(_, d)| d.is_open());
+        let (id, decision) = open.next().expect("an open decision");
+        assert!(open.next().is_none());
+        let mut decision = decision.clone();
+        decision.answer = Some(tenir_record::decision::Answer {
+            option: Name::new(option).unwrap(),
+            by: tenir_record::values::Login::parse("avery").unwrap(),
+            at: now(),
+        });
+        let text = serde_json::to_string(&decision).unwrap();
+        self.commit(
+            &Files::from([(format!("decisions/{id}.yaml"), Some(text.into_bytes()))]),
+            "An answer",
+        );
+    }
+
+    /// Says on main that every step under way began on another day.
+    async fn long_ago(&self) {
+        let record = self.main().await;
+        let mut files = Files::new();
+        for ((_, id), entry) in &record.changelog {
+            let mut entry = entry.clone();
+            for step in entry.steps.iter_mut().filter(|s| s.finished_at.is_none()) {
+                step.started_at = Timestamp::parse("2026-12-10T09:00:00Z").unwrap();
+            }
+            let text = serde_json::to_string(&entry).unwrap();
+            files.insert(format!("changelog/lab/{id}.yaml"), Some(text.into_bytes()));
+        }
+        self.commit(&files, "Long ago");
     }
 
     /// The record on main.
@@ -963,15 +1172,39 @@ async fn an_approved_change_that_main_moved_past_is_built_again_first() {
 #[tokio::test]
 async fn an_argo_cd_without_the_models_application_stops_models_alone() {
     let world = World::of(&accepted());
-    world.cluster.has(|seen| seen.application = false);
+    world
+        .cluster
+        .has(|seen| seen.no_application = vec!["tenir-models".into()]);
     world.a_task_and_an_agent_go_on().await;
     assert!(world.for_models().await.is_empty());
     assert!(
         world
             .blocked()
-            .contains("The cluster's own Argo CD has no application tenir-models"),
+            .contains("Argo CD has no application tenir-models, so no model can be placed."),
         "{}",
         world.blocked()
+    );
+}
+
+/// The application goes while an install waits for ops: the pull request is
+/// closed, and says what to run and to apply.
+#[tokio::test]
+async fn a_pull_request_that_closes_says_what_to_run_and_to_apply() {
+    let world = World::of(&alone(&accepted()));
+    world.ticks(1).await;
+    let first = world.one().await;
+    world
+        .cluster
+        .has(|seen| seen.no_application = vec!["tenir-serving".into()]);
+    world.ticks(2).await;
+    let closed = world.keeper.host.change(&first.change).await.unwrap();
+    assert_eq!(closed.state, State::Closed);
+    let said = world.keeper.host.comments(&first.change).await.unwrap();
+    assert!(
+        said.iter().any(|c| c.body.contains("Argo CD has no application tenir-serving")
+            && c.body.contains("Run `tenir install")
+            && c.body.contains("apply the project, the application and the Role tenir-keeper-pin that it prints")),
+        "{said:#?}"
     );
 }
 
@@ -1007,4 +1240,284 @@ async fn the_first_build_holds_nothing_that_only_models_need() {
     assert_eq!(world.has().await, Vec::<String>::new());
     world.a_task_and_an_agent_go_on().await;
     assert!(world.one().await.title.starts_with("Install cert-manager "));
+}
+
+/// The next version of AX, which no release has.
+const NEXT_AX: &str = "abcdef012345";
+
+/// Weeks after models came, something that they run on is not healthy, or its
+/// sync fails: AX is upgraded, and a task and an agent are placed and proven,
+/// as they are where all is well.
+#[tokio::test]
+async fn what_models_run_on_in_a_bad_state_holds_nothing_else_of_the_platform() {
+    for sick in [None, Some(Sick::Unhealthy), Some(Sick::NotSynced)] {
+        let packs = moved(&[("ax", NEXT_AX)]);
+        let world = World::judged(&in_place(), Passes::default(), packs, approved());
+        if let Some(sick) = sick {
+            world.argo.is("tenir-serving", sick);
+            world.argo.is("tenir-models", sick);
+        }
+        let there = (NEXT_AX.to_owned(), None);
+        world.until("ax", |at| at == Some(&there)).await;
+        world.a_task_and_an_agent_go_on().await;
+    }
+    // The platform's own application holds the same upgrade.
+    let packs = moved(&[("ax", NEXT_AX)]);
+    let world = World::judged(&in_place(), Passes::default(), packs, approved());
+    world.argo.is("tenir-system", Sick::Unhealthy);
+    world.ticks(20).await;
+    let (version, step) = world.at("ax").await.unwrap();
+    assert_ne!(version, NEXT_AX);
+    assert!(step.is_some());
+}
+
+/// The step of an install whose sync fails is undone and asked about, while a
+/// task and an agent are placed; `retry` installs it.
+#[tokio::test]
+async fn a_failed_install_for_models_is_undone_and_asked_about_beside_the_rest() {
+    let mut world = World::of(&accepted());
+    world.keeper.apply_within = Duration::ZERO;
+    world.argo.is("tenir-serving", Sick::NotSynced);
+    world.until_asked().await;
+    world.a_task_and_an_agent_go_on().await;
+    world.argo.heals();
+    world.answer("retry").await;
+    world.to_the_end().await;
+    assert_eq!(world.has().await, MODELS);
+}
+
+/// What was under way when Tenir's next release started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moment {
+    /// The step's commit is on main, and not applied yet.
+    Applying,
+    /// It failed, and the decision is open.
+    Asked,
+    /// Ops answered it, and the keeper has not read the answer.
+    Answered,
+}
+
+/// A keeper of a release that pins another cert-manager starts while one is
+/// installed, or upgraded, whose version it does not have.
+async fn overtaken(installs: bool, moment: Moment, real: bool) {
+    let case = format!("installs {installs}, {moment:?}, real gate {real}");
+    let (now, next) = (
+        if installs {
+            Index::builtin().unwrap()
+        } else {
+            moved(&[("cert-manager", "v98.0.0")])
+        },
+        moved(&[("cert-manager", "v99.0.0")]),
+    );
+    let gate = |packs: &Index| {
+        if real {
+            verified(packs.clone())
+        } else {
+            approved()
+        }
+    };
+    let record = if real { alone(&accepted()) } else { accepted() };
+    let record = if installs {
+        record
+    } else {
+        with_models(&record)
+    };
+    let mut world = World::judged(&record, Passes::default(), now.clone(), gate(&now));
+    world.argo.is("tenir-serving", Sick::NotSynced);
+    if moment == Moment::Applying {
+        let moves = |at: Option<&(String, Option<String>)>| at.is_some_and(|(_, s)| s.is_some());
+        world.until("cert-manager", moves).await;
+    } else {
+        world.keeper.apply_within = Duration::ZERO;
+        world.until_asked().await;
+        if moment == Moment::Answered {
+            world.answer("retry").await;
+        }
+    }
+    world.starts_again(Passes::default(), next.clone(), gate(&next));
+    if !real {
+        world.a_task_and_an_agent_go_on().await;
+    }
+    world.ticks(3).await;
+    let ends = world.one().await;
+    let why = if installs {
+        "brings cert-manager v99.0.0, and not v1.21.4"
+    } else {
+        "brings cert-manager v99.0.0, and not v98.0.0"
+    };
+    let body = world.body(&ends);
+    assert!(body.contains(why), "{case}: {}: {body}", ends.title);
+    world.argo.heals();
+    world.to_the_end().await;
+    assert_eq!(world.has().await, MODELS, "{case}");
+    let at = world.at("cert-manager").await;
+    assert_eq!(at, Some(("v99.0.0".to_owned(), None)), "{case}");
+    let record = world.main().await;
+    assert!(record.decisions.values().all(|d| !d.is_open()), "{case}");
+    let ended = record.changelog.values().filter(|e| e.outcome.is_none());
+    assert_eq!(ended.count(), 0, "{case}");
+}
+
+/// The keeper of such a release places a task and an agent, ends the install
+/// that it cannot go on with, and installs its own version after it.
+#[tokio::test]
+async fn an_install_that_the_next_release_does_not_have_ends_and_its_own_follows() {
+    for moment in [Moment::Applying, Moment::Asked, Moment::Answered] {
+        overtaken(true, moment, false).await;
+    }
+}
+
+/// The same of an upgrade, which goes on to that release's version.
+#[tokio::test]
+async fn an_upgrade_that_the_next_release_does_not_have_goes_on_to_its_own() {
+    for moment in [Moment::Applying, Moment::Asked, Moment::Answered] {
+        overtaken(false, moment, false).await;
+    }
+}
+
+/// And the gate, as `tenir verify` runs it, passes each pull request of both,
+/// once ops approved those that ask for it.
+#[tokio::test]
+async fn the_gate_passes_what_ends_a_change_that_the_next_release_does_not_have() {
+    for moment in [Moment::Applying, Moment::Asked, Moment::Answered] {
+        overtaken(true, moment, true).await;
+        overtaken(false, moment, true).await;
+    }
+}
+
+/// The gate passes the installs of all four and their removals.
+#[tokio::test]
+async fn the_gate_passes_what_brings_and_removes_the_four() {
+    let packs = || Index::builtin().unwrap();
+    let record = alone(&accepted());
+    let world = World::judged(&record, Passes::default(), packs(), verified(packs()));
+    world.to_the_end().await;
+    assert_eq!(world.has().await, MODELS);
+    let record = without_its_model(&with_models(&record));
+    let world = World::judged(&record, Passes::default(), packs(), verified(packs()));
+    world.to_the_end().await;
+    assert_eq!(world.has().await, Vec::<String>::new());
+}
+
+/// A removal that Argo CD cannot end holds nothing else: AX is upgraded, and
+/// a task and an agent are placed, before ops answer and after they let it
+/// go on, also by a release that pins another version of it. It ends once
+/// all is gone.
+#[tokio::test]
+async fn a_removal_that_does_not_end_holds_nothing_else_of_the_platform() {
+    let mut world = World::of(&without_its_model(&in_place()));
+    world.keeper.apply_within = Duration::ZERO;
+    world.argo.is("tenir-serving", Sick::NotSynced);
+    world.until_asked().await;
+    world.a_task_and_an_agent_go_on().await;
+    world.answer("leave").await;
+    let packs = moved(&[("ax", NEXT_AX), ("prometheus", "v99.0.0")]);
+    world.starts_again(Passes::default(), packs, approved());
+    world.keeper.apply_within = Duration::ZERO;
+    let there = (NEXT_AX.to_owned(), None);
+    world.until("ax", |at| at == Some(&there)).await;
+    world.ticks(5).await;
+    let record = world.main().await;
+    assert!(record.decisions.values().all(|d| !d.is_open()));
+    let (_, step) = world.at("prometheus").await.unwrap();
+    assert!(step.is_some());
+    world.argo.heals();
+    world.to_the_end().await;
+    assert_eq!(world.has().await, Vec::<String>::new());
+}
+
+/// The door's routes are applied by the models' application, so its removal
+/// ends once that one has deleted them.
+#[tokio::test]
+async fn the_door_s_removal_waits_for_its_routes() {
+    let world = World::of(&without_its_model(&in_place()));
+    let leaves = |at: Option<&(String, Option<String>)>| at.is_some_and(|(_, s)| s.is_some());
+    world.argo.is("tenir-models", Sick::NotSynced);
+    world.until("model-door", leaves).await;
+    world.ticks(5).await;
+    assert_eq!(world.has().await, ["cert-manager", "kserve", "model-door"]);
+    // A model of someone else's that is not healthy is none of its routes.
+    world.argo.heals();
+    world.argo.is("tenir-models", Sick::Unhealthy);
+    world.to_the_end().await;
+    assert_eq!(world.has().await, Vec::<String>::new());
+}
+
+/// A cert-manager comes in the moment between the tick's look and the merge
+/// of its approved install: the look just before the merge sees it.
+#[tokio::test]
+async fn what_came_in_the_tick_of_the_merge_stops_the_merge() {
+    let world = World::of(&alone(&accepted()));
+    world.ticks(1).await;
+    let first = world.one().await;
+    world.keeper.host.approve(&first.change, "avery").unwrap();
+    world.cluster.has_after_a_read(|seen| {
+        seen.cert_manager = There::Usable {
+            version: "v1.12.0".into(),
+            namespace: "certs".into(),
+        };
+    });
+    world.ticks(1).await;
+    let closed = world.keeper.host.change(&first.change).await.unwrap();
+    assert_eq!(closed.state, State::Closed);
+    assert_eq!(world.has().await, Vec::<String>::new());
+}
+
+/// The pull request that records a no from ops stays open until its gate
+/// passes, whatever the cluster has meanwhile.
+#[tokio::test]
+async fn the_record_of_a_no_is_not_closed_when_the_cluster_changes() {
+    let world = World::of(&alone(&accepted()));
+    world.ticks(1).await;
+    let first = world.one().await;
+    world.keeper.host.close(&first.change).unwrap();
+    world.ticks(1).await;
+    let declined = world.one().await;
+    assert!(declined.title.ends_with(": declined"), "{declined:?}");
+    world.cluster.has(|seen| {
+        seen.cert_manager = There::Usable {
+            version: "v1.12.0".into(),
+            namespace: "certs".into(),
+        };
+    });
+    world.ticks(3).await;
+    let open = world.keeper.host.change(&declined.change).await.unwrap();
+    assert_eq!(open.state, State::Open);
+}
+
+/// A keeper that starts, or that comes back to a step for models after a long
+/// change of the platform, gives it its whole time again.
+#[tokio::test]
+async fn a_step_for_models_that_nobody_looked_at_has_its_time_again() {
+    let mut world = World::of(&alone(&accepted()));
+    world.argo.is("tenir-serving", Sick::NotSynced);
+    let moves = |at: Option<&(String, Option<String>)>| at.is_some_and(|(_, s)| s.is_some());
+    world.until("cert-manager", moves).await;
+    world.long_ago().await;
+    world.starts_again(Passes::default(), Index::builtin().unwrap(), approved());
+    let last = world.ticks(3).await.pop().unwrap();
+    assert!(matches!(last, Status::Applying { .. }), "{last:?}");
+    assert!(world.for_models().await.is_empty());
+}
+
+/// The keeper lacks the right to pin one of the two applications: models
+/// alone wait for it, and ops hear which Role to apply.
+#[tokio::test]
+async fn an_application_that_the_keeper_may_not_pin_stops_models_alone() {
+    for app in ["tenir-serving", "tenir-models"] {
+        let mut world = World::of(&accepted());
+        world.keeper.judge = Some(tenir_keeper::accepted::Judge::offline());
+        *world.argo.may_not_pin.lock().unwrap() = Some(app);
+        world.a_task_and_an_agent_go_on().await;
+        assert!(world.for_models().await.is_empty());
+        let blocked = world.blocked();
+        assert!(
+            blocked.contains(&format!("Tenir may not pin Argo CD's application {app}"))
+                && blocked.contains("the Role tenir-keeper-pin"),
+            "{blocked}"
+        );
+        *world.argo.may_not_pin.lock().unwrap() = None;
+        world.to_the_end().await;
+        assert_eq!(world.has().await, MODELS);
+    }
 }

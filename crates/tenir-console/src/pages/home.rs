@@ -293,12 +293,12 @@ pub async fn page(
             title: "Home",
             shell,
             read: true,
-            nothing_waits: open.is_empty(),
+            nothing_waits: open.is_empty() && super::tenir::open(status).words().is_none(),
             mine: mine.into_iter().map(matter_line).collect(),
             others: for_others(&others),
             teams,
             empty,
-            tenir: Some(sentence(&status.last, &status.closed)),
+            tenir: Some(sentence(status)),
         },
     )
 }

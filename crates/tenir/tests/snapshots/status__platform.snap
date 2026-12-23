@@ -2,7 +2,8 @@
 source: crates/tenir/tests/status.rs
 expression: platform
 ---
-lab: Tenir [version], idle at 3f9c2e1; 412 ticks, the last at 2026-11-21T07:00:31Z
+lab: Tenir [version], with nothing to do on its own at 3f9c2e1; 412 ticks, the last at 2026-11-21T07:00:31Z
+1 decision waits for an answer, 1 change waits for approval and 1 workload is unmet.
 
 Components
   NAME             VERSION               WHY
@@ -16,9 +17,12 @@ Held by the charter's pins
 Open decisions
   #16 Place growth/weekly-digest on lab
     waits for approval from ops (avery): authority.team is ask
+    Approve #16 on GitHub.
   20261120t070003-release-notes-memory for team growth: release-notes ends close to its memory limit. Raise it?
     raise: Raise it to 3Gi. (1Gi more of growth's share.)
+      tenir decide 20261120t070003-release-notes-memory raise
     keep: Keep it. (Runs may end out of memory.)
+      tenir decide 20261120t070003-release-notes-memory keep
     Until it is answered: Runs continue at 2Gi.
 
 Workloads

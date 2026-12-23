@@ -180,6 +180,48 @@ fn the_parts_already_there_are_counted_once() {
     }
 }
 
+/// Tenir taken off, and its platform still there: a cluster that is nearly
+/// full of it has room for Tenir again. A pool that lacks two workers needs
+/// theirs.
+#[test]
+fn a_cluster_full_of_tenir_s_platform_has_room_for_tenir_again() {
+    let charter = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/records/trees/lab/charter/lab.yaml");
+    let args = [std::ffi::OsStr::new("--charter"), charter.as_os_str()];
+    let room = |workers: u64| {
+        let mut observations = recorded();
+        let gib = 1024 * 1024 * 1024;
+        let pods = |namespace: &str, cpu: u64, memory: u64| {
+            json!({
+                "namespace": namespace,
+                "running": { "pods": 1, "cpuMillis": cpu, "memoryBytes": memory },
+                "waiting": { "pods": 0, "cpuMillis": 0, "memoryBytes": 0 },
+            })
+        };
+        observations["collection"]["podsIn"] = json!([
+            pods("ate-system", 2310, 2 * gib),
+            pods("ax-system", 200, gib),
+            pods("tenir-workers", workers * 1250, workers * 13 * gib / 4),
+        ]);
+        // Half a CPU and 1 GiB are left on the node.
+        let node = &mut observations["collection"]["nodes"]["value"][0];
+        node["allocatableCpuMillis"] = json!(12000);
+        node["allocatableMemoryBytes"] = json!(32 * gib);
+        observations["collection"]["podRequests"]["value"] =
+            json!({ "pods": 30, "cpuMillis": 11500, "memoryBytes": 31 * gib });
+        let report = stdout(&preflight_with(&observations, &args));
+        let line = report.lines().find(|l| l.contains("platform/room"));
+        line.unwrap_or_else(|| panic!("no room: {report}"))
+            .to_owned()
+    };
+    let full = room(6);
+    assert!(full.trim_start().starts_with("met"), "{full}");
+    assert!(full.contains("needs 190m CPU"), "{full}");
+    let short = room(4);
+    assert!(short.trim_start().starts_with("not met"), "{short}");
+    assert!(short.contains("needs 2690m CPU"), "{short}");
+}
+
 /// The charter gives the snapshot storage, as it gives the database volume:
 /// with `--charter`, no `--snapshot-*` flag.
 #[test]

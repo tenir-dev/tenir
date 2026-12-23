@@ -6,11 +6,12 @@
 //! committed only when the filter would have nothing to take out of it.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One secret the filter found in one file: where, by which rule, and the
 /// line as the filter leaves it, with the value replaced by its marker, so
 /// that a finding can be read without printing the secret.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     pub file: PathBuf,
     pub rule: String,
@@ -54,13 +55,42 @@ fn scan(dir: &Path) -> anyhow::Result<Vec<(Finding, Kind)>> {
     let mut files = Vec::new();
     walk(dir, &mut files)?;
     files.sort();
-    let mut all = Vec::new();
-    for file in files {
-        let bytes = std::fs::read(&file)?;
-        let text = String::from_utf8_lossy(&bytes);
-        all.extend(findings(&file, &text));
-    }
-    Ok(all)
+    let all = side_by_side(&files, |file| {
+        let bytes = std::fs::read(file)?;
+        Ok(findings(file, &String::from_utf8_lossy(&bytes)))
+    })?;
+    Ok(all.into_iter().flatten().collect())
+}
+
+/// What `work` gives for each file, in the files' order. The agents' checks
+/// leave tens of megabytes, over which the filter took five minutes one file
+/// at a time, so each CPU takes the next file when it is done with one.
+fn side_by_side<T: Send>(
+    files: &[PathBuf],
+    work: impl Fn(&Path) -> anyhow::Result<T> + Sync,
+) -> anyhow::Result<Vec<T>> {
+    let next = AtomicUsize::new(0);
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let one = || {
+        let mut done = Vec::new();
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(file) = files.get(at) else {
+                return anyhow::Ok(done);
+            };
+            done.push((at, work(file)?));
+        }
+    };
+    let mut all = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..cpus).map(|_| scope.spawn(one)).collect();
+        let mut all = Vec::new();
+        for worker in workers {
+            all.extend(worker.join().expect("a file's filter panicked")?);
+        }
+        anyhow::Ok(all)
+    })?;
+    all.sort_by_key(|(at, _)| *at);
+    Ok(all.into_iter().map(|(_, given)| given).collect())
 }
 
 /// The findings of one text, one for each line that holds a marker in the
@@ -201,83 +231,85 @@ pub fn mask(dir: &Path) -> anyhow::Result<Vec<Masked>> {
     let mut files = Vec::new();
     walk(dir, &mut files)?;
     files.sort();
-    let mut done = Vec::new();
-    for file in files {
-        let bytes = std::fs::read(&file)?;
-        let original = String::from_utf8_lossy(&bytes).into_owned();
-        let found = findings(&file, &original);
-        let mut text = original.clone();
-        let mut whole = false;
-        let mut tokens = Vec::new();
-        // Masking one value can bare a shorter match the filter had left
-        // inside it (run 2, a Deployment's annotation on one line): mask
-        // again until nothing but files' names is found.
-        for _ in 0..5 {
-            let now = findings(&file, &text);
-            if !now.iter().any(|(_, kind)| *kind == Kind::Value) {
-                break;
-            }
-            let filtered = tenir_secrets::filter(&text);
-            let lines: Vec<&str> = text.lines().collect();
-            let redacted: Vec<&str> = filtered.text.lines().collect();
-            let next: Vec<String> = if lines.len() == redacted.len() {
-                lines
-                    .iter()
-                    .zip(&redacted)
-                    .map(|(l, r)| {
-                        if l == r {
-                            (*l).to_owned()
-                        } else {
-                            masked_line(l, r)
-                        }
-                    })
-                    .collect()
-            } else {
-                whole = true;
-                redacted.iter().map(|l| (*l).to_owned()).collect()
-            };
-            text = next.join("\n");
-            if original.ends_with('\n') {
-                text.push('\n');
-            }
+    let done = side_by_side(&files, mask_file)?;
+    Ok(done.into_iter().flatten().collect())
+}
+
+fn mask_file(file: &Path) -> anyhow::Result<Option<Masked>> {
+    let bytes = std::fs::read(file)?;
+    let original = String::from_utf8_lossy(&bytes).into_owned();
+    let found = findings(file, &original);
+    // What the filter finds in `text` as it stands.
+    let mut now = found.clone();
+    let mut text = original.clone();
+    let mut whole = false;
+    let mut tokens = Vec::new();
+    // Masking one value can bare a shorter match the filter had left
+    // inside it (run 2, a Deployment's annotation on one line): mask
+    // again until nothing but files' names is found.
+    for _ in 0..5 {
+        if !now.iter().any(|(_, kind)| *kind == Kind::Value) {
+            break;
         }
-        // What five passes did not clear goes whole.
-        let left: Vec<usize> = findings(&file, &text)
-            .iter()
-            .filter(|(_, kind)| *kind == Kind::Value)
-            .map(|(f, _)| f.line)
-            .collect();
-        let mut out = Vec::new();
-        for (n, line) in text.lines().enumerate() {
-            if left.contains(&(n + 1)) {
-                out.push("[MASKED_LINE: the secret filter still finds a value here]".to_owned());
-                tokens.push(n + 1);
-            } else if looks_like_a_jwt(line) {
-                tokens.push(n + 1);
-                out.push(mask_jwts(line));
-            } else {
-                out.push(line.to_owned());
-            }
+        let filtered = tenir_secrets::filter(&text);
+        let lines: Vec<&str> = text.lines().collect();
+        let redacted: Vec<&str> = filtered.text.lines().collect();
+        let next: Vec<String> = if lines.len() == redacted.len() {
+            lines
+                .iter()
+                .zip(&redacted)
+                .map(|(l, r)| {
+                    if l == r {
+                        (*l).to_owned()
+                    } else {
+                        masked_line(l, r)
+                    }
+                })
+                .collect()
+        } else {
+            whole = true;
+            redacted.iter().map(|l| (*l).to_owned()).collect()
+        };
+        text = next.join("\n");
+        if original.ends_with('\n') {
+            text.push('\n');
         }
-        if !tokens.is_empty() || !left.is_empty() {
-            text = out.join("\n");
-            if original.ends_with('\n') {
-                text.push('\n');
-            }
-        }
-        if text != original {
-            std::fs::write(&file, &text)?;
-        }
-        if !found.is_empty() || !tokens.is_empty() {
-            done.push(Masked {
-                file,
-                findings: found,
-                tokens,
-                whole,
-            });
+        now = findings(file, &text);
+    }
+    // What five passes did not clear goes whole.
+    let left: Vec<usize> = now
+        .iter()
+        .filter(|(_, kind)| *kind == Kind::Value)
+        .map(|(f, _)| f.line)
+        .collect();
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if left.contains(&(n + 1)) {
+            out.push("[MASKED_LINE: the secret filter still finds a value here]".to_owned());
+            tokens.push(n + 1);
+        } else if looks_like_a_jwt(line) {
+            tokens.push(n + 1);
+            out.push(mask_jwts(line));
+        } else {
+            out.push(line.to_owned());
         }
     }
-    Ok(done)
+    if !tokens.is_empty() || !left.is_empty() {
+        text = out.join("\n");
+        if original.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    if text != original {
+        std::fs::write(file, &text)?;
+    }
+    let masked = !found.is_empty() || !tokens.is_empty();
+    Ok(masked.then(|| Masked {
+        file: file.to_owned(),
+        findings: found,
+        tokens,
+        whole,
+    }))
 }
 
 /// What stays in traces that [`mask`] went through: the filter's findings

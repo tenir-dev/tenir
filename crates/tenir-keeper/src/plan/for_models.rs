@@ -50,8 +50,9 @@ impl ForModels {
     }
 }
 
-/// Argo CD's application that applies what a model is served with.
-pub const APPLICATION: &str = "tenir-models";
+/// Argo CD's applications for models: the one that applies what models run
+/// on, and the one that applies what a model is served with.
+pub const APPLICATIONS: [&str; 2] = ["tenir-serving", "tenir-models"];
 
 /// One component that the plan wants: its pack, why, and its parameters.
 type Component = (&'static str, &'static str, BTreeMap<String, Parameter>);
@@ -303,6 +304,14 @@ fn one(
             parameters,
         ))
     };
+    // A namespace of one of these goes with everything in it when Tenir
+    // removes the pack.
+    if !has
+        && let Some(ForModels::Read(seen) | ForModels::Old(seen, _)) = facts
+        && let Some(namespace) = has_its_namespace(pack, seen)
+    {
+        return Pack::Held(taken_namespace(pack, namespace));
+    }
     if pack == MODEL_DOOR {
         let found = platform.and_then(|p| p.components.iter().find(|c| c.pack.as_str() == pack));
         return match door_parameters(packs, MODEL_DOOR, found, &inputs.issuer, None) {
@@ -355,15 +364,40 @@ fn one(
     }
 }
 
+/// The namespace that `pack` brings, and that goes with it.
+fn namespace_of(pack: &str) -> Option<&'static str> {
+    match pack {
+        KSERVE => Some("kserve"),
+        MODEL_DOOR => Some("tenir-models"),
+        PROMETHEUS => Some("tenir-prometheus"),
+        _ => None,
+    }
+}
+
+/// Why `pack` is not installed into `namespace`, which someone else made.
+pub fn taken_namespace(pack: &str, namespace: &str) -> String {
+    format!(
+        "the cluster has a namespace {namespace} that Tenir did not make, and a removal of {} would delete everything in it. Tenir installs nothing there: delete the namespace once nobody needs what is in it",
+        called(pack)
+    )
+}
+
+/// Whether the cluster has the namespace that `pack` brings from someone
+/// else, and which.
+pub(crate) fn has_its_namespace(pack: &str, seen: &Seen) -> Option<&'static str> {
+    namespace_of(pack).filter(|namespace| seen.namespaces.iter().any(|n| n == namespace))
+}
+
 /// The `kserve` pack's parameter for the kinds that the cluster had.
 const CRDS_IN_CLUSTER: &str = "crdsInCluster";
 
 /// Why Tenir's Prometheus cannot be installed, and what ops can do.
 pub const NO_STORAGE_CLASS: &str = "the cluster has no default StorageClass, and Tenir's Prometheus keeps its numbers on a volume of that class. Mark one as the default, or name a Prometheus of the cluster in the charter, as mustReuse.prometheus";
 
-/// Why Argo CD cannot have the application that applies the models: the
-/// cluster's own Argo CD, which Tenir does not change, lacks it, or Tenir's
-/// waits at a release whose files do not bring it.
+/// Why Argo CD cannot apply what models need: the cluster's own Argo CD,
+/// which Tenir does not change, lacks an application or does not let the
+/// keeper pin one, or Tenir's waits at another release, whose projects and
+/// applications are not those of this one.
 fn no_application(
     record: &Snapshot,
     cluster: &Name,
@@ -377,45 +411,57 @@ fn no_application(
         .and_then(|p| p.components.iter().find(|c| c.pack.as_str() == ARGO_CD));
     let Some(own) = own else {
         let reused = inputs.gitops_present || charter.must_reuse.gitops.is_some();
-        let placed = record
-            .platforms
-            .get(cluster)
-            .is_some_and(|p| !p.models.is_empty());
-        let placed = if placed {
-            ". Until then, no change of the models that are placed reaches the cluster"
-        } else {
-            ""
+        let seen = inputs.for_models.as_ref().and_then(ForModels::seen)?;
+        if !reused {
+            return None;
+        }
+        let (names, what) = match (seen.no_application.as_slice(), seen.unpinned.as_slice()) {
+            ([], []) => return None,
+            ([], names) => (names, "Tenir may not pin Argo CD's"),
+            (names, _) => (names, "Argo CD has no"),
         };
-        let lacks = inputs
-            .for_models
-            .as_ref()
-            .and_then(ForModels::seen)
-            .is_some_and(|seen| !seen.application);
-        return (reused && lacks).then(|| {
-            format!(
-                "the cluster's own Argo CD has no application {APPLICATION}, which applies what a model is served with, and Tenir does not change that Argo CD. Apply what `tenir install --cluster {cluster} --repository {} --gitops argo-cd --charter charter/{cluster}.yaml` prints for it: the project and the application {APPLICATION}, and the Role tenir-keeper-pin{placed}",
-                inputs.record_repository
-            )
-        });
+        let (applications, those) = match names {
+            [_] => ("application", "the project, the application"),
+            _ => ("applications", "the projects, the applications"),
+        };
+        return Some(format!(
+            "{what} {applications} {}, so no model can be placed. Run `tenir install --cluster {cluster} --repository {} --gitops argo-cd --charter charter/{cluster}.yaml` and apply {those} and the Role tenir-keeper-pin that it prints{}",
+            names.join(" and "),
+            inputs.record_repository,
+            until_then(record, cluster)
+        ));
     };
     let version = packs.get(ARGO_CD)?.pin.version();
-    if own.version == version || own.change.is_some() || brings_application(record, cluster) {
+    if own.version == version {
         return None;
     }
     let pinned = pin_of(charter, ARGO_CD, inputs)
         .map(|_| ", where the charter's pin holds it")
         .unwrap_or_default();
     Some(format!(
-        "Argo CD waits at {}{pinned}, and this release adds the application {APPLICATION}, which applies what a model is served with, only at {version}. Argo CD's upgrade comes first",
-        own.version
+        "Argo CD waits at {}{pinned}, and only {version} brings the projects and the applications {} as this release needs them. Argo CD's upgrade comes first",
+        own.version,
+        APPLICATIONS.join(" and ")
     ))
 }
 
-/// Whether the record itself has the models' application among what Argo CD
-/// applies.
-pub(crate) fn brings_application(record: &Snapshot, cluster: &Name) -> bool {
+/// What the models that are placed miss meanwhile.
+fn until_then(record: &Snapshot, cluster: &Name) -> &'static str {
+    let placed = record
+        .platforms
+        .get(cluster)
+        .is_some_and(|p| !p.models.is_empty());
+    if placed {
+        ". Until then, no change of the models that are placed reaches the cluster"
+    } else {
+        ""
+    }
+}
+
+/// Whether the record itself has `application` among what Argo CD applies.
+pub(crate) fn brings_application(record: &Snapshot, cluster: &Name, application: &str) -> bool {
     let prefix = format!("platform/{cluster}/system/{ARGO_CD}/");
-    let name = format!("name: {APPLICATION}");
+    let name = format!("name: {application}");
     record
         .files
         .iter()

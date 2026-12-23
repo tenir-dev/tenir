@@ -54,6 +54,14 @@ pub enum Error {
     Unpinned(String),
 }
 
+impl Error {
+    /// Whether the API server refused the request: the account lacks the
+    /// right.
+    pub fn refused(&self) -> bool {
+        matches!(self, Self::Kube(kube::Error::Api(status)) if status.code == 403)
+    }
+}
+
 /// A cluster client that can only read.
 #[derive(Clone)]
 pub struct Reader {

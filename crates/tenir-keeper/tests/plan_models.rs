@@ -51,7 +51,9 @@ fn seen() -> Seen {
         kserve: There::Nothing,
         router_kinds: Vec::new(),
         default_storage_class: Some("standard".into()),
-        application: false,
+        no_application: Vec::new(),
+        unpinned: Vec::new(),
+        namespaces: Vec::new(),
         served: Served::Read(Vec::new()),
     }
 }
@@ -448,28 +450,68 @@ fn the_door_in_front_of_models_trusts_the_issuer_the_cluster_names() {
 }
 
 #[test]
-fn a_reused_argo_cd_without_the_models_application_gets_no_model() {
-    let reused = |application: bool| Inputs {
-        gitops_present: true,
-        ..inputs(Seen {
-            application,
-            ..seen()
-        })
+fn a_reused_argo_cd_without_both_applications_and_the_right_gets_no_model() {
+    let reused = |lacks: &[&str], unpinned: &[&str]| {
+        let names = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+        Inputs {
+            gitops_present: true,
+            ..inputs(Seen {
+                no_application: names(lacks),
+                unpinned: names(unpinned),
+                ..seen()
+            })
+        }
     };
     let record = accepted();
-    let plan = planned(&record, &reused(false));
-    assert_eq!(installs(&plan), ["tenir"]);
-    assert_eq!(plan.held.len(), 4);
-    let why = said(&plan);
-    assert!(
-        why.contains("The cluster's own Argo CD has no application tenir-models")
-            && why.contains(
-                "`tenir install --cluster lab --repository https://github.com/acme/record.git --gitops argo-cd --charter charter/lab.yaml`"
-            ),
-        "{why}"
-    );
+    let run = "Run `tenir install --cluster lab --repository https://github.com/acme/record.git --gitops argo-cd --charter charter/lab.yaml` and apply";
+    let one = "the project, the application and the Role tenir-keeper-pin that it prints";
+    let both = "the projects, the applications and the Role tenir-keeper-pin that it prints";
+    for (lacks, unpinned, first, what) in [
+        (
+            &["tenir-models"][..],
+            &[][..],
+            "Argo CD has no application tenir-models",
+            one,
+        ),
+        (
+            &["tenir-serving"],
+            &[],
+            "Argo CD has no application tenir-serving",
+            one,
+        ),
+        (
+            &["tenir-serving", "tenir-models"],
+            &[],
+            "Argo CD has no applications tenir-serving and tenir-models",
+            both,
+        ),
+        (
+            &[],
+            &["tenir-models"],
+            "Tenir may not pin Argo CD's application tenir-models",
+            one,
+        ),
+        (
+            &[],
+            &["tenir-serving"],
+            "Tenir may not pin Argo CD's application tenir-serving",
+            one,
+        ),
+    ] {
+        let plan = planned(&record, &reused(lacks, unpinned));
+        assert_eq!(installs(&plan), ["tenir"], "{first}");
+        assert_eq!(plan.held.len(), 4, "{first}");
+        let why = said(&plan);
+        assert!(
+            why.contains(&format!(
+                "{first}, so no model can be placed. {run} {what}."
+            )),
+            "{why}"
+        );
+    }
+    let ready = reused(&[], &[]);
     assert_eq!(
-        installs(&planned(&record, &reused(true))),
+        installs(&planned(&record, &ready)),
         [
             "tenir",
             "cert-manager",
@@ -479,11 +521,32 @@ fn a_reused_argo_cd_without_the_models_application_gets_no_model() {
         ]
     );
     // One that is lost later holds the next model, and says so.
-    let record = installed(record.clone(), &planned(&record, &reused(true)));
-    assert_eq!(planned(&record, &reused(true)).no_model, None);
-    let plan = planned(&record, &reused(false));
-    assert!(plan.no_model.is_some() && plan.is_empty(), "{plan:#?}");
-    said(&plan);
+    let record = installed(record.clone(), &planned(&record, &ready));
+    assert_eq!(planned(&record, &ready).no_model, None);
+    for name in ["tenir-serving", "tenir-models"] {
+        let plan = planned(&record, &reused(&[name], &[]));
+        assert!(plan.no_model.is_some() && plan.is_empty(), "{plan:#?}");
+        said(&plan);
+    }
+}
+
+/// A namespace that someone else made, and that would go with the pack.
+#[test]
+fn nothing_is_installed_into_a_namespace_that_tenir_did_not_make() {
+    for namespace in ["kserve", "tenir-models", "tenir-prometheus"] {
+        let there = inputs(Seen {
+            namespaces: vec![namespace.into()],
+            ..seen()
+        });
+        nothing_for_models(
+            &planned(&accepted(), &there),
+            &format!(
+                "The cluster has a namespace {namespace} that Tenir did not make, and a removal of "
+            ),
+        );
+        // Tenir's own is in it once the platform has the pack.
+        assert_eq!(planned(&running(), &there).no_model, None, "{namespace}");
+    }
 }
 
 #[test]
@@ -503,7 +566,7 @@ fn an_argo_cd_that_waits_at_an_older_version_gets_no_model() {
     assert_eq!(names(&plan, Phase::Upgrade), ["argo-cd"]);
     assert_eq!(installs(&plan), ["tenir"]);
     assert!(
-        said(&plan).contains("Argo CD waits at v3.5.0, and this release adds the application"),
+        said(&plan).contains("Argo CD waits at v3.5.0, and only v3.6.1 brings the projects and the applications tenir-serving and tenir-models as this release needs them. Argo CD's upgrade comes first"),
         "{}",
         said(&plan)
     );
@@ -522,7 +585,8 @@ fn an_argo_cd_that_waits_at_an_older_version_gets_no_model() {
         "{:?}",
         plan.no_model
     );
-    // One whose files bring the application already is no reason to wait.
+    // One that applies models already waits too, for what this release brings;
+    // what is in place stays.
     let mut record = running();
     for component in &mut record.platforms.get_mut(&lab()).unwrap().components {
         if component.name.as_str() == "argo-cd" {
@@ -530,8 +594,9 @@ fn an_argo_cd_that_waits_at_an_older_version_gets_no_model() {
         }
     }
     let plan = planned(&record, &inputs(seen()));
-    assert_eq!(plan.no_model, None);
-    assert!(plan.blocked.is_empty(), "{:#?}", plan.blocked);
+    assert!(said(&plan).contains("Argo CD waits at v3.5.0"));
+    assert_eq!(names(&plan, Phase::Install), Vec::<String>::new());
+    assert_eq!(names(&plan, Phase::Remove), Vec::<String>::new());
 }
 
 #[test]
