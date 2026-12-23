@@ -1,0 +1,15 @@
+[
+{"type": "directory", "oid": "d1c63dfb718ae8d51edaf51a2a4648ed4838d3c4", "size": 0, "path": ".eval_results"},
+{"type": "file", "oid": "1cca96d18f95ececc0f11e5ee4a448bd7199039c", "size": 182, "path": ".eval_results/mmmu_pro.yaml"},
+{"type": "file", "oid": "ddcb389f1c4efd0f6ec18e8925435134b04580da", "size": 1708, "path": ".gitattributes"},
+{"type": "file", "oid": "abf7c941ad9bb8d4fe2e350b6e6bf0e3ba05a28d", "size": 27963, "path": "README.md"},
+{"type": "file", "oid": "4741bf6e4132ba23a5537f9d6e74e9a6d613d7cd", "size": 18683, "path": "chat_template.jinja"},
+{"type": "file", "oid": "5f291aa9973fbb38982f9bade924989edc7b895d", "size": 4621, "path": "config.json"},
+{"type": "file", "oid": "e605bb4523b1462ea9d9a3810b9e3ecf7ab7b1f6", "size": 208, "path": "generation_config.json"},
+{"type": "file", "oid": "94f1eafb6ade186be3af284d46ae0f865c10c81f", "size": 49784788364, "lfs": {"oid": "eeef8791537bc04f110967c513149e037d2a9ae97d49add7291ebfa62806bbfa", "size": 49784788364, "pointerSize": 136}, "xetHash": "b860ca5d6a139707f8a126ae91609835515fdabe4a8efb349e8443b83679d67c", "path": "model-00001-of-00002.safetensors"},
+{"type": "file", "oid": "d37deafb2b6aae0bb5e86c680c03d066f4bfd946", "size": 12761549884, "lfs": {"oid": "018912220f559f7025d60333e0996183cd538aa77ad6f4988a89ce47be681f10", "size": 12761549884, "pointerSize": 136}, "xetHash": "86a7a9549f0f229d5c33a488dcd0e745fba2789ea0c68778969e8a9fb4a45ffd", "path": "model-00002-of-00002.safetensors"},
+{"type": "file", "oid": "17fcef4a0ceb639c8ad4e2f7719f70aaff7de63b", "size": 120246, "path": "model.safetensors.index.json"},
+{"type": "file", "oid": "5465974d23e1eca2c46c2809b26c997946ce0d90", "size": 1689, "path": "processor_config.json"},
+{"type": "file", "oid": "1ff9f3e3439a939b971f9919e821bf87e835a503", "size": 32169626, "lfs": {"oid": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f", "size": 32169626, "pointerSize": 133}, "xetHash": "c62336ad134cad6f154d84eb0e5a5fa9ca17cd665ef3ba5ac4fd02b1486760b4", "path": "tokenizer.json"},
+{"type": "file", "oid": "6068e357379d36f823c377e30efb101fa2c67fe4", "size": 3082, "path": "tokenizer_config.json"}
+]

@@ -1,0 +1,4 @@
+[
+{"type": "file", "oid": "01", "size": 2, "path": "config.json"},
+{"type": "file", "oid": "02", "size": 54900000000, "path": "model.safetensors"}
+]
