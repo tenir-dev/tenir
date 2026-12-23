@@ -854,7 +854,7 @@ down() {
   fi
   if "${person[@]}" "${run}/bin/tenir" onboard down --yes --kubeconfig "${kubeconfig}" --context "${context}" \
     </dev/null >"${logs}/down.log" 2>&1; then
-    pass "tenir onboard down took Tenir off the cluster: $(tail -n 1 "${logs}/down.log")"
+    pass "tenir onboard down took Tenir off the cluster: $(grep -m 1 '^Tenir ' "${logs}/down.log")"
   else
     fail "tenir onboard down did not take Tenir off the cluster: $(tail -n 1 "${logs}/down.log")"
   fi

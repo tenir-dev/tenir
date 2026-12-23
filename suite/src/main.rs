@@ -4,6 +4,7 @@
 //! Tenir's suite: scenarios against the kind cluster that
 //! `suite/cluster/up.sh` made. `suite/run.sh` runs it.
 
+mod acceptance;
 mod browser;
 mod cluster;
 mod images;
@@ -28,29 +29,11 @@ async fn main() -> ExitCode {
     // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    // `--list`: the scenarios a full run takes on the cluster
-    // `suite/cluster/up.sh` makes, of TENIR_SUITE_NODES nodes, one when
-    // unset. What it leaves out goes to the standard error, one line each.
-    if std::env::args().nth(1).as_deref() == Some("--list") {
-        let nodes = match std::env::var("TENIR_SUITE_NODES") {
-            Err(_) => 1,
-            Ok(n) if n.is_empty() => 1,
-            Ok(n) => match n.parse::<usize>() {
-                Ok(n) if n > 0 => n,
-                _ => {
-                    eprintln!("TENIR_SUITE_NODES is {n:?}, not a number of nodes");
-                    return ExitCode::from(2);
-                }
-            },
-        };
-        let (run, left) = scenarios::full_run(nodes);
-        for name in run {
-            println!("{name}");
-        }
-        for name in left {
-            eprintln!("left out {name}: {}", scenarios::too_few_nodes(name, nodes));
-        }
-        return ExitCode::SUCCESS;
+    // `--acceptance …`: a release's acceptance, a group at a time, and its
+    // table. suite/acceptance.sh calls it.
+    if std::env::args().nth(1).as_deref() == Some("--acceptance") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return acceptance::main(&args);
     }
     // `--check-logs <dir>`: logs are kept only when the secret filter would
     // find nothing in them.

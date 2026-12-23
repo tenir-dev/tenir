@@ -37,10 +37,13 @@ pub async fn open_local(
     let opened = host.open_change_as(change, login)?;
     let status = host.change(&opened).await?;
     if status.gate != Gate::Passed {
+        let why = match status.gate {
+            Gate::Failed { summary } => format!("the gate did not pass it: {summary}"),
+            _ => "the gate has not judged it yet".to_owned(),
+        };
         bail!(
-            "pull request #{} waits on the gate: {:?}",
-            opened.number,
-            status.gate
+            "nothing has changed: pull request #{} is open, and {why}",
+            opened.number
         );
     }
     host.merge(&opened).await?;
@@ -221,8 +224,9 @@ impl GitHub {
         .await?)
     }
 
-    /// The parts of the record an action reads: the charter, the decisions
-    /// and the workloads' files.
+    /// The parts of the record an action reads: the charter, the decisions,
+    /// the workloads' files, and each cluster's `platform.yaml`, which says
+    /// whether an agent is placed. The generated tree beside it is left out.
     pub async fn record(&self) -> anyhow::Result<Snapshot> {
         let mut files = std::collections::BTreeMap::new();
         for dir in ["charter/", "decisions/", "workloads/"] {
@@ -230,6 +234,12 @@ impl GitHub {
                 if let Some(bytes) = self.read(&path).await? {
                     files.insert(path, bytes);
                 }
+            }
+        }
+        for path in self.list("platform/").await? {
+            let is_platform = path.ends_with("/platform.yaml") && path.matches('/').count() == 2;
+            if is_platform && let Some(bytes) = self.read(&path).await? {
+                files.insert(path, bytes);
             }
         }
         let (record, _) = Snapshot::from_files(files);

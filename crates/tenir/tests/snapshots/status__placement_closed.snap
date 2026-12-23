@@ -3,6 +3,7 @@ source: crates/tenir/tests/status.rs
 expression: platform
 ---
 lab: Tenir [version], waiting on a person at aa5236b: #79 was closed without a merge; 8 ticks, the last at 2026-12-04T21:41:12Z
+1 workload is unmet.
 
 Components
   NAME             VERSION               WHY

@@ -14,8 +14,8 @@ Search
 Search workloads, decisions and the changelog Search Ask
 Platform · lab
 Tenir on this cluster
-Tenir has nothing to do right now.
-Holding and releasing Tenir, and pinning a component, are done in your own name, which is off in this console: run tenir hold, tenir release or tenir pin, or change the charter in Git.
+1 change waits for approval and 1 workload is unmet. Tenir has nothing to do on its own.
+Holding and releasing Tenir, and pinning a component, are done in your own name, which is off in this console: run tenir hold --cluster lab, or tenir release or tenir pin in the same way, or change the charter in Git.
 Waiting for ops
 claims/intake is unmet · Its 06:30 run ended out of memory.
 Decision for ops: intake needs 3Gi per run, and claims has 2Gi of its 4Gi left. Raise claims' share? answer

@@ -232,6 +232,7 @@ expression: collection
       "memoryBytes": 2585788416
     }
   },
+  "podsIn": [],
   "storageClasses": {
     "source": "GET /apis/storage.k8s.io/v1/storageclasses",
     "at": "2026-11-17T00:00:00Z",

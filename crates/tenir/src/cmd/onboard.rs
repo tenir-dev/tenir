@@ -16,6 +16,7 @@ mod approve;
 mod apps;
 mod cluster;
 mod credentials;
+mod down;
 mod exec;
 mod finding;
 mod gate;
@@ -71,9 +72,9 @@ pub enum Command {
     /// Read GitHub, the cluster and the registry, and print
     /// what is there and the plan to "kept". It changes nothing.
     Discover,
-    /// Remove from the cluster what onboarding installed on it, as `tenir
-    /// install --uninstall` lists it, through the context. The cluster, the
-    /// registry and the record stay. It asks first, unless `--yes`.
+    /// Take Tenir off the cluster, and say what was removed, what stays and
+    /// whether it is ready. The platform Tenir built, the registry and the
+    /// record stay. It asks first, unless `--yes`.
     Down,
     /// The step to do now: what it is, who does it, the command, why, and
     /// what waits on you first. It changes nothing.
@@ -278,7 +279,7 @@ pub fn run(args: &Onboard) -> anyhow::Result<ExitCode> {
         .context("starting the async runtime")?;
     let ran = match args.command {
         Some(Command::Discover) => runtime.block_on(discover(&args.options)),
-        Some(Command::Down) => runtime.block_on(down(&args.options)),
+        Some(Command::Down) => runtime.block_on(down::down(&args.options)),
         Some(Command::Next) => runtime.block_on(next::next(&args.options)),
         Some(Command::Status) => runtime.block_on(next::status(&args.options)),
         Some(Command::Guide) => {
@@ -1278,103 +1279,6 @@ fn status(stopped: Option<&Stopped>) -> u8 {
     }
 }
 
-/// Removes from the person's cluster what the step `install` put there, as
-/// `tenir install --uninstall` lists it, through the context it was
-/// installed through. The cluster, the registry and the record stay; the
-/// steps whose result lived in the cluster are undone, so that a run again
-/// copies the images and installs Tenir. Exits with 2 when it waits on the
-/// person's word.
-async fn down(options: &Options) -> anyhow::Result<ExitCode> {
-    let resolved = resolve(options)?;
-    let cluster = resolved.cluster.clone();
-    let Some(mut state) = resolved.state.clone() else {
-        print(&format!(
-            "Nothing to take down: nothing of {cluster} is being onboarded on this machine.\n"
-        ));
-        return Ok(ExitCode::SUCCESS);
-    };
-    let installed = state.is_done(StepId::Install) || state.keeper.is_some();
-    let Some(context) = state.chosen.context.clone().filter(|_| installed) else {
-        print(&format!(
-            "Nothing to take down: onboarding has not installed Tenir on {cluster}. Tenir created no cluster and no registry, so there is nothing else to remove.\n"
-        ));
-        return Ok(ExitCode::SUCCESS);
-    };
-    let kubeconfig = state.chosen.kubeconfig.clone();
-    // The registry's Secrets in Tenir's namespace go with it, and a run
-    // again waits until they are made again.
-    let namespace = super::registry_secrets::namespace();
-    let names = registry_secrets(&state);
-    let one = names.as_ref().is_some_and(|names| names.len() == 1);
-    let secrets = names
-        .as_deref()
-        .map(|names| format!("{} in {namespace}", secrets_named(names)));
-    let question = format!(
-        "Remove Tenir from the cluster {cluster}, through the context {context}: Argo CD's applications and projects of the record, the keeper's namespace and its reader?{} The cluster, what the record built on it, the registry and the record stay.",
-        secrets
-            .as_deref()
-            .map(|secrets| format!(
-                " {secrets} {} with that namespace.",
-                if one { "goes" } else { "go" }
-            ))
-            .unwrap_or_default()
-    );
-    if !options.yes {
-        let interactive = !options.json && std::io::IsTerminal::is_terminal(&std::io::stdin());
-        if !interactive || !run::ask(&question)? {
-            print(&format!(
-                "tenir onboard down asks first: {question} Nothing was removed. Run it with --yes once you agree.\n"
-            ));
-            return Ok(waits());
-        }
-    }
-    let say = |line: &str| print(&format!("{line}\n"));
-    let gone = install::remove(kubeconfig.as_deref(), &context, &say).await?;
-    state.agreed.cluster = None;
-    // What lived in the cluster goes with Tenir: Tenir installed, the
-    // keeper's Service that the context named, and the sample task kept
-    // there. The images stay in the person's registry, and are found again.
-    // What the record shows stays done: the declaration, and the build and
-    // the placement it holds.
-    state.images = None;
-    state.keeper = None;
-    for step in [
-        StepId::Images,
-        StepId::Install,
-        StepId::Context,
-        StepId::Kept,
-    ] {
-        state.undo(step);
-    }
-    resolved.store.save(&state)?;
-    if let Some(mut login_context) = crate::cmd::login::context()?
-        && login_context.keeper.is_some()
-    {
-        login_context.keeper = None;
-        crate::cmd::login::save_context(&login_context)?;
-    }
-    let removed = if gone.is_empty() {
-        "nothing: none of what Tenir installs was there".to_owned()
-    } else {
-        gone.join(", ")
-    };
-    let again = match secrets {
-        Some(secrets) if gone.contains(&format!("Namespace {namespace}")) => format!(
-            "{secrets} went with that namespace. The cluster, the registry and the record stay, and tenir onboard installs Tenir again once {} made there again, and gives the commands that make {}.",
-            if one { "it is" } else { "they are" },
-            if one { "it" } else { "them" }
-        ),
-        _ => {
-            "The cluster, the registry and the record stay, and tenir onboard installs Tenir again."
-                .to_owned()
-        }
-    };
-    print(&format!(
-        "Removed from {cluster}, through the context {context}: {removed}. {again}\n"
-    ));
-    Ok(ExitCode::SUCCESS)
-}
-
 /// The registry's Secrets that the state names, which are in Tenir's
 /// namespace; `None` when no registry is chosen.
 fn registry_secrets(state: &State) -> Option<Vec<String>> {
@@ -1387,14 +1291,6 @@ fn registry_secrets(state: &State) -> Option<Vec<String>> {
             .map(str::to_owned)
             .collect(),
     )
-}
-
-/// `The registry's Secret <name>`, or `The registry's Secrets <a>, <b>`.
-fn secrets_named(names: &[String]) -> String {
-    match names {
-        [one] => format!("The registry's Secret {one}"),
-        _ => format!("The registry's Secrets {}", names.join(", ")),
-    }
 }
 
 #[cfg(test)]

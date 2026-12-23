@@ -74,7 +74,7 @@ The [security model](../security-model.md) is the one place that says who may do
 - **Kubernetes holds the rest.** Roles, Pod Security, quotas, network policies and Agent Substrate's egress gateway carry the limits whatever Tenir's code does ([what runs where](../security-model.md#what-runs-where-and-with-what-rights)).
 - **No secret is in the record**, and the keeper reads no Secret but those the charter names for the crews' webhooks and for the models' files. Text passes through the secret filter before it reaches an engine job, `/status`, a card or a notification ([secrets](../security-model.md#secrets)).
 - **A workload reaches only what its reach names**, by host name, and never holds a credential: the gateway adds it outside the sandbox ([reach](../security-model.md#reach)).
-- **Ops can stop Tenir** with one pull request, `tenir hold`, and runs go on ([hold](../security-model.md#hold)).
+- **Ops can stop Tenir** with one pull request, `tenir hold`, once they merge it, and scheduled runs go on ([hold](../security-model.md#hold)).
 
 What this does not protect against is listed in the security model, and summed up in [11. Risks and technical debts](11-risks-and-technical-debts.md).
 

@@ -147,6 +147,17 @@ pub trait GitOpsEngine: Sync {
         revision: &str,
     ) -> impl Future<Output = Result<Applied, Error>> + Send;
 
+    /// Since when the engine has had `app`: it applied nothing of it before,
+    /// as after Tenir was taken off the cluster and installed again. `None`
+    /// when the engine does not say.
+    fn since(
+        &self,
+        app: &AppRef,
+    ) -> impl Future<Output = Result<Option<jiff::Timestamp>, Error>> + Send {
+        let _ = app;
+        async { Ok(None) }
+    }
+
     /// What the engine reports for `objects` of `app` against `revision`.
     /// Without a reading of each object, the whole application stands for
     /// each: all applied, and every wave done, once it is synced and

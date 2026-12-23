@@ -195,6 +195,65 @@ fn the_keeper_runs_this_release() {
     );
 }
 
+/// The printed command for the record's Secret, run in a shell where
+/// `kubectl` answers with an address: it deletes the Secret for the record
+/// that `--repository` names, and no other.
+#[cfg(unix)]
+#[test]
+fn uninstalling_deletes_the_secret_of_this_record_alone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let folder = tempfile::tempdir().expect("a folder");
+    let kubectl = folder.path().join("kubectl");
+    std::fs::write(
+        &kubectl,
+        "#!/bin/sh\ncase \"$*\" in *\" delete \"*) echo \"$*\" ;; *) printf %s \"$HELD\" ;; esac\n",
+    )
+    .expect("kubectl");
+    std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let line = |more: &[&str]| -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_tenir"))
+            .args(["install", "--cluster", "lab", "--uninstall"])
+            .args(more)
+            .output()
+            .expect("tenir runs");
+        let text = String::from_utf8(output.stdout).expect("UTF-8");
+        text.lines()
+            .find(|l| l.starts_with("if kubectl"))
+            .expect("the command for the Secret")
+            .to_owned()
+    };
+    let deleted = |line: &str, held: &str| -> bool {
+        let path = std::env::var("PATH").unwrap_or_default();
+        let output = Command::new("sh")
+            .args(["-c", line])
+            .env("PATH", format!("{}:{path}", folder.path().display()))
+            .env("HELD", held)
+            .output()
+            .expect("sh runs");
+        let said = String::from_utf8(output.stdout).expect("UTF-8");
+        assert!(held.is_empty() || !said.contains(held), "{said}");
+        said == "-n argocd delete secret tenir-record-repository --ignore-not-found\n"
+    };
+    for given in [
+        "https://github.com/acme/record",
+        "https://github.com/acme/record.git",
+        "https://github.com/acme/record/",
+    ] {
+        let line = line(&["--repository", given]);
+        for (held, goes) in [
+            ("https://github.com/acme/record.git", true),
+            ("https://github.com/Acme/record", true),
+            ("https://github.com/acme/record-2.git", false),
+            ("https://github.com/acme/other", false),
+            ("", false),
+        ] {
+            assert_eq!(deleted(&line, held), goes, "{given}, {held}: {line}");
+        }
+    }
+    // Printed without the record, it deletes nothing as it is.
+    assert!(!deleted(&line(&[]), "https://github.com/acme/record.git"));
+}
+
 #[test]
 fn uninstalling_says_what_to_delete_in_order_and_what_stays() {
     let output = Command::new(env!("CARGO_BIN_EXE_tenir"))
@@ -213,6 +272,12 @@ fn uninstalling_says_what_to_delete_in_order_and_what_stays() {
     assert!(
         commands[0].contains("delete application"),
         "Argo CD stops applying the record before the keeper goes"
+    );
+    let of_the_secret = text.find("if kubectl -n argocd get secret").expect("said");
+    assert!(
+        text.find("delete appproject") < Some(of_the_secret)
+            && Some(of_the_secret) < text.find("delete namespace tenir-system"),
+        "Argo CD follows nothing of the record once it can no longer read it"
     );
     assert!(commands[2].contains("delete rolebinding,role tenir-keeper-pin"));
     assert!(commands[3].contains("delete namespace tenir-system"));

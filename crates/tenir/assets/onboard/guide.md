@@ -85,4 +85,4 @@ tenir onboard status --json
 
 ## 4. When the task is kept
 
-Tell the person what they now have, as listed at the top. In a new shell, `tenir status` shows what Tenir keeps. Later, `tenir onboard down` removes Tenir from the cluster, after asking; the cluster, the registry and the record stay.
+Tell the person what they now have, as listed at the top. In a new shell, `tenir status` shows what Tenir keeps. Later, `tenir onboard down` takes Tenir off the cluster, after asking, and says what stays: the platform, the registry and the record. Read what it says first to the person before you pass `--yes`: it names what only Tenir can finish.

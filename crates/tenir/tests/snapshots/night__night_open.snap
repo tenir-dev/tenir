@@ -1,0 +1,6 @@
+---
+source: crates/tenir/tests/night.rs
+expression: top
+---
+lab: Tenir X, with nothing to do on its own at 3f9c2e1; 1 ticks, the last at 2026-11-21T02:14:31Z
+1 decision waits for an answer and 1 workload is unmet.

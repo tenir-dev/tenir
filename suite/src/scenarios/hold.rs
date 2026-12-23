@@ -56,7 +56,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     println!("  held: {status:?}");
     ensure!(
         matches!(status, Status::Held { .. }),
-        "the keeper went on: {status:?}"
+        "ops held the platform, and the keeper went on: {status:?}"
     );
     let reference = ChangeRef {
         number: change,
@@ -75,7 +75,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     );
     ensure!(
         matches!(keeper.tick().await, Status::Held { .. }),
-        "the keeper went on"
+        "ops held the platform, and the keeper went on"
     );
 
     commit(

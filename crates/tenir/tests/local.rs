@@ -191,9 +191,9 @@ async fn a_decision_is_answered_once_by_its_crew() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&out.stdout)
-            .starts_with("20261120-growth-memory is answered: keep-limit, in pull request #")
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "20261120-growth-memory is answered: keep-limit. #1 is merged.\nTenir goes by it from its next pass on.\n"
     );
     let out = decide("raise-allocation", "bob");
     assert!(!out.status.success());
@@ -242,6 +242,17 @@ async fn ops_hold_pin_and_release_a_charter_in_their_name() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(charter_of(&host).await.is_held());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Tenir is held on lab. #1 is merged.\nIt changes nothing from its next pass on. Scheduled runs go on.\n"
+    );
+    // Held already: the record says so, and the second one changes nothing.
+    let out = tenir(&[&["hold"][..], &at("avery")[..]].concat());
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Tenir is held on lab already. #2 changed nothing.\n"
+    );
 
     let out = tenir(
         &[
@@ -263,6 +274,10 @@ async fn ops_hold_pin_and_release_a_charter_in_their_name() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ax is pinned at 68877621f9e2 until 2027-01-31. #3 is merged.\nTenir is held on lab, and goes by the pin once ops release it.\n"
+    );
     let pins = charter_of(&host).await.pins;
     assert_eq!(pins.len(), 1);
     assert_eq!(pins[0].component.as_str(), "ax");
@@ -280,6 +295,10 @@ async fn ops_hold_pin_and_release_a_charter_in_their_name() {
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Tenir is released on lab. #4 is merged.\nIt goes on from its next pass. Its open pull requests are built again, and need their approvals again.\n"
     );
     let released = charter_of(&host).await;
     assert!(!released.is_held());
@@ -337,6 +356,12 @@ async fn a_workload_is_retired_by_its_team() {
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .starts_with("growth/release-notes is retired. #1 is merged.\n"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
     );
     let head = host.head().await.unwrap();
     let (record, errors) = tenir_record::Snapshot::from_git(host.repository(), &head.0).unwrap();

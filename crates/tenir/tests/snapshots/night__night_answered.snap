@@ -1,0 +1,6 @@
+---
+source: crates/tenir/tests/night.rs
+expression: keeper.top().await
+---
+lab: Tenir X, with nothing to do on its own at 3f9c2e1; 3 ticks, the last at 2026-11-21T02:14:31Z
+1 workload is unmet.

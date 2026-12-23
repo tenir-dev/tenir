@@ -171,9 +171,13 @@ A decision is a file under `decisions/` that Tenir opens when it needs a crew to
 
 Who may use it: the crew that owns the decision, as its `owner` names it.
 
-```bash
-tenir decide upgrade-ax-28c414720e32-prove-check retry
+```console
+$ tenir decide upgrade-ax-28c414720e32-prove-check retry
+upgrade-ax-28c414720e32-prove-check is not answered yet. To answer it with retry, merge #41: https://github.com/acme/record/pull/41
+Until then Tenir does not act on it. Merge #41 yourself once the gate has passed.
 ```
+
+`tenir status` prints this command for each option of an open decision, ready to paste.
 
 ## `tenir declare`
 
@@ -337,7 +341,7 @@ With `--apply` and `--context`, it applies them itself instead of printing them,
 
 It writes no Secret for the snapshot store: you make the one the charter's `snapshotStorage` names, in `ate-system`, as [onboarding by hand](../guides/onboarding-by-hand.md#7-install-tenir-on-the-cluster) shows. It writes no registry Secret either: with `--charter`, the keeper reads the registry with the Secret the charter's `registry` names, and Tenir's service accounts name its pull secret, as the record renders them afterwards. You make each of them in `tenir-system`, with the rights you choose, before the keeper starts.
 
-With `--uninstall`, it prints the commands that remove Tenir instead, in order, and what stays. See [Uninstalling](../guides/uninstalling.md).
+With `--uninstall`, it prints the commands that remove Tenir instead, in order, and what stays. With `--repository` too, the command that deletes Argo CD's Secret for the record, `tenir-record-repository`, is ready to run: it deletes the Secret only when it is for that repository. See [Uninstalling](../guides/uninstalling.md).
 
 | Flag | Meaning |
 | --- | --- |
@@ -367,7 +371,7 @@ Stop every change Tenir makes to a cluster, in your name; ops only.
 tenir hold [OPTIONS] --cluster <CLUSTER>
 ```
 
-It opens a pull request that sets the charter's `state` to `held`. Once it has merged, the keeper opens and merges nothing, and the gate fails every pull request from Tenir. Runs go on. [`tenir release`](#tenir-release) undoes it.
+It opens a pull request that sets the charter's `state` to `held`. Until you merge it, Tenir is not held and can still change the cluster. Once it has merged, the gate fails every pull request from Tenir, and from its next pass on the keeper opens and merges nothing. Scheduled runs go on; a run that someone asks for does not start. [`tenir release`](#tenir-release) undoes it.
 
 | Flag | Meaning |
 | --- | --- |
@@ -376,9 +380,13 @@ It opens a pull request that sets the charter's `state` to `held`. Once it has m
 
 Who may use it: ops only.
 
-```bash
-tenir hold --cluster lab
+```console
+$ tenir hold --cluster lab
+Tenir is not held on lab yet. To hold it, merge #42: https://github.com/acme/record/pull/42
+Until then Tenir can still change lab. Merge #42 yourself once the gate has passed.
 ```
+
+`tenir status` says `held by ops` once the keeper has read it. On a cluster that is held already, the command says so, and that its pull request changes nothing.
 
 ## `tenir keeper`
 
@@ -498,7 +506,11 @@ When a step of the build fails, the keeper undoes the build in a pull request th
 
 The step `kept` waits until the sample task is kept, by the keeper's own rule read from the record's main branch: placed as it was accepted, and its latest proof ended `done`. A proof that failed ends the run with the keeper's reason. An entry of the changelog opened before the step `preflight` read the cluster is of an earlier cluster of the same name, and does not count. A file on the main branch that does not read stops the run, as it stops the keeper.
 
-Run again, a step finds what it made and goes on. `tenir onboard down` removes from the cluster what `tenir install --uninstall` lists, through the context Tenir was installed through, after asking, or with `--yes`: Argo CD's applications and projects of the record, the keeper's namespace, and its cluster-wide reader. The registry's Secrets that you made in `tenir-system` go with that namespace, and it says so, by their names: a run again holds the step `install` back until you make them again, and gives the commands that make them. It never deletes a cluster. What the record built on the cluster stays, as does Argo CD, and the uninstall's own list says how to remove them. The steps whose result lived in the cluster are undone: `images`, `install`, the keeper's Service that `context` kept, which leaves the context, and `kept`; `tenir onboard` then pins Tenir's image and installs Tenir again. The steps that the record shows stay done: the declaration, and the build and the placement it holds. The choices stay, among them the context and the registry. The record repository, its gate and the two apps stay on GitHub, for you to delete. A state that an earlier release left, when onboarding made a kind cluster and the gate's runner on this machine, is refused, with what to do: take them down with that release's `tenir onboard down`, move the state away, and onboard again with `--context`.
+Run again, a step finds what it made and goes on. `tenir onboard down` removes from the cluster what `tenir install --uninstall` lists, through the context Tenir was installed through, after asking, or with `--yes`: Argo CD's applications and projects of the record, the Secret `tenir-record-repository` that Argo CD read it with, the keeper's right to pin them, the keeper's namespace, and its cluster-wide reader. So no key of Tenir's GitHub App stays in the cluster. A Secret `tenir-record-repository` for another repository stays, and it says so. The Secrets that you made in `tenir-system` go with that namespace, and it says so, by their names: a run again holds the step `install` back until you make the registry's again, and gives the commands that make them. It never deletes a cluster. What the record built on the cluster stays, as does Argo CD: [Uninstalling](../guides/uninstalling.md#remove-what-stays) says how to remove them.
+
+Before it removes anything, `down` reads the cluster and the record's open pull requests and `platform.yaml`. When a failed first build waits to be undone, or a build, an upgrade, a removal or a change of settings is under way, or something of the platform is not ready, it says so first, with `--yes` too, and what to do to have it finished. When it cannot read the record, it says that. None of these stops it. Afterwards it says what was removed, what stays and whether that is ready, and what to do next. When Kubernetes takes more than two minutes to delete the namespace, it says that it is not gone yet; `tenir onboard` waits for that too before it installs. When a removal is refused part way, it says what went, and running it again goes on.
+
+After `down`, the steps whose result lived in the cluster are undone: `images`, `install`, the keeper's Service that `context` kept, which leaves the context, and `kept`; `tenir onboard` then pins Tenir's image and installs Tenir again. The steps that the record shows stay done: the declaration, and the build and the placement it holds. The choices stay, among them the context and the registry. The record repository, its gate and the two apps stay on GitHub, for you to delete. A state that an earlier release left, when onboarding made a kind cluster and the gate's runner on this machine, is refused, with what to do: take them down with that release's `tenir onboard down`, move the state away, and onboard again with `--context`.
 
 What is done and what was chosen are kept in `~/.config/tenir/onboard/<cluster>.json`, beside `login.json`, readable by you alone; `$TENIR_HOME/onboard/` when `TENIR_HOME` is set. The apps' keys go into files in `onboard/<cluster>/` beside it, and the state holds their paths: never a key, a token or a client secret, and it refuses to write a state that holds one. The registry's Secrets are kept by their names; Tenir reads none of them, so a Secret you replace serves the next step. A choice changes with its flag until the step that depends on it is done: the owner, the repository and the team until the record repository is created; the registry, its mirror, its Secrets and the settings for snapshots until the record's charter names them, then in a pull request to the charter; the nodes' image credential provider until the record repository is created; the context until Tenir is installed through it, then `tenir onboard down` first. Another `--image-repository` sets the gate up again and pins Tenir's image anew, until Tenir is installed.
 
@@ -567,8 +579,10 @@ It opens a pull request that adds the pin to the charter's `pins`, editing the c
 
 Who may use it: ops only.
 
-```bash
-tenir pin ax 28c414720e32 --cluster lab --until 2027-01-31 --reason "Stay on the commit our scenarios passed on"
+```console
+$ tenir pin ax 28c414720e32 --cluster lab --until 2027-01-31 --reason "Stay on the commit our scenarios passed on"
+ax is not pinned yet. To pin it at 28c414720e32 until 2027-01-31, merge #43: https://github.com/acme/record/pull/43
+Until then Tenir can still change ax. Merge #43 yourself once the gate has passed.
 ```
 
 ## `tenir preflight`
@@ -617,7 +631,7 @@ Let Tenir change a held cluster again, in your name; ops only.
 tenir release [OPTIONS] --cluster <CLUSTER>
 ```
 
-It opens a pull request that sets the charter's `state` back to `active`. Once it has merged, the keeper goes on from where it stopped.
+It opens a pull request that sets the charter's `state` back to `active`. Until you merge it, Tenir stays held. Once it has merged, the keeper goes on from where it stopped, from its next pass.
 
 | Flag | Meaning |
 | --- | --- |
@@ -626,8 +640,10 @@ It opens a pull request that sets the charter's `state` back to `active`. Once i
 
 Who may use it: ops only.
 
-```bash
-tenir release --cluster lab
+```console
+$ tenir release --cluster lab
+Tenir is still held on lab. To release it, merge #44: https://github.com/acme/record/pull/44
+Until then it changes nothing there. Merge #44 yourself once the gate has passed.
 ```
 
 ## `tenir render`
@@ -672,8 +688,10 @@ An agent still tried before it serves comes off as a task does: once its files a
 
 Who may use it: a member of the workload's team.
 
-```bash
-tenir retire growth/notes-agent
+```console
+$ tenir retire growth/notes-agent
+growth/notes-agent is not retired yet. To retire it, merge #45: https://github.com/acme/record/pull/45
+Until then it stays as it is. Merge #45 yourself once the gate has passed.
 ```
 
 ## `tenir login`
@@ -779,7 +797,7 @@ Show the platform, or one workload's card, state, runs and decisions, through th
 tenir status [OPTIONS] [WORKLOAD]
 ```
 
-Without a workload, it shows the platform as the keeper last saw it: its last tick, each component with its version and why it is there, what the charter's pins hold back, the open decisions, Tenir's pull requests that a person closed, and every workload's state. For a closed pull request it says how to let Tenir go on: reopen it. If its branch was deleted, GitHub's "Restore branch" on the pull request comes first. If the record holds the decline, its changelog entry goes from `main` first, in a pull request. While the platform is built, the first line names the step it is at, and when something of that step waits, the second names the one thing that explains it best, such as a volume claim, a pod that fits on no node, an image that cannot be pulled or a container that keeps crashing. It quotes the cluster's reason, without secrets and cut to a readable length, and says what to do and whether waiting may cure it. When the cluster gives no reason, it says what still waits and nothing more. When the keeper has nothing else to do, its line says that it waits on a person, and a workload whose placement was closed names that pull request. When a door install that is already open, and that `main` moved past, waits until the keeper can read which issuer the cluster's API server names for service account tokens, its line reads `waiting on #<n>, <title>: <why>`, with the time left. The keeper waits for that read for an hour at most, and then catches the change up like any pull request the record no longer leads to. While GitHub says that the rate limit of Tenir's app is reached, it also says until when the keeper's requests to GitHub wait: GitHub names the time, and the keeper goes on then. With a workload, it shows that workload's card, its state and why, its recent runs and its open decisions. A workload that has not run on its own yet has its latest proof named among its recent runs.
+Without a workload, it shows the platform as the keeper last saw it: its last tick, to the second, how many decisions, approvals and unmet workloads are open beside it, each component with its version and why it is there, what the charter's pins hold back, the open decisions, Tenir's pull requests that a person closed, and every workload's state. For a closed pull request it says how to let Tenir go on: reopen it. If its branch was deleted, GitHub's "Restore branch" on the pull request comes first. If the record holds the decline, its changelog entry goes from `main` first, in a pull request. Each option of an open decision has under it the `tenir decide` command that takes it. The keeper's line says `idle` only when nothing is open. While the platform is built, the first line names the step it is at, and when something of that step waits, the second names the one thing that explains it best, such as a volume claim, a pod that fits on no node, an image that cannot be pulled or a container that keeps crashing. It quotes the cluster's reason, without secrets and cut to a readable length, and says what to do and whether waiting may cure it. When the cluster gives no reason, it says what still waits and nothing more. When the keeper has nothing else to do than a pull request that a person closed, its line says that it waits on a person, and a workload whose placement was closed names that pull request. When a door install that is already open, and that `main` moved past, waits until the keeper can read which issuer the cluster's API server names for service account tokens, its line reads `waiting on #<n>, <title>: <why>`, with the time left. The keeper waits for that read for an hour at most, and then catches the change up like any pull request the record no longer leads to. While GitHub says that the rate limit of Tenir's app is reached, it also says until when the keeper's requests to GitHub wait: GitHub names the time, and the keeper goes on then. With a workload, it shows that workload's card, its state and why, its recent runs and its open decisions. A workload that has not run on its own yet has its latest proof named among its recent runs.
 
 | Argument or flag | Meaning |
 | --- | --- |

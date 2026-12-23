@@ -3658,3 +3658,95 @@ fn the_keeper_and_its_accounts_use_the_secrets_the_charter_names() {
         assert!(pull_secrets(&tree).iter().all(Value::is_null));
     }
 }
+
+/// The page that takes a person to an empty cluster names every namespace
+/// and every cluster-wide object that a pack installs by a name of its own:
+/// one that a pack adds later must be added there too.
+#[test]
+fn the_uninstalling_page_names_every_cluster_wide_object_of_the_packs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let page = std::fs::read_to_string(root.join("docs/guides/uninstalling.md")).unwrap();
+    let removes: Vec<&str> = page
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("kubectl delete ") || l.starts_with("kubectl -n "))
+        .collect();
+    let wide = [
+        "APIService",
+        "ClusterRole",
+        "ClusterRoleBinding",
+        "ClusterTrustBundle",
+        "CustomResourceDefinition",
+        "MutatingWebhookConfiguration",
+        "Namespace",
+        "PriorityClass",
+        "StorageClass",
+        "ValidatingAdmissionPolicy",
+        "ValidatingAdmissionPolicyBinding",
+        "ValidatingWebhookConfiguration",
+    ];
+    let mut seen = 0;
+    let mut missing = Vec::new();
+    let mut folders = Vec::new();
+    for pack in std::fs::read_dir(root.join("packs")).unwrap() {
+        let pack = pack.unwrap().path();
+        folders.push(pack.join("templates"));
+        // AX's upstream files are not what its templates install.
+        if !pack.ends_with("ax") {
+            folders.push(pack.join("upstream"));
+        }
+    }
+    folders.retain(|f| f.is_dir());
+    assert!(folders.len() > 10, "{folders:#?}");
+    for folder in folders {
+        for file in std::fs::read_dir(folder).unwrap() {
+            let file = file.unwrap().path();
+            let text = std::fs::read_to_string(&file).unwrap();
+            for document in text.split("\n---") {
+                let kind = document.lines().find_map(|l| l.strip_prefix("kind: "));
+                // What goes with no namespace of a pack's own.
+                let shared = document.lines().any(|l| l == "  namespace: kube-system");
+                let Some(kind) = kind.filter(|k| shared || wide.contains(&k.trim())) else {
+                    continue;
+                };
+                let name = document
+                    .lines()
+                    .skip_while(|l| *l != "metadata:")
+                    .find_map(|l| l.strip_prefix("  name: "))
+                    .unwrap_or_else(|| panic!("a {kind} without a name in {}", file.display()))
+                    .trim_matches('"');
+                // A namespace that is a parameter: checked by its default below.
+                if name.contains("{{") {
+                    continue;
+                }
+                seen += 1;
+                if !removes
+                    .iter()
+                    .any(|l| l.split_whitespace().any(|word| word == name))
+                {
+                    missing.push(format!("{kind} {name}, from {}", file.display()));
+                }
+            }
+        }
+    }
+    for namespace in [
+        "argocd",
+        "ate-system",
+        "ax-system",
+        "tenir-system",
+        "tenir-workers",
+    ] {
+        assert!(
+            removes
+                .iter()
+                .any(|l| l.starts_with("kubectl delete namespace ") && l.contains(namespace)),
+            "the page does not delete {namespace}"
+        );
+    }
+    assert!(seen > 10, "only {seen} objects were read");
+    assert!(
+        missing.is_empty(),
+        "docs/guides/uninstalling.md deletes none of these:\n{}",
+        missing.join("\n")
+    );
+}
