@@ -213,7 +213,8 @@ fn arguments(version: &ModelVersion) -> Result<Vec<String>, String> {
         format!("--max-num-batched-tokens={BATCH_TOKENS}"),
         "--load-format=safetensors".to_owned(),
         "--enable-prefix-caching".to_owned(),
-        // A streamed answer says how many tokens it took, whoever asks.
+        // A streamed answer says how many tokens it took, whoever asks, and in
+        // every piece of it: the router needs the last to time a token.
         "--enable-force-include-usage".to_owned(),
     ];
     if version.gpu.count > 1 {
@@ -331,6 +332,23 @@ fn prometheus_namespace(charter: &Charter) -> Option<&str> {
     let mut parts = host.split('.').skip(1);
     let namespace = parts.next()?;
     matches!(parts.next(), None | Some("svc")).then_some(namespace)
+}
+
+/// The namespace of the Prometheus that reads the models' numbers: the
+/// cluster's, when the charter names it by its Service, before Tenir's own.
+pub(super) fn numbers_namespace<'a>(
+    platform: &Platform,
+    charter: Option<&'a Charter>,
+) -> Option<&'a str> {
+    charter
+        .and_then(prometheus_namespace)
+        .or(own_prometheus(platform).then_some("tenir-prometheus"))
+}
+
+/// Whether the platform has Tenir's own Prometheus.
+fn own_prometheus(platform: &Platform) -> bool {
+    let mut components = platform.components.iter();
+    components.any(|c| c.pack.as_str() == "prometheus")
 }
 
 /// What every object of the models is made with.
@@ -840,7 +858,12 @@ fn checkpoints(model: &PlacedModel, class: &str, charter: &Charter) -> Value {
 
 /// The namespace of a team's models: what may run there, how much of it, and
 /// who may write there.
-fn team_objects(team: &Name, gpus: &BTreeMap<Name, u32>, charter: &Charter) -> Vec<Value> {
+fn team_objects(
+    team: &Name,
+    gpus: &BTreeMap<Name, u32>,
+    charter: &Charter,
+    own_prometheus: bool,
+) -> Vec<Value> {
     let namespace = models_namespace(team);
     let managed =
         json!({ "app.kubernetes.io/managed-by": "tenir", "tenir.dev/team": team.as_str() });
@@ -860,7 +883,7 @@ fn team_objects(team: &Name, gpus: &BTreeMap<Name, u32>, charter: &Charter) -> V
     let routers = ROUTERS_PER_GPU * count;
     let memory_mi = share(|gpu| mi(&gpu.memory_per_gpu)) + FETCH_MEMORY_MI;
     let cpu_m = share(|gpu| milli(&gpu.cpu_per_gpu)) + FETCH_CPU_M;
-    vec![
+    let mut objects = vec![
         json!({
             "apiVersion": "v1",
             "kind": "Namespace",
@@ -895,7 +918,18 @@ fn team_objects(team: &Name, gpus: &BTreeMap<Name, u32>, charter: &Charter) -> V
             "metadata": metadata(PROOF_ACCOUNT),
             "automountServiceAccountToken": false,
         }),
-    ]
+    ];
+    if own_prometheus {
+        // It finds the team's pods with it.
+        objects.push(json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": metadata("tenir-prometheus-models"),
+            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "tenir-prometheus-models" },
+            "subjects": [{ "kind": "ServiceAccount", "name": "prometheus", "namespace": "tenir-prometheus" }],
+        }));
+    }
+    objects
 }
 
 /// The files of the platform's models. None without the `kserve` component.
@@ -935,7 +969,7 @@ pub(super) fn render(
         charter,
         router_image: image("router")?,
         fetch_image: image("storageInitializer")?,
-        prometheus: prometheus_namespace(charter),
+        prometheus: numbers_namespace(platform, Some(charter)),
     };
 
     let mut errors = Vec::new();
@@ -991,7 +1025,7 @@ pub(super) fn render(
             Some(allocation) if !allocation.gpus.is_empty() => files.push((
                 Tree::System,
                 format!("{}/models.yaml", models_namespace(team)),
-                team_objects(team, &allocation.gpus, charter),
+                team_objects(team, &allocation.gpus, charter, own_prometheus(platform)),
             )),
             _ => errors.push(RenderError::new(
                 format!("charter/{cluster}.yaml: allocations"),

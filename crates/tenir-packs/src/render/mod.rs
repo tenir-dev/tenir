@@ -250,6 +250,7 @@ fn rendered(
         console: charter.and_then(|c| c.console.clone()),
         door: door::config_of(platform, packs),
         model_door: model_door::config_of(platform, packs),
+        prometheus: model::numbers_namespace(platform, charter).map(str::to_owned),
         registry: charter
             .and_then(|c| c.registry.clone())
             .or_else(|| bootstrap.cloned()),

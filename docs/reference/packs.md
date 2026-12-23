@@ -28,18 +28,20 @@ Packs ship inside the Tenir release: the `tenir` binary carries them, and one re
 | `cert-manager` | release `v1.21.4` | [cert-manager](https://github.com/cert-manager/cert-manager), for a cluster that has none: the certificate of KServe's webhook comes from it. Upstream's manifest as it is, with its images pinned. |
 | `kserve` | release `v0.21.0` | [KServe](https://github.com/kserve/kserve)'s controller for language models (`LLMInferenceService`), its kinds, and the one preset that a model without a router needs. The files are what upstream's published charts render, with its images pinned. |
 | `model-door` | release `v1.38.1` | The one address of every model, `https://door.tenir-models.svc`: [Envoy](https://github.com/envoyproxy/envoy) as its project releases it, two pods in `tenir-models`, on two nodes where two can take them, each with the key relay of the agents' door beside it. Its certificate comes from cert-manager. [What it does with a request](#the-door-in-front-of-models) is below. |
+| `prometheus` | release `v3.17.0` | [Prometheus](https://github.com/prometheus/prometheus), for a cluster that has none: the numbers that a model is judged by. One pod, with 15 days on a 10Gi volume of the cluster's default StorageClass. It reads [the models and their door](#the-numbers-a-model-is-judged-by), and nothing else on the cluster. |
 | `tenir` | release `v0.9.0`, this release | The keeper itself, its rights, and what the engine's jobs may reach. It renders no Secret, so a sync never overwrites one that ops created. |
 
-Only models need `cert-manager`, `kserve` and `model-door`, and no charter can allow a model yet, so nothing installs them. Preflight does not judge a cluster against what they ask, and `tenir copy-images` does not copy their images.
+Only models need `cert-manager`, `kserve`, `model-door` and `prometheus`, and no charter can allow a model yet, so nothing installs them. Preflight does not judge a cluster against what they ask, and `tenir copy-images` does not copy their images.
 
-The keeper installs neither `cert-manager` nor `kserve` over what the cluster has:
+The keeper installs none of `cert-manager`, `kserve` and `prometheus` over what the cluster has:
 
 - **cert-manager.** Before the pack's first step it looks for cert-manager's kinds. When one is there, it installs nothing and says so. Using a cert-manager that the cluster has comes with the release that allows models.
 - **KServe.** Before the pack's first step it looks for KServe's own kinds, and installs nothing over a KServe that is there. It looks too for the two kinds of a model's router, `inferencepools.inference.networking.k8s.io`, which GKE brings without KServe, and `inferenceobjectives.llm-d.ai`. The parameter `crdsInCluster` names those that are there and not Tenir's. Tenir then uses them as they are, and never applies, upgrades or removes them. Until it names each one, the keeper installs nothing.
+- **Prometheus.** It installs none yet. Where the charter names the cluster's own in `mustReuse.prometheus`, the pack is no part of the platform, and [that one scrapes the models](#the-numbers-a-model-is-judged-by).
 
 When it cannot read what is there, it installs nothing and says so.
 
-A removal leaves the kinds of `cert-manager` and `kserve`, since Argo CD tracks no custom resource definition and so never deletes one. Other users' certificates and issuers stay, and so does the namespace `cert-manager`, which holds the keys of every `ClusterIssuer`; nothing renews them any more. The namespace `kserve` goes with everything in it. Every `LLMInferenceService` on the cluster goes before KServe does: one that is left keeps a finalizer that only KServe's controller takes off. To install a pack again after its removal, or after an install that was undone, ops first delete the objects of its kinds, then the kinds.
+A removal leaves the kinds of `cert-manager` and `kserve`, since Argo CD tracks no custom resource definition and so never deletes one. Other users' certificates and issuers stay, and so does the namespace `cert-manager`, which holds the keys of every `ClusterIssuer`; nothing renews them any more. The namespace `kserve` goes with everything in it, and so does `tenir-prometheus`, with its 15 days of numbers. Every `LLMInferenceService` on the cluster goes before KServe does: one that is left keeps a finalizer that only KServe's controller takes off. To install a pack again after its removal, or after an install that was undone, ops first delete the objects of its kinds, then the kinds.
 
 Upstream lets KServe's controller write Secrets, Deployments and roles in every namespace, which is enough to become the cluster's administrator. The pack lets it write only in the namespaces that hold models, and only what a model without a router needs: its Deployment, its Services, the Secret with its certificate and its status. The controller still reads the whole cluster, every Secret included, those of Argo CD among them, so whoever controls it can take over the cluster. A comment in `packs/kserve/pack.yaml` lists the rest. cert-manager keeps upstream's rights: it reads and writes every Secret on the cluster, and starts pods to answer ACME challenges, so the same holds for it.
 
@@ -78,13 +80,78 @@ An error of the model's own server passes as it is, and a streamed answer that b
 
 The routes and clusters are the ConfigMap `door-routes`, which the record holds under `models/door/` and Tenir renders from `models` in `platform.yaml`. Every pod takes a new version of it without a restart. The rest is the pack's own, and a change of it rolls the pods. A pod that stops finishes the answers in flight for at most ten minutes.
 
+### The numbers a model is judged by
+
+A model's owner promises each class of its callers a time to the first token and a time for each one after it. The router of each version measures both, on port 9090 of its pod. Prometheus scrapes them: Tenir's own, or the one that the charter names in `mustReuse.prometheus`. The keeper does not read them yet.
+
+A Prometheus that the charter names has to scrape three things itself. Put the namespace of each team that has a model, `tenir-models-<team>`, in the first two jobs.
+
+The routers, from the first model on:
+
+```yaml
+- job_name: tenir-routers
+  follow_redirects: false
+  kubernetes_sd_configs: [{ role: pod, namespaces: { names: [tenir-models-support] } }]
+  relabel_configs: [{ action: keep, source_labels: [__meta_kubernetes_pod_name, __meta_kubernetes_pod_container_port_number, __meta_kubernetes_pod_phase], regex: ".+-router-.+;9090;Running" },
+    { action: labelmap, regex: "__meta_kubernetes_(?:(namespace)|(pod)_name)", replacement: "$1$2" },
+    { action: replace, source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name], regex: "(.+)-router", target_label: version }]
+```
+
+The model servers, which say why a class waits. No judgment reads them, and what Tenir will decide from them, such as a larger cache, needs a day of them:
+
+```yaml
+- job_name: tenir-servers
+  follow_redirects: false
+  kubernetes_sd_configs: [{ role: pod, namespaces: { names: [tenir-models-support] } }]
+  relabel_configs: [{ action: keep, source_labels: [__meta_kubernetes_pod_label_kserve_io_component, __meta_kubernetes_pod_container_port_number, __meta_kubernetes_pod_phase], regex: "workload;8000;Running" },
+    { action: labelmap, regex: "__meta_kubernetes_(?:(namespace)|(pod)_name)", replacement: "$1$2" },
+    { action: replace, source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name], target_label: version }]
+```
+
+The door, which counts the answers by their status. The router does not count an error apart, and one that comes at once passes for a fast answer:
+
+```yaml
+- job_name: tenir-door
+  follow_redirects: false
+  kubernetes_sd_configs: [{ role: pod, namespaces: { names: [tenir-models] } }]
+  relabel_configs: [{ action: keep, source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name, __meta_kubernetes_pod_container_port_number, __meta_kubernetes_pod_phase], regex: "door;8090;Running" },
+    { action: labelmap, regex: "__meta_kubernetes_(?:(namespace)|(pod)_name)", replacement: "$1$2" }]
+```
+
+- **Its pods need the label `app.kubernetes.io/name: prometheus`,** and have to run in the namespace that the address in the charter names. No other pod is let in to the routers, the servers and the door's status.
+- **It needs the right** to list and watch the pods of those namespaces and of `tenir-models`.
+- **Keep the labels** `namespace`, `version` and `pod` that these jobs write, and the router's own `model_name`, `priority`, `streaming` and `le`.
+- **Keep `follow_redirects: false`.** A model server that may reach nothing itself could otherwise send what it holds anywhere, through Prometheus.
+- **It stores every name a caller sends as `model`,** up to a thousand for each router. Tenir's own Prometheus drops the names that are not the model's.
+
+Tenir's own Prometheus scrapes every 15 seconds and keeps this:
+
+| Job | What | Labels |
+| --- | --- | --- |
+| `tenir-routers`, the router of each version | how long a class waited for the first token, `llm_d_epp_request_ttft_seconds` | `model_name`, `priority` (the class), `streaming`, `le` |
+| | the time for each token after it, `llm_d_epp_request_streaming_tpot_seconds`, and the size of the requests, `llm_d_epp_request_size_bytes` | `model_name`, `priority`, `le` |
+| | the calls, `llm_d_epp_request_total` | `model_name`, `priority` |
+| | how much of a prompt the router expected in the cache, `llm_d_epp_prefix_indexer_hit_ratio`, as a sum and a count. Only a `cacheAware` router has it | `plugin_name`, `plugin_type` |
+| `tenir-servers`, the servers of each version | the lengths of prompts and answers, all classes together, `vllm:request_prompt_tokens` and `vllm:request_generation_tokens` | `le` |
+| | the requests that run and wait, how full the cache is, the requests put back, and how many tokens were looked up and found in the GPU's cache and, as `vllm:external_prefix_cache_…`, in the one beside it | |
+| `tenir-door`, the door | the answers of each model and of each version, by the hundreds of their status | `envoy_route` or `envoy_cluster_name`, `envoy_response_code_class` |
+
+Every series has `namespace` and `pod` too, and those of a router or a server have `version`.
+
+- **What it drops.** The other numbers of the three, such as the router's queues and the time of a whole answer, which nothing in Tenir is to read. The router's counts of tokens for each class are among them, `llm_d_epp_request_input_tokens` and the like: a server of Tenir's says how many tokens there are in every piece of a streamed answer, and the router counts each piece as an answer. It drops too what a router counted under a name that is not the model's: the router counts a call under any name the caller wrote, and one it refuses at once would pass for a fast answer. A model has two names: its `servedName`, and `publishers/tenir-models-<team>/models/<servedName>`, which KServe adds.
+- **What one pod can do to it.** It follows no redirect, and it limits a page's size, the series it keeps of one, and their labels. A pod that goes over a limit loses its own numbers and no other's. A caller can bring a router there: the router keeps the names that callers write as `model`, of any length, and one of 170,000 characters is enough. That version then has no numbers until its router restarts.
+- **What it may read.** The pods of the models' namespaces, through a RoleBinding in each to the ClusterRole `tenir-prometheus-models`, and nothing for the whole cluster. The pack brings the one in the door's namespace, and a team's comes with the namespace of its models.
+- **Who reaches it.** The keeper alone. Prometheus asks nobody who they are, so on a cluster whose network plugin does not enforce NetworkPolicy, any pod can read these numbers.
+- **What it reaches.** The models' servers and routers, the door's status, the cluster's DNS, and ports 443 and 6443, where the API server listens on most clusters. A policy cannot name the API server itself. Where it listens on another port, Prometheus finds no pod.
+- **When it stops.** One pod has no other to take over, so a restart leaves a gap in the numbers. When its node is lost, Kubernetes starts it elsewhere only once the node or the pod is deleted, and where the volume can follow. The models answer as before.
+
 ### What a model is in the cluster
 
 With the component `kserve` on the platform, Tenir renders each model of `platform.yaml` from its entry there and from the charter: `gpus`, the team's `allocations`, `checkpoints` and `mustReuse.prometheus`. No charter can allow a model yet, so no record holds these files.
 
 | File under `platform/<cluster>/` | What it holds |
 | --- | --- |
-| `system/tenir-models-<team>/models.yaml` | The namespace of the team's models, which enforces the restricted Pod Security level. Its quota: the team's GPUs with the CPU and memory that the charter gives with each, their routers, and one Job that fetches a model. The right of KServe's controller to write there. The account `tenir-proof`, which has no right in Kubernetes. |
+| `system/tenir-models-<team>/models.yaml` | The namespace of the team's models, which enforces the restricted Pod Security level. Its quota: the team's GPUs with the CPU and memory that the charter gives with each, their routers, and one Job that fetches a model. The right of KServe's controller to write there, and, with the component `prometheus`, that of Tenir's Prometheus to find the pods. The account `tenir-proof`, which has no right in Kubernetes. |
 | `models/<team>/<model>/<id>-server.yaml` | One version's model server, an `LLMInferenceService` without a router of KServe's; the Service of its pods; who may reach them; and, from two copies on, a PodDisruptionBudget. |
 | `models/<team>/<model>/<id>-router.yaml` | The version's router, llm-d's endpoint picker, with its right to read the pods, its profile, the `InferencePool` and one `InferenceObjective` for each class. |
 | `models/<team>/<model>/checkpoints.yaml` | The volume of the model's files, when the charter names `checkpoints.storageClass` and the source is not a volume already. |
@@ -93,7 +160,7 @@ With the component `kserve` on the platform, Tenir renders each model of `platfo
 - **What restarts a model without a new version.** In the charter, a change of its GPU type's `cpuPerGpu`, `memoryPerGpu` or `nodes`, of `checkpoints.storageClass` or of `registry.mirror`, and of `checkpoints.readSecret` where there is no storage class. A Tenir release too, when it brings another server, another KServe or other settings. The copies restart one after the other, so a model with one copy answers nobody until it is back.
 - **A CPU tier.** `cpuTier` is part of the copy's memory, and the server takes all of it when it starts. The engine keeps 17Gi beside it, 4Gi more for each GPU when there are several, and a small share of the tier's own size: an estimate that no run has measured yet. Tenir refuses a larger tier and says how large it may be.
 - **Where the files come from.** With `checkpoints.storageClass`, a model is fetched once into `<model>-checkpoints`, in a folder named by the first 12 characters of its commit, or of the SHA-256 of its address when it has no commit. The server waits for the file `.tenir-complete` there and reaches no network. The volume holds twice the memory of the GPUs of the largest node in the charter's `gpus`. A volume grows only if its class has `allowVolumeExpansion: true`. It cannot shrink, so a charter whose largest node gets smaller asks for less than the volume has, and Argo CD reports that the change is refused. Without the class, KServe fetches the files into each pod, which may then reach DNS and port 443. They land on the node's own disk, once for each copy, and the disk has to hold them. Only safetensors, JSON, text, chat templates and tokenizers are fetched, never code.
-- **Who reaches a server.** The door, the version's router, and Prometheus. A server answers prompts on the port that has its metrics, so of Prometheus's namespace only the pods with the label `app.kubernetes.io/name: prometheus` come in. The Prometheus operator and the Prometheus chart both set it. The namespace comes from `mustReuse.prometheus` when that names a Service of the cluster, as `http://<name>.<namespace>:<port>` or `http://<name>.<namespace>.svc:<port>`. With any other address, such as an IP address, a name without its namespace or a host of three parts or more without `svc`, no Prometheus reaches the servers or the routers. A host of two parts is always read as a Service and its namespace.
+- **Who reaches a server.** The door, the version's router, and Prometheus. A server answers prompts on the port that has its metrics, so of Prometheus's namespace only the pods with the label `app.kubernetes.io/name: prometheus` come in. The Prometheus operator and the Prometheus chart both set it. The namespace is `tenir-prometheus` where the platform has the component `prometheus` and the charter names no other. It comes from `mustReuse.prometheus` when that names a Service of the cluster, as `http://<name>.<namespace>:<port>` or `http://<name>.<namespace>.svc:<port>`. With any other address, such as an IP address, a name without its namespace or a host of three parts or more without `svc`, the cluster's Prometheus does not reach the servers, the routers or the door's status. A host of two parts is always read as a Service and its namespace.
 - **What a router reaches.** The version's own pods, the cluster's DNS, and ports 443 and 6443, where the API server listens on most clusters. A policy cannot name the API server itself. Where it listens on another port, the router sees no pod, never becomes ready and is started again and again, and the door spreads the requests over the pods without it.
 - **How a router picks.** `blind` picks a pod at random. `cacheAware` has the profile that KServe v0.21.0 gives this router by default: it weighs a pod's queue, how full its cache is and how much of the prompt it has read before, and for a prompt that no pod has read it favours the one that took such a prompt the longest ago.
 - **The classes.** Those with an `slo` have the priorities 100, 90, 80 and so on, in the order they are written. Those that are `sheddable` have -10, -20 and so on, and the router refuses them first.
@@ -292,7 +359,7 @@ The `source` is a sentence that says where upstream states the requirement: the 
 | `registry` | The workers can pull from the charter's registry. |
 | `snapshotStorage` | The settings say where snapshots go (`storage.snapshotLocation`), and the Secret the object-store plugin reads, if any, is in Agent Substrate's namespace, as its metadata shows: the one the settings name, or `ate-snapshot-store-keys` for a bucket in the form of 0.8.0 and 0.8.1. Tenir never reads the Secret, and it judges no store by its kind: the first snapshot that Agent Substrate writes proves the store works. Unknown when nothing is given. |
 
-`tenir preflight` reads a cluster and judges it against the requirements of every pack in the release but the two for models, or, with `--charter`, of the packs that the workload types in the charter's `mayRun` need and of the registry for every type, each as met, not met or unknown, with its source and a reason. A fact it could not read makes its requirements unknown, never met. See the [CLI reference](cli.md) for its options. The keeper does not judge requirements again before it installs a component.
+`tenir preflight` reads a cluster and judges it against the requirements of every pack in the release but the four for models, or, with `--charter`, of the packs that the workload types in the charter's `mayRun` need and of the registry for every type, each as met, not met or unknown, with its source and a reason. A fact it could not read makes its requirements unknown, never met. See the [CLI reference](cli.md) for its options. The keeper does not judge requirements again before it installs a component.
 
 ### Room for the whole platform
 
@@ -603,6 +670,8 @@ A template sees these values:
 | `params.<name>` | Each parameter's value. |
 | `installed` | The packs of the platform's components whose install is done, by pack name. A component that an upgrade or a removal moves stays in it until it leaves the platform. The `tenir` pack uses it, so that the keeper mounts the certificate that Agent Substrate issues once `"agent-substrate" in installed`. Once `"kserve" in installed`, the `argo-cd` pack renders the models' project and application, and the `tenir` pack lets the keeper read the models' kinds. A pack's checks see it empty. |
 | `building` | True while the cluster is empty or its first build is under way: `platform.yaml` holds nothing but Argo CD and Tenir as `tenir install` applied them, or has `build`. Only the `argo-cd` pack uses it, to give `tenir-system` `retry: { limit: 0 }` then, so that a wave that fails stops the build's sync instead of being retried past. A pack's checks see it false. |
+| `keeperNamespace` | Where the keeper runs: the `namespace` of the platform's Tenir. Only the `prometheus` pack uses it, to let the keeper alone in. A pack's checks see it empty. |
+| `models.namespaces`, `models.served` | The platform's models: the namespaces of their teams, each once and sorted, and for every model its `namespace`, its `name` and its `servedName`, the name that callers send. Only the `prometheus` pack uses them, for what it scrapes and reaches. A pack's checks see both empty. |
 | `webhooks` | The names of the Secrets that hold the crews' webhook addresses, as the charter's `notify` names them. Only the `tenir` pack uses it, to let the keeper read those Secrets and no other. |
 | `registry` | The registry's Secrets, as the charter's `registry` names them: `pushSecret`, `readSecret` (the charter's `readSecret`, or else its `pushSecret`), `pullSecret` (empty when the charter names none), and `named`, true when the charter names them. Without `registry`, the Secrets of the older `mustReuse.registry`: `tenir-registry-push`, `tenir-registry-read`, and no pull secret. Only the `tenir` pack uses it: the keeper mounts the read Secret, and Tenir's service accounts name the pull secret. |
 
@@ -909,7 +978,9 @@ The tests in `crates/tenir-packs/tests/` render the shipped packs against fixtur
 | --- | --- |
 | `packs.rs` | Snapshots of what each shipped pack renders, for cases such as Agent Substrate on kind, with the settings a charter passes on, on GCS with settings alone, and with a charter of 0.8.0 or 0.8.1's bucket, the worker pool at three sizes, AX from the charter's registry, Argo CD's projects, and a first build's waves, with the `WorkerPool`'s dry-run mark and `tenir-system`'s retry limit, which the build's end takes out. Besides the snapshots: steps render in order with rising sync waves, every image is pinned by digest, Argo CD's objects get their namespace, the copies list each image once, pack images come from the charter's mirror alone, the keeper reads only the webhook Secrets the charter names, the keeper and Tenir's service accounts use the registry Secrets the charter names, and AX reads Secrets only in its own namespace and the runs namespaces. |
 | `models.rs` | The packs for models. cert-manager and KServe: every image their manifests name is pinned by digest, in arguments and settings too, and comes from the charter's mirror when it names one; each webhook is proven before what it admits; the kinds too large for a client-side apply are applied by the server; KServe's controller gets no right that upstream's manifest does not give it, and writes a model's objects only in the namespaces that hold models. The door: a snapshot of its files, which CI's job `door` runs Envoy on, objects that Kubernetes accepts, one name in the renderer, the pack and the certificate, and that only the routes move with a model. |
+| `prometheus.rs` | The pack for the models' numbers: a snapshot of it with two teams' models and the door. It reads and reaches only the namespaces of the platform's models, has no job without a namespace, finds the same pods as the jobs above, gets no right for the whole cluster, lets in the keeper alone, and keeps the series and labels that a judgment needs. |
 | `placed_models.rs` | A placed model: snapshots of the smallest one and of two versions at once beside a second model; every object held to its Kubernetes type or to the schema that the `kserve` pack installs; the names and ports that the door calls; GPUs, quota, policies, both ways of fetching, and what is refused with its reason. |
+| `prometheus_reach.rs` | The models, their door and the `prometheus` pack together: every pod that it scrapes lets it in on that port, the cluster's own comes before it where the charter names one, and without either nothing names one. |
 | `classes.rs` | Every parameter of every shipped pack has a `change`, and removing one stops the packs from loading. |
 | `render.rs` | The renderer's rules: an install renders its steps so far, a removal keeps the install's files and adds its own, an upgrade renders at the target, the same input gives the same bytes, every error names its file, and a patch names one object. |
 | `upgrade_together.rs` | In a release that moves several components, one whose turn has not come keeps its files, every step renders and passes the gate, an undo brings back what was there, and no version comes in that neither the release pins nor the record runs. |
