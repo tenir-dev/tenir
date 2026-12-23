@@ -407,8 +407,10 @@ func (w *world) asRendered(e *envoy, f *files) {
 	newer.pods[0].stop()
 	// The connections it had are closed, and Envoy has seen it.
 	time.Sleep(500 * time.Millisecond)
-	pods = tally(w.many(40, chat), byPod)
-	check(pods[older.id+"/pod-1"]+pods[newer.id+"/pod-1"] == 40, "a chosen pod that takes no connection: another one answers: %v", pods)
+	// Enough of them that a door which now and then picks the same pod again
+	// does not pass.
+	pods = tally(w.many(400, chat), byPod)
+	check(pods[older.id+"/pod-1"]+pods[newer.id+"/pod-1"] == 400, "a chosen pod that takes no connection: another one answers: %v", pods)
 	older.pods[1].stop()
 	newer.pods[1].stop()
 	a = w.send(chat)

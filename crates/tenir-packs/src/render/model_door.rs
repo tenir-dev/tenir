@@ -974,11 +974,16 @@ fn answers(answers: &Answers) -> Vec<Value> {
             "timeout": "0s",
             "idle_timeout": IDLE_ANSWER,
             // A pod that takes no connection, or that says it did not start
-            // on the request: the request goes to another one.
+            // on the request: the request goes to another one. Envoy draws a
+            // pod, draws again when it is one that was tried, and after so
+            // many draws takes the last whatever it is. It draws the pod with
+            // the fewest requests of two, which is the dead one three times in
+            // four when a version has two pods: with a handful of draws, up to
+            // one such request in thirty went to it on every try.
             "retry_policy": {
                 "retry_on": "connect-failure,refused-stream",
                 "num_retries": 2,
-                "host_selection_retry_max_attempts": 5,
+                "host_selection_retry_max_attempts": 64,
                 "retry_host_predicate": [{
                     "name": "envoy.retry_host_predicates.previous_hosts",
                     "typed_config": { "@type": format!("{TYPE_URL}/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate") },
