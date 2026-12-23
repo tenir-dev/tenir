@@ -6,8 +6,8 @@
 //!
 //! A request passes in this order:
 //!
-//! 1. Before a route is chosen, every header by which a caller could steer
-//!    the model's router goes ([`STEERING_PREFIXES`], [`STEERING_HEADERS`]).
+//! 1. Before a route is chosen, the headers by which a caller could steer the
+//!    pods or this door go ([`STEERING_PREFIXES`], [`STEERING_HEADERS`]).
 //! 2. The token filter verifies the caller's service account token, for the
 //!    audience [`AUDIENCE`], against the API server's keys from the key relay
 //!    that the agents' door has too ([`door::KEY_RELAY`]).
@@ -18,8 +18,10 @@
 //!    ([`PROOF_ACCOUNT`]) alone.
 //! 4. The route picks a version by weight and sets the objective of the
 //!    request's class for that version.
-//! 5. That version's router is asked which pod should answer. While it does
-//!    not answer, any ready pod of the version does.
+//! 5. That version's router is asked which pod should answer. It is shown the
+//!    headers it needs and no other ([`ROUTER_HEADERS`]), so nothing else that
+//!    a caller sends can steer it. While it does not answer, any ready pod of
+//!    the version does.
 //! 6. The pod is called. A connection that fails is tried on another pod.
 //!
 //! What moves with the record is two files of one ConfigMap,
@@ -76,15 +78,32 @@ pub const OBJECTIVE_HEADER: &str = "x-llm-d-inference-objective";
 pub const CHOICE_NAMESPACE: &str = "envoy.lb";
 pub const CHOICE_KEY: &str = "x-gateway-destination-endpoint";
 
-/// The beginnings of the headers that steer the router, the pods or this
-/// door. A caller's are dropped before a route is chosen.
+/// The headers that a version's router is shown, of a request and of its
+/// answer. A list of what it may see, and not of what it may not: the router
+/// acts on many headers of its own and of its plugins, such as `prefer`, by
+/// which a caller could learn whether a pod holds a prompt already, and a
+/// later router may act on more.
+pub const ROUTER_HEADERS: &[&str] = &[
+    ":method",
+    ":path",
+    ":status",
+    "content-length",
+    "content-type",
+    "x-request-id",
+    OBJECTIVE_HEADER,
+];
+
+/// The beginnings of the headers that steer the pods or this door, or that
+/// say what the router decided. A caller's are dropped before a route is
+/// chosen.
 pub const STEERING_PREFIXES: &[&str] = &[
     "x-gateway-",
     "x-llm-d-",
     door::ENVOY_PREFIX,
     door::DOOR_PREFIX,
 ];
-/// The other headers that the router reads and trusts as they are.
+/// The other headers by which one part of a model's serving tells another
+/// what to do.
 pub const STEERING_HEADERS: &[&str] = &[
     "x-slo-ttft-ms",
     "x-slo-tpot-ms",
@@ -114,8 +133,9 @@ pub const ROUTER_HEALTH_INTERVAL: &str = "1s";
 pub const ROUTER_HEALTH_TIMEOUT: &str = "1s";
 /// How often the door pings a router's connection, and how long it waits for
 /// the answer. A router that froze keeps its streams open, and a health check
-/// that fails does not close them: the ping does, and a request that waited
-/// there is told to come again. New requests do not wait for it: the health
+/// that fails does not close them: the ping does. A request that waited there
+/// is told to come again, and an answer that had begun is cut, since it
+/// passes through the router too. New requests do not wait for it: the health
 /// check sends them past the router within two seconds.
 ///
 /// The interval is long because the router counts pings against the door. Its
@@ -125,7 +145,8 @@ pub const ROUTER_HEALTH_TIMEOUT: &str = "1s";
 /// streamed is such a silence from its first token to its last: with a ping
 /// each second it was cut after five seconds (CI's job `door`). Four pings
 /// at this interval take longer than the longest silence the door allows
-/// ([`IDLE_ANSWER`]). From v1.1.0 the router allows one every ten seconds.
+/// ([`IDLE_ANSWER`]). Envoy adds up to 15 percent to the interval, so what
+/// waits hears within five minutes. From v1.1.0 the router allows one every ten seconds.
 pub const ROUTER_PING_INTERVAL: &str = "240s";
 pub const ROUTER_PING_PATIENCE: &str = "2s";
 /// How long a connection to a router stays open with no request on it: less
@@ -142,6 +163,25 @@ pub const IDLE_ANSWER: &str = "600s";
 /// the door reads them. A prompt of 100,000 tokens is about half a megabyte.
 pub const STREAM_WINDOW_BYTES: u32 = 256 * 1024;
 pub const CONNECTION_WINDOW_BYTES: u32 = 1024 * 1024;
+/// How much of a request's body the door keeps, to send it to another pod
+/// when the first one takes no connection. A longer body is answered as well,
+/// and has one try. Without this the door keeps no more than a stream's
+/// window, and a prompt of 100,000 tokens has one try. Long prompts alone take
+/// the memory, until their answer begins.
+pub const KEPT_BODY_BYTES: u32 = 4 * 1024 * 1024;
+/// How long a connection to a pod stays open with no request on it. The
+/// model's server closes one after five seconds, and a request sent at that
+/// moment would be lost.
+pub const POD_IDLE_CONNECTION: &str = "4s";
+/// How long a stopping door pod waits at most for the answers in flight. An
+/// answer of a model has no limit of its own, as an agent's has: this is as
+/// long as the door waits for one that is silent ([`IDLE_ANSWER`]). An answer
+/// that needs longer after its pod began to stop is cut.
+pub const STOP_MOST_SECONDS: u64 = 600;
+/// The door pod's `terminationGracePeriodSeconds`, with the time that the
+/// agents' door has after its longest wait.
+pub const STOP_GRACE_SECONDS: u64 =
+    STOP_MOST_SECONDS + door::STOP_GRACE_SECONDS - door::STOP_MOST_SECONDS;
 /// The requests, connections and waiting requests that one cluster may have:
 /// more than the callers' connections can bring to one version. What bounds
 /// a model's load is its router's queue.
@@ -531,10 +571,12 @@ fn listener(issuer: &str) -> Value {
                 // The router's answer changes the request's headers. Without
                 // this the route, and the version with it, is picked again.
                 "route_cache_action": "RETAIN",
+                "forward_rules": { "allowed_headers": {
+                    "patterns": ROUTER_HEADERS.iter().map(|name| json!({ "exact": name })).collect::<Vec<_>>(),
+                } },
                 // Without this Envoy drops the router's choice and says
                 // nothing.
                 "metadata_options": { "receiving_namespaces": { "untyped": [CHOICE_NAMESPACE] } },
-                "message_timeout": "10s",
                 "processing_mode": {
                     "request_header_mode": "SEND",
                     "response_header_mode": "SEND",
@@ -699,9 +741,9 @@ fn replies() -> Value {
                 "filter": when("response.code == 429"),
                 "headers_to_add": retry_after(30),
                 "body_format_override": openai(
-                    "The model has no room for batch work right now, and serves the other classes first. Send the request again later.",
+                    "The model has no room for this request right now. It refuses batch work first, so that its other classes are served. Send the request again later.",
                     "rate_limit_error",
-                    "batch_refused",
+                    "model_full",
                 ),
             },
             {
@@ -717,7 +759,7 @@ fn replies() -> Value {
             {
                 "filter": when("response.code_details == 'stream_idle_timeout'"),
                 "body_format_override": openai(
-                    &format!("The model sent nothing for {} minutes, so the door gave up. Send the request again, or ask for a shorter answer.", 10),
+                    "Nothing came for 10 minutes, from you or from the model, so the door gave up. Send the request again, or ask for a shorter answer.",
                     "server_error",
                     "no_answer_in_time",
                 ),
@@ -730,6 +772,15 @@ fn replies() -> Value {
                     "No pod of the model can take this request right now. Send the request again in a few seconds.",
                     "server_error",
                     "no_pod_ready",
+                ),
+            },
+            // Envoy refuses these before it reads a route, with no words.
+            {
+                "filter": when("response.code_details in ['path_normalization_failed', 'upgrade_failed']"),
+                "body_format_override": openai(
+                    "The door does not take a request of this form. Send it with no escaped slash in the path and no Upgrade header.",
+                    "invalid_request_error",
+                    "request_refused",
                 ),
             },
             {
@@ -832,7 +883,12 @@ fn routes(models: &[&PlacedModel], version: &str) -> Value {
         "resources": [{
             "@type": format!("{TYPE_URL}/envoy.config.route.v3.RouteConfiguration"),
             "name": ROUTE_CONFIG,
-            "virtual_hosts": [{ "name": "models", "domains": ["*"], "routes": all }],
+            "virtual_hosts": [{
+                "name": "models",
+                "domains": ["*"],
+                "request_body_buffer_limit": KEPT_BODY_BYTES,
+                "routes": all,
+            }],
             // The token filter removes the token it verified, and this any
             // other credential, whatever a filter did before.
             "request_headers_to_remove": door::KEPT_FROM_UPSTREAM,
@@ -892,7 +948,7 @@ fn model_routes(model: &PlacedModel) -> Vec<Value> {
             versions: vec![(version, 1)],
             principals: vec![account(&models_namespace(team), PROOF_ACCOUNT)],
             refused: format!(
-                "Only the proof of version {} may, until the version serves. Call /{team}/{name}/v1 instead.",
+                "Only the proof of version {} may. The model's callers use /{team}/{name}/v1, once a version of it serves.",
                 version.id
             ),
         }));
@@ -988,15 +1044,16 @@ fn answers(answers: &Answers) -> Vec<Value> {
             "regex_rewrite": { "pattern": { "regex": "^/[^/]+/[^/]+/v1/" }, "substitution": "/v1/" },
             "timeout": "0s",
             "idle_timeout": IDLE_ANSWER,
-            // A pod that takes no connection, or that says it did not start
-            // on the request: the request goes to another one. Envoy draws a
+            // A pod that takes no connection, or whose connection ends before
+            // anything of the request went out: the request goes to another
+            // one, and no pod reads it twice. Envoy draws a
             // pod, draws again when it is one that was tried, and after so
             // many draws takes the last whatever it is. It draws the pod with
             // the fewest requests of two, which is the dead one three times in
             // four when a version has two pods: with a handful of draws, up to
             // one such request in thirty went to it on every try.
             "retry_policy": {
-                "retry_on": "connect-failure,refused-stream",
+                "retry_on": "connect-failure,refused-stream,reset-before-request",
                 "num_retries": 2,
                 "host_selection_retry_max_attempts": 64,
                 "retry_host_predicate": [{
@@ -1165,6 +1222,13 @@ fn pods_cluster(model: &PlacedModel, version: &ModelVersion) -> Value {
     // minutes: the kernel asks for the peer meanwhile.
     cluster["upstream_connection_options"] = json!({
         "tcp_keepalive": { "keepalive_time": 30, "keepalive_interval": 10, "keepalive_probes": 3 },
+    });
+    cluster["typed_extension_protocol_options"] = json!({
+        "envoy.extensions.upstreams.http.v3.HttpProtocolOptions": {
+            "@type": format!("{TYPE_URL}/envoy.extensions.upstreams.http.v3.HttpProtocolOptions"),
+            "common_http_protocol_options": { "idle_timeout": POD_IDLE_CONNECTION },
+            "explicit_http_config": { "http_protocol_options": {} },
+        },
     });
     cluster["load_balancing_policy"] = json!({ "policies": [{ "typed_extension_config": {
         "name": "envoy.load_balancing_policies.override_host",
@@ -1547,6 +1611,25 @@ mod tests {
         );
         assert_eq!(ask["failure_mode_allow"], true);
         assert_eq!(ask["route_cache_action"], "RETAIN");
+        // What the router is shown is a list, so a header that a later router
+        // acts on is not a caller's to send.
+        let shown = ask["forward_rules"]["allowed_headers"]["patterns"]
+            .as_array()
+            .unwrap();
+        assert_eq!(shown.len(), ROUTER_HEADERS.len());
+        assert!(shown.contains(&json!({ "exact": OBJECTIVE_HEADER })));
+        assert_eq!(
+            file(&config, ROUTES_FILE)["resources"][0]["virtual_hosts"][0]["request_body_buffer_limit"],
+            KEPT_BODY_BYTES
+        );
+        // Shorter than the five seconds after which the model's server closes
+        // a connection that carries nothing.
+        assert_eq!(
+            cluster(&config, "support/assistant-22222222/pods")["typed_extension_protocol_options"]
+                ["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]["common_http_protocol_options"]
+                ["idle_timeout"],
+            "4s"
+        );
         let router = cluster(&config, "support/assistant-22222222/router");
         assert_eq!(
             router["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"],
@@ -1581,7 +1664,10 @@ mod tests {
         for class in ["named", "none", "unknown", "models"] {
             let retry =
                 &route(&config, &format!("support/assistant {class}"))["route"]["retry_policy"];
-            assert_eq!(retry["retry_on"], "connect-failure,refused-stream");
+            assert_eq!(
+                retry["retry_on"],
+                "connect-failure,refused-stream,reset-before-request"
+            );
             assert_eq!(
                 retry["retry_host_predicate"][0]["name"],
                 "envoy.retry_host_predicates.previous_hosts"

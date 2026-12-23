@@ -64,6 +64,8 @@ type world struct {
 type pki struct {
 	pool                    *x509.CertPool
 	servingCert, servingKey []byte
+	// The certificate that cert-manager puts in its place later.
+	renewedCert, renewedKey []byte
 	router                  tls.Certificate
 }
 
@@ -114,6 +116,9 @@ func newPKI() (*pki, error) {
 	p := &pki{pool: x509.NewCertPool()}
 	p.pool.AddCert(authority)
 	if p.servingCert, p.servingKey, err = leaf(doorHost, authority, root); err != nil {
+		return nil, err
+	}
+	if p.renewedCert, p.renewedKey, err = leaf(doorHost, authority, root); err != nil {
 		return nil, err
 	}
 	// A router signs its own certificate, which nothing can verify.

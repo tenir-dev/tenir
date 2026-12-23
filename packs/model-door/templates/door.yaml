@@ -40,7 +40,7 @@ spec:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
-      terminationGracePeriodSeconds: {{ door.stopGrace }}
+      terminationGracePeriodSeconds: {{ modelDoor.stopGrace }}
       # Two nodes that can take the pod get one each. A node that is drained, or
       # that keeps other pods away, does not count, and one node gets both.
       topologySpreadConstraints:
@@ -92,12 +92,13 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 5
             failureThreshold: 3
-          # Envoy drains, and the pod waits for the answers in flight, 315 s at
-          # most. An answer that takes longer is cut (door.rs, stop_command).
+          # Envoy drains, and the pod waits for the answers in flight, ten minutes
+          # at most. An answer that takes longer is cut (model_door.rs,
+          # STOP_MOST_SECONDS).
           lifecycle:
             preStop:
               exec:
-                command: {{ door.stop | tojson }}
+                command: {{ modelDoor.stop | tojson }}
           resources:
             requests: { cpu: 100m, memory: 256Mi }
             limits: { memory: 1Gi }
