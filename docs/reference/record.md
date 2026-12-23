@@ -39,7 +39,7 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | `expiresAfter` | `Duration` | no | How long a draft workload lives. Only the `draft` allocation has it. |
 | `gpus` | object | no | The GPUs that the team's models may hold at once, all together, by type. A model takes its CPU and memory from what the charter's `gpus` give with each GPU, not from `cpu` and `memory` here. Only a team's allocation has it. |
 | `memory` | `Quantity` | yes |  |
-| `proofs` | `Proofs` | no | What proving the team's models may cost. Without it, Tenir asks ops before each proof. Only a team's allocation has it. |
+| `proofs` | `Proofs` | no | What proving the team's models may cost. Without it, ops approve what is proven: each version, more copies of one on trial, and other classes for it. Another try of the same asks nobody. Only a team's allocation has it. |
 | `sessions` | integer | no | The most sessions that the team's agents may have at once, running or suspended, all together. Without it, the charter sets no cap. Only a team's allocation has it. |
 
 ### `Authority`
