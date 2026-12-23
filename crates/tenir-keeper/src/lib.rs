@@ -3289,9 +3289,22 @@ where
         // tells, and changes no platform file.
         if let Some(component) = platform.components.iter().find(|c| c.change.is_some()) {
             if !execute::held_back(&record, &self.cluster, component.name.as_str()) {
-                return self
+                let status = self
                     .continue_change(&record, &head, &platform, component)
-                    .await;
+                    .await?;
+                // A removal that ops leave to the engine goes on as long as
+                // it takes, with what the keeper does beside a decision.
+                if matches!(status, Status::Applying { .. })
+                    && component
+                        .change
+                        .as_ref()
+                        .is_some_and(|c| self.left_to_the_engine(&record, component, c))
+                {
+                    return self
+                        .beside(&record, &head, &platform, ax_changed, status)
+                        .await;
+                }
+                return Ok(status);
             }
             // While ops decide about a failed step, the keeper keeps looking
             // at the session drivers, so that a driver mended meanwhile has
@@ -6447,6 +6460,21 @@ where
         Ok(said)
     }
 
+    /// Whether `change` is a removal whose files went first, that took too
+    /// long, and that ops leave to the engine: it is waited for, and ops are
+    /// not asked again.
+    fn left_to_the_engine(
+        &self,
+        record: &Snapshot,
+        component: &Component,
+        change: &InChange,
+    ) -> bool {
+        self.packs
+            .get(component.pack.as_str())
+            .is_some_and(|pack| pack.leaves_first(component))
+            && execute::left_at(record, &self.cluster, change)
+    }
+
     /// Runs the step under way again once ops answered `retry` to the
     /// failure of its last try. A Job whose manifest stays the same never
     /// runs again, so a first pull request sets `rerun`, which takes the
@@ -6772,7 +6800,12 @@ where
                     why: said,
                 });
             }
-            let Some(since) = self.late(record, &change).await? else {
+            let since = if self.left_to_the_engine(record, component, &change) {
+                None
+            } else {
+                self.late(record, &change).await?
+            };
+            let Some(since) = since else {
                 return Ok(Status::Applying {
                     revision: head.0.clone(),
                     why: said,
@@ -6994,6 +7027,18 @@ where
         let prefix = &self.branch_prefix;
         let id: &Id = &change.entry;
         if passed {
+            // Its last try failed, and ops let the engine go on: that it is
+            // gone now is a try of its own.
+            if self.left_to_the_engine(record, component, &change) {
+                entry.steps.push(changelog::started(
+                    &PlannedStep {
+                        id: step.id.to_string(),
+                        class: step.class,
+                        undo: step.undo,
+                    },
+                    at,
+                ));
+            }
             changelog::finish(
                 &mut entry,
                 step.id.as_str(),
@@ -7137,6 +7182,10 @@ where
             &evidence,
             at,
         );
+        if pack.leaves_first(component) {
+            let minutes = self.apply_within.as_secs() / 60;
+            execute::already_leaving(&mut decision, component, &evidence, minutes);
+        }
         // A paused settings change keeps the schedules paused while ops
         // decide: its decision and its pull request say so.
         let paused = if plan::is_settings(change.entry.as_str()) && change.paused {

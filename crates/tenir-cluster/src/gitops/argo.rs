@@ -288,10 +288,37 @@ pub fn objects_from_status(
     }
 }
 
+/// The objects that Argo CD applied, that the revision it compared no longer
+/// holds, and that the cluster still has: what is left of a removal.
+fn still_there(status: &Value) -> Option<String> {
+    const NAMED: usize = 5;
+    let left: Vec<String> = status["resources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["requiresPruning"] == true)
+        .map(|r| {
+            let object = named(r);
+            if object.namespace.is_empty() {
+                format!("{} {}", object.kind, object.name)
+            } else {
+                format!("{} {}/{}", object.kind, object.namespace, object.name)
+            }
+        })
+        .collect();
+    let more = match left.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let named = left.iter().take(NAMED).cloned().collect::<Vec<_>>();
+    (!left.is_empty()).then(|| format!("still on the cluster: {}{more}", named.join(", ")))
+}
+
 /// Reads an Application's status. Synced means the sync status is `Synced`
 /// at the revision asked about; healthy means the health status is
 /// `Healthy`. The message is the last failed operation's, else the health's,
-/// else the first condition's.
+/// else the first condition's, and after it what the revision no longer holds
+/// and the cluster still does.
 pub fn from_status(application: &Value, revision: &str) -> Applied {
     let status = &application["status"];
     let synced_revision = status["sync"]["revision"].as_str().map(str::to_owned);
@@ -306,6 +333,13 @@ pub fn from_status(application: &Value, revision: &str) -> Applied {
         .or_else(|| status["health"]["message"].as_str())
         .or_else(|| status["conditions"][0]["message"].as_str())
         .map(str::to_owned);
+    let left = (synced_revision.as_deref() == Some(revision))
+        .then(|| still_there(status))
+        .flatten();
+    let message = match (message, left) {
+        (Some(message), Some(left)) => Some(format!("{message}; {left}")),
+        (message, left) => message.or(left),
+    };
     Applied {
         revision: synced_revision,
         synced,
@@ -364,6 +398,43 @@ mod tests {
                 "one or more objects failed to apply, reason: resource :Namespace is not permitted in project tenir-apps"
             )
         );
+    }
+
+    /// While Argo CD deletes what a revision no longer holds, the message says
+    /// what is left, after what else Argo CD says.
+    #[test]
+    fn what_is_still_to_be_deleted_is_in_the_message() {
+        let of = |left: usize, operation: Value| {
+            let mut resources = vec![json!({ "kind": "Service", "name": "kept",
+                "namespace": "kserve", "status": "OutOfSync" })];
+            resources.push(json!({ "kind": "Namespace", "name": "kserve",
+                "status": "OutOfSync", "requiresPruning": true }));
+            resources.extend((1..left).map(|n| {
+                json!({ "group": "apps", "kind": "Deployment", "name": format!("d{n}"),
+                    "namespace": "kserve", "status": "OutOfSync", "requiresPruning": true })
+            }));
+            json!({ "status": {
+                "sync": { "status": "OutOfSync", "revision": REVISION },
+                "health": { "status": "Healthy" },
+                "resources": resources,
+                "operationState": operation,
+            }})
+        };
+        let said = |app: &Value, at: &str| from_status(app, at).message;
+        assert_eq!(
+            said(&of(2, Value::Null), REVISION).as_deref(),
+            Some("still on the cluster: Namespace kserve, Deployment kserve/d1")
+        );
+        let failed = json!({ "phase": "Failed", "message": "it timed out" });
+        assert_eq!(
+            said(&of(7, failed), REVISION).as_deref(),
+            Some(
+                "it timed out; still on the cluster: Namespace kserve, Deployment kserve/d1, \
+                 Deployment kserve/d2, Deployment kserve/d3, Deployment kserve/d4 and 2 more"
+            )
+        );
+        // What another revision no longer holds says nothing about this one.
+        assert_eq!(said(&of(2, Value::Null), "main"), None);
     }
 
     fn object(group: &str, kind: &str, namespace: &str, name: &str) -> ObjectRef {

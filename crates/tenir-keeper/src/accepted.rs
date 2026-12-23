@@ -22,6 +22,7 @@ use tenir_cluster::gitops::{GitOpsEngine, is_commit};
 use tenir_githost::{Brought, Files, Gate, GitHost, NewChange, Revision};
 use tenir_packs::Index;
 use tenir_packs::gate::{self, Asked};
+use tenir_packs::model::PackTree;
 use tenir_record::decision::{Crew, Decision, DecisionKind, DecisionOption};
 use tenir_record::values::Timestamp;
 use tenir_record::{Name, RecordError, Snapshot, Version};
@@ -121,6 +122,9 @@ pub(crate) struct Memory {
     said: BTreeSet<String>,
     /// The last commit whose record was read and holds no model.
     without_models: Option<String>,
+    /// The last commit whose record was read and holds nothing that
+    /// `tenir-serving` applies.
+    without_serving: Option<String>,
 }
 
 impl Memory {
@@ -375,9 +379,20 @@ where
                 match self.gitops.target(app).await {
                     Ok(target) => target.revision,
                     // It comes with the first component under `serving/`, in
-                    // the commit that is pinned now. A step that waits for
-                    // it says so, and nothing else needs it.
-                    Err(tenir_cluster::Error::Missing(_)) if app == &self.serving_app => continue,
+                    // a commit that `tenir-system` applies. Once that one has,
+                    // it is gone by another hand, and the log says so. A step
+                    // that waits for it says so too, and nothing else needs it.
+                    Err(tenir_cluster::Error::Missing(what)) if app == &self.serving_app => {
+                        if target.synced.as_ref() == Some(&accepted)
+                            && self.applies_serving(&accepted).await?
+                        {
+                            self.say_once(format!(
+                                "{what} is not on the cluster, though the record at {accepted} has it, so nothing \
+                                 applies what models run on; the keeper goes on with the rest of the platform"
+                            ));
+                        }
+                        continue;
+                    }
                     Err(tenir_cluster::Error::Missing(_))
                         if app == &self.models && !self.has_models(&accepted).await? =>
                     {
@@ -432,6 +447,38 @@ where
             memory.without_models = Some(commit.to_owned());
         }
         Ok(has)
+    }
+
+    /// Whether the record at `commit` holds a component that `tenir-serving`
+    /// applies. A commit without one is read once, not on every tick.
+    async fn applies_serving(&self, commit: &str) -> Result<bool, Error> {
+        let known = self
+            .refused
+            .lock()
+            .is_ok_and(|m| m.without_serving.as_deref() == Some(commit));
+        if known {
+            return Ok(false);
+        }
+        let (record, _) = self.source.record(&Revision(commit.to_owned())).await?;
+        let has = record.platforms.get(&self.cluster).is_some_and(|platform| {
+            platform.components.iter().any(|c| {
+                self.packs
+                    .get(c.pack.as_str())
+                    .is_some_and(|pack| pack.tree == PackTree::Serving)
+            })
+        });
+        if !has && let Ok(mut memory) = self.refused.lock() {
+            memory.without_serving = Some(commit.to_owned());
+        }
+        Ok(has)
+    }
+
+    /// What the keeper has said in the log once, and does not say again.
+    pub fn said(&self) -> Vec<String> {
+        self.refused
+            .lock()
+            .map(|memory| memory.said.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Says `line` in the log, unless the keeper said it already.

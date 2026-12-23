@@ -19,7 +19,7 @@ use tenir_keeper::execute::{Checker, platform_files};
 use tenir_keeper::{GitDir, Keeper, Status, now};
 use tenir_packs::model::Step;
 use tenir_packs::{Index, Pack};
-use tenir_record::changelog::{CheckRecord, CheckResult};
+use tenir_record::changelog::{CheckRecord, CheckResult, Outcome, StepResult};
 use tenir_record::platform::Component;
 use tenir_record::{Name, Snapshot};
 
@@ -138,6 +138,20 @@ impl Engine for Asked {
     }
 }
 
+/// The tick's status, and main's record once what it opened is merged.
+async fn seen(files: &Files, engine: Behind) -> (Status, Snapshot) {
+    let dir = TempDir::new().unwrap();
+    let keeper = keeper(files, engine, Checks { pass: true }, dir.path());
+    let status = keeper.tick().await;
+    if matches!(status, Status::Opened { .. }) {
+        let merged = keeper.tick().await;
+        assert!(matches!(merged, Status::Merged { .. }), "{merged:?}");
+    }
+    let (record, errors) = Snapshot::from_git(keeper.host.repository(), "main").unwrap();
+    assert!(errors.is_empty(), "{errors:#?}");
+    (status, record)
+}
+
 async fn tick(files: &Files, engine: Behind) -> Status {
     ticked(files, engine, Checks { pass: true }).await.0
 }
@@ -145,12 +159,27 @@ async fn tick(files: &Files, engine: Behind) -> Status {
 /// The tick's status, and the files that a patch was asked for with.
 async fn ticked(files: &Files, engine: Behind, checks: Checks) -> (Status, Vec<String>) {
     let dir = TempDir::new().unwrap();
+    let mut keeper = keeper(files, engine, checks, dir.path());
+    let asked = Arc::new(Asked::default());
+    keeper.engine = asked.clone();
+    let status = keeper.tick().await;
+    let files = asked.0.lock().unwrap().clone();
+    (status, files)
+}
+
+/// A keeper over a record of `files`, whose pull requests the gate passes.
+fn keeper(
+    files: &Files,
+    engine: Behind,
+    checks: Checks,
+    dir: &Path,
+) -> Keeper<LocalHost, GitDir, Behind, Checks> {
     let identity = Identity {
         name: "tenir[bot]".into(),
         email: "tenir@example.test".into(),
     };
     let host = LocalHost::create(
-        dir.path(),
+        dir,
         files,
         "tenir[bot]",
         identity,
@@ -165,18 +194,164 @@ async fn ticked(files: &Files, engine: Behind, checks: Checks) -> (Status, Vec<S
         Index::builtin().unwrap(),
     );
     let inputs = keeper.inputs.clone();
-    let mut keeper = keeper.with(engine, checks, inputs);
-    let asked = Arc::new(Asked::default());
-    keeper.engine = asked.clone();
-    let status = keeper.tick().await;
-    let files = asked.0.lock().unwrap().clone();
-    (status, files)
+    keeper.with(engine, checks, inputs)
 }
 
 const INSTALLS: &str =
     r#"{"phase":"install","step":"cert-manager","entry":"install-cert-manager-v1-21-4"}"#;
 const REMOVES: &str =
     r#"{"phase":"remove","step":"cert-manager","entry":"remove-cert-manager-v1-21-4"}"#;
+/// A removal that began longer ago than Argo CD has for it, on which ops have
+/// given `answer`, when they were asked.
+fn stuck(component: &str, answer: Option<&str>) -> Files {
+    let packs = Index::builtin().unwrap();
+    let step = packs.get(component).unwrap().steps.remove[0].id.clone();
+    let entry = format!("remove-{component}-v1");
+    let change = format!(r#"{{"phase":"remove","step":"{step}","entry":"{entry}"}}"#);
+    let mut files = under_way(component, &change);
+    let path = format!("changelog/lab/{entry}.yaml");
+    let text = String::from_utf8(files[&path].clone().unwrap()).unwrap();
+    let began = "2026-12-01T07:00:00Z";
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("openedAt: ") {
+            lines.push(format!("openedAt: {began}"));
+        } else if line.starts_with("  - { id: ") {
+            let ended = answer.map_or(String::new(), |_| {
+                format!(", finishedAt: {began}, result: failed")
+            });
+            lines.push(format!(
+                "  - {{ id: {step}, summary: A step, startedAt: {began}{ended} }}"
+            ));
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+    files.insert(path, Some((lines.join("\n") + "\n").into_bytes()));
+    if let Some(answer) = answer {
+        files.insert(
+            format!("decisions/{entry}-{step}-check.yaml"),
+            Some(
+                format!(
+                    "kind: Decision\nversion: v1alpha1\ncluster: lab\nowner: ops\n\
+                     cause: check/{component}/v1/{step}\nquestion: It is not gone.\noptions:\n\
+                     \x20 - {{ id: retry, summary: Again., cost: None. }}\n\
+                     \x20 - {{ id: leave, summary: Go on., cost: None. }}\n\
+                     fallback: It goes on.\nopenedAt: {began}\n\
+                     answer: {{ option: {answer}, by: ops-1, at: {began} }}\n"
+                )
+                .into_bytes(),
+            ),
+        );
+    }
+    files
+}
+
+/// A removal takes its component's files first, so Argo CD deletes it
+/// whatever ops answer: the decision says that and what is left, and no
+/// answer of it keeps the component.
+#[tokio::test]
+async fn a_removal_that_takes_long_is_never_said_to_be_kept() {
+    for (component, without) in [
+        (
+            "cert-manager",
+            " Without cert-manager nobody's certificate is renewed, and each ends on its date. Its namespace and its kinds stay.",
+        ),
+        (
+            "kserve",
+            " Without KServe no model is started or changed, and an LLMInferenceService that is left does not go by itself: only KServe takes its finalizer off.",
+        ),
+        ("prometheus", ""),
+        ("model-door", ""),
+    ] {
+        let files = stuck(component, None);
+        let (status, record) = seen(&files, behind("tenir-serving")).await;
+        assert!(matches!(&status, Status::Opened { .. }), "{status:?}");
+        let decision = record.decisions.values().find(|d| d.is_open()).unwrap();
+        let version = Index::builtin().unwrap();
+        let version = version.get(component).unwrap().pin.version().to_owned();
+        assert!(
+            decision
+                .question
+                .starts_with(&format!("{component} {version} is not gone yet: ")),
+            "{}",
+            decision.question
+        );
+        assert!(
+            decision.question.contains("tenir-serving is Degraded")
+                && decision.question.ends_with(&format!(
+                    ". Its files have left the record, so Argo CD deletes it, whatever the answer.{without}"
+                )),
+            "{}",
+            decision.question
+        );
+        let options: Vec<(&str, &str, &str)> = decision
+            .options
+            .iter()
+            .map(|o| (o.id.as_str(), o.summary.as_str(), o.cost.as_str()))
+            .collect();
+        let left = format!(
+            "What is left of {component} takes the cluster's resources until it is gone, and nothing else of the platform changes before. Only a new install brings {component} back."
+        );
+        assert_eq!(
+            options,
+            [
+                (
+                    "retry",
+                    "Ask again if it is not gone in 30 minutes.",
+                    "Until then nothing else of the platform changes."
+                ),
+                ("leave", "Go on without asking again.", left.as_str()),
+            ]
+        );
+        assert_eq!(
+            decision.fallback,
+            format!("Argo CD goes on deleting {component}. Only a new install brings it back.")
+        );
+    }
+    // One whose files stay until its removal has ended is kept as it was.
+    let files = stuck("tenir-workers", None);
+    let (_, record) = seen(&files, behind("tenir-system")).await;
+    let decision = record.decisions.values().find(|d| d.is_open()).unwrap();
+    assert_eq!(decision.fallback, "tenir-workers stays as it is.");
+}
+
+/// After `leave` the keeper waits as long as it takes, and asks nobody
+/// again; after `retry` it gives Argo CD its time once more. Once all is
+/// gone, the removal ends, and its last try says so.
+#[tokio::test]
+async fn a_removal_that_ops_let_go_on_ends_when_all_is_gone() {
+    let files = stuck("cert-manager", Some("leave"));
+    let (status, record) = seen(&files, behind("tenir-serving")).await;
+    assert!(
+        matches!(&status, Status::Applying { why, .. } if why.contains("tenir-serving")),
+        "{status:?}"
+    );
+    assert!(record.decisions.values().all(|d| !d.is_open()));
+
+    let (status, record) = seen(&files, behind("none")).await;
+    assert!(matches!(&status, Status::Opened { .. }), "{status:?}");
+    let entry = |record: &Snapshot| {
+        let mut entries = record.changelog.iter();
+        let found = entries.find(|((_, id), _)| id.as_str() == "remove-cert-manager-v1");
+        found.unwrap().1.clone()
+    };
+    let ended = entry(&record);
+    assert_eq!(ended.outcome, Some(Outcome::Done));
+    let results: Vec<_> = ended.steps.iter().map(|s| s.result.unwrap()).collect();
+    assert_eq!(results, [StepResult::Failed, StepResult::Passed]);
+    let lab = Name::new("lab").unwrap();
+    assert!(record.platforms[&lab].component("cert-manager").is_none());
+
+    let files = stuck("cert-manager", Some("retry"));
+    let (status, record) = seen(&files, behind("tenir-serving")).await;
+    assert!(
+        matches!(&status, Status::Opened { title, .. } if title.ends_with("try 2")),
+        "{status:?}"
+    );
+    assert_eq!(entry(&record).steps.last().unwrap().result, None);
+}
+
 const POOL: &str = r#"{"phase":"install","step":"pool","entry":"install-tenir-workers-v1-0-1"}"#;
 
 fn behind(app: &'static str) -> Behind {

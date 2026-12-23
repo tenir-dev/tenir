@@ -209,8 +209,13 @@ fn what_models_run_on_is_in_a_tree_of_its_own() {
     );
 }
 
+/// Kinds that no file holds any more and that the project still admits, each
+/// with the release that dropped it: Argo CD deletes an object only where the
+/// project admits its kind, so a kind goes one release after its last file.
+const ON_THEIR_WAY_OUT: [(&str, &str, &str); 0] = [];
+
 /// The project admits each kind that the rendered files hold, in each of
-/// their namespaces, and no other.
+/// their namespaces, and no other but those on their way out.
 #[test]
 fn its_project_admits_what_the_four_bring_and_nothing_else() {
     let tree = with(&FOUR, MODEL);
@@ -247,7 +252,21 @@ fn its_project_admits_what_the_four_bring_and_nothing_else() {
             })
             .collect();
         assert_eq!(kinds.len(), list.len(), "no kind twice");
+        for (group, kind, release) in ON_THEIR_WAY_OUT {
+            let kind = (group.to_owned(), kind.to_owned());
+            assert!(
+                !wide.contains(&kind) && !within.contains(&kind),
+                "{kind:?} went with {release}, and a file holds it"
+            );
+        }
         kinds
+            .into_iter()
+            .filter(|(group, kind)| {
+                !ON_THEIR_WAY_OUT
+                    .iter()
+                    .any(|(g, k, _)| g == group && k == kind)
+            })
+            .collect()
     };
     assert_eq!(admits("clusterResourceWhitelist"), wide);
     assert_eq!(admits("namespaceResourceWhitelist"), within);
@@ -283,7 +302,7 @@ fn its_application_applies_its_tree_and_no_other_does() {
                 "path": "platform/lab",
                 "directory": { "recurse": true, "include": "serving/**" },
             },
-            "destination": { "server": "https://kubernetes.default.svc", "namespace": "argocd" },
+            "destination": { "server": "https://kubernetes.default.svc", "namespace": "tenir-models" },
             "syncPolicy": {
                 "automated": { "prune": true, "selfHeal": true, "allowEmpty": true },
                 "syncOptions": ["ApplyOutOfSyncOnly=true"],
@@ -316,6 +335,135 @@ fn its_application_applies_its_tree_and_no_other_does() {
             same("platform/lab", "models/**"),
         ]
     );
+}
+
+/// Argo CD neither compares nor syncs an application that its project does not
+/// admit. So in every shape of the platform, each application's project is
+/// there, and admits its record and its own destination.
+#[test]
+fn every_application_is_admitted_by_its_project() {
+    let mut shapes: Vec<(String, Generated)> = vec![
+        ("none of the four".into(), with(&[], "")),
+        ("all of the four".into(), with(&FOUR, "")),
+        ("all of the four and a model".into(), with(&FOUR, MODEL)),
+    ];
+    for component in FOUR {
+        shapes.push((format!("{component} alone"), with(&[component], "")));
+        let change = removal(component);
+        shapes.push((
+            format!("{component} leaving"),
+            rendered(files(&[(component, &change)], "")),
+        ));
+    }
+    let mut undone = files(&[], "");
+    undone.extend([entry("install-kserve-v0-21-0", 1, "undone")]);
+    shapes.push(("an install undone".into(), rendered(undone)));
+    // The records that the other tests have.
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    for folder in ["records/trees", "packs"] {
+        for found in std::fs::read_dir(fixtures.join(folder)).unwrap() {
+            let root = found.unwrap().path();
+            let (record, _) = Snapshot::from_dir(&root).unwrap();
+            for cluster in record.platforms.keys() {
+                if let Ok(tree) = render(&record, cluster, &packs(), &ArgoCd) {
+                    shapes.push((format!("{} of {}", cluster, root.display()), tree));
+                }
+            }
+        }
+    }
+    let mut looked_at: BTreeMap<String, usize> = BTreeMap::new();
+    for (shape, tree) in &shapes {
+        let objects = under(tree, "platform/");
+        let of = |kind: &str| -> Vec<&Value> {
+            objects
+                .iter()
+                .filter(|o| {
+                    o["kind"] == kind
+                        && o["apiVersion"]
+                            .as_str()
+                            .is_some_and(|v| v.starts_with("argoproj.io/"))
+                })
+                .collect()
+        };
+        let projects = of("AppProject");
+        for application in of("Application") {
+            let name = application["metadata"]["name"].as_str().unwrap();
+            let spec = &application["spec"];
+            let project = projects
+                .iter()
+                .find(|p| {
+                    p["metadata"]["name"] == spec["project"]
+                        && p["metadata"]["namespace"] == application["metadata"]["namespace"]
+                })
+                .unwrap_or_else(|| panic!("{shape}: {name} has no project"));
+            assert!(
+                project["spec"]["sourceRepos"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&spec["source"]["repoURL"]),
+                "{shape}: {name}'s record"
+            );
+            let to = &spec["destination"];
+            let space = to["namespace"].as_str().unwrap();
+            let admitted = project["spec"]["destinations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| {
+                    let glob = d["namespace"].as_str().unwrap();
+                    d["server"] == to["server"]
+                        && glob
+                            .strip_suffix('*')
+                            .map_or(glob == space, |start| space.starts_with(start))
+                });
+            assert!(admitted, "{shape}: {name} goes to {space}");
+            *looked_at.entry(name.to_owned()).or_default() += 1;
+        }
+    }
+    let names: Vec<&str> = looked_at.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "tenir-apps",
+            "tenir-models",
+            "tenir-serving",
+            "tenir-system"
+        ]
+    );
+    // Those of the lists above, and some of the fixtures.
+    assert!(looked_at["tenir-system"] > 12, "{looked_at:?}");
+}
+
+/// While a platform is built, a wave that fails stops the sync, for this
+/// application as for the platform's: a retry would apply what comes after a
+/// Job that failed. After it, both have Argo CD's own retries.
+#[test]
+fn a_failed_wave_is_not_retried_while_the_platform_is_built() {
+    let retry = |tree: &Generated, name: &str| {
+        find(tree, APPLICATIONS, "Application", name).unwrap()["spec"]["syncPolicy"]
+            .get("retry")
+            .cloned()
+    };
+    let built = with(&FOUR, "");
+    let mut building = files(&FOUR.map(|c| (c, "")), "");
+    let platform = building.get_mut("platform/lab/platform.yaml").unwrap();
+    let text = String::from_utf8(platform.clone()).unwrap();
+    *platform = text
+        .replacen(
+            "\ncomponents:",
+            "\nbuild: { entry: build-lab, from: 3f9c2e1d4b5a69788796a5b4c3d2e1f0a9b8c7d6 }\ncomponents:",
+            1,
+        )
+        .into_bytes();
+    let building = rendered(building);
+    for name in ["tenir-system", "tenir-serving"] {
+        assert_eq!(retry(&built, name), None, "{name}");
+        assert_eq!(
+            retry(&building, name),
+            Some(json!({ "limit": 0 })),
+            "{name}"
+        );
+    }
 }
 
 /// It comes with the first component's first step: the component's files are
@@ -444,6 +592,13 @@ fn it_goes_once_the_last_removal_has_ended() {
             "{entries:?}"
         );
     }
+    // What happened on another cluster of the same record says nothing here.
+    let mut elsewhere = files(&[], "");
+    for (id, day, how) in [("install-cert-manager-v1-21-4", 1, "undone")] {
+        let (path, bytes) = entry(id, day, how);
+        elsewhere.insert(path.replace("changelog/lab/", "changelog/other/"), bytes);
+    }
+    assert_eq!(rendered(elsewhere).files, never.files);
     // The next removal that ends takes it.
     assert!(!applied(&after(&[
         ("install-kserve-v0-21-0", 3, "undone"),
@@ -486,6 +641,24 @@ fn one_that_waits_for_its_turn_keeps_its_files() {
     let its = |tree: &Generated| under(tree, "platform/lab/serving/prometheus/");
     assert_ne!(its(&before), Vec::<Value>::new());
     assert_eq!(its(&after), its(&before));
+}
+
+/// A step that runs again leaves its Jobs out of the component's own tree, so
+/// that Argo CD deletes them, and leaves out nothing else.
+#[test]
+fn a_step_that_runs_again_leaves_out_its_jobs() {
+    let with_rerun = |rerun: bool| {
+        let change = format!(
+            "{{ phase: install, step: webhook, entry: install-cert-manager-v1, rerun: {rerun} }}"
+        );
+        let tree = rendered(files(&[("cert-manager", &change)], ""));
+        under(&tree, "platform/lab/serving/cert-manager/")
+    };
+    let (jobs, others): (Vec<Value>, Vec<Value>) = with_rerun(false)
+        .into_iter()
+        .partition(|o| o["kind"] == "Job");
+    assert_ne!(jobs, [] as [Value; 0]);
+    assert_eq!(with_rerun(true), others);
 }
 
 /// What a step looks for on the cluster is read from the component's tree.
