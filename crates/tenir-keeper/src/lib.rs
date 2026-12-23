@@ -5519,12 +5519,9 @@ where
         after
             .changelog
             .insert((self.cluster.clone(), done.0.clone()), done.1.clone());
-        // After a models' pack, the rest of the platform comes first: the
-        // next tick opens what it has to change.
+        // The rest of the platform has nothing to change where a change for
+        // models ends: no tick reaches it otherwise.
         let part = if self.of_models(&end) {
-            if self.next_planned(Part::Platform, &after).0.is_some() {
-                return Ok(None);
-            }
             Part::Models
         } else {
             Part::Platform

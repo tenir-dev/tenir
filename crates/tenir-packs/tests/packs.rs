@@ -1939,9 +1939,17 @@ fn models_have_a_project_and_an_application_once_kserve_is_installed() {
         ("inference.networking.k8s.io", &["inferencepools"]),
         ("keda.sh", &["scaledobjects"]),
         ("llm-d.ai", &["inferenceobjectives"]),
+        // Whoever uses a KServe that is not Tenir's loses what it serves when
+        // it goes, so Tenir names both kinds before it says that ops may
+        // remove it. It lists `inferenceservices` for that alone, and asks
+        // for their names and never their spec.
         (
             "serving.kserve.io",
-            &["llminferenceserviceconfigs", "llminferenceservices"],
+            &[
+                "inferenceservices",
+                "llminferenceserviceconfigs",
+                "llminferenceservices",
+            ],
         ),
     ] {
         assert_eq!(

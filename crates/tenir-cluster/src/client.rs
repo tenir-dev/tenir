@@ -307,6 +307,16 @@ impl Reader {
         Ok(self.dynamic(resource, namespace).list(params).await?)
     }
 
+    /// The metadata of every object of a kind known only at run time, on the
+    /// whole cluster, never their bodies.
+    pub async fn list_metadata_dynamic(
+        &self,
+        resource: &ApiResource,
+        params: &ListParams,
+    ) -> Result<ObjectList<PartialObjectMeta<DynamicObject>>, Error> {
+        Ok(self.dynamic(resource, None).list_metadata(params).await?)
+    }
+
     /// An object of a kind known only at run time, or `None` when it does not exist.
     pub async fn get_dynamic(
         &self,

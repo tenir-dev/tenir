@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use tenir_cluster::Reader;
 use tenir_cluster::for_models::{Asked, Seen, Served, There, read};
 use tenir_cluster::gitops::AppRef;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn reader(server: &MockServer) -> (Reader, TempDir) {
@@ -33,6 +33,25 @@ async fn serve(server: &MockServer, at: &str, body: Value) {
     Mock::given(method("GET"))
         .and(path(at))
         .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+/// Answers for one object's name in the namespace `research`, and only to a
+/// request that asks for no body.
+async fn serve_names(server: &MockServer, at: &str, name: &str) {
+    Mock::given(method("GET"))
+        .and(path(at))
+        .and(header(
+            "accept",
+            "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kind": "PartialObjectMetadataList",
+            "apiVersion": "meta.k8s.io/v1",
+            "metadata": {},
+            "items": [{ "metadata": { "name": name, "namespace": "research" } }],
+        })))
         .mount(server)
         .await;
 }
@@ -193,6 +212,7 @@ async fn fail(server: &MockServer, at: &str, code: u16) {
         .await;
 }
 
+const SCORERS: &str = "/apis/serving.kserve.io/v1beta1/inferenceservices";
 const PRESET: &str = "/apis/serving.kserve.io/v1alpha2/namespaces/serving/llminferenceserviceconfigs/kserve-config-llm-template";
 const SETTINGS: &str = "/api/v1/namespaces/serving/configmaps/inferenceservice-config";
 
@@ -206,6 +226,7 @@ async fn with_theirs(preset: Option<u16>, settings: Option<u16>) -> MockServer {
             "issuers.cert-manager.io",
             "inferenceobjectives.llm-d.ai",
             "inferencepools.inference.networking.k8s.io",
+            "inferenceservices.serving.kserve.io",
             "llminferenceserviceconfigs.serving.kserve.io",
             "llminferenceservices.serving.kserve.io",
         ],
@@ -300,20 +321,12 @@ async fn with_theirs(preset: Option<u16>, settings: Option<u16>) -> MockServer {
             None => serve(&server, at, there).await,
         }
     }
-    serve(
-        &server,
-        &format!("{kserve}/llminferenceservices"),
-        list(
-            "LLMInferenceService",
-            "serving.kserve.io/v1alpha2",
-            vec![json!({
-                "apiVersion": "serving.kserve.io/v1alpha2",
-                "kind": "LLMInferenceService",
-                "metadata": { "name": "chat", "namespace": "research" },
-            })],
-        ),
-    )
-    .await;
+    for (at, name) in [
+        (format!("{kserve}/llminferenceservices"), "chat"),
+        (SCORERS.to_owned(), "scorer"),
+    ] {
+        serve_names(&server, &at, name).await;
+    }
     serve(
         &server,
         "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/tenir-models",
@@ -326,6 +339,27 @@ async fn with_theirs(preset: Option<u16>, settings: Option<u16>) -> MockServer {
     .await;
 
     server
+}
+
+/// Before it says that ops may remove a KServe, Tenir reads what that KServe
+/// serves, of both kinds, by name alone: a spec may hold a secret.
+#[tokio::test]
+async fn what_a_kserve_serves_is_read_by_name_and_never_its_spec() {
+    let server = with_theirs(None, None).await;
+    let (reader, _dir) = reader(&server).await;
+    let later = Asked {
+        kserve: "v0.22.0".into(),
+        ..asked()
+    };
+    let seen = read(&reader, &later).await.expect("read");
+    let There::Unusable(why) = &seen.kserve else {
+        panic!("{seen:?}");
+    };
+    assert!(
+        why.ends_with("That takes away what it serves: research/chat, research/scorer"),
+        "{why}"
+    );
+    assert_eq!(seen.served, Served::Read(vec!["research/chat".into()]));
 }
 
 #[tokio::test]

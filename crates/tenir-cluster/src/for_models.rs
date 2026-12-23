@@ -913,11 +913,12 @@ fn kserve_version(found: &Read) -> String {
         .to_owned()
 }
 
-/// The objects of KServe's `kind` on the whole cluster.
+/// What KServe serves of `kind`, on the whole cluster. The names alone are
+/// asked for: what is someone else's may hold a secret in its spec.
 async fn served(reader: &Reader, version: &str, kind: &str) -> Served {
     let models = ApiResource::from_gvk(&GroupVersionKind::gvk("serving.kserve.io", version, kind));
     match reader
-        .list_dynamic(&models, None, &ListParams::default())
+        .list_metadata_dynamic(&models, &ListParams::default())
         .await
     {
         Ok(list) => {
