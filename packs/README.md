@@ -11,9 +11,11 @@ A pack is everything Tenir knows about one component it installs and keeps: the 
 | [`argo-cd`](argo-cd/) | [Argo CD](https://github.com/argoproj/argo-cd), when the cluster has no GitOps engine, and the projects and applications that read the record. |
 | [`cert-manager`](cert-manager/) | [cert-manager](https://github.com/cert-manager/cert-manager), when the cluster has none, for the certificate of KServe's webhook. |
 | [`kserve`](kserve/) | [KServe](https://github.com/kserve/kserve)'s controller for language models, with its kinds and the one preset a model without a router needs. |
+| [`model-door`](model-door/) | The one address of every model: [Envoy](https://github.com/envoyproxy/envoy), with the routes of the record's models. |
+| [`prometheus`](prometheus/) | [Prometheus](https://github.com/prometheus/prometheus), when the cluster has none, for the numbers that models are judged by. |
 | [`tenir`](tenir/) | Tenir itself: the keeper, its namespace, its rights and the engine. |
 
-`cert-manager` and `kserve` are for models, which no charter can allow yet: nothing installs them.
+`cert-manager`, `kserve`, `model-door` and `prometheus` are for models, which no charter can allow yet: nothing installs them.
 
 Packs ship inside the `tenir` binary, so a release and its pins are one thing. Files copied from upstream live under each pack's `upstream/` and `proto/` folders with upstream's licence, as [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md) lists.
 

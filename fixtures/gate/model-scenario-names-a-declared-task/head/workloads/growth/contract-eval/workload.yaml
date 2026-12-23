@@ -1,0 +1,7 @@
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agents/contract-eval:1.0
+run: { finishWithin: 10m }
+allocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }

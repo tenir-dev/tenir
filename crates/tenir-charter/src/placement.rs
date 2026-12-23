@@ -24,10 +24,15 @@
 //! once their verdict kept it, and drops an earlier version alone, each in
 //! a change that changes nothing else. An earlier version serves again,
 //! without a trial, when its form is accepted again.
+//!
+//! A model is held to its accepted file, to the moves its versions may make
+//! and to its proof by the rules of `model.rs`.
 
 use tenir_record::platform::Placed;
 use tenir_record::workload::Completeness;
 use tenir_record::{RecordError, Snapshot};
+
+use crate::model::listed_elsewhere;
 
 pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
     let mut errors = Vec::new();
@@ -61,6 +66,10 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
                 continue;
             };
             let accepted = &dir.workload;
+            if accepted.model.is_some() {
+                wrong(listed_elsewhere(w, "workloads"));
+                continue;
+            }
             if accepted.completeness(dir.scenarios.len()) == Completeness::Declared {
                 wrong(format!(
                     "places {w}, which is not accepted: it lacks {}",
@@ -116,6 +125,10 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
                 continue;
             };
             let accepted = &dir.workload;
+            if accepted.model.is_some() {
+                wrong(listed_elsewhere(w, "agents"));
+                continue;
+            }
             if !accepted.workload_type.has_sessions() {
                 wrong(format!("places {w} as an agent, and its file is not one"));
                 continue;
@@ -198,6 +211,7 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
             }
         }
     }
+    errors.extend(crate::model::placements(base, head));
     errors
 }
 

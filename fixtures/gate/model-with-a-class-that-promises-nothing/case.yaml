@@ -1,0 +1,7 @@
+# A class has an slo, or is sheddable: a file with neither does not read.
+base: models
+author: alice
+approvals: []
+passes: false
+expect: []
+errors: ["a class says what its calls are promised"]

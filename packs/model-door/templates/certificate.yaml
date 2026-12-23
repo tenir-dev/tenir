@@ -1,0 +1,178 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+# The door's own authority, and the certificate it signs for the door. Callers
+# trust the authority, whose key and certificate stay for ten years, so the
+# door's certificate is renewed without a word to them.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: door-self-signed
+  namespace: tenir-models
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: door-authority
+  namespace: tenir-models
+spec:
+  isCA: true
+  commonName: Tenir models door
+  secretName: door-authority
+  duration: 87600h
+  renewBefore: 8760h
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Never }
+  issuerRef: { group: cert-manager.io, kind: Issuer, name: door-self-signed }
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: door-authority
+  namespace: tenir-models
+spec:
+  ca: { secretName: door-authority }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: door-serving
+  namespace: tenir-models
+spec:
+  secretName: door-serving
+  duration: 2160h
+  renewBefore: 720h
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Always }
+  usages: [digital signature, server auth]
+  dnsNames:
+    - door.tenir-models.svc
+    - door.tenir-models.svc.cluster.local
+    - door.tenir-models
+  issuerRef: { group: cert-manager.io, kind: Issuer, name: door-authority }
+---
+# Publishes the authority's certificate, and nothing else of the Secret, in the
+# ConfigMap door-ca. The release on the pod makes an upgrade publish it again.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: door-ca
+  namespace: tenir-models
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: door-ca
+  namespace: tenir-models
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [door-ca]
+    verbs: [get, patch]
+  # A rule cannot name an object that is not there yet.
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: door-ca
+  namespace: tenir-models
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: door-ca
+subjects:
+  - kind: ServiceAccount
+    name: door-ca
+    namespace: tenir-models
+---
+# Every account of the cluster may read it: it is public, and a caller needs it
+# to trust the door.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: door-ca-readers
+  namespace: tenir-models
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [door-ca]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: door-ca-readers
+  namespace: tenir-models
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: door-ca-readers
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: system:authenticated
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: door-ca-source
+  namespace: tenir-models
+data:
+  kustomization.yaml: |
+    apiVersion: kustomize.config.k8s.io/v1beta1
+    kind: Kustomization
+    namespace: tenir-models
+    generatorOptions:
+      disableNameSuffixHash: true
+      labels:
+        app.kubernetes.io/name: door
+        app.kubernetes.io/managed-by: tenir
+    configMapGenerator:
+      - name: door-ca
+        files: [ca.crt]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: door-ca
+  namespace: tenir-models
+spec:
+  backoffLimit: 8
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels: { app: door-ca }
+      annotations:
+        tenir.dev/release: {{ component.version }}
+    spec:
+      restartPolicy: OnFailure
+      serviceAccountName: door-ca
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: publish
+          image: {{ images.kubectl }}
+          # No setting of the connection: with one given, kubectl does not look
+          # for the cluster its pod runs in, and asks localhost.
+          args: [apply, --kustomize=/authority]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: authority, mountPath: /authority, readOnly: true }
+      volumes:
+        # The pod waits here until cert-manager has made the Secret.
+        - name: authority
+          projected:
+            sources:
+              - secret:
+                  name: door-serving
+                  items:
+                    - { key: ca.crt, path: ca.crt }
+              - configMap:
+                  name: door-ca-source

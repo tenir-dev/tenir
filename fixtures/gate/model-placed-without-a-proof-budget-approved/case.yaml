@@ -1,0 +1,9 @@
+# Ops approve the proof of the version.
+base: models-without-proofs
+head: model-placed-second-of-its-team
+modelsServed: true
+author: tenir[bot]
+approvals: [avery]
+passes: true
+expect:
+  - { change: "workload growth/notes placed on lab", outcome: allowed, class: workload-same-version, why: "ops: approved by avery" }

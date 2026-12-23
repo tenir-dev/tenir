@@ -1,0 +1,9 @@
+# One copy of it has two H100s, inside the GPUs that were accepted, and each node has one.
+base: models-accepted
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }
+errors: ["one copy of which has 2 nvidia-h100-80gb, and a node of lab has 1 (gpus.nvidia-h100-80gb.perNode in charter/lab.yaml): a copy runs on one node, so it needs a version with 1 or fewer in each copy"]

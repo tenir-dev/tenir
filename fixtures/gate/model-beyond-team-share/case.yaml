@@ -1,0 +1,8 @@
+# Three H100s, where growth has two: the model goes to ops.
+base: models
+modelsServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers declared", outcome: needs, from: [ops], why: "it may hold 3 nvidia-h100-80gb, and the charter gives growth's models 2 for all of them (allocations.growth.gpus): write 2 or fewer under allocation.gpus to stay inside it; authority.allocation is ask" }

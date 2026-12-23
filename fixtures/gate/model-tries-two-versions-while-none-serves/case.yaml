@@ -1,0 +1,9 @@
+# A second version beside the first, and nobody is served by either.
+base: models-proving
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, class: workload-same-version }
+errors: ["proves 2 versions of growth/answers at once, and none serves: the new one takes the place of the one before it"]

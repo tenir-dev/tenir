@@ -1,0 +1,9 @@
+{
+  "architectures": [
+    "BloomForCausalLM"
+  ],
+  "model_type": "bloom",
+  "n_layer": 24,
+  "num_attention_heads": 16,
+  "n_embed": 1024
+}

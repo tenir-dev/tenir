@@ -1,0 +1,14 @@
+kind: Workload
+version: v1alpha1
+type: model
+team: growth
+model:
+  source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+  name: notes
+serve:
+  callers: ["pod:helpdesk/web"]
+traffic:
+  chat:
+    shape: { prompt: 2000, output: 300 }
+    slo: { ttft: 1s, tpot: 50ms, goodput: 99% }
+allocation: { gpus: { nvidia-l4: 1 } }

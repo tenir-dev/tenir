@@ -54,6 +54,17 @@ pub const NAME_MAX: usize = 30;
 /// is `tenir-models-<team>`, inside Kubernetes's 63.
 pub const TEAM_NAME_MAX: usize = 50;
 
+/// How much of a GPU's memory the model server fills, out of 100: the rest is
+/// left to the driver. It is vLLM's own default. The server is started with
+/// it, and what is said of a model before it runs is counted with it.
+pub const GPU_SHARE: u64 = 92;
+
+/// The most tokens that a model server works on in one batch, for all its
+/// requests together. The server is started with it, since vLLM picks another
+/// number for each kind of GPU, and the cache of some models is counted from
+/// it.
+pub const BATCH_TOKENS: u64 = 8_192;
+
 /// How many characters the id of a version has.
 pub const ID_LEN: usize = 8;
 

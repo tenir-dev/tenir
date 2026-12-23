@@ -1,0 +1,40 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{#- Nothing reaches a pod of this namespace unless a policy says so. The keeper's
+    namespace and the Prometheus that reads the models' numbers reach the door's
+    status listener. Who reaches the door itself follows the models: the policy
+    door-callers, beside the routes. -#}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nobody
+  namespace: tenir-models
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: door-status
+  namespace: tenir-models
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: door
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ modelDoor.keeper }}
+{%- if modelDoor.prometheus %}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ modelDoor.prometheus }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+{%- endif %}
+      ports:
+        - { protocol: TCP, port: 8090 }

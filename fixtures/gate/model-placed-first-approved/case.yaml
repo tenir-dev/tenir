@@ -1,0 +1,9 @@
+# Ops approve what growth's first model brings.
+base: models-accepted
+head: model-placed-first-brings-its-team
+modelsServed: true
+author: tenir[bot]
+approvals: [avery]
+passes: true
+expect:
+  - { change: "workload growth/answers placed on lab, with its new team", outcome: allowed, class: team, why: "ops: approved by avery" }

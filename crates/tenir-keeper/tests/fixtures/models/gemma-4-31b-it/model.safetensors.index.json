@@ -1,0 +1,10 @@
+{
+  "metadata": {
+    "total_parameters": 32682372656,
+    "total_size": 62546177752
+  },
+  "weight_map": {
+    "model.embed_vision.embedding_projection.weight": "model-00001-of-00002.safetensors",
+    "model.language_model.layers.10.input_layernorm.weight": "model-00002-of-00002.safetensors"
+  }
+}

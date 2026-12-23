@@ -1,0 +1,9 @@
+# A version that nobody proved would answer the callers.
+base: models-accepted
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }
+errors: ["brings version 5e4673b0 of growth/answers as serving: a version comes as proving, with a weight of 0, and answers no caller until its proof passes"]

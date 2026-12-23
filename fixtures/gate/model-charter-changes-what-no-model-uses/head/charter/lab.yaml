@@ -1,0 +1,51 @@
+# A cluster that lets growth and claims serve models. Growth's models may hold
+# two H100s and four L4s, and their proofs take 40 GPU-hours a week. Claims has
+# no GPU, and support may call growth's.
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams:
+    growth: [alice, bob]
+    claims: [carol]
+    support: [sam]
+mayRun:
+  - { type: task, sandbox: gvisor }
+  - { type: model, sandbox: none }
+gpus:
+  nvidia-h100-80gb:
+    nodes: { cloud.google.com/gke-accelerator: nvidia-h100-80gb }
+    memory: 80Gi
+    perNode: 1
+    cpuPerGpu: "20"
+    memoryPerGpu: 200Gi
+  nvidia-l4:
+    nodes: { cloud.google.com/gke-accelerator: nvidia-l4 }
+    memory: 24Gi
+    perNode: 1
+    cpuPerGpu: "7"
+    memoryPerGpu: 50Gi
+allocations:
+  growth: { cpu: "1", memory: 2Gi, atOnce: 1, gpus: { nvidia-h100-80gb: 4 }, proofs: { gpuHoursPerWeek: 40 } }
+  claims: { cpu: "1", memory: 2Gi, atOnce: 1 }
+  draft: { cpu: "1", memory: 2Gi, atOnce: 1, expiresAfter: 72h }
+callers:
+  growth:
+    teams: [support]
+    namespaces: [helpdesk, billing]
+mustReuse:
+  registry: ghcr.io/acme/agents
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask
+  model-climb: alone
+  model-expose: ask

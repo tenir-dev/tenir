@@ -1,0 +1,8 @@
+# A second version comes on trial beside the one that serves, inside the GPUs that were accepted.
+base: models-serving
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, class: workload-same-version }

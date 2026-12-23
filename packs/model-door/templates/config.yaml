@@ -1,0 +1,17 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{#- The door's listeners, how it answers without a model, and its certificate's
+    place. The digest of these files is on the pods, so a change rolls them. The
+    routes are in the ConfigMap door-routes, which is not the pack's. -#}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: door-config
+  namespace: tenir-models
+  labels:
+    app.kubernetes.io/name: door
+    app.kubernetes.io/managed-by: tenir
+data:
+{%- for name, text in modelDoor.files | items %}
+  {{ name }}: {{ text | tojson }}
+{%- endfor %}
