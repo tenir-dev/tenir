@@ -1,0 +1,8 @@
+# Every copy would start again and wait for files that nothing fetched.
+base: models-serving
+modelsServed: true
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: checkpoints", outcome: refused, why: "checkpoints.storageClass would come, as standard-rwx" }

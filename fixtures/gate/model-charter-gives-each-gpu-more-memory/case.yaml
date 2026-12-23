@@ -1,0 +1,8 @@
+# Every copy starts again, and ops read that the only one answers nobody meanwhile.
+base: models-serving
+modelsServed: true
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: gpus", outcome: allowed, why: "growth/answers has a single copy, and answers nobody until it runs again" }

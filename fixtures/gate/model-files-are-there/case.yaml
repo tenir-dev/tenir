@@ -1,0 +1,8 @@
+# The files are in the volume: the version goes on to its proof. Ops were asked when it came, and nobody is asked again.
+base: models-fetching
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "model growth/answers has the files of its version 5e4673b0 on lab, and proves it", outcome: allowed, why: "Tenir's own notes in platform.yaml" }

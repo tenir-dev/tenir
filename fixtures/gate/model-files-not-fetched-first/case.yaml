@@ -1,0 +1,10 @@
+# The charter keeps the models' files in volumes, and the version would hold a GPU while they are fetched.
+base: models-with-volumes
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }
+errors:
+  - "brings version 5e4673b0 of growth/answers as proving: the charter keeps the models' files in a volume (checkpoints.storageClass), so a version comes as fetching"
