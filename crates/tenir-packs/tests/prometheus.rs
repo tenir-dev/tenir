@@ -309,6 +309,80 @@ fn it_scrapes_each_routers_and_each_servers_metrics_port() {
     );
 }
 
+/// The jobs that a Prometheus of the cluster is given to paste find the same
+/// pods as Tenir's own do, and write the same labels.
+#[test]
+fn the_jobs_in_the_docs_find_what_its_own_do() {
+    let docs = include_str!("../../../docs/reference/packs.md");
+    let jobs: Vec<Value> = docs
+        .split("```yaml\n")
+        .filter(|block| block.starts_with("- job_name:"))
+        .map(|block| {
+            let text = block.split("```").next().unwrap();
+            serde_saphyr::from_str::<Vec<Value>>(text)
+                .unwrap()
+                .remove(0)
+        })
+        .collect();
+    let own = config(&full());
+    let space = "tenir-models-support";
+    let router = "assistant-5e4673b0-router";
+    let server = "assistant-5e4673b0";
+    let pods = [
+        pod(
+            space,
+            "assistant-5e4673b0-router-6c9f7d5b8-x2v9k",
+            router,
+            "",
+            "9090",
+            "Running",
+        ),
+        pod(
+            space,
+            "assistant-5e4673b0-router-6c9f7d5b8-x2v9k",
+            router,
+            "",
+            "9002",
+            "Running",
+        ),
+        pod(
+            space,
+            "assistant-5e4673b0-kserve-7d9c5f6b4-q8w2z",
+            server,
+            "workload",
+            "8000",
+            "Running",
+        ),
+        pod(
+            space,
+            "assistant-5e4673b0-kserve-7d9c5f6b4-q8w2z",
+            server,
+            "workload",
+            "8000",
+            "Failed",
+        ),
+        pod("tenir-models", "door-1", "door", "", "8090", "Running"),
+        pod("tenir-models", "door-1", "door", "", "8443", "Running"),
+    ];
+    let names: Vec<&str> = jobs
+        .iter()
+        .map(|j| j["job_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["tenir-routers", "tenir-servers", "tenir-door"]);
+    for theirs in &jobs {
+        let name = theirs["job_name"].as_str().unwrap();
+        let ours = job(&own, name);
+        assert_eq!(theirs["follow_redirects"], false, "{name}");
+        for pod in &pods {
+            assert_eq!(
+                relabelled(&theirs["relabel_configs"], pod),
+                relabelled(&ours["relabel_configs"], pod),
+                "{name} {pod:?}"
+            );
+        }
+    }
+}
+
 /// The class, the version and the pod stay on what is kept, and a call under a
 /// name the model does not have counts for nothing.
 #[test]
@@ -354,17 +428,11 @@ fn it_keeps_what_a_judgment_needs() {
         );
     }
     let ttft = "llm_d_epp_request_ttft_seconds_bucket";
-    // What the shape of a class and the climb read. A length has its buckets,
-    // since a shape is a median and a 99th percentile.
+    // What the shape of a class is read from.
     for metric in [
-        "llm_d_epp_request_input_tokens_bucket",
-        "llm_d_epp_request_input_tokens_sum",
-        "llm_d_epp_request_input_tokens_count",
-        "llm_d_epp_request_output_tokens_bucket",
-        "llm_d_epp_request_output_tokens_sum",
-        "llm_d_epp_request_output_tokens_count",
-        "llm_d_epp_request_cached_tokens_sum",
-        "llm_d_epp_request_cached_tokens_count",
+        "llm_d_epp_request_size_bytes_bucket",
+        "llm_d_epp_request_size_bytes_sum",
+        "llm_d_epp_request_size_bytes_count",
     ] {
         assert!(
             series(metric, "assistant-5e4673b0", "support-assistant").is_some(),
@@ -397,13 +465,17 @@ fn it_keeps_what_a_judgment_needs() {
         (ttft, "assistant-5e4673b0", "other"),
         // Another model's name.
         (ttft, "assistant-5e4673b0", "triage"),
-        (
-            "llm_d_epp_request_cached_tokens_bucket",
-            "assistant-5e4673b0",
-            "support-assistant",
-        ),
     ] {
         assert_eq!(series(metric, version, model), None, "{metric} {model}");
+    }
+    // A streamed answer counts once for every piece of it.
+    for metric in [
+        "llm_d_epp_request_input_tokens_bucket",
+        "llm_d_epp_request_output_tokens_count",
+        "llm_d_epp_request_cached_tokens_sum",
+    ] {
+        let kept = series(metric, "assistant-5e4673b0", "support-assistant");
+        assert_eq!(kept, None, "{metric}");
     }
 
     let rules = &job(&config, "tenir-servers")["metric_relabel_configs"];
@@ -415,6 +487,14 @@ fn it_keeps_what_a_judgment_needs() {
         "vllm:num_preemptions_total",
         "vllm:prefix_cache_queries_total",
         "vllm:prefix_cache_hits_total",
+        "vllm:external_prefix_cache_queries_total",
+        "vllm:external_prefix_cache_hits_total",
+        "vllm:request_prompt_tokens_bucket",
+        "vllm:request_prompt_tokens_sum",
+        "vllm:request_prompt_tokens_count",
+        "vllm:request_generation_tokens_bucket",
+        "vllm:request_generation_tokens_sum",
+        "vllm:request_generation_tokens_count",
     ] {
         let mut series = of.to_vec();
         series.push(("__name__", metric));
@@ -459,8 +539,19 @@ fn a_pod_cannot_send_it_elsewhere_or_fill_it() {
     let config = config(&full());
     for job in config["scrape_configs"].as_array().unwrap() {
         assert_eq!(job["follow_redirects"], false, "{job}");
-        assert!(job["body_size_limit"].is_string(), "{job}");
-        assert!(job["sample_limit"].as_u64().is_some_and(|n| n > 0), "{job}");
+        // The most that a model may be is far from both: twenty classes under
+        // both of its names, a server that reads ten million tokens, a door
+        // before a hundred models of two versions.
+        let (page, series) = match job["job_name"].as_str().unwrap() {
+            "tenir-routers" => (16, 20 * 2 * 102),
+            "tenir-servers" => (1, 58),
+            "tenir-door" => (16, 100 * 60),
+            other => panic!("a job this test does not know: {other}"),
+        };
+        let limit = job["body_size_limit"].as_str().unwrap();
+        let limit: u64 = limit.strip_suffix("MB").unwrap().parse().unwrap();
+        assert!(limit >= page, "{job}");
+        assert!(job["sample_limit"].as_u64().unwrap() >= series, "{job}");
     }
     for limit in [
         "label_limit",
