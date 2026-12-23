@@ -1,4 +1,4 @@
-# Ops approve that the version is proven.
+# Ops approve the proof of the version.
 base: models-without-proofs
 head: model-placed-second-of-its-team
 modelsServed: true
