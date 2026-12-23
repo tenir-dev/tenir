@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod argo;
 pub mod door;
+pub mod model_door;
 mod patch;
 mod rebuild;
 pub mod session_driver;
@@ -165,6 +166,7 @@ fn check_against(
 pub fn renders_from(pack: &str, entry: &str, parameter: &str) -> bool {
     match (pack, parameter) {
         ("door", door::ISSUER_PARAMETER) => door::ISSUER_RENDERS.contains(&entry),
+        (model_door::PACK, door::ISSUER_PARAMETER) => model_door::ISSUER_RENDERS.contains(&entry),
         _ => false,
     }
 }
@@ -243,6 +245,7 @@ fn rendered(
         slack: charter.is_some_and(|c| c.slack.is_some()),
         console: charter.and_then(|c| c.console.clone()),
         door: door::config_of(platform, packs),
+        model_door: model_door::config_of(platform, packs),
         registry: charter
             .and_then(|c| c.registry.clone())
             .or_else(|| bootstrap.cloned()),
@@ -253,17 +256,18 @@ fn rendered(
         cluster, platform, &patches, mirror, &charted, packs, marks, &kept, &waiting,
     );
     let workloads = workload::render(cluster, platform, charter, packs, marks);
-    let mut tree = match (system, workloads) {
-        (Ok(mut tree), Ok(workloads)) => {
+    let models = model_door::render(cluster, &charted.model_door, marks);
+    let mut tree = match (system, workloads, models) {
+        (Ok(mut tree), Ok(workloads), Ok(models)) => {
             tree.files.extend(workloads.files);
+            tree.files.extend(models.files);
             tree
         }
-        (system, workloads) => {
-            return Err(system
-                .err()
+        (system, workloads, models) => {
+            return Err([system.err(), workloads.err(), models.err()]
                 .into_iter()
                 .flatten()
-                .chain(workloads.err().into_iter().flatten())
+                .flatten()
                 .collect());
         }
     };

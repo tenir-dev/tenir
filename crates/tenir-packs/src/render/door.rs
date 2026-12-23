@@ -662,15 +662,15 @@ pub const CLUSTERS_READOUT: &str = "cluster_manager.cds.version_text";
 /// What the route for [`STATUS_LOADED`] asks Envoy's admin interface: its
 /// statistics whose names match `ds.version_text`, which are the two
 /// readouts alone (CI's job `door` reads the answer whole).
-const LOADED_ADMIN_PATH: &str = "/stats?filter=ds.version_text";
+pub(super) const LOADED_ADMIN_PATH: &str = "/stats?filter=ds.version_text";
 /// The cluster that reaches Envoy's own admin interface, for
 /// [`STATUS_LOADED`] alone.
-const ADMIN_CLUSTER: &str = "admin";
+pub(super) const ADMIN_CLUSTER: &str = "admin";
 /// The header the status listener alone sets on its requests, before a
 /// route is chosen, to the version of its listener file: it picks the status
 /// routes. The door's own listener drops it, with every `tenir-door-`
 /// header, before a route is chosen.
-const STATUS_HEADER: &str = "tenir-door-status";
+pub(super) const STATUS_HEADER: &str = "tenir-door-status";
 /// The ConfigMap key that holds the version of the rendered files a request
 /// depends on (listeners, clusters and routes), which the keeper's check
 /// `routes` reads from the cluster and asks every door pod for.
@@ -762,6 +762,11 @@ const _: () = assert!(
 /// it. CI's job `door` runs this command in the real Envoy's container, and
 /// against a stop listener that refuses, answers 404, and never answers.
 pub fn stop_command() -> Vec<String> {
+    stop_command_within(STOP_MOST_SECONDS)
+}
+
+/// The same, for a door that waits up to `most` seconds.
+pub(super) fn stop_command_within(most: u64) -> Vec<String> {
     let script = format!(
         r#"# The door's stop: Envoy drains, and the pod waits for the requests in flight.
 # ask METHOD PATH: the stop listener's status and, when it gave one, Envoy's count;
@@ -803,7 +808,6 @@ done
         drain = STOP_DRAIN_PATH,
         active = STOP_ACTIVE_PATH,
         least = STOP_LEAST_SECONDS,
-        most = STOP_MOST_SECONDS,
         ask = STOP_ASK_SECONDS,
     );
     vec!["/bin/bash".to_owned(), "-c".to_owned(), script]
@@ -885,12 +889,12 @@ const TEAM_FILTER: &str = "hold_to_team";
 const DRIVER_REDIRECT_MARK: &str = "tenir-door-driver-redirect";
 
 /// Where the pod mounts what the configuration reads.
-const CONFIG_DIR: &str = "/etc/door";
-const SERVING_DIR: &str = "/run/door/serving";
+pub(super) const CONFIG_DIR: &str = "/etc/door";
+pub(super) const SERVING_DIR: &str = "/run/door/serving";
 const CLIENT_DIR: &str = "/run/door/client";
 const TRUST_BUNDLE: &str = "/run/door/servicedns-ca/trust-bundle.pem";
 
-const TYPE_URL: &str = "type.googleapis.com";
+pub(super) const TYPE_URL: &str = "type.googleapis.com";
 
 /// The arguments of the key relay's container, for the API server's
 /// `issuer`: the relay serves no key while the API server's discovery
@@ -974,6 +978,32 @@ pub fn agents(platform: &Platform) -> Vec<Agent> {
     agents
 }
 
+/// A pack's parameter as the platform's component sets it, or the pack's own
+/// default.
+pub(super) fn parameter(
+    platform: &Platform,
+    packs: &Index,
+    pack: &str,
+    name: &str,
+) -> Option<String> {
+    let default = || {
+        packs
+            .get(pack)?
+            .parameters
+            .iter()
+            .find(|p| p.name == name)?
+            .default
+            .clone()
+    };
+    let Some(component) = platform.components.iter().find(|c| c.pack.as_str() == pack) else {
+        return default();
+    };
+    match component.parameters.get(name) {
+        Some(Parameter::Text(text)) => Some(text.clone()),
+        _ => default(),
+    }
+}
+
 /// The door's files for the platform's placed agents. The
 /// namespace of Agent Substrate, where the router and the issuer of actor
 /// tokens are, the keeper's namespace, and the issuer of the API server's
@@ -981,24 +1011,7 @@ pub fn agents(platform: &Platform) -> Vec<Agent> {
 /// where a component names none. Without a door component the config is
 /// empty, and no template reads it.
 pub(super) fn config_of(platform: &Platform, packs: &Index) -> Config {
-    let parameter = |pack: &str, name: &str| -> Option<String> {
-        let default = || {
-            packs
-                .get(pack)?
-                .parameters
-                .iter()
-                .find(|p| p.name == name)?
-                .default
-                .clone()
-        };
-        let Some(component) = platform.components.iter().find(|c| c.pack.as_str() == pack) else {
-            return default();
-        };
-        match component.parameters.get(name) {
-            Some(Parameter::Text(text)) => Some(text.clone()),
-            _ => default(),
-        }
-    };
+    let parameter = |pack: &str, name: &str| parameter(platform, packs, pack, name);
     if !platform
         .components
         .iter()
@@ -1047,6 +1060,22 @@ pub struct Config {
     pub routes_version: String,
 }
 
+/// The SHA-256 of files, each with its name.
+pub(super) fn digest(files: &[(&str, String)]) -> String {
+    files
+        .iter()
+        .fold(Sha256::new(), |hash, (name, text)| {
+            hash.chain_update(name.as_bytes())
+                .chain_update([0])
+                .chain_update(text.as_bytes())
+                .chain_update([0])
+        })
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// The door's files for these agents. `substrate` is the namespace of Agent
 /// Substrate, where the router and the issuer of actor tokens are, and
 /// `issuer` the API server's issuer of service account tokens.
@@ -1075,18 +1104,7 @@ pub fn config(agents: &[Agent], substrate: &str, issuer: &str) -> Config {
     };
     // The version is the SHA-256 of the three as rendered with an empty
     // mark: any change of a listener, a cluster or a route changes it.
-    let routes_version: String = render("")
-        .iter()
-        .fold(Sha256::new(), |hash, (name, text)| {
-            hash.chain_update(name.as_bytes())
-                .chain_update([0])
-                .chain_update(text.as_bytes())
-                .chain_update([0])
-        })
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let routes_version = digest(&render(""));
     let mut files = BTreeMap::new();
     files.insert("bootstrap.yaml".to_owned(), yaml(&bootstrap()));
     for (name, text) in render(&routes_version) {
@@ -1173,7 +1191,7 @@ fn driver_host(team: &Name) -> String {
 /// Text as a regular expression that matches it alone. A [`Name`] holds
 /// lowercase letters, digits and `-` only, so a team's or an agent's name
 /// comes out unchanged; anything else is escaped all the same.
-fn literal(text: &str) -> String {
+pub(super) fn literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '/') {
@@ -1220,30 +1238,45 @@ fn any_spelling(word: &str) -> String {
 }
 
 fn file_source(file: &str) -> Value {
+    file_in(CONFIG_DIR, file)
+}
+
+/// A file of a mounted ConfigMap, which Envoy reads again when the kubelet
+/// writes it anew.
+pub(super) fn file_in(dir: &str, file: &str) -> Value {
     json!({
         "resource_api_version": "V3",
-        "path_config_source": { "path": format!("{CONFIG_DIR}/{file}"), "watched_directory": { "path": CONFIG_DIR } },
+        "path_config_source": { "path": format!("{dir}/{file}"), "watched_directory": { "path": dir } },
     })
+}
+
+/// Envoy's admin interface: a Unix socket that only Envoy's container
+/// mounts, not a port on the loopback the key relay shares. The status
+/// listener's `/loaded` reads it, so it is not refused at the cap of
+/// connections either.
+pub(super) fn admin() -> Value {
+    json!({
+        "address": { "pipe": { "path": ADMIN_SOCKET, "mode": 0o600 } },
+        "ignore_global_conn_limit": true,
+    })
+}
+
+/// The runtime of the door's Envoy: the size its regular expressions may have.
+pub(super) fn layered_runtime() -> Value {
+    json!({ "layers": [{
+        "name": "static",
+        "static_layer": {
+            "re2.max_program_size.error_level": REGEX_PROGRAM_SIZE,
+            "re2.max_program_size.warn_level": REGEX_PROGRAM_SIZE,
+        },
+    }] })
 }
 
 fn bootstrap() -> Value {
     json!({
         "node": { "id": ACCOUNT, "cluster": NAMESPACE },
-        // Envoy's admin interface is a Unix socket that only Envoy's
-        // container mounts, not a port on the loopback the key relay shares.
-        // The status listener's `/loaded` reads it, so it is not refused at
-        // the cap of connections either.
-        "admin": {
-            "address": { "pipe": { "path": ADMIN_SOCKET, "mode": 0o600 } },
-            "ignore_global_conn_limit": true,
-        },
-        "layered_runtime": { "layers": [{
-            "name": "static",
-            "static_layer": {
-                "re2.max_program_size.error_level": REGEX_PROGRAM_SIZE,
-                "re2.max_program_size.warn_level": REGEX_PROGRAM_SIZE,
-            },
-        }] },
+        "admin": admin(),
+        "layered_runtime": layered_runtime(),
         "dynamic_resources": {
             "lds_config": file_source("lds.yaml"),
             "cds_config": file_source("cds.yaml"),
@@ -1299,7 +1332,7 @@ fn bootstrap() -> Value {
 /// the pod at 100 %, and the shedding refuses every team's new requests and
 /// connections alike, whichever team's callers filled the memory. A
 /// shedding pod stays ready, by choice (the module's doc says why).
-fn overload_manager() -> Value {
+pub(super) fn overload_manager() -> Value {
     let memory = "envoy.resource_monitors.cgroup_memory";
     let at = |name: &str, value: f64| json!({ "name": name, "triggers": [{ "name": memory, "threshold": { "value": value } }] });
     json!({
@@ -1372,7 +1405,7 @@ fn edge_mutations() -> Vec<Value> {
 
 /// An early header mutation: it runs before a route is chosen and before
 /// any filter.
-fn early_mutation(mutations: Vec<Value>) -> Value {
+pub(super) fn early_mutation(mutations: Vec<Value>) -> Value {
     json!([{
         "name": "envoy.http.early_header_mutation.header_mutation",
         "typed_config": {
@@ -1386,7 +1419,7 @@ fn early_mutation(mutations: Vec<Value>) -> Value {
 /// Naming it turns off Envoy's other default place, the query parameter
 /// [`TOKEN_QUERY`]. With `forward` false, Envoy removes the header once the
 /// token is verified.
-fn bearer() -> Value {
+pub(super) fn bearer() -> Value {
     json!([{ "name": "Authorization", "value_prefix": "Bearer " }])
 }
 
@@ -1933,7 +1966,7 @@ fn drop_foreign_filter() -> Value {
 
 /// The router filter. It adds no `x-envoy-*` header of its own to what it
 /// sends on.
-fn router_filter() -> Value {
+pub(super) fn router_filter() -> Value {
     json!({
         "name": "envoy.filters.http.router",
         "typed_config": {
@@ -1945,7 +1978,7 @@ fn router_filter() -> Value {
 
 /// The listener the kubelet's readiness probe calls: Envoy answers it
 /// itself, so a pod is ready while Envoy serves. It has no route to anything.
-fn ready_listener() -> Value {
+pub(super) fn ready_listener() -> Value {
     json!({
         "@type": format!("{TYPE_URL}/envoy.config.listener.v3.Listener"),
         "name": "ready",
@@ -1989,7 +2022,7 @@ fn ready_listener() -> Value {
 /// The stop listener ([`STOP_PORT`]), on the loopback address: two fixed
 /// paths of the admin interface, each for one method and with no query, and
 /// 404 for anything else.
-fn stop_listener() -> Value {
+pub(super) fn stop_listener() -> Value {
     let to_admin = |path: &str, method: &str, admin: &str| {
         json!({
             "match": {
@@ -2213,7 +2246,7 @@ fn leader_cluster(team: &Name) -> Value {
 /// The cluster that marks the clusters file with its version: the route for
 /// `/routes/<version>` goes to it, and it reaches this pod's readiness
 /// listener, which answers from Envoy itself.
-fn version_cluster(version: &str) -> String {
+pub(super) fn version_cluster(version: &str) -> String {
     format!("routes-{version}")
 }
 
@@ -2387,54 +2420,52 @@ pub fn router_connections(budget: u32) -> u32 {
     2 * WORKERS * budget
 }
 
+/// A cluster of one address in this pod.
+fn local_cluster(name: &str, address: Value) -> Value {
+    json!({
+        "@type": format!("{TYPE_URL}/envoy.config.cluster.v3.Cluster"),
+        "name": name,
+        "type": "STATIC",
+        "connect_timeout": "2s",
+        "load_assignment": {
+            "cluster_name": name,
+            "endpoints": [{ "lb_endpoints": [{ "endpoint": { "address": address } }] }],
+        },
+    })
+}
+
+/// The key relay beside Envoy, on the pod's loopback address: the API
+/// server's keys, and nobody else's.
+pub(super) fn key_relay_cluster() -> Value {
+    local_cluster(
+        "key_relay",
+        json!({ "socket_address": { "address": "127.0.0.1", "port_value": KEY_RELAY_PORT } }),
+    )
+}
+
+/// Envoy's own admin interface, on its socket, for the status listener's
+/// routes that read it, such as [`STATUS_LOADED`].
+pub(super) fn admin_cluster() -> Value {
+    local_cluster(ADMIN_CLUSTER, json!({ "pipe": { "path": ADMIN_SOCKET } }))
+}
+
+/// The clusters file's mark of its version, for the status listener.
+pub(super) fn marked_cluster(version: &str) -> Value {
+    local_cluster(
+        &version_cluster(version),
+        json!({ "socket_address": { "address": "127.0.0.1", "port_value": READY_PORT } }),
+    )
+}
+
 fn clusters(budgets: &BTreeMap<&Name, u32>, substrate: &str, version: &str) -> Value {
     let router = format!("atenet-router.{substrate}.svc");
     let idp = format!("idp.{substrate}.svc");
     let mut resources = vec![
         // Agent Substrate's issuer of actor tokens publishes its keys itself.
         tls_cluster("idp", &idp, 443, false, false),
-        // The key relay beside Envoy, on the pod's loopback address: the API
-        // server's keys, and nobody else's.
-        json!({
-            "@type": format!("{TYPE_URL}/envoy.config.cluster.v3.Cluster"),
-            "name": "key_relay",
-            "type": "STATIC",
-            "connect_timeout": "2s",
-            "load_assignment": {
-                "cluster_name": "key_relay",
-                "endpoints": [{ "lb_endpoints": [
-                    { "endpoint": { "address": { "socket_address": { "address": "127.0.0.1", "port_value": KEY_RELAY_PORT } } } },
-                ] }],
-            },
-        }),
-        // Envoy's own admin interface, on its socket, for the status
-        // listener's one route that reads the versions Envoy applied
-        // ([`STATUS_LOADED`]).
-        json!({
-            "@type": format!("{TYPE_URL}/envoy.config.cluster.v3.Cluster"),
-            "name": ADMIN_CLUSTER,
-            "type": "STATIC",
-            "connect_timeout": "2s",
-            "load_assignment": {
-                "cluster_name": ADMIN_CLUSTER,
-                "endpoints": [{ "lb_endpoints": [
-                    { "endpoint": { "address": { "pipe": { "path": ADMIN_SOCKET } } } },
-                ] }],
-            },
-        }),
-        // This file's mark of its version, for the status listener.
-        json!({
-            "@type": format!("{TYPE_URL}/envoy.config.cluster.v3.Cluster"),
-            "name": version_cluster(version),
-            "type": "STATIC",
-            "connect_timeout": "2s",
-            "load_assignment": {
-                "cluster_name": version_cluster(version),
-                "endpoints": [{ "lb_endpoints": [
-                    { "endpoint": { "address": { "socket_address": { "address": "127.0.0.1", "port_value": READY_PORT } } } },
-                ] }],
-            },
-        }),
+        key_relay_cluster(),
+        admin_cluster(),
+        marked_cluster(version),
     ];
     // A team's session driver answers the door's questions and receives its
     // access log, on its one port, with the door's certificate: at the
@@ -2691,7 +2722,7 @@ fn routes(agents: &[Agent], substrate: &str, version: &str) -> Value {
 }
 
 /// A value as YAML, in one stable form, a long line staying one line.
-fn yaml(value: &Value) -> String {
+pub(super) fn yaml(value: &Value) -> String {
     let options = serde_saphyr::ser_options! { folded_wrap_chars: usize::MAX };
     let mut text = serde_saphyr::to_string_with_options(value, options)
         .unwrap_or_else(|e| unreachable!("a JSON value is YAML: {e}"));
