@@ -28,10 +28,10 @@ metadata:
   namespace: tenir-models-support
 spec:
   hard:
-    limits.memory: 1519616Mi
+    limits.memory: 1484Gi
     pods: "31"
-    requests.cpu: 161000m
-    requests.memory: 1458176Mi
+    requests.cpu: "161"
+    requests.memory: 1424Gi
     requests.nvidia.com/gpu: "10"
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -74,8 +74,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: 5e4673b0
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-5e4673b0-router
   namespace: tenir-models-support
 ---
@@ -86,8 +87,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: 5e4673b0
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-5e4673b0-router
   namespace: tenir-models-support
 rules:
@@ -124,8 +126,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: 5e4673b0
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-5e4673b0-router
   namespace: tenir-models-support
 roleRef:
@@ -144,8 +147,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: 5e4673b0
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-5e4673b0-router
   namespace: tenir-models-support
 spec:
@@ -167,8 +171,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: 5e4673b0
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-5e4673b0-router
   namespace: tenir-models-support
 spec:
@@ -194,11 +199,14 @@ spec:
         - --grpc-health-port=9003
         - --metrics-port=9090
         - --metrics-endpoint-auth=false
+        - --enable-pprof=false
+        - --tracing=false
         - --drain-timeout=30s
         - |
           --config-text=apiVersion: llm-d.ai/v1alpha1
           kind: EndpointPickerConfig
           plugins:
+          - type: single-profile-handler
           - type: random-picker
           schedulingProfiles:
           - name: default
@@ -210,6 +218,7 @@ spec:
             port: 9003
             service: liveness
           periodSeconds: 10
+          terminationGracePeriodSeconds: 30
         name: router
         ports:
         - containerPort: 9002
@@ -225,10 +234,10 @@ spec:
           periodSeconds: 2
         resources:
           limits:
-            memory: 4096Mi
+            memory: 4Gi
           requests:
             cpu: 500m
-            memory: 1024Mi
+            memory: 1Gi
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -249,11 +258,39 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: 5e4673b0
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-5e4673b0-router
   namespace: tenir-models-support
 spec:
+  egress:
+  - ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP
+    to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+  - ports:
+    - port: 443
+      protocol: TCP
+    - port: 6443
+      protocol: TCP
+  - ports:
+    - port: 8000
+      protocol: TCP
+    to:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: support-assistant-5e4673b0
+          app.kubernetes.io/part-of: llminferenceservice
+          kserve.io/component: workload
   ingress:
   - from:
     - namespaceSelector:
@@ -271,6 +308,9 @@ spec:
     - namespaceSelector:
         matchLabels:
           kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
     ports:
     - port: 9090
       protocol: TCP
@@ -279,6 +319,7 @@ spec:
       app.kubernetes.io/name: support-assistant-5e4673b0-router
   policyTypes:
   - Ingress
+  - Egress
 ---
 apiVersion: inference.networking.k8s.io/v1
 kind: InferencePool
@@ -287,8 +328,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: 5e4673b0
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-5e4673b0
   namespace: tenir-models-support
 spec:
@@ -313,8 +355,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: 5e4673b0
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-5e4673b0-chat
   namespace: tenir-models-support
 spec:
@@ -331,8 +374,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: 5e4673b0
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-5e4673b0-documents
   namespace: tenir-models-support
 spec:
@@ -349,8 +393,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: 5e4673b0
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-5e4673b0-batch
   namespace: tenir-models-support
 spec:
@@ -369,8 +414,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: 5e4673b0
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-5e4673b0
   namespace: tenir-models-support
 spec:
@@ -398,14 +444,16 @@ spec:
         value: "1"
       - name: USER
         value: llm-d
+      livenessProbe:
+        terminationGracePeriodSeconds: 30
       name: main
       resources:
         limits:
-          memory: 204800Mi
+          memory: 200Gi
           nvidia.com/gpu: "1"
         requests:
-          cpu: 20000m
-          memory: 204800Mi
+          cpu: "20"
+          memory: 200Gi
           nvidia.com/gpu: "1"
       startupProbe:
         failureThreshold: 360
@@ -414,7 +462,7 @@ spec:
     - command:
       - /bin/sh
       - -c
-      - until [ -e /checkpoints/9c925d64d727/.tenir-complete ]; do sleep 5; done
+      - trap 'exit 143' TERM; until [ -e /checkpoints/9c925d64d727/.tenir-complete ]; do sleep 5 & wait $!; done
       image: docker.io/kserve/storage-initializer:v0.21.0@sha256:3a3a6a8053478c8d8d90f96fc5e54c1892c07784102dda70104374d4f89a3672
       name: wait-for-checkpoint
       resources:
@@ -456,8 +504,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: 5e4673b0
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-5e4673b0-pods
   namespace: tenir-models-support
 spec:
@@ -478,8 +527,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: 5e4673b0
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-5e4673b0
   namespace: tenir-models-support
 spec:
@@ -502,6 +552,9 @@ spec:
     - namespaceSelector:
         matchLabels:
           kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
     ports:
     - port: 8000
       protocol: TCP
@@ -521,8 +574,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: 5e4673b0
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-5e4673b0
   namespace: tenir-models-support
 spec:
@@ -542,7 +596,8 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
-    tenir.dev/workload: support.support-assistant
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
   name: support-assistant-checkpoints
   namespace: tenir-models-support
 spec:
@@ -550,7 +605,7 @@ spec:
   - ReadWriteMany
   resources:
     requests:
-      storage: 196608Mi
+      storage: 192Gi
   storageClassName: standard-rwx
 === platform/lab/models/support/support-assistant/fa78ff25-router.yaml
 # Generated by Tenir from the models in platform.yaml. Change the model instead of this file.
@@ -562,8 +617,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: fa78ff25
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-fa78ff25-router
   namespace: tenir-models-support
 ---
@@ -574,8 +630,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: fa78ff25
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-fa78ff25-router
   namespace: tenir-models-support
 rules:
@@ -612,8 +669,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: fa78ff25
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-fa78ff25-router
   namespace: tenir-models-support
 roleRef:
@@ -632,8 +690,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: fa78ff25
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-fa78ff25-router
   namespace: tenir-models-support
 spec:
@@ -655,8 +714,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: fa78ff25
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-fa78ff25-router
   namespace: tenir-models-support
 spec:
@@ -682,14 +742,18 @@ spec:
         - --grpc-health-port=9003
         - --metrics-port=9090
         - --metrics-endpoint-auth=false
+        - --enable-pprof=false
+        - --tracing=false
         - --drain-timeout=30s
         - |
           --config-text=apiVersion: llm-d.ai/v1alpha1
           kind: EndpointPickerConfig
           plugins:
+          - type: single-profile-handler
           - type: queue-scorer
           - type: kv-cache-utilization-scorer
           - type: prefix-cache-scorer
+          - type: no-hit-lru-scorer
           - type: max-score-picker
           schedulingProfiles:
           - name: default
@@ -700,6 +764,8 @@ spec:
               weight: 2
             - pluginRef: prefix-cache-scorer
               weight: 3
+            - pluginRef: no-hit-lru-scorer
+              weight: 2
             - pluginRef: max-score-picker
         image: ghcr.io/llm-d/llm-d-router-endpoint-picker:v0.10.0@sha256:2e516fa1310da7be59b82beb1445362139597d6d553ef04d546716abe3aaaa70
         livenessProbe:
@@ -707,6 +773,7 @@ spec:
             port: 9003
             service: liveness
           periodSeconds: 10
+          terminationGracePeriodSeconds: 30
         name: router
         ports:
         - containerPort: 9002
@@ -722,10 +789,10 @@ spec:
           periodSeconds: 2
         resources:
           limits:
-            memory: 4096Mi
+            memory: 4Gi
           requests:
             cpu: 500m
-            memory: 1024Mi
+            memory: 1Gi
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -746,11 +813,39 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: fa78ff25
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-fa78ff25-router
   namespace: tenir-models-support
 spec:
+  egress:
+  - ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP
+    to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+  - ports:
+    - port: 443
+      protocol: TCP
+    - port: 6443
+      protocol: TCP
+  - ports:
+    - port: 8000
+      protocol: TCP
+    to:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: support-assistant-fa78ff25
+          app.kubernetes.io/part-of: llminferenceservice
+          kserve.io/component: workload
   ingress:
   - from:
     - namespaceSelector:
@@ -768,6 +863,9 @@ spec:
     - namespaceSelector:
         matchLabels:
           kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
     ports:
     - port: 9090
       protocol: TCP
@@ -776,6 +874,7 @@ spec:
       app.kubernetes.io/name: support-assistant-fa78ff25-router
   policyTypes:
   - Ingress
+  - Egress
 ---
 apiVersion: inference.networking.k8s.io/v1
 kind: InferencePool
@@ -784,8 +883,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: fa78ff25
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-fa78ff25
   namespace: tenir-models-support
 spec:
@@ -810,8 +910,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: fa78ff25
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-fa78ff25-chat
   namespace: tenir-models-support
 spec:
@@ -828,8 +929,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: fa78ff25
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-fa78ff25-documents
   namespace: tenir-models-support
 spec:
@@ -846,8 +948,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: fa78ff25
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-fa78ff25-batch
   namespace: tenir-models-support
 spec:
@@ -866,8 +969,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: fa78ff25
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-fa78ff25
   namespace: tenir-models-support
 spec:
@@ -900,14 +1004,16 @@ spec:
         value: "1"
       - name: USER
         value: llm-d
+      livenessProbe:
+        terminationGracePeriodSeconds: 30
       name: main
       resources:
         limits:
-          memory: 204800Mi
+          memory: 200Gi
           nvidia.com/gpu: "1"
         requests:
-          cpu: 20000m
-          memory: 204800Mi
+          cpu: "20"
+          memory: 200Gi
           nvidia.com/gpu: "1"
       startupProbe:
         failureThreshold: 360
@@ -916,7 +1022,7 @@ spec:
     - command:
       - /bin/sh
       - -c
-      - until [ -e /checkpoints/9c925d64d727/.tenir-complete ]; do sleep 5; done
+      - trap 'exit 143' TERM; until [ -e /checkpoints/9c925d64d727/.tenir-complete ]; do sleep 5 & wait $!; done
       image: docker.io/kserve/storage-initializer:v0.21.0@sha256:3a3a6a8053478c8d8d90f96fc5e54c1892c07784102dda70104374d4f89a3672
       name: wait-for-checkpoint
       resources:
@@ -947,6 +1053,10 @@ spec:
       key: nvidia.com/gpu
       operator: Exists
     volumes:
+    - emptyDir:
+        medium: Memory
+        sizeLimit: 61Gi
+      name: dshm
     - name: kserve-pvc-source
       persistentVolumeClaim:
         claimName: support-assistant-checkpoints
@@ -958,8 +1068,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: fa78ff25
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-fa78ff25-pods
   namespace: tenir-models-support
 spec:
@@ -980,8 +1091,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: fa78ff25
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-fa78ff25
   namespace: tenir-models-support
 spec:
@@ -1004,6 +1116,9 @@ spec:
     - namespaceSelector:
         matchLabels:
           kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
     ports:
     - port: 8000
       protocol: TCP
@@ -1023,8 +1138,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
     tenir.dev/version: fa78ff25
-    tenir.dev/workload: support.support-assistant
   name: support-assistant-fa78ff25
   namespace: tenir-models-support
 spec:
@@ -1044,8 +1160,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: triage
+    tenir.dev/team: support
     tenir.dev/version: 9667cf89
-    tenir.dev/workload: support.triage
   name: triage-9667cf89-router
   namespace: tenir-models-support
 ---
@@ -1056,8 +1173,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: triage
+    tenir.dev/team: support
     tenir.dev/version: 9667cf89
-    tenir.dev/workload: support.triage
   name: triage-9667cf89-router
   namespace: tenir-models-support
 rules:
@@ -1094,8 +1212,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: triage
+    tenir.dev/team: support
     tenir.dev/version: 9667cf89
-    tenir.dev/workload: support.triage
   name: triage-9667cf89-router
   namespace: tenir-models-support
 roleRef:
@@ -1114,8 +1233,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: triage
+    tenir.dev/team: support
     tenir.dev/version: 9667cf89
-    tenir.dev/workload: support.triage
   name: triage-9667cf89-router
   namespace: tenir-models-support
 spec:
@@ -1137,8 +1257,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: triage
+    tenir.dev/team: support
     tenir.dev/version: 9667cf89
-    tenir.dev/workload: support.triage
   name: triage-9667cf89-router
   namespace: tenir-models-support
 spec:
@@ -1164,11 +1285,14 @@ spec:
         - --grpc-health-port=9003
         - --metrics-port=9090
         - --metrics-endpoint-auth=false
+        - --enable-pprof=false
+        - --tracing=false
         - --drain-timeout=30s
         - |
           --config-text=apiVersion: llm-d.ai/v1alpha1
           kind: EndpointPickerConfig
           plugins:
+          - type: single-profile-handler
           - type: random-picker
           schedulingProfiles:
           - name: default
@@ -1180,6 +1304,7 @@ spec:
             port: 9003
             service: liveness
           periodSeconds: 10
+          terminationGracePeriodSeconds: 30
         name: router
         ports:
         - containerPort: 9002
@@ -1195,10 +1320,10 @@ spec:
           periodSeconds: 2
         resources:
           limits:
-            memory: 4096Mi
+            memory: 4Gi
           requests:
             cpu: 500m
-            memory: 1024Mi
+            memory: 1Gi
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -1219,11 +1344,39 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: triage
+    tenir.dev/team: support
     tenir.dev/version: 9667cf89
-    tenir.dev/workload: support.triage
   name: triage-9667cf89-router
   namespace: tenir-models-support
 spec:
+  egress:
+  - ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP
+    to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+  - ports:
+    - port: 443
+      protocol: TCP
+    - port: 6443
+      protocol: TCP
+  - ports:
+    - port: 8000
+      protocol: TCP
+    to:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: triage-9667cf89
+          app.kubernetes.io/part-of: llminferenceservice
+          kserve.io/component: workload
   ingress:
   - from:
     - namespaceSelector:
@@ -1241,6 +1394,9 @@ spec:
     - namespaceSelector:
         matchLabels:
           kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
     ports:
     - port: 9090
       protocol: TCP
@@ -1249,6 +1405,7 @@ spec:
       app.kubernetes.io/name: triage-9667cf89-router
   policyTypes:
   - Ingress
+  - Egress
 ---
 apiVersion: inference.networking.k8s.io/v1
 kind: InferencePool
@@ -1257,8 +1414,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: triage
+    tenir.dev/team: support
     tenir.dev/version: 9667cf89
-    tenir.dev/workload: support.triage
   name: triage-9667cf89
   namespace: tenir-models-support
 spec:
@@ -1283,8 +1441,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: triage
+    tenir.dev/team: support
     tenir.dev/version: 9667cf89
-    tenir.dev/workload: support.triage
   name: triage-9667cf89-chat
   namespace: tenir-models-support
 spec:
@@ -1303,8 +1462,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: triage
+    tenir.dev/team: support
     tenir.dev/version: 9667cf89
-    tenir.dev/workload: support.triage
   name: triage-9667cf89
   namespace: tenir-models-support
 spec:
@@ -1332,14 +1492,16 @@ spec:
         value: "1"
       - name: USER
         value: llm-d
+      livenessProbe:
+        terminationGracePeriodSeconds: 30
       name: main
       resources:
         limits:
-          memory: 51200Mi
+          memory: 50Gi
           nvidia.com/gpu: "1"
         requests:
           cpu: 7500m
-          memory: 51200Mi
+          memory: 50Gi
           nvidia.com/gpu: "1"
       startupProbe:
         failureThreshold: 360
@@ -1348,7 +1510,7 @@ spec:
     - command:
       - /bin/sh
       - -c
-      - until [ -e /checkpoints/e74c602cff10/.tenir-complete ]; do sleep 5; done
+      - trap 'exit 143' TERM; until [ -e /checkpoints/e74c602cff10/.tenir-complete ]; do sleep 5 & wait $!; done
       image: docker.io/kserve/storage-initializer:v0.21.0@sha256:3a3a6a8053478c8d8d90f96fc5e54c1892c07784102dda70104374d4f89a3672
       name: wait-for-checkpoint
       resources:
@@ -1391,8 +1553,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: triage
+    tenir.dev/team: support
     tenir.dev/version: 9667cf89
-    tenir.dev/workload: support.triage
   name: triage-9667cf89-pods
   namespace: tenir-models-support
 spec:
@@ -1413,8 +1576,9 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
+    tenir.dev/model: triage
+    tenir.dev/team: support
     tenir.dev/version: 9667cf89
-    tenir.dev/workload: support.triage
   name: triage-9667cf89
   namespace: tenir-models-support
 spec:
@@ -1437,6 +1601,9 @@ spec:
     - namespaceSelector:
         matchLabels:
           kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
     ports:
     - port: 8000
       protocol: TCP
@@ -1458,7 +1625,8 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
   labels:
     app.kubernetes.io/managed-by: tenir
-    tenir.dev/workload: support.triage
+    tenir.dev/model: triage
+    tenir.dev/team: support
   name: triage-checkpoints
   namespace: tenir-models-support
 spec:
@@ -1466,5 +1634,5 @@ spec:
   - ReadWriteMany
   resources:
     requests:
-      storage: 196608Mi
+      storage: 192Gi
   storageClassName: standard-rwx

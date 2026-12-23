@@ -8,6 +8,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{
@@ -21,7 +23,7 @@ use tenir_packs::Index;
 use tenir_packs::render::{ArgoCd, Generated, RenderError, model, model_door, render};
 use tenir_record::model::{ModelPhase, PlacedModel, Router};
 use tenir_record::values::{ModelSource, Quantity};
-use tenir_record::{Charter, Name, Platform, Snapshot};
+use tenir_record::{Charter, Name, Platform, Snapshot, traffic};
 
 const NAMESPACE: &str = "tenir-models-support";
 
@@ -90,6 +92,50 @@ fn object(tree: &Generated, kind: &str, name: &str) -> Value {
 
 fn pod(tree: &Generated, name: &str) -> Value {
     object(tree, "LLMInferenceService", name)["spec"]["template"].clone()
+}
+
+/// By what a list of `field` merges in a pod, or none when a list there takes
+/// the place of the other.
+fn merge_key(field: &str) -> Option<&'static str> {
+    match field {
+        "containers" | "initContainers" | "volumes" | "env" => Some("name"),
+        "volumeMounts" => Some("mountPath"),
+        "ports" => Some("containerPort"),
+        _ => None,
+    }
+}
+
+/// `over` merged into `base` as KServe merges a pod: a strategic merge.
+fn merge(base: &mut Value, over: &Value, field: &str) {
+    match (base, over) {
+        // What a volume is made of takes the place of what it was made of.
+        (Value::Object(base), Value::Object(over)) if field != "emptyDir" => {
+            for (name, value) in over {
+                merge(base.entry(name).or_insert(Value::Null), value, name);
+            }
+        }
+        (Value::Array(base), Value::Array(over)) if merge_key(field).is_some() => {
+            let key = merge_key(field).unwrap();
+            for item in over {
+                match base.iter_mut().find(|b| b[key] == item[key]) {
+                    Some(same) => merge(same, item, ""),
+                    None => base.push(item.clone()),
+                }
+            }
+        }
+        (base, over) => *base = over.clone(),
+    }
+}
+
+/// The pod that KServe makes of a version: its preset, with what Tenir
+/// renders over it.
+fn merged(tree: &Generated, name: &str) -> Value {
+    let packs = Index::builtin().unwrap();
+    let preset: Value =
+        serde_saphyr::from_str(packs.file("kserve", "upstream/preset.yaml").unwrap()).unwrap();
+    let mut merged = preset["spec"]["template"].clone();
+    merge(&mut merged, &pod(tree, name), "");
+    merged
 }
 
 fn texts(value: &Value) -> Vec<&str> {
@@ -291,8 +337,8 @@ fn a_server_is_never_without_its_gpu() {
     assert_eq!(
         main["resources"],
         json!({
-            "requests": { "cpu": "30000m", "memory": "204800Mi", "nvidia.com/gpu": "4" },
-            "limits": { "memory": "204800Mi", "nvidia.com/gpu": "4" },
+            "requests": { "cpu": "30", "memory": "200Gi", "nvidia.com/gpu": "4" },
+            "limits": { "memory": "200Gi", "nvidia.com/gpu": "4" },
         })
     );
     assert!(texts(&main["args"]).contains(&"--tensor-parallel-size=4"));
@@ -328,9 +374,9 @@ fn the_quota_is_the_charter_s_share() {
         json!({
             "pods": "31",
             "requests.nvidia.com/gpu": "10",
-            "requests.cpu": format!("{}m", 150_000 + 20 * 500 + 1_000),
-            "requests.memory": format!("{}Mi", 1_400 * 1_024 + 20 * 1_024 + 4_096),
-            "limits.memory": format!("{}Mi", 1_400 * 1_024 + 20 * 4_096 + 4_096),
+            "requests.cpu": (150 + 20 / 2 + 1).to_string(),
+            "requests.memory": format!("{}Gi", 1_400 + 20 + 4),
+            "limits.memory": format!("{}Gi", 1_400 + 20 * 4 + 4),
         })
     );
     // Another version changes nothing of it.
@@ -371,13 +417,10 @@ fn a_server_on_a_volume_reaches_nothing() {
     );
     assert!(service["metadata"]["annotations"]["serving.kserve.io/secretName"].is_null());
     let wait = &service["spec"]["template"]["initContainers"][0];
-    assert_eq!(
-        wait["command"][2],
-        format!(
-            "until [ -e /checkpoints/9c925d64d727/{} ]; do sleep 5; done",
-            model::FETCH_DONE
-        )
-    );
+    assert!(wait["command"][2].as_str().unwrap().contains(&format!(
+        "[ -e /checkpoints/9c925d64d727/{} ]",
+        model::FETCH_DONE
+    )));
     assert_eq!(wait["volumeMounts"][0]["readOnly"], true);
     assert_eq!(
         object(&tree, "NetworkPolicy", name)["spec"]["egress"],
@@ -394,7 +437,7 @@ fn a_server_on_a_volume_reaches_nothing() {
             "accessModes": ["ReadWriteMany"],
             "storageClassName": "standard-rwx",
             // Twice the 96Gi of four of the smaller GPUs.
-            "resources": { "requests": { "storage": format!("{}Mi", 2 * 96 * 1024) } },
+            "resources": { "requests": { "storage": format!("{}Gi", 2 * 96) } },
         })
     );
     // An object store has no commit to name the folder by.
@@ -405,6 +448,47 @@ fn a_server_on_a_volume_reaches_nothing() {
         stored["spec"]["model"]["uri"],
         format!("pvc://triage-checkpoints/{}", folder.unwrap())
     );
+}
+
+/// What waits for the files ends once they are there, and at once when its pod
+/// is stopped.
+#[test]
+fn the_wait_for_a_checkpoint_ends() {
+    let tree = rendered(|_, _| {});
+    let wait = &pod(&tree, "support-assistant-fa78ff25")["initContainers"][0];
+    let command = texts(&wait["command"]);
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join(model::FETCH_DONE);
+    let script = command[2].replace(
+        &format!("/checkpoints/9c925d64d727/{}", model::FETCH_DONE),
+        file.to_str().unwrap(),
+    );
+    let run = || {
+        Command::new(command[0])
+            .args([command[1], &script])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut waiting = run();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        waiting.try_wait().unwrap().is_none(),
+        "nothing is there yet"
+    );
+    let stopped = Instant::now();
+    let sent = Command::new("kill")
+        .args(["-TERM", &waiting.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    // By its own word: the first process of a container has no other end.
+    assert_eq!(waiting.wait().unwrap().code(), Some(143));
+    assert!(stopped.elapsed() < Duration::from_secs(4));
+
+    std::fs::write(&file, "").unwrap();
+    assert!(run().wait().unwrap().success());
 }
 
 /// Without one, KServe fetches the files into each pod, and only those that
@@ -497,7 +581,16 @@ fn only_the_door_the_router_and_prometheus_come_in() {
         "podSelector": { "matchLabels": { "app.kubernetes.io/name": "door" } },
     });
     let router = |name: &str| json!({ "podSelector": { "matchLabels": { "app.kubernetes.io/name": name } } });
-    let monitoring = json!({ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "monitoring" } } });
+    let monitoring = json!({
+        "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "monitoring" } },
+        "podSelector": { "matchLabels": { "app.kubernetes.io/name": "prometheus" } },
+    });
+    let at = |address: Option<&str>| {
+        rendered(|_, charter| {
+            charter.must_reuse.prometheus =
+                address.map(|a| tenir_record::values::PrometheusAddress::parse(a).unwrap());
+        })
+    };
     let tree = rendered(|_, _| {});
     assert_eq!(
         peers(&tree, "triage-9667cf89"),
@@ -509,18 +602,59 @@ fn only_the_door_the_router_and_prometheus_come_in() {
     );
     assert_eq!(
         peers(&tree, "triage-9667cf89-router"),
-        [door.clone(), monitoring]
+        [door.clone(), monitoring.clone()]
     );
-    // One that is not in the cluster is no peer that a policy can name.
-    for address in [None, Some("https://prometheus.acme.example")] {
-        let tree = rendered(|_, charter| {
-            charter.must_reuse.prometheus =
-                address.map(|a| tenir_record::values::PrometheusAddress::parse(a).unwrap());
-        });
+    for address in [
+        "http://prometheus.monitoring:9090",
+        "http://prometheus.monitoring.svc.cluster.local:9090/prometheus",
+    ] {
         assert_eq!(
-            peers(&tree, "triage-9667cf89-router"),
-            std::slice::from_ref(&door)
+            peers(&at(Some(address)), "triage-9667cf89-router"),
+            [door.clone(), monitoring.clone()],
+            "{address}"
         );
+    }
+    // One that is no Service of the cluster is no peer that a policy can name.
+    for address in [
+        None,
+        Some("https://prometheus.acme.example"),
+        Some("http://prometheus:9090"),
+        Some("http://10.0.0.7:9090"),
+    ] {
+        assert_eq!(
+            peers(&at(address), "triage-9667cf89-router"),
+            std::slice::from_ref(&door),
+            "{address:?}"
+        );
+    }
+}
+
+/// A router asks the API server which pods there are and reads their numbers,
+/// and calls nothing else.
+#[test]
+fn a_router_reaches_the_api_server_and_its_own_pods() {
+    let tree = rendered(|_, _| {});
+    let policy = object(&tree, "NetworkPolicy", "triage-9667cf89-router");
+    assert_eq!(policy["spec"]["policyTypes"], json!(["Ingress", "Egress"]));
+    let servers = object(&tree, "NetworkPolicy", "triage-9667cf89")["spec"]["podSelector"].clone();
+    assert_eq!(
+        policy["spec"]["egress"],
+        json!([
+            {
+                "to": [{
+                    "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } },
+                    "podSelector": { "matchLabels": { "k8s-app": "kube-dns" } },
+                }],
+                "ports": [{ "protocol": "UDP", "port": 53 }, { "protocol": "TCP", "port": 53 }],
+            },
+            { "ports": [{ "protocol": "TCP", "port": 443 }, { "protocol": "TCP", "port": 6443 }] },
+            { "to": [{ "podSelector": servers }], "ports": [{ "protocol": "TCP", "port": 8000 }] },
+        ])
+    );
+    let deployment = object(&tree, "Deployment", "triage-9667cf89-router");
+    let args = &deployment["spec"]["template"]["spec"]["containers"][0]["args"];
+    for off in ["--enable-pprof=false", "--tracing=false"] {
+        assert!(texts(args).contains(&off), "{off}");
     }
 }
 
@@ -537,20 +671,247 @@ fn a_router_has_its_profile() {
             .to_owned();
         serde_saphyr::from_str(&text).unwrap()
     };
-    let steps = |name: &str| profile(name)["schedulingProfiles"][0]["plugins"].clone();
+    let one = |plugins: Value, steps: Value| {
+        json!({
+            "apiVersion": "llm-d.ai/v1alpha1",
+            "kind": "EndpointPickerConfig",
+            "plugins": plugins,
+            "schedulingProfiles": [{ "name": "default", "plugins": steps }],
+        })
+    };
     assert_eq!(
-        steps("support-assistant-5e4673b0-router"),
-        json!([{ "pluginRef": "random-picker" }])
+        profile("support-assistant-5e4673b0-router"),
+        one(
+            json!([{ "type": "single-profile-handler" }, { "type": "random-picker" }]),
+            json!([{ "pluginRef": "random-picker" }]),
+        )
+    );
+    // The `default` case of KServe v0.21.0's `schedulerConfigText`.
+    assert_eq!(
+        profile("support-assistant-fa78ff25-router"),
+        one(
+            json!([
+                { "type": "single-profile-handler" },
+                { "type": "queue-scorer" },
+                { "type": "kv-cache-utilization-scorer" },
+                { "type": "prefix-cache-scorer" },
+                { "type": "no-hit-lru-scorer" },
+                { "type": "max-score-picker" },
+            ]),
+            json!([
+                { "pluginRef": "queue-scorer", "weight": 2 },
+                { "pluginRef": "kv-cache-utilization-scorer", "weight": 2 },
+                { "pluginRef": "prefix-cache-scorer", "weight": 3 },
+                { "pluginRef": "no-hit-lru-scorer", "weight": 2 },
+                { "pluginRef": "max-score-picker" },
+            ]),
+        )
+    );
+}
+
+/// The server's `/dev/shm`, as the pod that KServe makes has it.
+fn shared_memory(tree: &Generated, name: &str) -> Value {
+    let pod = merged(tree, name);
+    let mounts: Vec<&Value> = pod["containers"][0]["volumeMounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["mountPath"] == "/dev/shm")
+        .collect();
+    assert_eq!(mounts.len(), 1);
+    let volumes: Vec<&Value> = pod["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["name"] == mounts[0]["name"])
+        .collect();
+    assert_eq!(volumes.len(), 1);
+    volumes[0]["emptyDir"].clone()
+}
+
+/// vLLM writes the whole tier into a file of `/dev/shm` when it starts.
+#[test]
+fn a_cpu_tier_has_its_room() {
+    let tree = rendered(|_, _| {});
+    assert_eq!(
+        shared_memory(&tree, "support-assistant-5e4673b0"),
+        json!({ "medium": "Memory", "sizeLimit": "1Gi" }),
+        "the preset's own"
     );
     assert_eq!(
-        steps("support-assistant-fa78ff25-router"),
-        json!([
-            { "pluginRef": "queue-scorer", "weight": 2 },
-            { "pluginRef": "kv-cache-utilization-scorer", "weight": 2 },
-            { "pluginRef": "prefix-cache-scorer", "weight": 3 },
-            { "pluginRef": "max-score-picker" },
-        ])
+        shared_memory(&tree, "support-assistant-fa78ff25"),
+        json!({ "medium": "Memory", "sizeLimit": "61Gi" })
     );
+    let tier = |tier: &str, memory: &str| {
+        attempt(|platform, charter| {
+            platform.models[0].versions[1].cpu_tier = Some(Quantity::parse(tier).unwrap());
+            let gpu = charter
+                .gpus
+                .get_mut(&Name::new("nvidia-h100-80gb").unwrap())
+                .unwrap();
+            gpu.memory_per_gpu = Quantity::parse(memory).unwrap();
+        })
+        .map(|tree| {
+            let name = "support-assistant-fa78ff25";
+            let offloaded = object(&tree, "LLMInferenceService", name)["spec"]["kvCacheOffloading"]
+                ["cpu"]
+                .clone();
+            (offloaded, shared_memory(&tree, name)["sizeLimit"].clone())
+        })
+        .map_err(|errors| {
+            let texts: BTreeSet<String> = errors.iter().map(ToString::to_string).collect();
+            texts.into_iter().collect::<Vec<_>>().join("\n")
+        })
+    };
+    // The most that fits, and amounts that Kubernetes writes another way.
+    assert_eq!(tier("183Gi", "200Gi"), Ok((json!("183Gi"), json!("184Gi"))));
+    assert_eq!(tier("61440Mi", "200Gi"), Ok((json!("60Gi"), json!("61Gi"))));
+    assert_eq!(
+        tier("60G", "200Gi"),
+        Ok((json!("57221Mi"), json!("58245Mi")))
+    );
+    let at = "platform/lab/platform.yaml: models[0].versions[1]";
+    assert_eq!(
+        tier("184Gi", "200Gi"),
+        Err(format!(
+            "{at}: cpuTier is 184Gi, and may be 183Gi at most: one copy has 200Gi of memory in all, by the charter's memoryPerGpu, and the engine needs 17Gi of it"
+        ))
+    );
+    assert_eq!(
+        tier("1Gi", "16Gi"),
+        Err(format!(
+            "{at}: cpuTier is 1Gi, and there is no room for one: one copy has 16Gi of memory in all, by the charter's memoryPerGpu, and the engine needs 17Gi of it"
+        ))
+    );
+}
+
+/// What is frozen is not kept for the ten minutes that a stopping pod has.
+#[test]
+fn a_frozen_server_or_router_goes_at_once() {
+    let tree = rendered(|_, _| {});
+    let pod = merged(&tree, "triage-9667cf89");
+    assert_eq!(pod["terminationGracePeriodSeconds"], 605);
+    let probe = &pod["containers"][0]["livenessProbe"];
+    assert_eq!(probe["terminationGracePeriodSeconds"], 30);
+    assert_eq!(probe["httpGet"]["path"], "/health", "the preset's own");
+    assert_eq!(probe["failureThreshold"], 10);
+    let deployment = object(&tree, "Deployment", "triage-9667cf89-router");
+    let probe = &deployment["spec"]["template"]["spec"]["containers"][0]["livenessProbe"];
+    assert_eq!(probe["terminationGracePeriodSeconds"], 30);
+    assert_eq!(probe["grpc"]["service"], "liveness");
+}
+
+/// What Kubernetes refuses of a label's or an annotation's key.
+fn key_is_wrong(key: &str) -> bool {
+    let (prefix, name) = match key.split_once('/') {
+        Some((prefix, name)) => (Some(prefix), name),
+        None => (None, key),
+    };
+    prefix.is_some_and(|prefix| !subdomain(prefix)) || name.is_empty() || !label_value(name)
+}
+
+/// A label's value: at most 63 characters, or none.
+fn label_value(value: &str) -> bool {
+    let rule = regex::Regex::new("^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$").unwrap();
+    value.len() <= 63 && rule.is_match(value)
+}
+
+fn subdomain(name: &str) -> bool {
+    let rule =
+        regex::Regex::new("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$")
+            .unwrap();
+    name.len() <= 253 && rule.is_match(name)
+}
+
+/// The labels and annotations anywhere in `value` that Kubernetes refuses.
+fn wrong_labels(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|v| wrong_labels(v, found)),
+        Value::Object(fields) => {
+            for (field, value) in fields {
+                let labels = ["labels", "matchLabels", "nodeSelector"].contains(&field.as_str())
+                    || field == "selector" && value.get("matchLabels").is_none();
+                if labels || field == "annotations" {
+                    for (key, value) in value.as_object().unwrap() {
+                        let value = value.as_str().unwrap();
+                        if key_is_wrong(key) || labels && !label_value(value) {
+                            found.push(format!("{field}: {key}: {value}"));
+                        }
+                    }
+                } else {
+                    wrong_labels(value, found);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The longest names that the record allows give names and labels that
+/// Kubernetes takes.
+#[test]
+fn the_longest_names_fit() {
+    let long = |length: usize| Name::new("n".repeat(length)).unwrap();
+    let team = long(tenir_record::model::TEAM_NAME_MAX);
+    let tree = rendered(|platform, charter| {
+        platform.models.truncate(1);
+        let model = &mut platform.models[0];
+        model.team = team.clone();
+        model.name = long(tenir_record::model::NAME_MAX);
+        model.classes[0].name = long(traffic::CLASS_NAME_MAX);
+        let support = charter
+            .allocations
+            .remove(&Name::new("support").unwrap())
+            .unwrap();
+        charter.allocations.insert(team.clone(), support);
+    });
+    let mut of_the_model = tree;
+    of_the_model.files.retain(|path, _| {
+        let path = path.to_string();
+        path.contains("/system/tenir-models-") || path.contains("/lab/models/")
+    });
+    let objects = objects(&of_the_model);
+    let of_team = |o: &&Value| o["metadata"]["labels"]["tenir.dev/team"] == team.as_str();
+    assert!(objects.iter().filter(of_team).count() > 20);
+    for object in &objects {
+        let (kind, name) = (
+            object["kind"].as_str().unwrap(),
+            object["metadata"]["name"].as_str().unwrap(),
+        );
+        // The names that become a label or a name in DNS are the shorter.
+        let short = ["Namespace", "Service", "Deployment", "LLMInferenceService"].contains(&kind);
+        assert!(subdomain(name), "{kind} {name}");
+        assert!(
+            !short || name.len() <= 63 && !name.contains('.'),
+            "{kind} {name}"
+        );
+        let mut found = Vec::new();
+        wrong_labels(object, &mut found);
+        assert!(found.is_empty(), "{kind} {name}: {found:#?}");
+    }
+}
+
+#[test]
+fn a_label_that_kubernetes_refuses_is_found() {
+    let wrong = |labels: Value| {
+        let mut found = Vec::new();
+        wrong_labels(
+            &json!({ "spec": [{ "metadata": { "labels": labels } }] }),
+            &mut found,
+        );
+        !found.is_empty()
+    };
+    assert!(!wrong(json!({ "tenir.dev/team": "n".repeat(63), "a": "" })));
+    for labels in [
+        json!({ "tenir.dev/team": "n".repeat(64) }),
+        json!({ "tenir.dev/team": "a/b" }),
+        json!({ "tenir.dev/team": "-a" }),
+        json!({ "n".repeat(64): "a" }),
+        json!({ "Tenir.dev/team": "a" }),
+        json!({ "tenir.dev/": "a" }),
+    ] {
+        assert!(wrong(labels.clone()), "{labels}");
+    }
 }
 
 #[test]
@@ -564,12 +925,6 @@ fn what_cannot_be_rendered_says_why() {
     assert_eq!(
         refused(|p, _| version(p, &|m| m.versions[1].gpu.count = 2)),
         "platform/lab/platform.yaml: models[0].versions[1]: one copy has 2 GPUs of the type nvidia-h100-80gb, and a node has 1"
-    );
-    assert_eq!(
-        refused(|p, _| version(p, &|m| {
-            m.versions[1].cpu_tier = Some(Quantity::parse("200Gi").unwrap());
-        })),
-        "platform/lab/platform.yaml: models[0].versions[1]: cpuTier is 200Gi, and one copy has 204800Mi of memory in all, by the charter's memoryPerGpu"
     );
     assert_eq!(
         refused(|p, _| version(p, &|m| {
@@ -848,8 +1203,74 @@ fn a_schema_refuses_what_is_not_its_own() {
     assert_eq!(wrong(&|o| o["spec"]["replicas"] = json!(-1)).len(), 1);
 }
 
-/// Every pod passes the level its namespace enforces. KServe's own container
-/// for the server, which the preset writes, does so by itself.
+/// What the restricted Pod Security level refuses of a pod.
+fn unrestricted(pod: &Value) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut refuse = |wrong: bool, what: String| {
+        if wrong {
+            found.push(what);
+        }
+    };
+    for host in ["hostNetwork", "hostPID", "hostIPC"] {
+        refuse(pod[host] == true, host.to_owned());
+    }
+    for volume in pod["volumes"].as_array().into_iter().flatten() {
+        let allowed = [
+            "configMap",
+            "csi",
+            "downwardAPI",
+            "emptyDir",
+            "ephemeral",
+            "persistentVolumeClaim",
+            "projected",
+            "secret",
+        ];
+        for source in volume.as_object().unwrap().keys() {
+            refuse(
+                source != "name" && !allowed.contains(&source.as_str()),
+                format!("a volume of the kind {source}"),
+            );
+        }
+    }
+    let of_pod = &pod["securityContext"];
+    for field in ["sysctls", "seLinuxOptions", "windowsOptions"] {
+        refuse(!of_pod[field].is_null(), field.to_owned());
+    }
+    for containers in ["containers", "initContainers"] {
+        for container in pod[containers].as_array().into_iter().flatten() {
+            let name = &container["name"];
+            let own = &container["securityContext"];
+            // A container's word counts before its pod's.
+            let either = |field: &str| {
+                if own[field].is_null() {
+                    of_pod[field].clone()
+                } else {
+                    own[field].clone()
+                }
+            };
+            let mut refuse = |wrong: bool, what: &str| refuse(wrong, format!("{name}: {what}"));
+            refuse(own["privileged"] == true, "privileged");
+            refuse(own["allowPrivilegeEscalation"] != false, "escalation");
+            refuse(own["capabilities"]["drop"] != json!(["ALL"]), "drop");
+            refuse(!own["capabilities"]["add"].is_null(), "add");
+            refuse(!own["procMount"].is_null(), "procMount");
+            refuse(!own["seLinuxOptions"].is_null(), "seLinuxOptions");
+            refuse(either("runAsNonRoot") != true, "runAsNonRoot");
+            refuse(either("runAsUser") == 0, "runAsUser");
+            refuse(
+                either("seccompProfile")["type"] != "RuntimeDefault",
+                "seccompProfile",
+            );
+            for port in container["ports"].as_array().into_iter().flatten() {
+                refuse(!port["hostPort"].is_null(), "hostPort");
+            }
+        }
+    }
+    found
+}
+
+/// Every pod passes the level its namespace enforces: a server's as KServe
+/// makes it of its preset and of what Tenir renders over it.
 #[test]
 fn the_restricted_level_takes_every_pod() {
     let own_fetch = |_: &mut Platform, charter: &mut Charter| {
@@ -858,36 +1279,39 @@ fn the_restricted_level_takes_every_pod() {
     for tree in [rendered(|_, _| {}), rendered(own_fetch)] {
         let level = &object(&tree, "Namespace", NAMESPACE)["metadata"]["labels"]["pod-security.kubernetes.io/enforce"];
         assert_eq!(level, "restricted");
-        let packs = Index::builtin().unwrap();
-        let preset: Value =
-            serde_saphyr::from_str(packs.file("kserve", "upstream/preset.yaml").unwrap()).unwrap();
-        let main = &preset["spec"]["template"]["containers"][0]["securityContext"];
-        for object in objects(&of_models(tree)) {
+        let mut pods = 0;
+        for object in objects(&of_models(tree.clone())) {
             let pod = match object["kind"].as_str().unwrap() {
-                "Deployment" => &object["spec"]["template"]["spec"],
-                "LLMInferenceService" => &object["spec"]["template"],
+                "Deployment" => object["spec"]["template"]["spec"].clone(),
+                "LLMInferenceService" => {
+                    let pod = merged(&tree, object["metadata"]["name"].as_str().unwrap());
+                    let names: Vec<&Value> = pod["containers"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|c| &c["name"])
+                        .collect();
+                    assert_eq!(names, ["main"], "merged by its name");
+                    assert!(pod["containers"][0]["command"].is_array());
+                    pod
+                }
                 _ => continue,
             };
-            assert_eq!(pod["securityContext"]["runAsNonRoot"], true);
-            assert_eq!(
-                pod["securityContext"]["seccompProfile"]["type"],
-                "RuntimeDefault"
-            );
-            for containers in ["containers", "initContainers"] {
-                for container in pod[containers].as_array().into_iter().flatten() {
-                    let context = if container["name"] == "main" {
-                        main
-                    } else {
-                        &container["securityContext"]
-                    };
-                    assert_eq!(context["allowPrivilegeEscalation"], false, "{container}");
-                    assert_eq!(
-                        context["capabilities"]["drop"],
-                        json!(["ALL"]),
-                        "{container}"
-                    );
-                }
-            }
+            assert_eq!(unrestricted(&pod), [""; 0], "{pod}");
+            pods += 1;
         }
+        assert_eq!(pods, 6, "a server and a router for each of 3 versions");
     }
+    let mut pod = merged(&rendered(|_, _| {}), "triage-9667cf89");
+    pod["containers"][0]["securityContext"] = json!({ "runAsNonRoot": false });
+    pod["volumes"] = json!([{ "name": "node", "hostPath": { "path": "/" } }]);
+    assert_eq!(
+        unrestricted(&pod),
+        [
+            "a volume of the kind hostPath",
+            "\"main\": escalation",
+            "\"main\": drop",
+            "\"main\": runAsNonRoot",
+        ]
+    );
 }

@@ -64,6 +64,9 @@ const ROUTER_LIMIT_MI: u64 = 4_096;
 const ROUTERS_PER_GPU: u64 = 2;
 /// The port of the router's own numbers.
 const ROUTER_METRICS_PORT: u16 = 9090;
+/// Where API servers listen: a policy sees the port behind the Service
+/// `kubernetes`, which is 443 with most clouds and 6443 with kubeadm.
+const API_SERVER_PORTS: [u16; 2] = [443, 6443];
 /// How long a stopping router still takes new questions. It says "not
 /// serving" from the first second, so the door asks it none after the next
 /// health check; it then ends the streams it has, without a limit of its own.
@@ -79,6 +82,11 @@ const ROUTER_DRAIN: &str = "30s";
 /// last token.
 pub const STOP_GRACE_SECONDS: u64 = model_door::STOP_MOST_SECONDS + 5;
 
+/// The same for a server or a router that no longer answers its liveness
+/// probe: what is frozen finishes no answer, so nothing waits for it. The
+/// server's pre-stop takes 15 seconds of it.
+pub const FROZEN_GRACE_SECONDS: u64 = 30;
+
 /// How many times a server is asked whether it started, once every ten
 /// seconds, before it is started again: an hour, since a large model is read
 /// from a volume first.
@@ -86,6 +94,21 @@ const STARTUP_TRIES: u32 = 360;
 
 /// The label of a node's GPUs, as the device plugin counts them.
 const GPU: &str = "nvidia.com/gpu";
+/// The preset's volume at `/dev/shm`, and what the preset gives it: room for
+/// what the server's processes pass each other.
+const SHARED_VOLUME: &str = "dshm";
+const SHARED_MI: u64 = 1_024;
+/// What a copy keeps of its memory for the engine itself when it has a CPU
+/// tier: 8Gi for the images and sounds it prepared, since vLLM keeps up to
+/// 4Gi in its API server and 4Gi in its engine unless told otherwise
+/// (`mm_processor_cache_gb`), and 4Gi for each of these two processes and the
+/// workers beside them, one for each GPU. The second half is an estimate, and
+/// no run has measured it.
+///
+/// What the server reads of the model's files is no part of it: the kernel
+/// takes that memory back when the tier fills it.
+const ENGINE_MI: u64 = 12 * 1_024;
+const WORKER_MI: u64 = 4 * 1_024;
 /// The name that KServe gives the volume of a `pvc://` source, which it then
 /// does not add again: one pod mounts one claim once.
 const SOURCE_VOLUME: &str = "kserve-pvc-source";
@@ -168,6 +191,13 @@ fn read_only(source: &str) -> Result<&str, String> {
     ))
 }
 
+/// The shell's words that wait until `file` is there. A shell that is a
+/// container's first process ignores SIGTERM unless it says what to do, and
+/// hears it only between two commands or in a `wait`.
+fn wait_for(file: &str) -> String {
+    format!("trap 'exit 143' TERM; until [ -e {file} ]; do sleep 5 & wait $!; done")
+}
+
 /// The arguments of a version's server, each one word.
 fn arguments(version: &ModelVersion) -> Result<Vec<String>, String> {
     let mut arguments = vec![
@@ -202,12 +232,15 @@ fn arguments(version: &ModelVersion) -> Result<Vec<String>, String> {
 fn profile(router: Router) -> Result<String, String> {
     let scorers: &[(&str, u32)] = match router {
         Router::Blind => &[],
-        // The router's own default (v0.10.0), written out so that an upgrade
-        // of the router changes it only where people see it.
+        // What KServe v0.21.0 gives this router by default, written out so
+        // that an upgrade changes it only where people see it. The last one
+        // favours, for a prompt that no pod has read before, the pod that
+        // took such a prompt the longest ago, so that the caches fill evenly.
         Router::CacheAware => &[
             ("queue-scorer", 2),
             ("kv-cache-utilization-scorer", 2),
             ("prefix-cache-scorer", 3),
+            ("no-hit-lru-scorer", 2),
         ],
         Router::Precise => {
             return Err("this release has no precise router: write blind or cacheAware".to_owned());
@@ -218,9 +251,9 @@ fn profile(router: Router) -> Result<String, String> {
     } else {
         "max-score-picker"
     };
-    let plugins: Vec<Value> = scorers
-        .iter()
-        .map(|(kind, _)| *kind)
+    let plugins: Vec<Value> = ["single-profile-handler"]
+        .into_iter()
+        .chain(scorers.iter().map(|(kind, _)| *kind))
         .chain([picker])
         .map(|kind| json!({ "type": kind }))
         .collect();
@@ -242,6 +275,36 @@ fn mi(quantity: &Quantity) -> u64 {
     whole(quantity.millis() / 1000 / (1 << 20))
 }
 
+/// `amount` with the largest of `units` that leaves a whole number, each unit
+/// `step` times the one before.
+///
+/// Kubernetes writes an amount this way when it writes an object again.
+/// KServe updates the objects it reads, and an amount written another way
+/// would then differ from the record for good.
+fn canonical(mut amount: u64, step: u64, units: &[&str]) -> String {
+    let mut unit = 0;
+    while amount != 0 && amount.is_multiple_of(step) && unit + 1 < units.len() {
+        amount /= step;
+        unit += 1;
+    }
+    format!("{amount}{}", if amount == 0 { "" } else { units[unit] })
+}
+
+/// CPU, from thousandths of one.
+fn cpu(milli: u64) -> String {
+    canonical(milli, 1_000, &["m", "", "k", "M"])
+}
+
+/// Memory, from MiB.
+fn memory(mi: u64) -> String {
+    canonical(mi, 1_024, &["Mi", "Gi", "Ti", "Pi"])
+}
+
+/// A number of things.
+fn number(count: u64) -> String {
+    canonical(count, 1_000, &["", "k", "M"])
+}
+
 fn milli(quantity: &Quantity) -> u64 {
     whole(quantity.millis())
 }
@@ -251,15 +314,16 @@ fn whole(amount: u128) -> u64 {
 }
 
 /// The namespace of the cluster's Prometheus, when the charter names one by
-/// its Service. One at another address is not in the cluster, and no policy
-/// can name it.
+/// its Service: `<name>.<namespace>`, alone or with `.svc` and what follows
+/// it. One at another address is not in the cluster, and no policy can name
+/// it.
 fn prometheus_namespace(charter: &Charter) -> Option<&str> {
     let address = charter.must_reuse.prometheus.as_ref()?.as_str();
     let (_, rest) = address.split_once("://")?;
     let host = rest.split(['/', ':']).next()?;
     let mut parts = host.split('.').skip(1);
     let namespace = parts.next()?;
-    (parts.next() == Some("svc")).then_some(namespace)
+    matches!(parts.next(), None | Some("svc")).then_some(namespace)
 }
 
 /// What every object of the models is made with.
@@ -282,15 +346,30 @@ impl Making<'_> {
         self.charter.checkpoints.as_ref()?.read_secret.as_ref()
     }
 
-    /// Those who read a pod's numbers at `port`, as a policy's rule.
+    /// Who reads a pod's numbers at `port`, as a policy's rule: Prometheus
+    /// itself and not its whole namespace, since a server answers prompts on
+    /// the same port. Its operator and its chart both set the label.
     fn numbers(&self, port: u16) -> Option<Value> {
         self.prometheus.map(|namespace| {
             json!({
-                "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": namespace } } }],
+                "from": [{
+                    "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": namespace } },
+                    "podSelector": { "matchLabels": { "app.kubernetes.io/name": "prometheus" } },
+                }],
                 "ports": [{ "protocol": "TCP", "port": port }],
             })
         })
     }
+}
+
+/// The labels of a model's objects. The team and the model are two, since
+/// both together can be longer than a label's 63 characters.
+fn labels(model: &PlacedModel) -> Value {
+    json!({
+        "app.kubernetes.io/managed-by": "tenir",
+        "tenir.dev/team": model.team.as_str(),
+        "tenir.dev/model": model.name.as_str(),
+    })
 }
 
 /// One version of a model, and what its objects share.
@@ -304,11 +383,9 @@ struct Of<'a> {
 
 impl Of<'_> {
     fn metadata(&self, name: &str) -> Value {
-        json!({ "name": name, "namespace": self.namespace, "labels": {
-            "app.kubernetes.io/managed-by": "tenir",
-            "tenir.dev/workload": format!("{}.{}", self.model.team, self.model.name),
-            "tenir.dev/version": self.version.id,
-        } })
+        let mut labels = labels(self.model);
+        labels["tenir.dev/version"] = json!(self.version.id);
+        json!({ "name": name, "namespace": self.namespace, "labels": labels })
     }
 
     /// The labels that KServe gives the version's pods.
@@ -351,26 +428,50 @@ fn restricted_pod() -> Value {
     json!({ "runAsNonRoot": true, "seccompProfile": { "type": "RuntimeDefault" } })
 }
 
+/// How large a version's CPU tier is, in MiB, once the rest of a copy's memory
+/// is enough for the engine. The tier's pages count towards the container's
+/// memory, and the server takes them all when it starts.
+fn cpu_tier(version: &ModelVersion, memory_mi: u64) -> Result<Option<u64>, String> {
+    let Some(tier) = &version.cpu_tier else {
+        return Ok(None);
+    };
+    let size = whole(tier.millis().div_ceil(1000 << 20));
+    let kept = SHARED_MI + ENGINE_MI + WORKER_MI * u64::from(version.gpu.count);
+    let most = memory_mi.saturating_sub(kept);
+    if size <= most {
+        return Ok(Some(size));
+    }
+    let why = format!(
+        "one copy has {} of memory in all, by the charter's memoryPerGpu, and the engine needs {} of it",
+        memory(memory_mi),
+        memory(kept)
+    );
+    Err(if most == 0 {
+        format!("cpuTier is {tier}, and there is no room for one: {why}")
+    } else {
+        format!(
+            "cpuTier is {tier}, and may be {} at most: {why}",
+            memory(most)
+        )
+    })
+}
+
 /// A version's model server: what KServe runs, the Service of its pods, and
 /// who may reach them.
 fn server(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
     let (model, version) = (of.model, of.version);
     let count = u64::from(version.gpu.count);
-    let cpu_m = milli(&of.gpu.cpu_per_gpu) * count;
+    let cpu = cpu(milli(&of.gpu.cpu_per_gpu) * count);
     let memory_mi = mi(&of.gpu.memory_per_gpu) * count;
+    let gpus = number(count);
     if version.gpu.count > of.gpu.per_node {
         return Err(format!(
             "one copy has {count} GPUs of the type {}, and a node has {}",
             version.gpu.kind, of.gpu.per_node
         ));
     }
-    if let Some(tier) = &version.cpu_tier
-        && mi(tier) >= memory_mi
-    {
-        return Err(format!(
-            "cpuTier is {tier}, and one copy has {memory_mi}Mi of memory in all, by the charter's memoryPerGpu"
-        ));
-    }
+    let tier = cpu_tier(version, memory_mi)?;
+    let memory_all = memory(memory_mi);
     let source = read_only(version.source.as_str())?;
     let folder = checkpoint_folder(&version.source);
     let claim = checkpoints_claim(&model.name);
@@ -388,17 +489,27 @@ fn server(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
             "env": [
                 { "name": "HF_HUB_OFFLINE", "value": "1" },
                 { "name": "VLLM_NO_USAGE_STATS", "value": "1" },
-                // The user has no entry in the image, and PyTorch asks for
-                // its name.
+                // PyTorch asks for the user's name. The image has one for its
+                // own user, 2000, and none for another that the cluster picks.
                 { "name": "USER", "value": "llm-d" },
             ],
             "resources": {
-                "requests": { "cpu": format!("{cpu_m}m"), "memory": format!("{memory_mi}Mi"), GPU: count.to_string() },
-                "limits": { "memory": format!("{memory_mi}Mi"), GPU: count.to_string() },
+                "requests": { "cpu": cpu, "memory": memory_all, GPU: gpus },
+                "limits": { "memory": memory_all, GPU: gpus },
             },
             "startupProbe": { "periodSeconds": 10, "failureThreshold": STARTUP_TRIES },
+            "livenessProbe": { "terminationGracePeriodSeconds": FROZEN_GRACE_SECONDS },
         }],
     });
+    let mut volumes = Vec::new();
+    if let Some(tier) = tier {
+        // The server keeps the tier in one file of `/dev/shm`, and the
+        // preset's volume there holds the rest alone.
+        volumes.push(json!({
+            "name": SHARED_VOLUME,
+            "emptyDir": { "medium": "Memory", "sizeLimit": memory(tier + SHARED_MI) },
+        }));
+    }
     // What the server's pod does before it starts, by where the files are:
     // it waits for the volume to hold them, fetches them itself, or neither.
     let (uri, fetches) = match (&folder, making.storage_class()) {
@@ -409,13 +520,14 @@ fn server(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
             pod["initContainers"] = json!([{
                 "name": "wait-for-checkpoint",
                 "image": making.fetch_image,
-                "command": ["/bin/sh", "-c", format!("until [ -e /checkpoints/{folder}/{FETCH_DONE} ]; do sleep 5; done")],
+                "command": ["/bin/sh", "-c", wait_for(&format!("/checkpoints/{folder}/{FETCH_DONE}"))],
                 "resources": { "requests": { "cpu": "10m", "memory": "32Mi" }, "limits": { "memory": "32Mi" } },
                 "securityContext": restricted(),
                 "volumeMounts": [{ "name": SOURCE_VOLUME, "mountPath": "/checkpoints", "readOnly": true }],
             }]);
-            pod["volumes"] =
-                json!([{ "name": SOURCE_VOLUME, "persistentVolumeClaim": { "claimName": claim } }]);
+            volumes.push(
+                json!({ "name": SOURCE_VOLUME, "persistentVolumeClaim": { "claimName": claim } }),
+            );
             (format!("pvc://{claim}/{folder}"), false)
         }
         (Some(_), None) => {
@@ -427,8 +539,8 @@ fn server(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
                 "name": FETCHER,
                 "env": [{ "name": "STORAGE_ALLOW_PATTERNS", "value": json!(FETCHED_FILES).to_string() }],
                 "resources": {
-                    "requests": { "cpu": format!("{cpu_m}m"), "memory": format!("{memory_mi}Mi") },
-                    "limits": { "cpu": format!("{cpu_m}m"), "memory": format!("{memory_mi}Mi") },
+                    "requests": { "cpu": cpu, "memory": memory_all },
+                    "limits": { "cpu": cpu, "memory": memory_all },
                 },
                 "securityContext": security,
             }]);
@@ -439,6 +551,9 @@ fn server(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
         }
         (None, _) => (source.to_owned(), false),
     };
+    if !volumes.is_empty() {
+        pod["volumes"] = json!(volumes);
+    }
     let mut spec = json!({
         "model": { "uri": uri, "name": plain(model.served_name.as_str())? },
         "replicas": version.replicas,
@@ -446,8 +561,8 @@ fn server(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
         "rolloutStrategy": { "maxSurge": 0, "maxUnavailable": 1 },
         "template": pod,
     });
-    if let Some(tier) = &version.cpu_tier {
-        spec["kvCacheOffloading"] = json!({ "cpu": tier.as_str() });
+    if let Some(tier) = tier {
+        spec["kvCacheOffloading"] = json!({ "cpu": memory(tier) });
     }
 
     let port = json!([{ "protocol": "TCP", "port": POD_PORT }]);
@@ -516,6 +631,8 @@ fn router(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
             "periodSeconds": period,
         })
     };
+    let mut liveness = probe("liveness", 10);
+    liveness["terminationGracePeriodSeconds"] = json!(FROZEN_GRACE_SECONDS);
     let mut ingress = vec![json!({
         "from": [the_door()],
         "ports": [
@@ -524,6 +641,7 @@ fn router(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
         ],
     })];
     ingress.extend(making.numbers(ROUTER_METRICS_PORT));
+    let api_server = API_SERVER_PORTS.map(|port| json!({ "protocol": "TCP", "port": port }));
     let mut objects = vec![
         json!({
             "apiVersion": "v1",
@@ -588,6 +706,11 @@ fn router(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
                                 format!("--metrics-port={ROUTER_METRICS_PORT}"),
                                 // A policy says who reads them.
                                 "--metrics-endpoint-auth=false",
+                                // On that port the router would also show its
+                                // memory, and it would send traces to a
+                                // collector that nobody runs.
+                                "--enable-pprof=false",
+                                "--tracing=false",
                                 format!("--drain-timeout={ROUTER_DRAIN}"),
                                 format!("--config-text={profile}"),
                             ],
@@ -597,11 +720,11 @@ fn router(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
                                 { "name": "metrics", "containerPort": ROUTER_METRICS_PORT },
                             ],
                             "readinessProbe": probe(ROUTER_HEALTH_SERVICE, 2),
-                            "livenessProbe": probe("liveness", 10),
+                            "livenessProbe": liveness,
                             "securityContext": restricted(),
                             "resources": {
-                                "requests": { "cpu": format!("{ROUTER_CPU_M}m"), "memory": format!("{ROUTER_MEMORY_MI}Mi") },
-                                "limits": { "memory": format!("{ROUTER_LIMIT_MI}Mi") },
+                                "requests": { "cpu": cpu(ROUTER_CPU_M), "memory": memory(ROUTER_MEMORY_MI) },
+                                "limits": { "memory": memory(ROUTER_LIMIT_MI) },
                             },
                         }],
                     },
@@ -614,8 +737,24 @@ fn router(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
             "metadata": of.metadata(&name),
             "spec": {
                 "podSelector": { "matchLabels": of.router_pods() },
-                "policyTypes": ["Ingress"],
+                "policyTypes": ["Ingress", "Egress"],
                 "ingress": ingress,
+                "egress": [
+                    {
+                        "to": [{
+                            "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } },
+                            "podSelector": { "matchLabels": { "k8s-app": "kube-dns" } },
+                        }],
+                        "ports": [{ "protocol": "UDP", "port": 53 }, { "protocol": "TCP", "port": 53 }],
+                    },
+                    // A policy cannot name the API server: it is no pod, and
+                    // its address is the cluster's own.
+                    { "ports": api_server },
+                    {
+                        "to": [{ "podSelector": { "matchLabels": of.pods() } }],
+                        "ports": [{ "protocol": "TCP", "port": POD_PORT }],
+                    },
+                ],
             },
         }),
         json!({
@@ -665,15 +804,12 @@ fn checkpoints(model: &PlacedModel, class: &str, charter: &Charter) -> Value {
         "metadata": {
             "name": checkpoints_claim(&model.name),
             "namespace": models_namespace(&model.team),
-            "labels": {
-                "app.kubernetes.io/managed-by": "tenir",
-                "tenir.dev/workload": format!("{}.{}", model.team, model.name),
-            },
+            "labels": labels(model),
         },
         "spec": {
             "accessModes": ["ReadWriteMany"],
             "storageClassName": class,
-            "resources": { "requests": { "storage": format!("{}Mi", 2 * largest) } },
+            "resources": { "requests": { "storage": memory(2 * largest) } },
         },
     })
 }
@@ -698,8 +834,8 @@ fn team_objects(team: &Name, gpus: &BTreeMap<Name, u32>, charter: &Charter) -> V
             .sum()
     };
     let routers = ROUTERS_PER_GPU * count;
-    let memory = share(|gpu| mi(&gpu.memory_per_gpu)) + FETCH_MEMORY_MI;
-    let cpu = share(|gpu| milli(&gpu.cpu_per_gpu)) + FETCH_CPU_M;
+    let memory_mi = share(|gpu| mi(&gpu.memory_per_gpu)) + FETCH_MEMORY_MI;
+    let cpu_m = share(|gpu| milli(&gpu.cpu_per_gpu)) + FETCH_CPU_M;
     vec![
         json!({
             "apiVersion": "v1",
@@ -713,11 +849,11 @@ fn team_objects(team: &Name, gpus: &BTreeMap<Name, u32>, charter: &Charter) -> V
             "kind": "ResourceQuota",
             "metadata": metadata("tenir-models"),
             "spec": { "hard": {
-                "pods": (count + routers + 1).to_string(),
-                format!("requests.{GPU}"): count.to_string(),
-                "requests.cpu": format!("{}m", cpu + routers * ROUTER_CPU_M),
-                "requests.memory": format!("{}Mi", memory + routers * ROUTER_MEMORY_MI),
-                "limits.memory": format!("{}Mi", memory + routers * ROUTER_LIMIT_MI),
+                "pods": number(count + routers + 1),
+                format!("requests.{GPU}"): number(count),
+                "requests.cpu": cpu(cpu_m + routers * ROUTER_CPU_M),
+                "requests.memory": memory(memory_mi + routers * ROUTER_MEMORY_MI),
+                "limits.memory": memory(memory_mi + routers * ROUTER_LIMIT_MI),
             } },
         }),
         json!({
@@ -914,6 +1050,32 @@ mod tests {
         ] {
             assert!(plain(read).is_err(), "{read:?}");
         }
+    }
+
+    /// As `resource.Quantity` of Kubernetes writes each.
+    #[test]
+    fn an_amount_is_written_as_kubernetes_does() {
+        for (milli, text) in [
+            (0, "0"),
+            (10, "10m"),
+            (7_500, "7500m"),
+            (20_000, "20"),
+            (1_500_000, "1500"),
+            (2_000_000, "2k"),
+        ] {
+            assert_eq!(cpu(milli), text);
+        }
+        for (mi, text) in [
+            (0, "0"),
+            (512, "512Mi"),
+            (1_024, "1Gi"),
+            (1_536, "1536Mi"),
+            (204_800, "200Gi"),
+            (3 << 20, "3Ti"),
+        ] {
+            assert_eq!(memory(mi), text);
+        }
+        assert_eq!((number(31), number(3_000)), ("31".into(), "3k".into()));
     }
 
     #[test]
