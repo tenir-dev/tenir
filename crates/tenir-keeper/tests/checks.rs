@@ -436,10 +436,8 @@ impl Probe for Fake {
         if self.unreachable {
             return Err("the API server did not answer".into());
         }
-        assert_eq!(
-            (namespace, service, port),
-            ("tenir-door", "door-status", 8090)
-        );
+        assert!(["tenir-door", "tenir-models"].contains(&namespace));
+        assert_eq!((service, port), ("door-status", 8090));
         Ok(self
             .pods
             .iter()
@@ -457,7 +455,10 @@ impl Probe for Fake {
         pod: &PodAddress,
         path: &str,
     ) -> Result<Result<(u16, String), String>, String> {
-        assert_eq!(host, "door-status.tenir-door.svc");
+        assert!(
+            ["door-status.tenir-door.svc", "door-status.tenir-models.svc"].contains(&host),
+            "{host}"
+        );
         let held = self
             .pods
             .iter()
@@ -2010,6 +2011,63 @@ async fn a_door_pod_whose_loaded_answer_is_not_the_two_readouts_fails_the_routes
             found.evidence
         );
     }
+}
+
+/// The listeners of the door in front of models are in the file its Envoy
+/// starts with, so `/loaded` names no version of them: its routes check asks
+/// for the clusters alone, and still fails a pod that refused one of them.
+#[tokio::test]
+async fn the_door_in_front_of_models_is_judged_by_its_clusters_alone() {
+    let packs = Index::builtin().unwrap();
+    let pack = packs.get("model-door").unwrap();
+    let component = serde_json::from_value(serde_json::json!({
+        "name": "model-door",
+        "pack": "model-door",
+        "version": pack.pin.version(),
+        "reason": "A model needs it.",
+    }))
+    .unwrap();
+    let (version, before) = ("2".repeat(64), "1".repeat(64));
+    let routes = async |applied: &str| {
+        let mut fake = Fake::healthy(&packs);
+        fake.config.insert(
+            (
+                "tenir-models".into(),
+                "door-routes".into(),
+                "routes-version".into(),
+            ),
+            version.clone(),
+        );
+        let mut pod = DoorPod::holding("door-7d9f-a", &version);
+        pod.loaded = Some((
+            200,
+            format!("cluster_manager.cds.version_text: \"{applied}\"\n"),
+        ));
+        fake.pods = vec![pod];
+        let found = checks(fake)
+            .check(&lab(), &component, pack, &pack.steps.install[0])
+            .await;
+        found
+            .into_iter()
+            .find(|record| record.name == "routes")
+            .expect("the step asks for the routes")
+    };
+    let held = routes(&version).await;
+    assert_eq!(held.result, CheckResult::Passed, "{}", held.evidence);
+    assert!(
+        held.evidence.contains("applied the clusters of"),
+        "{}",
+        held.evidence
+    );
+    let refused = routes(&before).await;
+    assert_eq!(refused.result, CheckResult::Failed, "{}", refused.evidence);
+    assert!(
+        refused.evidence.contains(&format!(
+            "the last clusters file its Envoy applied whole is {before}"
+        )),
+        "{}",
+        refused.evidence
+    );
 }
 
 /// A platform of tasks alone, with the keeper in the record: no door, and

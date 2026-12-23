@@ -67,7 +67,7 @@ jobs:
           # `tenir copy-images` copies none of them, and a model server's
           # image alone is 18 GB for its two architectures.
           .github/packs/images.sh | while read -r pack name ref; do
-            case "${pack}" in cert-manager|kserve) continue ;; esac
+            case "${pack}" in cert-manager|kserve|model-door) continue ;; esac
             if [[ "${TENIR_ONLY}" == "true" ]]; then
               case "${ref}" in ghcr.io/tenir-dev/*) ;; *) continue ;; esac
             fi
