@@ -127,7 +127,7 @@ status: Tenir cannot serve it as #1 declares it: the longest prompt of 399,000 t
 
 Hugging Face gave no answer about `Qwen/Qwen3.6-27B-FP8` that Tenir can use.
 
-Nothing is wrong with what you declared. Tenir asks again by itself: there is nothing for you to do.
+Tenir could not read the model on Hugging Face, so it cannot say yet whether it fits. It asks again by itself.
 
 <!-- tenir:model waits -->
 

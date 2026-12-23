@@ -757,6 +757,7 @@ mod tests {
             gate,
             approvals: Vec::new(),
             paths: Vec::new(),
+            moved_from: Vec::new(),
             merged_at: None,
         }
     }

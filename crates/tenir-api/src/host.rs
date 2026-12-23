@@ -70,11 +70,16 @@ pub fn draft_lacking(
     use tenir_githost::drafted;
     let mut lacking = tenir_githost::Files::new();
     accepts_a_model(repository, comments, bot, head, path)?;
-    let Some(draft) = drafted::latest(comments, bot).and_then(|c| drafted::Draft::read(&c.body))
+    let (now, _) = Snapshot::from_git(repository, &head.0)?;
+    let answers = drafted::Answers { comments, bot };
+    let folder = drafted::folder_of(path).unwrap_or(path);
+    let file = now.files.get(path).map(Vec::as_slice);
+    let Some(draft) = answers
+        .card(folder, file)
+        .and_then(|c| drafted::Draft::read(&c.body))
     else {
         return Ok(lacking);
     };
-    let (now, _) = Snapshot::from_git(repository, &head.0)?;
     let at_head = |file: &str| now.files.get(file).map(Vec::as_slice);
     let dir = path.rsplit_once('/').map_or(path, |(dir, _)| dir);
     if !drafted::within(&draft, dir) {
@@ -115,30 +120,19 @@ fn accepts_a_model(
 ) -> anyhow::Result<Option<String>> {
     use tenir_githost::{drafted, local};
     let at = "the pull request";
-    let newest = comments
-        .iter()
-        .rev()
-        .find(|c| c.author.eq_ignore_ascii_case(bot) && drafted::is_answer(&c.body))
-        .map(|c| c.body.as_str());
-    let said = newest.map_or(drafted::Newest::Nothing, drafted::Newest::Said);
+    let answers = drafted::Answers { comments, bot };
     let changed = local::changed(repository, local::MAIN, &head.0)?;
     let (now, _) = Snapshot::from_git(repository, &head.0)?;
     let (main, _) = Snapshot::from_git(repository, local::MAIN)?;
-    let touched = drafted::folders(&changed)
-        .into_iter()
-        .map(|folder| {
-            let file = format!("{folder}/workload.yaml");
-            let file = now.files.get(&file).or_else(|| main.files.get(&file));
-            (folder, file.cloned())
-        })
-        .collect();
-    if let Some(why) = drafted::together_words(at, &touched, said) {
+    let touched = drafted::touched(changed.folders(), &now.files, &main.files);
+    if let Some(why) = drafted::together_words(at, &touched, answers) {
         bail!(why);
     }
     let folder = drafted::folder_of(path).unwrap_or(path);
-    if !drafted::accepts_a_model(folder, &touched, said) {
+    if !drafted::models(&touched, answers).contains(&folder) {
         return Ok(None);
     }
+    let newest = answers.newest(folder, touched.get(folder).and_then(drafted::File::now));
     let own = |record: Snapshot| -> drafted::Folder {
         let files = record.files.into_iter();
         files
@@ -146,13 +140,14 @@ fn accepts_a_model(
             .collect()
     };
     let on = newest
+        .said()
         .and_then(drafted::Draft::read)
         .filter(|draft| drafted::is_revision(&draft.on.0))
         .and_then(|draft| Snapshot::from_git(repository, &draft.on.0).ok())
         .map(|(record, _)| own(record));
-    match drafted::model_waits(at, folder, said, &own(now), on.as_ref()) {
+    match drafted::model_waits(at, folder, newest, &own(now), on.as_ref()) {
         Some(why) => bail!(why),
-        None => Ok(newest.map(str::to_owned)),
+        None => Ok(newest.said().map(str::to_owned)),
     }
 }
 

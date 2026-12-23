@@ -9,6 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use tenir_record::charter::WorkloadType;
+
 use crate::{Comment, Revision};
 
 /// The mark on Tenir's card once it has drafted a declaration. What the
@@ -123,16 +125,6 @@ fn marked<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
 /// Whether a comment holds Tenir's mark of a drafted declaration.
 pub fn is_card(body: &str) -> bool {
     body.contains(MARK)
-}
-
-/// Tenir's latest card among `comments`, oldest first: the last comment
-/// with Tenir's mark that `bot`, the charter's bot, wrote. A comment from
-/// anyone else counts for nothing: anyone can write one.
-pub fn latest<'a>(comments: &'a [Comment], bot: &str) -> Option<&'a Comment> {
-    comments
-        .iter()
-        .rev()
-        .find(|c| c.author.eq_ignore_ascii_case(bot) && is_card(&c.body))
 }
 
 /// Whether `tenir accept` commits a drafted file: only when the head lacks
@@ -339,10 +331,14 @@ pub fn image_differs_words(at: &str, now: &str, tried: &str) -> String {
 /// for its card, which has [`MARK`].
 pub const MODEL: &str = "<!-- tenir:model ";
 
+/// The mark of Tenir's answer to a workload whose file does not read and names
+/// no type that there is, so that nobody can tell whether it is a model.
+pub const UNTYPED: &str = "<!-- tenir:workload without-a-type -->";
+
 /// Whether a comment of Tenir's answers a declaration: with a card, or with
-/// what a declared model waits for.
-pub fn is_answer(body: &str) -> bool {
-    is_card(body) || body.contains(MODEL)
+/// what it waits for.
+fn is_answer(body: &str) -> bool {
+    is_card(body) || body.contains(MODEL) || body.contains(UNTYPED)
 }
 
 /// The file of a workload in its folder.
@@ -364,45 +360,36 @@ pub fn folders<'a>(paths: impl IntoIterator<Item = &'a String>) -> BTreeSet<Stri
         .collect()
 }
 
-/// Whether a card may be of the workload of `folder`: a pull request may
-/// have held another workload before, and its card is still there.
-pub fn is_card_of(card: &str, folder: &str) -> bool {
-    Draft::read(card)
-        .is_none_or(|draft| draft.files.is_empty() || folders(draft.files.keys()).contains(folder))
-}
-
-/// Why a record does not read, when it does not, in one line: by the file of
+/// Why a record does not read, when it does not: by the file of
 /// the workload of `folder` first, then by another file of it.
 pub fn why_unread(errors: &[tenir_record::RecordError], folder: &str) -> Option<String> {
     let file = format!("{folder}/{WORKLOAD_FILE}");
     let first = errors.iter().find(|e| e.path == file);
     let first = first.or_else(|| errors.iter().find(|e| folder_of(&e.path) == Some(folder)));
-    // After its first line, an error of the YAML shows the lines around it.
-    let why = first.or(errors.first())?.to_string();
-    let line = why.lines().next().unwrap_or_default();
-    Some(line.replacen("not valid YAML: error: ", "not valid YAML: ", 1))
+    Some(first.or(errors.first())?.to_string())
 }
 
-/// Whether a workload's file says that it is a model, though it may not read
-/// as one: by its YAML, and where that does not parse, by a line of its own.
-/// `None` where neither says of what type it is.
-fn says_model(file: &[u8]) -> Option<bool> {
+/// The type that a workload's file says it is of, though the file may not
+/// read: by its YAML, and where that does not parse, by a line of its own.
+/// `None` where it names none, or none of the types there are.
+pub fn type_of(file: &[u8]) -> Option<WorkloadType> {
     let text = String::from_utf8_lossy(file);
-    match tenir_record::parse::yaml_value(&text) {
-        Ok(document) => Some(document["type"] == "model"),
+    let named = match tenir_record::parse::yaml_value(&text) {
+        Ok(document) => document["type"].as_str().map(str::to_owned),
         Err(_) => text
             .lines()
             .find_map(|line| line.strip_prefix("type:"))
             .map(|value| {
                 let value = value.split('#').next().unwrap_or_default().trim();
-                value.trim_matches(['"', '\'']) == "model"
+                value.trim_matches(['"', '\'']).to_owned()
             }),
-    }
+    };
+    serde_json::from_value(named?.into()).ok()
 }
 
 /// Whether a workload's file says that it is a model.
 pub fn is_model(file: &[u8]) -> bool {
-    says_model(file) == Some(true)
+    type_of(file) == Some(WorkloadType::Model)
 }
 
 /// Whether what Tenir said is of a model.
@@ -411,7 +398,29 @@ fn is_of_a_model(answer: &str) -> bool {
         || Draft::read(answer).is_some_and(|draft| draft.files.values().any(|f| is_model(f)))
 }
 
-/// Tenir's newest answer on a pull request.
+/// Whether what Tenir said is of the workload of `folder` whose file is
+/// `file`: it is of the same folder and of the same type. A pull request may
+/// have held another workload before, or this one as another type, and what
+/// Tenir said of that is still there. A file that names no type may be of any,
+/// and so may a card from before Tenir put its drafts in its cards; what is no
+/// card names no folder, and is of a model.
+fn is_of(answer: &str, folder: &str, file: Option<&[u8]>) -> bool {
+    let draft = Draft::read(answer).filter(|draft| !draft.files.is_empty());
+    let (here, then) = match &draft {
+        Some(draft) => (
+            folders(draft.files.keys()).contains(folder),
+            draft
+                .files
+                .get(&format!("{folder}/{WORKLOAD_FILE}"))
+                .and_then(|file| type_of(file)),
+        ),
+        None => (true, answer.contains(MODEL).then_some(WorkloadType::Model)),
+    };
+    let now = file.and_then(type_of);
+    here && (then.is_none() || now.is_none() || then == now)
+}
+
+/// Tenir's newest answer to a workload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Newest<'a> {
     /// It has not answered.
@@ -421,64 +430,161 @@ pub enum Newest<'a> {
     Said(&'a str),
 }
 
+impl<'a> Newest<'a> {
+    /// What Tenir said, where that is known.
+    pub fn said(self) -> Option<&'a str> {
+        match self {
+            Newest::Said(said) => Some(said),
+            Newest::Nothing | Newest::Edited => None,
+        }
+    }
+}
+
+/// What Tenir said on a pull request: the comments there, the oldest first,
+/// that `bot`, the charter's bot, wrote. A comment from anyone else counts for
+/// nothing: anyone can write one.
+#[derive(Debug, Clone, Copy)]
+pub struct Answers<'a> {
+    pub comments: &'a [Comment],
+    pub bot: &'a str,
+}
+
+impl<'a> Answers<'a> {
+    /// Tenir's latest card of the workload of `folder`, whose file is `file`
+    /// now, that nobody edited.
+    pub fn card(self, folder: &str, file: Option<&[u8]>) -> Option<&'a Comment> {
+        self.comments.iter().rev().find(|c| {
+            c.author.eq_ignore_ascii_case(self.bot)
+                && is_card(&c.body)
+                && is_of(&c.body, folder, file)
+        })
+    }
+
+    /// Tenir's newest answer to the workload of `folder`, whose file is `file`
+    /// now.
+    pub fn newest(self, folder: &str, file: Option<&[u8]>) -> Newest<'a> {
+        self.newest_that(|answer| is_of(answer, folder, file))
+    }
+
+    /// Tenir's newest answer on the pull request, of whatever workload.
+    pub fn newest_of_any(self) -> Newest<'a> {
+        self.newest_that(|_| true)
+    }
+
+    /// An edit may have taken the mark out of an answer, so any comment of
+    /// Tenir's that somebody else edited counts as one.
+    fn newest_that(self, is_of_it: impl Fn(&str) -> bool) -> Newest<'a> {
+        let found = self.comments.iter().rev().find_map(|c| {
+            if c.is_edited_of(self.bot) {
+                return Some(Newest::Edited);
+            }
+            let of_it =
+                c.author.eq_ignore_ascii_case(self.bot) && is_answer(&c.body) && is_of_it(&c.body);
+            of_it.then_some(Newest::Said(&c.body))
+        });
+        found.unwrap_or(Newest::Nothing)
+    }
+}
+
 /// Files, by path.
 pub type Folder = BTreeMap<String, Vec<u8>>;
 
-/// The workloads that a pull request touches, each by its folder, with its
-/// file at the head, or on main where the head has none.
-pub type Touched = BTreeMap<String, Option<Vec<u8>>>;
-
-/// The folders of `touched` that are a model's: by the file, and where that
-/// says nothing, by what Tenir answered to the one before it.
-pub fn models<'a>(touched: &'a Touched, newest: Newest<'_>) -> Vec<&'a str> {
-    let answered = matches!(newest, Newest::Said(said) if is_of_a_model(said));
-    touched
-        .iter()
-        .filter(|(_, file)| {
-            file.as_deref()
-                .is_some_and(|file| says_model(file).unwrap_or(answered))
-        })
-        .map(|(folder, _)| folder.as_str())
-        .collect()
+/// The file of a workload that a pull request touches.
+#[derive(Debug, Clone, Default)]
+pub struct File {
+    /// At the pull request's head.
+    pub head: Option<Vec<u8>>,
+    pub main: Option<Vec<u8>>,
 }
 
-/// Whether accepting the workload of `folder` is accepting a model: it is
-/// one now, or it was when Tenir's newest card was made.
-pub fn accepts_a_model(folder: &str, touched: &Touched, newest: Newest<'_>) -> bool {
-    let drafted = || match newest {
-        Newest::Said(said) => Draft::read(said).and_then(|draft| {
-            draft
-                .files
-                .get(&format!("{folder}/{WORKLOAD_FILE}"))
-                .cloned()
-        }),
-        Newest::Nothing | Newest::Edited => None,
-    };
-    models(touched, newest).contains(&folder) || drafted().is_some_and(|file| is_model(&file))
+impl File {
+    /// At the head, or on main where the head has none.
+    pub fn now(&self) -> Option<&[u8]> {
+        self.head.as_deref().or(self.main.as_deref())
+    }
+
+    /// Whether the workload is a model now: by its file, and where that names
+    /// no type, by what Tenir answered to the one before it.
+    fn is_model_now(&self, folder: &str, answers: Answers<'_>) -> bool {
+        self.now().is_some_and(|file| match type_of(file) {
+            Some(named) => named == WorkloadType::Model,
+            None => answers
+                .newest(folder, Some(file))
+                .said()
+                .is_some_and(is_of_a_model),
+        })
+    }
+
+    fn was_a_model(&self) -> bool {
+        self.main.as_deref().is_some_and(is_model)
+    }
+}
+
+/// The workloads that a pull request touches, each by its folder.
+pub type Touched = BTreeMap<String, File>;
+
+/// The workloads of `folders`, with the file of each in the record at the pull
+/// request's `head` and on `main`.
+pub fn touched(folders: BTreeSet<String>, head: &Folder, main: &Folder) -> Touched {
+    let folders = folders.into_iter().map(|folder| {
+        let path = format!("{folder}/{WORKLOAD_FILE}");
+        let file = File {
+            head: head.get(&path).cloned(),
+            main: main.get(&path).cloned(),
+        };
+        (folder, file)
+    });
+    folders.collect()
+}
+
+/// The folders of `touched` that are a model's now.
+pub fn models<'a>(touched: &'a Touched, answers: Answers<'_>) -> Vec<&'a str> {
+    touched
+        .iter()
+        .filter(|(folder, file)| file.is_model_now(folder, answers))
+        .map(|(folder, _)| folder.as_str())
+        .collect()
 }
 
 /// The most workloads that one sentence names.
 const NAMED: usize = 5;
 
+/// A workload's name in a sentence, by its folder.
+fn named(folder: &str) -> String {
+    let name = folder.trim_start_matches("workloads/").chars();
+    let name = name.map(|c| if c.is_control() || c == '`' { '?' } else { c });
+    format!("`{}`", name.collect::<String>())
+}
+
 /// Why a pull request that holds a model and other workloads is not
-/// answered nor accepted, when it does: each of them has its own.
+/// answered nor accepted, when it does: each of them has its own. A model on
+/// main that the pull request turns into something else is one too.
 /// `at` names the pull request, as the sentence begins.
-pub fn together_words(at: &str, touched: &Touched, newest: Newest<'_>) -> Option<String> {
-    let models = models(touched, newest);
+pub fn together_words(at: &str, touched: &Touched, answers: Answers<'_>) -> Option<String> {
+    let of_a_model =
+        |folder: &String, file: &File| file.was_a_model() || file.is_model_now(folder, answers);
+    let (models, others): (Vec<_>, Vec<_>) = touched
+        .iter()
+        .partition(|(folder, file)| of_a_model(folder, file));
     if touched.len() < 2 || models.is_empty() {
         return None;
     }
-    let others = touched.keys().map(String::as_str);
-    let others = others.filter(|folder| !models.contains(folder));
+    // A model that got another name.
+    let gone = models.iter().find(|(_, file)| file.head.is_none());
+    let added = models.iter().find(|(_, file)| file.main.is_none());
+    if let (2, Some((gone, _)), Some((added, _))) = (models.len(), gone, added)
+        && others.is_empty()
+        && gone != added
+    {
+        let (gone, added) = (named(gone), named(added));
+        return Some(format!(
+            "{at} gives the model {gone} the name {added}, and that takes two pull requests, since a model is answered and accepted by itself: first one that adds {added} and leaves {gone} as it is, then, once {added} is accepted, one that takes {gone} out"
+        ));
+    }
     let mut names: Vec<String> = models
         .iter()
-        .copied()
-        .chain(others)
-        .map(|folder| {
-            let name = folder.trim_start_matches("workloads/").chars();
-            let name = name.map(|c| if c.is_control() || c == '`' { '?' } else { c });
-            format!("`{}`", name.collect::<String>())
-        })
+        .chain(&others)
+        .map(|(folder, _)| named(folder))
         .collect();
     let more = names.len().saturating_sub(NAMED);
     names.truncate(NAMED);
@@ -529,14 +635,14 @@ pub fn model_waits(
         }
         Newest::Edited => {
             return Some(format!(
-                "Tenir's newest answer on {at} was edited after Tenir posted it, and anyone who may write to the repository may edit a comment, so nothing is accepted on it. Tenir answers again, at the latest once a file of the model changes: read that answer, then accept again"
+                "Tenir's newest answer on {at} was edited after Tenir posted it, and anyone who may write to the repository may edit a comment, so nothing is accepted on it. Tenir answers again by itself: read that answer, then accept again"
             ));
         }
         Newest::Said(said) => said,
     };
     if !is_card(said) {
         return Some(format!(
-            "Tenir's newest answer on {at} is not a card: read it there. Once what it says is settled, Tenir posts a card; read that one, then accept again"
+            "Tenir's newest answer on {at} is not a card, and a model is accepted on its card: read that answer, which says what stops it"
         ));
     }
     let Some(draft) = Draft::read(said) else {
@@ -566,10 +672,11 @@ pub fn answered_again_words(at: &str) -> String {
     )
 }
 
-/// What `tenir accept` says when the head moved while a model was accepted.
+/// What `tenir accept` says when the head moved while the workload was
+/// accepted.
 pub fn head_moved_words(at: &str) -> String {
     format!(
-        "{at} changed while it was being accepted, so nothing is merged: wait for Tenir's answer to the files as they are now, read it, then accept again"
+        "{at} changed while it was being accepted, so nothing is merged: read what changed there and what Tenir says of it now, then accept again"
     )
 }
 
@@ -645,39 +752,156 @@ mod tests {
         assert_eq!(folder_of("charter/a/b/c.yaml"), None);
     }
 
+    const BOT: &str = "tenir[bot]";
+    const NOTES: &str = "workloads/growth/notes";
+
+    /// The workloads of `files`: each with its file at the head and on main.
+    fn pull(files: &[(&str, Option<&str>, Option<&str>)]) -> Touched {
+        let bytes = |file: Option<&str>| file.map(|file| file.as_bytes().to_vec());
+        let files = files.iter().map(|(name, head, main)| {
+            let (head, main) = (bytes(*head), bytes(*main));
+            (format!("workloads/{name}"), File { head, main })
+        });
+        files.collect()
+    }
+
+    /// Tenir's card of the workload of `folder`, whose drafted file is `file`.
+    fn card_of(folder: &str, file: &str) -> Comment {
+        let draft = Draft {
+            on: draft().on,
+            files: [(format!("{folder}/{WORKLOAD_FILE}"), file.into())].into(),
+        };
+        Comment::new(BOT, draft.section().unwrap())
+    }
+
+    fn answers(comments: &[Comment]) -> Answers<'_> {
+        Answers { comments, bot: BOT }
+    }
+
     #[test]
     fn a_model_beside_other_workloads_is_told_so() {
-        let touched = |files: &[(&str, &str)]| -> Touched {
-            let files = files.iter();
-            files
-                .map(|(name, file)| (format!("workloads/{name}"), Some(file.as_bytes().to_vec())))
-                .collect()
-        };
-        let words = |touched: &Touched, newest| together_words("#7", touched, newest);
-        let (task, model, broken) = ("type: task\n", "type: model\n", "a: [\n");
-        let answer = format!("It does not fit.\n\n{MODEL}cannot -->");
-        let said = Newest::Said(&answer);
-        assert_eq!(words(&touched(&[("a/b", model)]), said), None);
-        let tasks = touched(&[("a/b", task), ("a/c", task)]);
-        assert_eq!(words(&tasks, said), None);
+        let words =
+            |touched: &Touched, said: &[Comment]| together_words("#7", touched, answers(said));
+        let (task, model, broken) = (Some("type: task\n"), Some("type: model\n"), Some("a: [\n"));
+        let said = [Comment::new(
+            BOT,
+            format!("It does not fit.\n\n{MODEL}cannot -->"),
+        )];
+        assert_eq!(words(&pull(&[("a/b", model, None)]), &said), None);
+        let tasks = pull(&[("a/b", task, None), ("a/c", task, None)]);
+        assert_eq!(words(&tasks, &said), None);
         // What a file does not say, Tenir's answer to the one before does.
-        let unread = touched(&[("a/b", task), ("a/c", broken)]);
-        assert_eq!(words(&unread, Newest::Nothing), None);
-        assert!(words(&unread, said).is_some());
-        let mut many = touched(&[("a/z", model)]);
-        for n in 1..7 {
-            many.insert(format!("workloads/a/t{n}"), Some(task.into()));
+        for unread in [broken, Some("a: b\n"), Some("type: modle\n")] {
+            let unread = pull(&[("a/b", task, None), ("a/c", unread, None)]);
+            assert_eq!(words(&unread, &[]), None);
+            assert!(words(&unread, &said).is_some());
         }
+        // A model on main that is something else now is one of them.
+        let was = pull(&[("a/b", task, model), ("a/c", task, None)]);
+        assert!(words(&was, &[]).is_some());
+        assert_eq!(words(&pull(&[("a/b", task, model)]), &[]), None);
+        let mut many = vec![("a/z", model, None)];
+        many.extend(["a/t1", "a/t2", "a/t3", "a/t4", "a/t5", "a/t6"].map(|t| (t, task, None)));
         assert_eq!(
-            words(&many, Newest::Nothing).unwrap(),
+            words(&pull(&many), &[]).unwrap(),
             "#7 changes `a/z`, `a/t1`, `a/t2`, `a/t3`, `a/t4` and 2 more, and a model is answered and accepted by itself, on a card of its own: give each of them its own pull request"
         );
     }
 
     #[test]
+    fn another_name_for_a_model_takes_two_pull_requests() {
+        let model = Some("type: model\n");
+        let renamed = pull(&[("a/new", model, None), ("a/old", None, model)]);
+        assert_eq!(
+            together_words("#7", &renamed, answers(&[])).unwrap(),
+            "#7 gives the model `a/old` the name `a/new`, and that takes two pull requests, since a model is answered and accepted by itself: first one that adds `a/new` and leaves `a/old` as it is, then, once `a/new` is accepted, one that takes `a/old` out"
+        );
+        for other in [
+            [("a/new", model, model), ("a/old", None, model)],
+            [("a/new", model, None), ("a/old", model, model)],
+            [
+                ("a/new", Some("type: task\n"), None),
+                ("a/old", None, model),
+            ],
+        ] {
+            let words = together_words("#7", &pull(&other), answers(&[])).unwrap();
+            assert!(words.starts_with("#7 changes `a/"), "{words}");
+        }
+    }
+
+    #[test]
+    fn an_answer_is_of_the_same_folder_and_the_same_type() {
+        let (task, model) = (&b"type: task\n"[..], &b"type: model\n"[..]);
+        let refusal = Comment::new(BOT, format!("It does not fit.\n\n{MODEL}cannot -->"));
+        let comments = [
+            card_of(NOTES, "type: task\n"),
+            card_of(NOTES, "type: model\n"),
+            card_of("workloads/growth/other", "type: task\n"),
+            refusal,
+        ];
+        let said = answers(&comments);
+        assert_eq!(said.card(NOTES, Some(task)), Some(&comments[0]));
+        assert_eq!(said.card(NOTES, Some(model)), Some(&comments[1]));
+        assert_eq!(said.card(NOTES, Some(b"type: agent\n")), None);
+        assert_eq!(
+            said.newest(NOTES, Some(task)),
+            Newest::Said(&comments[0].body)
+        );
+        assert_eq!(
+            said.newest(NOTES, Some(model)),
+            Newest::Said(&comments[3].body)
+        );
+        // A file that names no type may be of any.
+        for unnamed in [None, Some(&b"type: modle\n"[..]), Some(&b"a: [\n"[..])] {
+            assert_eq!(said.card(NOTES, unnamed), Some(&comments[1]));
+            assert_eq!(said.newest(NOTES, unnamed), Newest::Said(&comments[3].body));
+        }
+    }
+
+    #[test]
+    fn what_somebody_edited_is_not_known_whatever_it_says_now() {
+        let task = Some(&b"type: task\n"[..]);
+        let edited = |by: &str| Comment {
+            posted_by: Some(by.into()),
+            ..Comment::new("mallory", "nothing of Tenir's is left")
+        };
+        let mut comments = vec![card_of(NOTES, "type: task\n"), edited("Tenir[bot]")];
+        assert_eq!(answers(&comments).newest(NOTES, task), Newest::Edited);
+        assert_eq!(answers(&comments).card(NOTES, task), Some(&comments[0]));
+        // One of anybody else's says nothing.
+        comments[1] = edited("alice");
+        let first = Newest::Said(&comments[0].body);
+        assert_eq!(answers(&comments).newest(NOTES, task), first);
+        // Nor does an older one.
+        comments[1] = edited(BOT);
+        comments.push(card_of(NOTES, "type: task\n"));
+        let last = Newest::Said(&comments[2].body);
+        assert_eq!(answers(&comments).newest(NOTES, task), last);
+    }
+
+    #[test]
+    fn a_type_is_read_where_the_file_is_not() {
+        let of = |file: &str| type_of(file.as_bytes());
+        assert_eq!(of("type: model\n"), Some(WorkloadType::Model));
+        assert_eq!(
+            of("a: [\ntype: \"agent\" # it serves\n"),
+            Some(WorkloadType::Agent)
+        );
+        for none in [
+            "a: b\n",
+            "type: modle\n",
+            "type: 3\n",
+            "a: [\n",
+            "",
+            "- a\n",
+        ] {
+            assert_eq!(of(none), None, "{none}");
+        }
+    }
+
+    #[test]
     fn a_model_that_leaves_the_record_needs_no_card() {
-        let folder = "workloads/growth/notes";
-        let waits = |newest| model_waits("#7", folder, newest, &Folder::new(), None);
+        let waits = |newest| model_waits("#7", NOTES, newest, &Folder::new(), None);
         assert_eq!(waits(Newest::Nothing), None);
         assert_eq!(waits(Newest::Edited), None);
         // Unless it left after its card.
@@ -685,13 +909,9 @@ mod tests {
         let why = waits(Newest::Said(&card)).unwrap();
         assert!(why.contains("changed after the card"), "{why}");
         // A task now, that was a model when its card was made.
-        let touched = [(folder.to_owned(), Some(b"type: task\n".to_vec()))].into();
-        assert!(!accepts_a_model(folder, &touched, Newest::Said(&card)));
-        let mut of_a_model = draft();
-        let file = format!("{folder}/{WORKLOAD_FILE}");
-        of_a_model.files.insert(file, b"type: model\n".to_vec());
-        let card = of_a_model.section().unwrap();
-        assert!(accepts_a_model(folder, &touched, Newest::Said(&card)));
+        let touched = pull(&[("growth/notes", Some("type: task\n"), None)]);
+        let comments = [card_of(NOTES, "type: model\n")];
+        assert!(models(&touched, answers(&comments)).is_empty());
     }
 
     #[test]
@@ -728,22 +948,18 @@ mod tests {
 
     #[test]
     fn the_latest_card_is_the_bot_s() {
-        let card = |author: &str, body: &str| Comment {
-            author: author.into(),
-            body: format!("{body}\n\n{}", draft().section().unwrap()),
+        let card = |author: &str, body: &str| {
+            Comment::new(author, format!("{body}\n\n{}", draft().section().unwrap()))
         };
         let comments = [
-            card("tenir[bot]", "first"),
+            card(BOT, "first"),
             card("Tenir[bot]", "second"),
             card("mallory", "third"),
-            Comment {
-                author: "tenir[bot]".into(),
-                body: "Tenir is drafting.".into(),
-            },
+            Comment::new(BOT, "Tenir is drafting."),
         ];
-        let latest = latest(&comments, "tenir[bot]").unwrap();
+        let latest = answers(&comments).card(NOTES, None).unwrap();
         assert!(latest.body.starts_with("second"), "{}", latest.body);
-        assert!(super::latest(&comments[2..], "tenir[bot]").is_none());
+        assert!(answers(&comments[2..]).card(NOTES, None).is_none());
     }
 
     #[test]

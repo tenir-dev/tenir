@@ -4,8 +4,6 @@ expression: "format!(\"{}\\n\\nstatus: {status}\\n\\naccept: {why}\", said[1])"
 ---
 This pull request changes `support/support-assistant` and `support/triage`, and a model is answered and accepted by itself, on a card of its own: give each of them its own pull request.
 
-Once one is left here, Tenir answers it.
-
 <!-- tenir:model cannot -->
 
 status: #1 changes `support/support-assistant` and `support/triage`, and a model is answered and accepted by itself, on a card of its own: give each of them its own pull request

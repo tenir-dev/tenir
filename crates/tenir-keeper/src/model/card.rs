@@ -10,6 +10,7 @@
 
 use std::fmt::Write as _;
 
+use tenir_githost::drafted::{MODEL, UNTYPED};
 use tenir_packs::index::MODELS;
 use tenir_packs::render::model_door::AUDIENCE as DOOR;
 use tenir_record::Name;
@@ -29,7 +30,7 @@ use crate::draft::{shown, unmarked};
 
 /// How each of Tenir's comments on a model's declaration is marked, but for
 /// its card.
-pub const MARK: &str = tenir_githost::drafted::MODEL;
+pub const MARK: &str = MODEL;
 /// On what stops a model, whoever can mend it. What it rests on follows,
 /// where that was read from Hugging Face.
 const CANNOT: &str = "<!-- tenir:model cannot";
@@ -225,17 +226,20 @@ impl Cannot {
             Cure::TheFile,
         );
         cannot.whole = Some((
-            format!(
-                "{words}.\n\nOnce one is left here, Tenir answers it.\n\n{}",
-                cannot_mark(None)
-            ),
+            format!("{words}.\n\n{}", cannot_mark(None)),
             Whole::Together,
         ));
         cannot
     }
 
-    /// A file of the pull request does not read, for `why`.
-    pub fn unread(why: &str) -> Self {
+    /// A file of the pull request does not read, for `why`. `is_model` where
+    /// the workload is known to be a model all the same.
+    pub fn unread(why: &str, is_model: bool) -> Self {
+        let mark = if is_model {
+            cannot_mark(None)
+        } else {
+            UNTYPED.to_owned()
+        };
         let mut why = unmarked(why);
         if let Some((at, _)) = why.char_indices().nth(REASON_CHARS_MAX) {
             why.truncate(at);
@@ -244,9 +248,8 @@ impl Cannot {
         let mut cannot = Self::new(why, Cure::TheFile);
         cannot.whole = Some((
             format!(
-                "Tenir waits for a file that it can read: {}.\n\nMend it in this pull request, and Tenir goes on.\n\n{}",
-                cannot.sentence,
-                cannot_mark(None)
+                "Tenir waits for a file that it can read: {}.\n\nMend it in this pull request, and Tenir goes on.\n\n{mark}",
+                cannot.sentence
             ),
             Whole::Unread,
         ));
@@ -446,7 +449,7 @@ impl Cannot {
                 stops,
             ),
             Cure::Time => (
-                "Nothing is wrong with what you declared. Tenir asks again by itself: there is nothing for you to do.",
+                "Tenir could not read the model on Hugging Face, so it cannot say yet whether it fits. It asks again by itself.",
                 WAITS.to_owned(),
             ),
         };

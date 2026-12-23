@@ -1176,6 +1176,10 @@ impl Validate for Workload {
                 not_a_model(&mut errors, document, kind);
             }
             Some(WorkloadType::Model) => a_model(&mut errors, document),
+            None if document["type"].is_null() => errors.push(
+                "type",
+                "missing field `type`: write `task`, `agent` or `model`",
+            ),
             None => {}
         }
         errors.into_vec()

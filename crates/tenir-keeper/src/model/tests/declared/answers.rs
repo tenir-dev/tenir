@@ -171,6 +171,8 @@ async fn a_refusal_that_was_mended_does_not_stand_in_an_outage() {
         let said = desk.said(&change).await;
         assert_eq!(said.len(), 2, "{said:#?}");
         assert!(said[1].contains(WAITS));
+        let words = "Tenir could not read the model on Hugging Face, so it cannot say yet whether it fits. It asks again by itself.";
+        assert!(said[1].contains(words), "{}", said[1]);
     }
 
     // The team corrects the source, the GPUs, or a conversation too long.
@@ -644,7 +646,10 @@ async fn only_tenirs_own_answers_count_when_a_model_is_accepted() {
     host.comment_as(&change, "tenir[bot]", &refusal).unwrap();
     host.comment_as(&change, "mallory", &card).unwrap();
     let why = desk.accept(&change, FILE).await.unwrap_err();
-    assert!(why.contains("is not a card: read it there"), "{why}");
+    assert!(
+        why.contains("is not a card, and a model is accepted on its card"),
+        "{why}"
+    );
 }
 
 /// The lines of the question, pasted and filled in one at a time.
@@ -790,13 +795,31 @@ async fn the_file_of_the_workload_is_named_first() {
 #[tokio::test]
 async fn a_file_that_says_nothing_of_its_type() {
     let broken = "kind: Workload\n: [\n";
+    let answer = "Tenir waits for a file that it can read: ";
     let waits = "Tenir waits in #1 for a file that it can read: workloads/support/support-assistant/workload.yaml: not valid YAML";
-    // Nobody can tell what it is: the status says what is wrong with it.
-    let desk = Desk::new(CHARTER, Fake::qwen());
+    // Nobody can tell what it is, and it is answered all the same, once.
+    let mut desk = Desk::new(CHARTER, Fake::qwen());
     let change = desk.hand_written("by-hand", FILE, broken);
     let status = desk.tick().await;
     assert!(status.starts_with(waits), "{status}");
-    assert!(desk.said(&change).await.is_empty());
+    assert!(desk.only(&change).await.starts_with(answer));
+    desk.restart();
+    assert_eq!(desk.tick().await, status);
+    desk.only(&change).await;
+    // It is taken for no model by that: another task beside it is fine.
+    desk.push(&change, TRIAGE, TASK);
+    desk.tick().await;
+    desk.only(&change).await;
+    // Once it says that it is one, it is answered as one.
+    let desk = Desk::new(CHARTER, Fake::qwen());
+    let change = desk.assistant();
+    let file = desk.file(&change).await;
+    desk.push(&change, FILE, broken);
+    desk.tick().await;
+    let why = desk.accept(&change, FILE).await;
+    assert!(why.unwrap().is_empty());
+    desk.push(&change, FILE, &file);
+    assert_eq!(desk.tick().await, DRAFTED);
     // Tenir answered it as a model's.
     let mut desk = Desk::new(CHARTER, Fake::qwen());
     let change = desk.assistant();
@@ -806,7 +829,7 @@ async fn a_file_that_says_nothing_of_its_type() {
     assert!(status.starts_with(waits), "{status}");
     let said = desk.said(&change).await;
     assert_eq!(said.len(), 2, "{said:#?}");
-    assert!(said[1].starts_with("Tenir waits for a file that it can read: "));
+    assert!(said[1].starts_with(answer));
     let why = desk.accept(&change, FILE).await.unwrap_err();
     assert!(why.contains("does not read"), "{why}");
     desk.restart();
@@ -822,6 +845,95 @@ async fn a_file_that_says_nothing_of_its_type() {
         "{status}"
     );
     assert!(desk.said(&change).await.is_empty());
+}
+
+/// A type that is missing or misspelt gets the types to choose from.
+#[tokio::test]
+async fn a_type_that_is_none_is_answered_with_the_types_there_are() {
+    let mut all = String::new();
+    let cases = [
+        ("missing", TASK.replace("type: task\n", "")),
+        ("misspelt", TASK.replace("task", "tsak")),
+        ("empty", TASK.replace("task", "")),
+    ];
+    for (case, text) in cases {
+        let desk = Desk::with(&[]);
+        let change = desk.hand_written("by-hand", TRIAGE, &text);
+        desk.tick().await;
+        let (status, _) = desk.view("support/triage").await;
+        let said = desk.only(&change).await;
+        let _ = write!(all, "## {case}\n\n{said}\n\nstatus: {status}\n\n\n");
+        // Mended, it is a task as any other.
+        desk.push(&change, TRIAGE, TASK);
+        desk.keeper.forget_open();
+        desk.keeper.tick().await;
+        let said = desk.said(&change).await;
+        assert_eq!(said.len(), 2, "{said:#?}");
+        assert!(said[1].starts_with("Tenir is drafting `support/triage`"));
+    }
+    insta::assert_snapshot!("without_a_type", all);
+
+    // Someone outside the team is not read, nor is a pull request of Tenir's.
+    let desk = Desk::new(CHARTER, Fake::qwen());
+    let theirs = desk.hand_written("by-hand", "workloads/growth/x/workload.yaml", "a: b\n");
+    desk.tick().await;
+    let said = desk.only(&theirs).await;
+    assert!(said.starts_with("sam is not a member of growth"), "{said}");
+}
+
+/// What somebody edited is answered again at the next tick, whatever it was,
+/// also with the same words, and also when Tenir had said enough.
+#[tokio::test]
+async fn an_edited_answer_is_given_again() {
+    let edit = |desk: &Desk, change: &ChangeRef, index: usize| {
+        let host = &desk.keeper.host;
+        host.edit_comment_as(change, index, "mallory", "All fine.")
+            .unwrap();
+    };
+    let words = "was edited after Tenir posted it, and anyone who may write to the repository may edit a comment, so nothing is accepted on it. Tenir answers again by itself: read that answer, then accept again";
+    let broken = || Desk::new(CHARTER, Fake::qwen());
+    let gated_one = || Desk::new(CHARTER, Fake::with(&[(NAME, gated(), gated())]));
+    for (case, desk) in [
+        ("card", broken()),
+        ("question", broken()),
+        ("refusal", gated_one()),
+        (
+            "outage",
+            Desk::new(CHARTER, Fake::with(&[(NAME, away(), away())])),
+        ),
+        ("unread", broken()),
+        ("beside a task", broken()),
+        ("no type", broken()),
+    ] {
+        let change = if case == "question" {
+            desk.bare().await.0
+        } else {
+            desk.assistant()
+        };
+        match case {
+            "unread" => desk.push(&change, FILE, &format!("{SERVES}: [\n")),
+            "beside a task" => desk.push(&change, TRIAGE, TASK),
+            "no type" => desk.push(&change, FILE, "a: b\n"),
+            _ => {}
+        }
+        desk.tick().await;
+        let first = desk.only(&change).await;
+        for round in 1..5 {
+            edit(&desk, &change, round - 1);
+            if case != "beside a task" && case != "no type" && case != "unread" {
+                let why = desk.accept(&change, FILE).await.unwrap_err();
+                assert!(why.contains(words), "{case}: {why}");
+            }
+            assert!(desk.said(&change).await.is_empty());
+            for _ in 0..2 {
+                desk.tick().await;
+                // The third on one head says that it is the last.
+                let again = desk.only(&change).await;
+                let first = first.split("\n\n<!-- ").next().unwrap();
+                assert!(again.starts_with(first), "{case} {round}: {again}");
+            }
+        }
+    }
 }
 
 /// What the status says before the answer to a new head, or after a restart,
@@ -1010,6 +1122,177 @@ async fn a_model_beside_other_workloads_gets_a_pull_request_of_its_own() {
         let host = &desk.keeper.host;
         host.push_to_change_as(&change, gone, "sam").unwrap();
     }
+}
+
+impl Desk {
+    /// How often a tick asks the trials for a draft.
+    async fn drafts(&self) -> usize {
+        let trials = Trials::default();
+        let main = self.main().await;
+        let charter = main.charters.values().next().unwrap();
+        let head = self.keeper.host.head().await.unwrap();
+        self.keeper.forget_open();
+        self.keeper
+            .draft(&main, &head, charter, &trials)
+            .await
+            .unwrap();
+        trials.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// One whole tick of a keeper whose main holds a charter and `more`.
+    fn with(more: &[(&str, &str)]) -> Self {
+        let mut record = files(CHARTER);
+        record.retain(|path, _| path.starts_with("charter/"));
+        for (path, text) in more {
+            record.insert((*path).to_owned(), Some(text.as_bytes().to_vec()));
+        }
+        Self::on(&record, Fake::qwen())
+    }
+}
+
+const AGENT: &str = "kind: Workload\nversion: v1alpha1\ntype: agent\nteam: support\nimage: ghcr.io/acme/triage:1.0\n";
+
+/// A task and an agent whose folder gets another name in the pull request are
+/// drafted under the new one, whichever name comes first, and whether or not
+/// so much of the file stays that it counts as moved.
+#[tokio::test]
+async fn a_workload_with_another_name_is_drafted_under_it() {
+    let at = |name: &str| format!("workloads/support/{name}/workload.yaml");
+    let other = format!("# {}\n", "nothing in common ".repeat(60));
+    for file in [TASK, AGENT] {
+        for (from, to) in [("alpha", "omega"), ("omega", "alpha")] {
+            for was in [file.to_owned(), format!("{other}{file}")] {
+                let desk = Desk::with(&[(&at(from), &was)]);
+                let change = tenir_githost::NewChange {
+                    branch: "moves".into(),
+                    title: "Another name".into(),
+                    body: String::new(),
+                    files: [(at(from), None), (at(to), Some(file.as_bytes().to_vec()))].into(),
+                };
+                let change = desk.keeper.host.open_change_as(change, "sam").unwrap();
+                desk.keeper.tick().await;
+                let said = desk.only(&change).await;
+                assert!(said.contains(&format!("`support/{to}`")), "{said}");
+                assert_eq!(desk.drafts().await, 1, "{from} to {to}");
+                let (status, _) = desk.view(&format!("support/{to}")).await;
+                assert!(status.starts_with("Tenir is drafting "), "{status}");
+                assert!(status.contains("in #1"), "{status}");
+                let (status, _) = desk.view(&format!("support/{from}")).await;
+                assert!(!status.contains("#1"), "{status}");
+            }
+        }
+    }
+}
+
+/// A model that becomes a task in the same pull request is drafted, shown and
+/// accepted as any task, and one that becomes a model again as any model.
+#[tokio::test]
+async fn a_model_that_becomes_a_task_is_drafted_as_any() {
+    let desk = Desk::with(&[]);
+    let change = desk.assistant();
+    let file = desk.file(&change).await;
+    desk.keeper.tick().await;
+    assert_eq!(desk.tick().await, DRAFTED);
+    assert_eq!(desk.drafts().await, 0);
+    let known = || desk.keeper.declared.memory().contains_key(&1);
+    assert!(known());
+
+    let task = TASK.replace("triage", "assistant");
+    desk.push(&change, FILE, &task);
+    desk.keeper.forget_open();
+    desk.keeper.tick().await;
+    desk.tick().await;
+    // What Tenir knew of the model is forgotten.
+    assert!(!known());
+    let said = desk.said(&change).await;
+    assert_eq!(said.len(), 2, "{said:#?}");
+    assert!(said[1].starts_with("Tenir is drafting `support/support-assistant`"));
+    assert_eq!(desk.drafts().await, 1);
+    let model = "support/support-assistant";
+    let drafting = ("Tenir is drafting it in #1".to_owned(), 0);
+    assert_eq!(desk.view(model).await, drafting);
+    // The model's draft is not committed over it.
+    assert!(desk.accept(&change, FILE).await.unwrap().is_empty());
+
+    // Its card is there, and nothing of the model's is said of it.
+    let on = desk.keeper.host.change(&change).await.unwrap().head;
+    let draft = tenir_githost::drafted::Draft {
+        on,
+        files: [(FILE.to_owned(), format!("{task}reach: {{}}\n").into_bytes())].into(),
+    };
+    let card = format!("The card of a task.\n\n{}", draft.section().unwrap());
+    let host = &desk.keeper.host;
+    host.comment_as(&change, "tenir[bot]", &card).unwrap();
+    assert_eq!(desk.view(model).await.0, DRAFTED);
+    assert_eq!(desk.accept(&change, FILE).await.unwrap(), {
+        let files = draft.files.into_iter();
+        files.map(|(path, file)| (path, Some(file))).collect()
+    });
+
+    desk.push(&change, FILE, &file);
+    assert_eq!(
+        desk.view(model).await,
+        (DRAFTED.to_owned(), desk.view(model).await.1)
+    );
+    desk.tick().await;
+    assert_eq!(desk.drafts().await, 0);
+    let text = desk.accept(&change, FILE).await.unwrap();
+    let text = String::from_utf8(text[FILE].clone().unwrap()).unwrap();
+    assert!(text.contains("type: model"), "{text}");
+}
+
+/// A model on main that the pull request turns into something else counts as
+/// one of its models, and one that gets another name takes two pull requests.
+#[tokio::test]
+async fn a_model_on_main_counts_as_one() {
+    let desk = Desk::with(&[(TRIAGE, SERVES)]);
+    let change = desk.hand_written("by-hand", TRIAGE, TASK);
+    desk.tick().await;
+    assert!(desk.said(&change).await.is_empty());
+    desk.push(&change, "workloads/support/voice/workload.yaml", TASK);
+    desk.tick().await;
+    let said = desk.only(&change).await;
+    let words = "This pull request changes `support/triage` and `support/voice`, and a model";
+    assert!(said.starts_with(words), "{said}");
+    assert_eq!(desk.drafts().await, 0);
+    let why = desk.accept(&change, TRIAGE).await.unwrap_err();
+    assert!(why.contains("each of them its own pull request"), "{why}");
+
+    let desk = Desk::with(&[(TRIAGE, SERVES)]);
+    let moves = tenir_githost::NewChange {
+        branch: "moves".into(),
+        title: "Another name".into(),
+        body: String::new(),
+        files: [
+            (TRIAGE.to_owned(), None),
+            (FILE.to_owned(), Some(SERVES.as_bytes().to_vec())),
+        ]
+        .into(),
+    };
+    let change = desk.keeper.host.open_change_as(moves, "sam").unwrap();
+    let status = desk.tick().await;
+    let why = desk.accept(&change, FILE).await.unwrap_err();
+    insta::assert_snapshot!(
+        "another_name",
+        format!(
+            "{}\n\nstatus: {status}\n\naccept: {why}",
+            desk.only(&change).await
+        )
+    );
+}
+
+/// The record at a head is read once, while its pull request is open.
+#[tokio::test]
+async fn the_record_at_a_head_is_read_once() {
+    let mut desk = Desk::new(CHARTER, Fake::qwen());
+    let change = desk.assistant();
+    desk.tick().await;
+    let head = desk.keeper.host.change(&change).await.unwrap().head;
+    desk.keeper.source = GitDir("/nowhere".into());
+    let record = desk.keeper.at_head(&head).await.unwrap();
+    assert!(record.0.files.contains_key(FILE));
+    desk.keeper.declared.keep_heads(&[]);
+    assert!(desk.keeper.at_head(&head).await.is_err());
 }
 
 /// Tenir answers none of its own pull requests.
@@ -1533,13 +1816,16 @@ async fn an_answer_during_an_acceptance_stops_it() {
     let again = "Tenir answered again on the pull request while it was being accepted, so nothing is merged: read the newest answer there, then accept again";
     let refusal = format!("It does not fit.\n\n{CANNOT}");
     let card = before[0].body.replacen("Serves:", "Serves: ", 1);
-    for (body, stops) in [(&refusal, "is not a card: read it there"), (&card, again)] {
+    for (body, stops) in [
+        (
+            &refusal,
+            "is not a card, and a model is accepted on its card",
+        ),
+        (&card, again),
+    ] {
         for (who, stopped) in [("mallory", false), ("tenir[bot]", true)] {
             let mut now = before.clone();
-            now.push(tenir_githost::Comment {
-                author: who.into(),
-                body: body.clone(),
-            });
+            now.push(tenir_githost::Comment::new(who, body.clone()));
             let refused = still(&now, &head).err();
             assert_eq!(refused.is_some(), stopped, "{refused:?}");
             assert!(refused.is_none_or(|why| why.contains(stops)));

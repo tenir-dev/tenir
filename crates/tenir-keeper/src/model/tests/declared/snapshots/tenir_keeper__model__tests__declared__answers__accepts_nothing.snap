@@ -4,4 +4,4 @@ expression: all
 ---
 Tenir has posted no card on the pull request yet, and a model is accepted on its card: wait for it, read it, then accept again. `tenir status` says what Tenir is doing
 the model on the pull request is not the one that Tenir's card is of: workloads/support/support-assistant/workload.yaml changed after the card. Wait for Tenir's answer to the files as they are now, read it, then accept again
-Tenir's newest answer on the pull request is not a card: read it there. Once what it says is settled, Tenir posts a card; read that one, then accept again
+Tenir's newest answer on the pull request is not a card, and a model is accepted on its card: read that answer, which says what stops it

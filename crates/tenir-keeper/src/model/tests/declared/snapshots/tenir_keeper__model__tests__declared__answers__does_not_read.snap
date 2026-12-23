@@ -30,15 +30,15 @@ accept: a file on the pull request does not read: workloads/support/support-assi
 
 ## the YAML
 
-Tenir waits for a file that it can read: workloads/support/support-assistant/workload.yaml: not valid YAML: line 20 column 1: duplicate mapping key: traffic, set DuplicateKeyPolicy in Options if acceptable.
+Tenir waits for a file that it can read: workloads/support/support-assistant/workload.yaml: not valid YAML: line 20, column 1: `traffic` is there twice: keep one of the two.
 
 Mend it in this pull request, and Tenir goes on.
 
 <!-- tenir:model cannot -->
 
-status: Tenir waits in #1 for a file that it can read: workloads/support/support-assistant/workload.yaml: not valid YAML: line 20 column 1: duplicate mapping key: traffic, set DuplicateKeyPolicy in Options if acceptable
+status: Tenir waits in #1 for a file that it can read: workloads/support/support-assistant/workload.yaml: not valid YAML: line 20, column 1: `traffic` is there twice: keep one of the two
 
-accept: a file on the pull request does not read: workloads/support/support-assistant/workload.yaml: not valid YAML: line 20 column 1: duplicate mapping key: traffic, set DuplicateKeyPolicy in Options if acceptable. A model is accepted on the card of its files, and Tenir makes none while one does not read: mend it in the pull request first
+accept: a file on the pull request does not read: workloads/support/support-assistant/workload.yaml: not valid YAML: line 20, column 1: `traffic` is there twice: keep one of the two. A model is accepted on the card of its files, and Tenir makes none while one does not read: mend it in the pull request first
 
 
 ## a mark in what is quoted
