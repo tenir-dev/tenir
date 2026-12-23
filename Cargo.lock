@@ -4176,6 +4176,7 @@ dependencies = [
  "kube",
  "reqwest",
  "rustls",
+ "serde",
  "serde-saphyr 3.1.0",
  "serde_json",
  "sha2 0.11.3",
