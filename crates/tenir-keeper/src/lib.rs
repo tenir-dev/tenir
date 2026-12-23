@@ -6368,7 +6368,21 @@ where
         {
             return Ok(None);
         }
+        // Nor does the time that Tenir was off the cluster, when Argo CD
+        // had no application of the record to apply.
+        if let Some(followed) = self.followed_since().await
+            && !past(followed, self.apply_within, checked)
+        {
+            return Ok(None);
+        }
         Ok(past(since.at(), self.apply_within, checked).then_some(since))
+    }
+
+    /// Since when the GitOps engine has had the keeper's application, when
+    /// it says.
+    async fn followed_since(&self) -> Option<Timestamp> {
+        let since = self.gitops.since(&self.app).await;
+        since.ok().flatten().map(Timestamp::from_jiff)
     }
 
     /// Moves in `next` the components that roll with `pack`, and says so.

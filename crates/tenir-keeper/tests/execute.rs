@@ -1568,6 +1568,44 @@ async fn a_step_not_applied_in_its_time_says_how_often_its_job_was_tried() {
     );
 }
 
+/// Argo CD got the application again only now, as when Tenir was taken off
+/// in the middle of a change and installed again.
+struct FollowedSince(jiff::Timestamp);
+
+impl GitOpsEngine for FollowedSince {
+    async fn applied(&self, app: &AppRef, revision: &str) -> Result<Applied, tenir_cluster::Error> {
+        NeverHealthy.applied(app, revision).await
+    }
+
+    async fn since(&self, _: &AppRef) -> Result<Option<jiff::Timestamp>, tenir_cluster::Error> {
+        Ok(Some(self.0))
+    }
+}
+
+/// A change that Tenir was taken off in the middle of is not undone the
+/// moment Tenir is back.
+#[tokio::test]
+async fn a_change_goes_on_when_tenir_is_installed_again_long_after() {
+    let dir = TempDir::new().unwrap();
+    let host =
+        LocalHost::create(dir.path(), &tree(), "tenir[bot]", identity(), gate(true)).unwrap();
+    let source = GitDir(host.repository().to_owned());
+    let followed = FollowedSince(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1));
+    let mut keeper = Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        source,
+        Index::builtin().unwrap(),
+    )
+    .with(followed, Checks(None), inputs());
+    assert!(matches!(keeper.tick().await, Status::Opened { .. }));
+    assert!(matches!(keeper.tick().await, Status::Merged { .. }));
+    // The step's own time is up.
+    keeper.apply_within = std::time::Duration::ZERO;
+    let waiting = keeper.tick().await;
+    assert!(matches!(&waiting, Status::Applying { .. }), "{waiting:?}");
+}
+
 /// A step that waits for ops' approval has all of its time to be applied
 /// once it merges: approved an hour after Tenir opened it, it waits for its
 /// objects rather than failing at the first look. Its time is up only from

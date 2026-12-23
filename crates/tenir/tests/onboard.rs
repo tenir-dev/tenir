@@ -6129,6 +6129,12 @@ impl Holds {
     }
 }
 
+/// As the API server gives a value of a Secret.
+fn base64(text: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(text)
+}
+
 impl wiremock::Respond for Holds {
     fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
         let at = request.url.path().to_owned();
@@ -6137,8 +6143,48 @@ impl wiremock::Respond for Holds {
             "PATCH" => {
                 let mut body: Value = serde_json::from_slice(&request.body).unwrap_or(json!({}));
                 body["metadata"]["resourceVersion"] = json!("1");
+                if let Some(text) = body["stringData"].as_object() {
+                    let data: serde_json::Map<String, Value> = text
+                        .iter()
+                        .map(|(k, v)| (k.clone(), json!(base64(v.as_str().unwrap_or_default()))))
+                        .collect();
+                    body["data"] = data.into();
+                }
                 objects.insert(at, body.clone());
                 ResponseTemplate::new(200).set_body_json(body)
+            }
+            // A namespace takes what is in it along.
+            "DELETE" => {
+                let within = format!("{}/", at.trim_start_matches("/api/v1"));
+                let found = objects.remove(&at).is_some();
+                if at.starts_with("/api/v1/namespaces/") {
+                    objects.retain(|path, _| !path.contains(&within));
+                }
+                ResponseTemplate::new(if found { 200 } else { 404 }).set_body_json(json!({
+                    "kind": "Status", "apiVersion": "v1", "metadata": {},
+                    "status": if found { "Success" } else { "Failure" },
+                    "reason": if found { "" } else { "NotFound" },
+                    "code": if found { 200 } else { 404 }, "message": "",
+                }))
+            }
+            "GET" if LISTS.iter().any(|(list, _)| at == *list) => {
+                let kind = LISTS
+                    .iter()
+                    .find(|(list, _)| at == *list)
+                    .map(|(_, kind)| *kind)
+                    .unwrap_or_default();
+                let items: Vec<Value> = objects
+                    .values()
+                    .filter(|o| o["kind"] == kind)
+                    .map(|o| {
+                        let mut object = o.clone();
+                        object["status"] = json!({ "replicas": 1, "readyReplicas": 1 });
+                        object
+                    })
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "kind": format!("{kind}List"), "apiVersion": "v1", "metadata": {}, "items": items,
+                }))
             }
             "GET" => match objects.get(&at) {
                 Some(object) => {
@@ -6165,6 +6211,14 @@ impl wiremock::Respond for Holds {
         }
     }
 }
+
+/// The lists that `down` reads, with the kind in each.
+const LISTS: [(&str, &str); 4] = [
+    ("/apis/apps/v1/deployments", "Deployment"),
+    ("/apis/apps/v1/statefulsets", "StatefulSet"),
+    ("/apis/apps/v1/daemonsets", "DaemonSet"),
+    ("/apis/batch/v1/cronjobs", "CronJob"),
+];
 
 /// Mounts on `server` the discovery of every kind among `objects`, and
 /// `holds` for the objects themselves.
@@ -6342,6 +6396,96 @@ async fn the_step_install_applies_tenir_with_the_keeper_s_real_secrets_and_keeps
     }
 }
 
+/// The whole circle on one cluster: installed, down, installed again, down.
+/// Every object of the bootstrap is removed or is Argo CD's own, the key of
+/// Tenir's GitHub App included: one that is added to the bootstrap and not to
+/// the removal fails here.
+#[tokio::test]
+async fn tenir_is_installed_taken_off_and_installed_again() {
+    let gate = Gate::new(GateWrong::default()).await;
+    let output = gate.run();
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let state_file = gate.host.machine.path("tenir/onboard/tenir.json");
+    let read = || -> Value {
+        serde_json::from_str(&std::fs::read_to_string(&state_file).expect("the state"))
+            .expect("JSON")
+    };
+    let registry = read()["chosen"]["registry"]
+        .as_str()
+        .expect("registry")
+        .to_owned();
+    let image = format!("{registry}/tenir@sha256:{}", "5".repeat(64));
+    // The step `images` found the release's images, which stay in the
+    // registry.
+    let with_images = || {
+        let mut state = read();
+        state["done"]["images"] = json!({ "at": "2026-11-28T00:00:00Z" });
+        state["images"] = json!({ "tenirImage": image });
+        std::fs::write(&state_file, state.to_string()).expect("state");
+    };
+    let install = |more: &[&str]| -> String {
+        let mut args = vec!["install", "--cluster", "tenir"];
+        args.extend_from_slice(more);
+        let output = gate.host.machine.tenir(&args, None);
+        assert!(output.status.success(), "{}", both(&output));
+        stdout(&output)
+    };
+    let repository = "https://github.com/alice/tenir-record.git";
+    let manifests = |more: &[&str]| -> Vec<Value> {
+        let mut args = vec!["--repository", repository, "--image", &image];
+        args.extend_from_slice(more);
+        let objects: Vec<Value> = serde_saphyr::from_multiple(&install(&args)).expect("manifests");
+        objects.into_iter().filter(Value::is_object).collect()
+    };
+    let name = |o: &Value| {
+        format!(
+            "{} {}/{}",
+            o["kind"].as_str().unwrap_or_default(),
+            o["metadata"]["namespace"].as_str().unwrap_or_default(),
+            o["metadata"]["name"].as_str().unwrap_or_default()
+        )
+    };
+    let all = manifests(&[]);
+    // What is left of the manifests for a cluster that has Argo CD.
+    let tenir_s: Vec<String> = manifests(&["--gitops", "argo-cd"])
+        .iter()
+        .map(name)
+        .collect();
+    let holds = Holds::default();
+    holding_the_install(&gate._cluster, &holds, &all).await;
+    let tenir = |args: &[&str]| {
+        let mut args = args.to_vec();
+        args.extend_from_slice(&["--api", &gate.api]);
+        gate.host.tenir(&args)
+    };
+
+    for time in ["first", "second"] {
+        with_images();
+        let output = tenir(&["onboard", "--yes", "--until", "install"]);
+        assert_eq!(output.status.code(), Some(0), "{time}: {}", both(&output));
+        assert_eq!(holds.all().len(), all.len(), "{time}: all of it is there");
+        assert!(read()["done"].get("install").is_some(), "{time}");
+
+        let output = tenir(&["onboard", "down", "--yes"]);
+        let said = stdout(&output);
+        assert_eq!(output.status.code(), Some(0), "{time}: {}", both(&output));
+        assert!(said.contains("\nTenir is off tenir.\n"), "{time}: {said}");
+        let left: Vec<String> = holds
+            .all()
+            .iter()
+            .map(name)
+            .filter(|object| tenir_s.contains(object))
+            .collect();
+        assert_eq!(left, Vec::<String>::new(), "{time}");
+        let all = serde_json::to_string(&holds.all()).expect("JSON");
+        assert!(!all.contains("PRIVATE KEY"), "{time}: a key was left");
+        assert!(
+            said.contains("; the Secret tenir-record-repository in argocd, with the key of Tenir's GitHub App.\n"),
+            "{time}: {said}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_new_shell_reaches_the_keeper_s_service_through_a_port_forward_of_its_own() {
     let sample = Sample::new(KeepWrong::default()).await;
@@ -6442,111 +6586,340 @@ async fn a_branch_of_the_declaration_s_name_from_no_pull_request_is_left_and_nam
     );
 }
 
-/// The cluster's answer to a DELETE: done, or not there for the paths in
-/// `missing`.
-async fn deleting(cluster: &MockServer, missing: &[&str]) {
-    for at in missing {
-        Mock::given(method("DELETE"))
-            .and(path(*at))
-            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
-                "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
-                "reason": "NotFound", "code": 404, "message": format!("{at} not found"),
-            })))
-            .mount(cluster)
-            .await;
-    }
-    Mock::given(method("DELETE"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success",
+/// The cluster that `tenir onboard down` finds: Tenir on it or not, what
+/// the record built beside it, and each request that changed anything.
+#[derive(Clone)]
+struct Stood(std::sync::Arc<std::sync::Mutex<Standing>>);
+
+struct Standing {
+    /// Tenir's namespace: `Active`, `Terminating`, or gone.
+    tenir: Option<&'static str>,
+    /// How many more times a namespace on its way out is still read.
+    terminating_for: usize,
+    keeper: bool,
+    /// The Deployments and the StatefulSets: namespace, name, pods wanted
+    /// and ready.
+    deployments: Vec<(&'static str, &'static str, i32, i32)>,
+    stateful_sets: Vec<(&'static str, &'static str, i32, i32)>,
+    /// The scheduled tasks, and whether each is paused.
+    tasks: Vec<(&'static str, bool)>,
+    /// The Secrets in Tenir's namespace, and whether Tenir made each.
+    secrets: Vec<(&'static str, bool)>,
+    /// The objects a DELETE does not find, by their names.
+    missing: Vec<&'static str>,
+    /// The object whose DELETE is refused.
+    refused: Option<&'static str>,
+    /// The address in Argo CD's Secret for the record, and whether reading
+    /// that Secret is refused.
+    key: Option<&'static str>,
+    key_unread: bool,
+    deleted: Vec<String>,
+}
+
+const TENIR_NAMESPACE: &str = "/api/v1/namespaces/tenir-system";
+const RECORD_KEY: &str = "/api/v1/namespaces/argocd/secrets/tenir-record-repository";
+
+impl Stood {
+    /// Tenir, and nothing it built yet.
+    fn bare() -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Standing {
+            tenir: Some("Active"),
+            terminating_for: 0,
+            keeper: true,
+            deployments: vec![("argocd", "argocd-server", 1, 1)],
+            stateful_sets: vec![("argocd", "argocd-application-controller", 1, 1)],
+            tasks: Vec::new(),
+            secrets: vec![("tenir-github-app", true), ("tenir-registry-push", false)],
+            missing: Vec::new(),
+            refused: None,
+            key: Some("https://github.com/alice/tenir-record.git"),
+            key_unread: false,
+            deleted: Vec::new(),
         })))
-        .mount(cluster)
+    }
+
+    /// Tenir, and the platform it built with the sample task on it, whole.
+    fn built() -> Self {
+        let stood = Self::bare();
+        stood.change(|s| {
+            s.deployments.extend([
+                ("ate-system", "ate-api-server", 2, 2),
+                ("ax-system", "ax-server", 1, 1),
+                ("tenir-workers", "tenir-workers", 3, 3),
+            ]);
+            s.stateful_sets.extend([
+                ("ate-system", "postgres", 1, 1),
+                ("ax-system", "ax-postgres", 1, 1),
+            ]);
+            s.tasks.push(("echo", false));
+        });
+        stood
+    }
+
+    fn change<T>(&self, change: impl FnOnce(&mut Standing) -> T) -> T {
+        change(&mut self.0.lock().expect("the cluster"))
+    }
+
+    fn deleted(&self) -> Vec<String> {
+        self.change(|s| s.deleted.clone())
+    }
+
+    /// Answers in place of what the recorded cluster says of the same.
+    async fn on(self, sample: &Sample) -> Self {
+        Mock::given(wiremock::matchers::path_regex(concat!(
+            "^/apis/apps/v1/(deployments|statefulsets|daemonsets)$",
+            "|^/apis/batch/v1/cronjobs$",
+            "|^/api/v1/namespaces/tenir-system(/secrets)?$",
+            "|^/api/v1/namespaces/argocd/secrets/tenir-record-repository$",
+        )))
+        .respond_with(self.clone())
+        .with_priority(1)
+        .mount(&sample._cluster)
         .await;
+        Mock::given(method("DELETE"))
+            .respond_with(self.clone())
+            .with_priority(1)
+            .mount(&sample._cluster)
+            .await;
+        self
+    }
+}
+
+impl wiremock::Respond for Stood {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let at = request.url.path().to_owned();
+        let status = |code: u16, reason: &str| {
+            ResponseTemplate::new(code).set_body_json(json!({
+                "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+                "reason": reason, "code": code, "message": format!("{at}: {reason}"),
+            }))
+        };
+        let list = |kind: &str, version: &str, items: Vec<Value>| {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "kind": kind, "apiVersion": version, "metadata": {}, "items": items,
+            }))
+        };
+        let workloads = |of: &[(&str, &str, i32, i32)]| -> Vec<Value> {
+            of.iter()
+                .map(|(namespace, name, wanted, ready)| {
+                    json!({
+                        "metadata": { "namespace": namespace, "name": name },
+                        "spec": {
+                            "replicas": wanted, "selector": {}, "serviceName": name,
+                            "template": { "spec": { "containers": [] } },
+                        },
+                        "status": { "replicas": wanted, "readyReplicas": ready },
+                    })
+                })
+                .collect()
+        };
+        self.change(|s| {
+            if request.method.as_str() == "DELETE" {
+                let name = at.rsplit('/').next().unwrap_or_default().to_owned();
+                if s.refused == Some(name.as_str()) {
+                    return status(403, "Forbidden");
+                }
+                let missing = if at == TENIR_NAMESPACE {
+                    s.tenir.is_none()
+                } else if at == RECORD_KEY {
+                    s.key.take().is_none()
+                } else {
+                    s.missing.contains(&name.as_str())
+                };
+                if missing {
+                    return status(404, "NotFound");
+                }
+                if at == TENIR_NAMESPACE {
+                    s.tenir = Some("Terminating");
+                    s.keeper = false;
+                }
+                s.deleted.push(at.clone());
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success",
+                }));
+            }
+            match at.rsplit('/').next().unwrap_or_default() {
+                "tenir-record-repository" => match s.key {
+                    _ if s.key_unread => status(403, "Forbidden"),
+                    Some(url) => ResponseTemplate::new(200).set_body_json(json!({
+                        "kind": "Secret", "apiVersion": "v1",
+                        "metadata": { "name": "tenir-record-repository", "namespace": "argocd" },
+                        "data": { "url": base64(url), "githubAppPrivateKey": base64("the key itself") },
+                    })),
+                    None => status(404, "NotFound"),
+                },
+                "tenir-system" => {
+                    if s.tenir == Some("Terminating") {
+                        if s.terminating_for == 0 {
+                            s.tenir = None;
+                        } else {
+                            s.terminating_for -= 1;
+                        }
+                    }
+                    let Some(phase) = s.tenir else {
+                        return status(404, "NotFound");
+                    };
+                    let mut namespace = json!({
+                        "kind": "Namespace", "apiVersion": "v1",
+                        "metadata": { "name": "tenir-system" }, "status": { "phase": phase },
+                    });
+                    if phase == "Terminating" {
+                        namespace["metadata"]["deletionTimestamp"] = json!("2026-12-22T00:00:00Z");
+                    }
+                    ResponseTemplate::new(200).set_body_json(namespace)
+                }
+                "deployments" => {
+                    let mut all = workloads(&s.deployments);
+                    if s.keeper {
+                        all.extend(workloads(&[("tenir-system", "tenir-keeper", 1, 1)]));
+                    }
+                    list("DeploymentList", "apps/v1", all)
+                }
+                "statefulsets" => {
+                    list("StatefulSetList", "apps/v1", workloads(&s.stateful_sets))
+                }
+                "daemonsets" => list("DaemonSetList", "apps/v1", Vec::new()),
+                "cronjobs" => {
+                    let tasks = s.tasks.iter().map(|(name, paused)| {
+                        json!({
+                            "metadata": { "namespace": "tenir-runs-growth", "name": name },
+                            "spec": {
+                                "schedule": "0 8 * * *", "suspend": paused,
+                                "jobTemplate": { "spec": { "template": { "spec": { "containers": [] } } } },
+                            },
+                        })
+                    });
+                    list("CronJobList", "batch/v1", tasks.collect())
+                }
+                _ => {
+                    let secrets = s.secrets.iter().map(|(name, made)| {
+                        let labels = if *made {
+                            json!({ "app.kubernetes.io/managed-by": "tenir" })
+                        } else {
+                            json!({})
+                        };
+                        json!({
+                            "kind": "PartialObjectMetadata", "apiVersion": "meta.k8s.io/v1",
+                            "metadata": { "name": name, "namespace": "tenir-system", "labels": labels },
+                        })
+                    });
+                    list("PartialObjectMetadataList", "meta.k8s.io/v1", secrets.collect())
+                }
+            }
+        })
+    }
+}
+
+/// Where the guide to an empty cluster is.
+const EMPTY: &str = "https://github.com/tenir-dev/tenir/blob/main/docs/guides/uninstalling.md";
+
+/// What Tenir goes with, in the order it goes.
+fn everything_of_tenir_s() -> Vec<String> {
+    let argo = "/apis/argoproj.io/v1alpha1/namespaces/argocd";
+    let rbac = "/apis/rbac.authorization.k8s.io/v1";
+    vec![
+        format!("{argo}/applications/tenir-system"),
+        format!("{argo}/applications/tenir-apps"),
+        format!("{argo}/applications/tenir-models"),
+        format!("{argo}/appprojects/tenir-system"),
+        format!("{argo}/appprojects/tenir-apps"),
+        format!("{argo}/appprojects/tenir-models"),
+        RECORD_KEY.to_owned(),
+        format!("{rbac}/namespaces/argocd/rolebindings/tenir-keeper-pin"),
+        format!("{rbac}/namespaces/argocd/roles/tenir-keeper-pin"),
+        TENIR_NAMESPACE.to_owned(),
+        format!("{rbac}/clusterrolebindings/tenir-reader"),
+        format!("{rbac}/clusterroles/tenir-reader"),
+    ]
+}
+
+impl Sample {
+    /// Its steps done up to "kept", with Tenir installed.
+    fn kept(&self) {
+        let keeper = json!({ "context": CONTEXT, "namespace": "tenir-system", "service": "tenir-keeper", "port": 8080 });
+        self.change_state(|state| {
+            let at = json!({ "at": "2026-11-20T00:00:00Z" });
+            for step in ["sample", "build", "placement", "kept"] {
+                state["done"][step] = at.clone();
+            }
+            state["images"] = json!({ "tenirImage": format!("localhost:5002/lab/tenir@sha256:{}", "5".repeat(64)) });
+            state["keeper"] = keeper.clone();
+        });
+        let context = self.host.machine.path("tenir/context.json");
+        std::fs::write(
+            &context,
+            json!({ "record": "alice/tenir-record", "keeper": keeper }).to_string(),
+        )
+        .expect("context");
+        std::fs::set_permissions(&context, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+
+    /// Puts `platform` on the record's main.
+    fn record_holds(&self, platform: &str) {
+        let mut world = self.world.lock().expect("the world");
+        world
+            .main
+            .insert("platform/lab/platform.yaml".into(), platform.to_owned());
+    }
+
+    /// `down --yes`, which exits with 0: what it said.
+    fn taken_down(&self) -> String {
+        let output = self.run(&["down", "--yes"]);
+        assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+        stdout(&output)
+    }
+
+    /// The steps that a run now would do.
+    fn steps_left(&self) -> Vec<String> {
+        let output = self.run(&["discover", "--json"]);
+        parsed(&output)["plan"]["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .filter_map(|s| s["id"].as_str().map(str::to_owned))
+            .collect()
+    }
+}
+
+/// What `down` says once it is done, from its first line on.
+fn told(said: &str) -> &str {
+    said.split_once("through the context k3s-lab.\n")
+        .map(|(_, told)| told)
+        .unwrap_or_else(|| panic!("nothing was removed: {said}"))
 }
 
 #[tokio::test]
 async fn down_removes_only_what_tenir_installed_and_a_run_again_installs_it() {
     let sample = Sample::new(KeepWrong::default()).await;
-    let keeper = json!({ "context": CONTEXT, "namespace": "tenir-system", "service": "tenir-keeper", "port": 8080 });
-    sample.change_state(|state| {
-        let at = json!({ "at": "2026-11-20T00:00:00Z" });
-        for step in ["sample", "build", "placement", "kept"] {
-            state["done"][step] = at.clone();
-        }
-        state["images"] =
-            json!({ "tenirImage": format!("localhost:5002/lab/tenir@sha256:{}", "5".repeat(64)) });
-        state["keeper"] = keeper.clone();
-        state["agreed"]["cluster"] = json!("2026-11-20T00:00:00Z");
-    });
-    let context = sample.host.machine.path("tenir/context.json");
-    std::fs::write(
-        &context,
-        json!({ "record": "alice/tenir-record", "keeper": keeper }).to_string(),
-    )
-    .expect("context");
-    std::fs::set_permissions(&context, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-    let reader = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/tenir-reader";
-    // A platform without KServe has no project and no application for models.
-    let models = [
-        "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/tenir-models",
-        "/apis/argoproj.io/v1alpha1/namespaces/argocd/appprojects/tenir-models",
-    ];
-    deleting(&sample._cluster, &[reader, models[0], models[1]]).await;
+    sample.kept();
+    sample.record_holds(&echo_placed());
+    let stood = Stood::built().on(&sample).await;
 
-    // It asks first, and removes nothing without the person's word.
+    // It asks first, and removes nothing without the person's word. On a
+    // healthy cluster there is nothing to know before the answer.
     let output = sample.run(&["down"]);
     assert_eq!(output.status.code(), Some(2), "{}", both(&output));
-    assert!(
-        stdout(&output).contains(&format!(
-            "tenir onboard down asks first: Remove Tenir from the cluster lab, through the context {CONTEXT}: "
-        )),
-        "{}",
-        stdout(&output)
-    );
-    // It says that the registry's Secret goes too.
-    assert!(
-        stdout(&output).contains(
-            "and its reader? The registry's Secret tenir-registry-push in tenir-system goes with that namespace. The cluster,"
-        ),
-        "{}",
-        stdout(&output)
-    );
-    let deleted = |requests: Vec<wiremock::Request>| -> Vec<String> {
-        requests
-            .iter()
-            .filter(|r| r.method.as_str() != "GET")
-            .map(|r| format!("{} {}", r.method, r.url.path()))
-            .collect()
-    };
     assert_eq!(
-        deleted(sample._cluster.received_requests().await.expect("recorded")),
-        Vec::<String>::new()
+        stdout(&output),
+        format!(
+            "Remove Tenir from lab, through the context {CONTEXT}? The keeper goes, with its namespace tenir-system and the Secret you made there, tenir-registry-push. So does the Secret tenir-record-repository in argocd, with the key of Tenir's GitHub App. What it built, the registry and the record stay.\n\
+             Nothing was removed yet: run tenir onboard down --yes once you agree.\n"
+        )
     );
+    assert_eq!(stood.deleted(), Vec::<String>::new());
 
-    let output = sample.run(&["down", "--yes"]);
-    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
-    // What `tenir install --uninstall` lists, in its order, and nothing else:
-    // not the cluster, not Argo CD, not what the record built on it.
-    let argo = "/apis/argoproj.io/v1alpha1/namespaces/argocd";
+    // Then it removes what `tenir install --uninstall` lists, in its order,
+    // and nothing else: not Argo CD, not what the record built.
+    let said = sample.taken_down();
+    assert_eq!(stood.deleted(), everything_of_tenir_s());
     assert_eq!(
-        deleted(sample._cluster.received_requests().await.expect("recorded")),
-        [
-            format!("DELETE {argo}/applications/tenir-system"),
-            format!("DELETE {argo}/applications/tenir-apps"),
-            format!("DELETE {argo}/applications/tenir-models"),
-            format!("DELETE {argo}/appprojects/tenir-system"),
-            format!("DELETE {argo}/appprojects/tenir-apps"),
-            format!("DELETE {argo}/appprojects/tenir-models"),
-            "DELETE /api/v1/namespaces/tenir-system".to_owned(),
-            format!("DELETE {reader}"),
-            "DELETE /apis/rbac.authorization.k8s.io/v1/clusterroles/tenir-reader".to_owned(),
-        ]
-    );
-    let said = stdout(&output);
-    assert!(
-        said.contains(&format!(
-            "Removed from lab, through the context {CONTEXT}: Application argocd/tenir-system, Application argocd/tenir-apps, AppProject argocd/tenir-system, AppProject argocd/tenir-apps, Namespace tenir-system, ClusterRole tenir-reader. The registry's Secret tenir-registry-push in tenir-system went with that namespace. The cluster, the registry and the record stay, and tenir onboard installs Tenir again once it is made there again, and gives the commands that make it."
-        )),
-        "{said}"
+        told(&said),
+        format!(
+            "Tenir is off lab.\n\
+             Removed: the keeper, with its namespace tenir-system and the Secrets in it; its rights on the cluster; Argo CD's applications and projects of the record; the Secret tenir-record-repository in argocd, with the key of Tenir's GitHub App.\n\
+             Stays: Agent Substrate, AX, the workers and Argo CD, all ready. The registry and the record stay too. 1 scheduled task goes on as before.\n\
+             Next: nothing needs doing. tenir onboard puts Tenir back. It gives the command that makes the registry's Secret tenir-registry-push again. To remove what stays too: {EMPTY}\n"
+        )
     );
     // No program made or removed anything on the machine, and GitHub's
     // record and apps were left as they are.
@@ -6558,8 +6931,8 @@ async fn down_removes_only_what_tenir_installed_and_a_run_again_installs_it() {
             .expect("world")
             .seen
             .iter()
-            .any(|(v, _, _, _)| v == "DELETE"),
-        "nothing is deleted on GitHub"
+            .any(|(v, _, _, _)| v != "GET"),
+        "nothing is changed on GitHub"
     );
 
     let state = sample.state();
@@ -6587,6 +6960,7 @@ async fn down_removes_only_what_tenir_installed_and_a_run_again_installs_it() {
     }
     assert!(state["agreed"].get("cluster").is_none(), "{state:#}");
     assert_eq!(state["chosen"]["context"], CONTEXT, "the choices stay");
+    let context = sample.host.machine.path("tenir/context.json");
     let kept: Value =
         serde_json::from_str(&std::fs::read_to_string(&context).expect("context")).expect("JSON");
     assert_eq!(
@@ -6596,45 +6970,464 @@ async fn down_removes_only_what_tenir_installed_and_a_run_again_installs_it() {
     );
 
     // A run again copies the images and installs Tenir on the same cluster.
-    let output = sample.run(&["discover", "--json"]);
-    let report = parsed(&output);
-    let steps: Vec<&str> = report["plan"]["steps"]
-        .as_array()
-        .expect("steps")
-        .iter()
-        .filter_map(|s| s["id"].as_str())
-        .collect();
-    for step in ["images", "install", "context", "kept"] {
-        assert!(steps.contains(&step), "{step} is in the plan: {steps:?}");
-    }
-    for step in ["preflight", "sample"] {
-        assert!(!steps.contains(&step), "{step} stays done: {steps:?}");
-    }
+    let steps = sample.steps_left();
+    assert_eq!(steps, ["images", "install", "context", "kept"]);
 
-    // Down again finds nothing of Tenir's installed, and removes nothing.
-    let before = sample
-        ._cluster
-        .received_requests()
-        .await
-        .expect("recorded")
-        .len();
+    // Down again finds that Tenir is off, and removes nothing.
+    stood.change(|s| s.deleted.clear());
     let output = sample.run(&["down", "--yes"]);
     assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "Nothing was removed: Tenir is not on lab.\n\
+             Stays: Agent Substrate, AX, the workers and Argo CD, all ready. The registry and the record stay too. 1 scheduled task goes on as before.\n\
+             Next: tenir onboard puts Tenir back. To remove what stays too: {EMPTY}\n"
+        )
+    );
+    assert_eq!(stood.deleted(), Vec::<String>::new());
+}
+
+/// Before anything is built, there is nothing of a platform to speak of.
+#[tokio::test]
+async fn down_before_anything_is_built_says_that_nothing_is() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    let stood = Stood::bare().on(&sample).await;
+    let said = sample.taken_down();
+    assert_eq!(stood.deleted(), everything_of_tenir_s());
     assert!(
-        stdout(&output)
-            .contains("Nothing to take down: onboarding has not installed Tenir on lab."),
+        told(&said).ends_with(
+            "Stays: Argo CD, the registry and the record. Nothing of the platform is on lab.\n\
+             Next: nothing needs doing. tenir onboard puts Tenir back. It gives the command that makes the registry's Secret tenir-registry-push again.\n"
+        ),
+        "{said}"
+    );
+    assert!(sample.steps_left().contains(&"build".to_owned()));
+}
+
+/// An install that stopped part way, such as before the keeper was ready,
+/// is on the cluster all the same. And one that applied little says no more
+/// than went.
+#[tokio::test]
+async fn down_takes_off_an_install_that_stopped_part_way() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    sample.change_state(|state| {
+        state["done"]
+            .as_object_mut()
+            .expect("the steps")
+            .retain(|step, _| step != "install" && step != "context");
+    });
+    let stood = Stood::bare().on(&sample).await;
+    stood.change(|s| {
+        s.key = None;
+        s.missing = vec![
+            "tenir-apps",
+            "tenir-models",
+            "tenir-keeper-pin",
+            "tenir-reader",
+        ];
+    });
+    let said = sample.taken_down();
+    assert_eq!(stood.deleted().len(), 3, "{:?}", stood.deleted());
+    assert!(
+        told(&said).starts_with(
+            "Tenir is off lab.\n\
+             Removed: the keeper, with its namespace tenir-system and the Secrets in it; Argo CD's applications and projects of the record.\n"
+        ),
+        "{said}"
+    );
+}
+
+/// A failed first build: the keeper's undo waits for an approval, and only
+/// the keeper can carry it out. The person knows before they answer, and
+/// after, what to do.
+#[tokio::test]
+async fn down_says_that_a_failed_build_s_undo_waits() {
+    let sample = Sample::new(KeepWrong {
+        from: From::Undoing,
+        ..KeepWrong::default()
+    })
+    .await;
+    let stood = Stood::built().on(&sample).await;
+    stood.change(|s| {
+        s.deployments
+            .retain(|(_, name, _, _)| *name != "tenir-workers");
+        s.deployments
+            .iter_mut()
+            .filter(|(_, name, _, _)| *name == "ax-server")
+            .for_each(|d| d.3 = 0);
+        s.tasks.clear();
+    });
+    let first = "Before you take Tenir off lab:\n\
+         - The platform's first build failed, and #3, which undoes it, has not merged: https://github.com/alice/tenir-record/pull/3. Without Tenir nothing undoes it, and what was built stays, half installed. To have it undone first: run tenir onboard, approve #3, and come back once it has merged.\n";
+    let output = sample.run(&["down"]);
+    assert_eq!(output.status.code(), Some(2), "{}", both(&output));
+    assert!(
+        stdout(&output).starts_with(&format!("{first}Remove Tenir from lab, ")),
         "{}",
         stdout(&output)
     );
-    assert_eq!(
-        sample
-            ._cluster
-            .received_requests()
-            .await
-            .expect("recorded")
-            .len(),
-        before
+    assert_eq!(stood.deleted(), Vec::<String>::new());
+
+    // With --yes it says the same, then goes on.
+    let said = sample.taken_down();
+    assert!(said.starts_with(first), "{said}");
+    assert_eq!(stood.deleted(), everything_of_tenir_s());
+    assert!(
+        told(&said).ends_with(&format!(
+            "Stays: Agent Substrate, AX and Argo CD. The registry and the record stay too. Not ready: Deployment ax-server in ax-system, 0 of 1 pods ready.\n\
+             Next: run tenir onboard. It puts Tenir back, and asks you to approve #3, which undoes the failed build. It gives the command that makes the registry's Secret tenir-registry-push again. To remove what stays too: {EMPTY}\n"
+        )),
+        "{said}"
     );
+    // And it does: with Tenir there again, the run shows the undo.
+    let at = json!({ "at": "2026-12-01T00:00:00Z" });
+    sample.change_state(|state| {
+        for step in ["images", "install", "context"] {
+            state["done"][step] = at.clone();
+        }
+    });
+    let output = sample.run(&["--yes"]);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(
+        text.contains("the keeper undoes the build in #3") && text.contains("Approve #3"),
+        "{text}"
+    );
+}
+
+/// In the middle of the first build, nothing says that what is there works.
+#[tokio::test]
+async fn down_in_the_middle_of_a_build_says_that_it_stops() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    sample.record_holds(BUILDING);
+    Stood::built()
+        .on(&sample)
+        .await
+        .change(|s| s.stateful_sets[2].3 = 0);
+    let said = sample.taken_down();
+    assert!(
+        said.starts_with(
+            "Before you take Tenir off lab:\n\
+             - The platform's first build is under way. Without Tenir it stops where it is: nothing finishes it, checks it or undoes it. To have it finished first: run tenir onboard, and come back once the build is done.\n\
+             Removing Tenir from "
+        ),
+        "{said}"
+    );
+    let told = told(&said);
+    assert!(
+        told.contains("Not ready: StatefulSet ax-postgres in ax-system, 0 of 1 pods ready. 1 scheduled task stays, but may fail until that is ready.\n")
+            && told.contains("Next: run tenir onboard. It puts Tenir back, which goes on with the build."),
+        "{told}"
+    );
+}
+
+/// With a change under way that paused the schedules, no task runs until
+/// Tenir is back: it does not say that they go on.
+#[tokio::test]
+async fn down_in_the_middle_of_an_upgrade_says_that_the_tasks_stay_paused() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    sample.kept();
+    sample.record_holds(&echo_placed().replace(
+        "    reason: Tasks are AX tasks.\n",
+        "    reason: Tasks are AX tasks.\n    change: { phase: upgrade, target: 3b1f0a9c2d4e, step: server, entry: upgrade-ax-3b1f0a9c2d4e, paused: true }\n",
+    ));
+    Stood::built()
+        .on(&sample)
+        .await
+        .change(|s| s.tasks[0].1 = true);
+    let said = sample.taken_down();
+    assert!(
+        said.starts_with(
+            "Before you take Tenir off lab:\n\
+             - The upgrade of ax to 3b1f0a9c2d4e is under way. Without Tenir it stops where it is: nothing finishes it, checks it or undoes it. To have it finished first, come back once tenir status no longer shows it.\n\
+             - The scheduled tasks are paused for it, and stay paused until Tenir is back.\n"
+        ),
+        "{said}"
+    );
+    let told = told(&said);
+    assert!(
+        told.contains(" 1 scheduled task is paused, and stays so.\n")
+            && !told.contains("as before")
+            && told.contains("Next: run tenir onboard. It puts Tenir back, which goes on with what was under way."),
+        "{told}"
+    );
+}
+
+/// The agents that answer callers go on, and one still tried serves nobody.
+#[tokio::test]
+async fn down_says_which_agents_go_on() {
+    for (platform, first, stays) in [
+        (
+            include_str!(
+                "../../../fixtures/records/trees/agents-placed/platform/lab/platform.yaml"
+            ),
+            "",
+            "The agent growth/release-helper goes on as before.\n",
+        ),
+        (
+            include_str!("../../../fixtures/records/trees/agents-tried/platform/lab/platform.yaml"),
+            "- growth/release-helper is still being tried, and serves nobody until Tenir is back.\n",
+            "",
+        ),
+    ] {
+        let sample = Sample::new(KeepWrong::default()).await;
+        sample.kept();
+        sample.record_holds(platform);
+        Stood::built().on(&sample).await.change(|s| {
+            s.tasks.clear();
+            s.deployments.extend([
+                ("tenir-door", "door", 2, 2),
+                ("tenir-runs-growth", "session-driver", 2, 2),
+            ]);
+        });
+        let said = sample.taken_down();
+        assert!(said.contains(first) && said.contains(stays), "{said}");
+        assert!(
+            said.contains("Stays: Agent Substrate, AX, the workers, the door, the session drivers and Argo CD, all ready."),
+            "{said}"
+        );
+    }
+}
+
+/// The record that cannot be read is said, and holds nothing back.
+#[tokio::test]
+async fn down_says_what_it_could_not_read() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    sample.kept();
+    std::fs::remove_file(sample.host.machine.path("tenir/login.json")).expect("the sign-in");
+    let stood = Stood::built().on(&sample).await;
+    let said = sample.taken_down();
+    assert!(
+        said.starts_with(
+            "Before you take Tenir off lab:\n\
+             - The record could not be read, so whether a build or an upgrade is under way is not known: you are not signed in: run tenir login.\n"
+        ),
+        "{said}"
+    );
+    assert_eq!(stood.deleted(), everything_of_tenir_s());
+}
+
+/// A deletion that is refused part way says what went, and a run again
+/// takes the rest.
+#[tokio::test]
+async fn down_that_is_refused_part_way_says_what_went() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    sample.kept();
+    let stood = Stood::built().on(&sample).await;
+    stood.change(|s| s.refused = Some("tenir-keeper-pin"));
+    let output = sample.run(&["down", "--yes"]);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    let text = both(&output);
+    assert!(
+        text.contains("Tenir is only partly removed: Application argocd/tenir-system, Application argocd/tenir-apps, Application argocd/tenir-models, AppProject argocd/tenir-system, AppProject argocd/tenir-apps, AppProject argocd/tenir-models, Secret argocd/tenir-record-repository went. Once the cause is fixed, run tenir onboard down again")
+            && !text.contains("Tenir is off lab"),
+        "{text}"
+    );
+    assert!(sample.state()["done"].get("install").is_some());
+    stood.change(|s| {
+        s.refused = None;
+        s.missing = vec!["tenir-system", "tenir-apps", "tenir-models"];
+    });
+    let said = sample.taken_down();
+    assert!(
+        said.contains("\nTenir is off lab.\nRemoved: the keeper, "),
+        "{said}"
+    );
+}
+
+/// Argo CD's Secret for the record goes only when it is for this record,
+/// however its address is written. Any other stays, and `down` says so
+/// without a word of what it holds.
+#[tokio::test]
+async fn down_leaves_a_secret_that_is_for_another_repository() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    let stood = Stood::built().on(&sample).await;
+    for (url, ours) in [
+        ("https://github.com/Alice/tenir-record", true),
+        ("https://github.com/alice/tenir-record/", true),
+        ("https://github.com/alice/tenir-record-2.git", false),
+        ("https://git.example.com/alice/tenir-record.git", false),
+        ("", false),
+    ] {
+        // Tenir is on the cluster again.
+        sample.kept();
+        sample.change_state(|state| {
+            state["done"]["install"] = json!({ "at": "2026-11-20T00:00:00Z" });
+        });
+        stood.change(|s| {
+            s.tenir = Some("Active");
+            s.keeper = true;
+            s.key = Some(url);
+            s.deleted.clear();
+        });
+        let asked = stdout(&sample.run(&["down"]));
+        assert_eq!(asked.contains("tenir-record-repository"), ours, "{asked}");
+        let said = sample.taken_down();
+        assert_eq!(
+            stood.deleted().contains(&RECORD_KEY.to_owned()),
+            ours,
+            "{url}"
+        );
+        assert_eq!(stood.change(|s| s.key.is_none()), ours, "{url}");
+        let stays = "\nThe Secret tenir-record-repository in argocd stays too: it is not for this record.\nNext: ";
+        assert_eq!(told(&said).contains(stays), !ours, "{said}");
+        assert_eq!(
+            told(&said).contains("; the Secret tenir-record-"),
+            ours,
+            "{said}"
+        );
+        assert!(!said.contains("example.com"), "{said}");
+        assert!(!said.contains("the key itself"), "{said}");
+    }
+}
+
+/// Without a word on whose the Secret is, nothing goes: `down` would leave
+/// the key behind, or take another's.
+#[tokio::test]
+async fn down_that_cannot_read_the_record_s_secret_removes_nothing() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    sample.kept();
+    let stood = Stood::built().on(&sample).await;
+    stood.change(|s| s.key_unread = true);
+    let output = sample.run(&["down", "--yes"]);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("nothing was removed: reading the Secret argocd/tenir-record-repository"),
+        "{text}"
+    );
+    assert_eq!(stood.deleted(), Vec::<String>::new());
+    let asked = stdout(&sample.run(&["down"]));
+    assert!(
+        asked.contains(
+            " So does the Secret tenir-record-repository in argocd, if it is there for this record."
+        ),
+        "{asked}"
+    );
+    stood.change(|s| s.key_unread = false);
+    sample.taken_down();
+    assert_eq!(stood.deleted(), everything_of_tenir_s());
+}
+
+/// A deletion of that Secret that is refused leaves the keeper there, and a
+/// run again takes both. And where an earlier `down` left the Secret, `down`
+/// says so once Tenir is gone.
+#[tokio::test]
+async fn a_secret_of_the_record_left_behind_is_said() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    sample.kept();
+    let stood = Stood::built().on(&sample).await;
+    stood.change(|s| s.refused = Some("tenir-record-repository"));
+    let output = sample.run(&["down", "--yes"]);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(!stood.deleted().contains(&TENIR_NAMESPACE.to_owned()));
+    stood.change(|s| {
+        s.refused = None;
+        s.missing = vec!["tenir-system", "tenir-apps", "tenir-models"];
+    });
+    let said = sample.taken_down();
+    assert!(
+        said.contains("; its rights on the cluster; the Secret tenir-record-repository in argocd, with the key of Tenir's GitHub App.\n"),
+        "{said}"
+    );
+    let left = "The Secret tenir-record-repository in argocd is still there, with the key of Tenir's GitHub App. To delete it: kubectl --context k3s-lab -n argocd delete secret tenir-record-repository\n";
+    let again = stdout(&sample.run(&["down", "--yes"]));
+    assert!(!again.contains("tenir-record-repository"), "{again}");
+    stood.change(|s| s.key = Some("https://github.com/alice/tenir-record.git"));
+    let again = stdout(&sample.run(&["down", "--yes"]));
+    assert!(again.ends_with(left), "{again}");
+}
+
+/// What serves models stays too, by its parts. A cert-manager without KServe
+/// is the cluster's own, and none of `down`'s to speak of.
+#[tokio::test]
+async fn down_names_what_serves_models() {
+    for (kserve, stays) in [
+        (
+            true,
+            "Stays: Agent Substrate, AX, the workers, KServe, the models, the models' door, Prometheus, cert-manager and Argo CD. ",
+        ),
+        (
+            false,
+            "Stays: Agent Substrate, AX, the workers and Argo CD, all ready. ",
+        ),
+    ] {
+        let sample = Sample::new(KeepWrong::default()).await;
+        sample.kept();
+        Stood::built().on(&sample).await.change(|s| {
+            s.deployments.push(("cert-manager", "cert-manager", 1, 0));
+            if kserve {
+                s.deployments.extend([
+                    ("kserve", "llmisvc-controller-manager", 1, 1),
+                    ("tenir-models", "door", 2, 2),
+                    ("tenir-models-growth", "chat-1", 1, 1),
+                ]);
+                s.stateful_sets
+                    .push(("tenir-prometheus", "prometheus", 1, 1));
+            }
+        });
+        let said = sample.taken_down();
+        assert!(told(&said).contains(stays), "{said}");
+        assert_eq!(
+            said.contains("Deployment cert-manager in cert-manager, 0 of 1 pods ready"),
+            kserve,
+            "{said}"
+        );
+    }
+}
+
+/// Kubernetes takes its time to delete a namespace: `down` waits for it, a
+/// second `down` says that it is still going, and the step `install` waits
+/// for it too, since nothing new can be made in it.
+#[tokio::test]
+async fn a_namespace_on_its_way_out_is_waited_for() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    sample.kept();
+    let stood = Stood::built().on(&sample).await;
+    stood.change(|s| s.terminating_for = 2);
+    let said = sample.taken_down();
+    assert!(
+        said.contains(
+            "Waiting for Kubernetes to delete the namespace tenir-system.\nTenir is off lab.\n"
+        ),
+        "{said}"
+    );
+
+    stood.change(|s| {
+        s.tenir = Some("Terminating");
+        s.terminating_for = 1;
+    });
+    let said = stdout(&sample.run(&["down", "--yes"]));
+    assert_eq!(
+        said,
+        "Tenir no longer runs on lab, and Kubernetes is still deleting its namespace tenir-system. Nothing else was removed.\n\
+         Next: wait until it is gone; kubectl --context k3s-lab get namespace tenir-system -o yaml says what holds it.\n"
+    );
+}
+
+/// A Tenir that this onboarding did not install is not taken off.
+#[tokio::test]
+async fn down_leaves_a_tenir_that_this_onboarding_did_not_install() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    sample.change_state(|state| {
+        state["done"]
+            .as_object_mut()
+            .expect("the steps")
+            .retain(|step, _| step != "install" && step != "context");
+        state["agreed"]
+            .as_object_mut()
+            .expect("the word")
+            .remove("cluster");
+    });
+    let stood = Stood::built().on(&sample).await;
+    let said = stdout(&sample.run(&["down", "--yes"]));
+    assert_eq!(
+        said,
+        "Nothing was removed: Tenir is on lab, but this onboarding did not install it.\n\
+         Next: tenir install --cluster lab --uninstall prints the commands that remove it.\n"
+    );
+    assert_eq!(stood.deleted(), Vec::<String>::new());
 }
 
 #[tokio::test]
