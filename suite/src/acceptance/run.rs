@@ -279,9 +279,14 @@ impl Run<'_> {
         };
         let why = match ran.cause {
             Some(cause) if outcome == Outcome::Failed && !why.contains(&cause) => {
-                format!("{}. On the cluster, {cause}", short(&why))
+                // The keeper's words are what it waits for, the cluster's why.
+                format!(
+                    "{}. On the cluster, {}",
+                    cut(&short(&why), 160),
+                    cut(&cause, 240)
+                )
             }
-            _ => why,
+            _ => cut(&short(&why), 300),
         };
         self.ended(at, outcome, why, ran.took)
     }
@@ -295,7 +300,8 @@ impl Run<'_> {
     ) -> anyhow::Result<()> {
         let check = &mut self.results.checks[at];
         check.outcome = outcome;
-        check.why = short(&tenir_secrets::filter(&why).text);
+        // Two parts at most, each cut to what a row of the table can hold.
+        check.why = cut(&short(&tenir_secrets::filter(&why).text), 420);
         check.seconds = spent.as_secs();
         let name = &check.name;
         match outcome {
@@ -663,10 +669,8 @@ fn held_back(lines: &[String]) -> Option<String> {
 }
 
 /// A reason as one line that a person can read: the keeper's status as what it
-/// waits for, commits and digests cut short, and no more than fits a row of
-/// the table.
+/// waits for, and commits and digests cut short.
 pub fn short(why: &str) -> String {
-    const MOST: usize = 300;
     let mut text = why.split_whitespace().collect::<Vec<_>>().join(" ");
     // `Applying { revision: "…", why: "argo-cd: …" }`: what the why says.
     while let Some(open) = text.find("{ revision: \"")
@@ -697,13 +701,17 @@ pub fn short(why: &str) -> String {
             &text[end + 3..]
         );
     }
-    let text = short_hashes(&text);
-    if text.chars().count() <= MOST {
-        return text;
+    short_hashes(&text)
+}
+
+/// The words of `text` that fit in `most` characters.
+fn cut(text: &str, most: usize) -> String {
+    if text.chars().count() <= most {
+        return text.to_owned();
     }
-    let cut: String = text.chars().take(MOST).collect();
-    let end = cut.rfind(' ').unwrap_or(cut.len());
-    format!("{}…", &cut[..end])
+    let kept: String = text.chars().take(most).collect();
+    let end = kept.rfind(' ').unwrap_or(kept.len());
+    format!("{}…", &kept[..end])
 }
 
 /// A commit or a digest as its first seven characters.
@@ -920,7 +928,7 @@ mod tests {
             )),
             "ax-runner-layer:28c@sha256:7c1a7c1 is not in é"
         );
-        let long = short(&"word ".repeat(200));
+        let long = cut(&"word ".repeat(200), 300);
         assert!(long.ends_with("word…") && long.chars().count() <= 301);
     }
 }

@@ -306,15 +306,22 @@ fn cannot_start(pods: &Value) -> Option<String> {
                 .iter()
                 .flat_map(|list| pod["status"][list].as_array().into_iter().flatten())
                 .find_map(|status| {
-                    let reason = status["state"]["waiting"]["reason"].as_str()?;
-                    [
-                        "CrashLoopBackOff",
-                        "ImagePullBackOff",
-                        "ErrImagePull",
-                        "CreateContainerConfigError",
-                    ]
-                    .contains(&reason)
-                    .then(|| format!("the pod {} does not start: {reason}", named(pod)))
+                    let waiting = &status["state"]["waiting"];
+                    let reason = waiting["reason"].as_str()?;
+                    if ["ImagePullBackOff", "ErrImagePull"].contains(&reason) {
+                        let image = status["image"].as_str().unwrap_or("its image");
+                        let image = image.split('@').next().unwrap_or(image);
+                        // The registry's own words come last.
+                        let said = waiting["message"].as_str().unwrap_or_default();
+                        let said = said.trim().rsplit(": ").next().unwrap_or(said);
+                        return Some(format!(
+                            "the pod {} cannot pull {image}: {said}",
+                            named(pod)
+                        ));
+                    }
+                    ["CrashLoopBackOff", "CreateContainerConfigError"]
+                        .contains(&reason)
+                        .then(|| format!("the pod {} does not start: {reason}", named(pod)))
                 })
         })
 }
@@ -358,6 +365,24 @@ mod tests {
         assert_eq!(
             no_room(&pods).unwrap(),
             "the pod ax-system/ax-postgres-0 finds no node: 0/2 nodes are available: 1 Insufficient cpu, 1 node(s) had untolerated taint(s)"
+        );
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_pulled_is_named_with_the_registrys_words() {
+        let pods = json!({ "items": [{
+            "metadata": { "namespace": "argocd", "name": "argocd-redis-1" },
+            "status": { "containerStatuses": [{
+                "image": "public.ecr.aws/docker/library/redis:8@sha256:ef21",
+                "state": { "waiting": {
+                    "reason": "ImagePullBackOff",
+                    "message": "Back-off pulling image \"redis\": ErrImagePull: failed to copy: unexpected status: 429 Too Many Requests"
+                } }
+            }] }
+        }] });
+        assert_eq!(
+            cannot_start(&pods).unwrap(),
+            "the pod argocd/argocd-redis-1 cannot pull public.ecr.aws/docker/library/redis:8: 429 Too Many Requests"
         );
     }
 
