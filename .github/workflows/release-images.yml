@@ -5,9 +5,8 @@ name: release-images
 # Exports Tenir's images as files: one artifact, tenir-images-<version>, that
 # holds Tenir's own image of a release and every image the packs pin at the
 # commit it runs on, but the server that runs models, each an OCI layout in a
-# folder of its own with a REFERENCE file that names it. That server is public,
-# and larger than the runner's disk: `tenir copy-images` reads it from its
-# registry. A machine that cannot read Tenir's private
+# folder of its own with a REFERENCE file that names it. That server is
+# public and 18 GB: `tenir copy-images` reads it from its registry. A machine that cannot read Tenir's private
 # packages downloads it with `gh run download` and pushes the same digests
 # into a registry of its own: `tenir copy-images --from-layouts`, or `tenir
 # onboard --images-from`. docs/contributing/releasing.md says how.
@@ -65,9 +64,8 @@ jobs:
           crane pull --format=oci "${ref}@${digest}" "layouts/tenir-${RELEASE}"
           echo "${ref}@${digest}" > "layouts/tenir-${RELEASE}/REFERENCE"
           # Every image the packs pin, by its digest, but the one that runs
-          # models: it is 18 GB for its two architectures, more than this
-          # runner has room for. It is public, so `tenir copy-images
-          # --from-layouts` reads it from its registry.
+          # models: it is 18 GB for its two architectures. It is public, so
+          # `tenir copy-images --from-layouts` reads it from its registry.
           .github/packs/images.sh | while read -r pack name ref; do
             if [[ "${pack}/${name}" == "kserve/server" ]]; then continue; fi
             if [[ "${TENIR_ONLY}" == "true" ]]; then
