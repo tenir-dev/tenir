@@ -6,6 +6,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use tenir_record::model::GPU_SHARE;
+
 use super::cache::KvCache;
 use super::config::{Config, ConfigFile, Unusable};
 use super::refusal::{Code, Refusal, Short};
@@ -37,16 +39,6 @@ const INDEX_BYTES_MAX: u64 = 64 << 20;
 /// The most files whose header is read for the weights that a server may
 /// leave out. A file past them counts as one that it leaves out whole.
 const HEADERS_MAX: usize = 8;
-
-/// How much of a GPU's memory the model server fills, out of 100: the rest is
-/// left to the driver. It is vLLM's own default, and Tenir starts the server
-/// with it, so that what is said of a model here is what its server does.
-pub const GPU_SHARE: u64 = 92;
-
-/// The most tokens that a model server works on in one batch, for all its
-/// requests together. The server has to be started with it: vLLM picks another
-/// number for each kind of GPU, and the cache of some models depends on it.
-pub const BATCH_TOKENS: u64 = 8_192;
 
 /// The memory that a GPU needs beside the weights and the cache: about
 /// 4 GiB, an estimate until a run on the GPU measures it.
