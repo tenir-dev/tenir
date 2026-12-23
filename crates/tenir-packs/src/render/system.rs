@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tenir_record::Name;
 use tenir_record::layout::{RecordPath, RelPath, Tree};
+use tenir_record::model::PlacedModel;
 use tenir_record::patch::{LocalPatch, PatchOp};
 use tenir_record::platform::{Component, Parameter, Phase, Platform};
 
@@ -541,10 +542,14 @@ pub(super) struct OnPlatform<'a> {
     /// The kinds, `<group>/<kind>`, that the Jobs of the platform's packs
     /// define, so that an object of one can come before its definition.
     defined: BTreeSet<String>,
+    /// The keeper's namespace, for a pack that lets the keeper alone in.
+    keeper: &'a str,
+    /// The platform's models, for the pack that reads their numbers.
+    models: &'a [PlacedModel],
 }
 
 impl<'a> OnPlatform<'a> {
-    pub(super) fn of(platform: &'a Platform, packs: &Index) -> Self {
+    pub(super) fn of(platform: &'a Platform, packs: &'a Index) -> Self {
         let on: BTreeSet<&str> = platform
             .components
             .iter()
@@ -560,8 +565,60 @@ impl<'a> OnPlatform<'a> {
             packs: on,
             building: platform.build.is_some() || tenir_charter::build::empty(Some(platform)),
             defined,
+            keeper: keeper_namespace(platform, packs),
+            models: &platform.models,
         }
     }
+
+    /// The platform's models as a template reads them: the namespaces of their
+    /// teams, each once, and every model's namespace, name and the name that
+    /// callers send.
+    fn models(&self) -> Value {
+        let namespaces: BTreeSet<String> = self
+            .models
+            .iter()
+            .map(|model| models_namespace(&model.team))
+            .collect();
+        let served: Vec<Value> = self
+            .models
+            .iter()
+            .map(|model| {
+                json!({
+                    "namespace": models_namespace(&model.team),
+                    "name": model.name.as_str(),
+                    "servedName": model.served_name.as_str(),
+                })
+            })
+            .collect();
+        json!({ "namespaces": namespaces, "served": served })
+    }
+}
+
+/// The namespace of a team's models.
+fn models_namespace(team: &Name) -> String {
+    format!("tenir-models-{team}")
+}
+
+/// Where Tenir runs: its component's `namespace`, or its pack's own.
+fn keeper_namespace<'a>(platform: &'a Platform, packs: &'a Index) -> &'a str {
+    let written = platform
+        .components
+        .iter()
+        .find(|c| c.pack.as_str() == "tenir")
+        .and_then(|c| match c.parameters.get("namespace") {
+            Some(Parameter::Text(text)) => Some(text.as_str()),
+            _ => None,
+        });
+    let own = || {
+        packs
+            .get("tenir")?
+            .parameters
+            .iter()
+            .find(|p| p.name == "namespace")?
+            .default
+            .as_deref()
+    };
+    written.or_else(own).unwrap_or("tenir-system")
 }
 
 /// An object's kind as a pack's `defines` names it: `<group>/<kind>`, the
@@ -1025,6 +1082,8 @@ fn context(
         "params": params,
         "installed": on.installed,
         "building": on.building,
+        "keeperNamespace": on.keeper,
+        "models": on.models(),
         "webhooks": charted.webhooks,
         "slack": charted.slack,
         "console": charted.console.as_ref().map(|c| json!({

@@ -195,7 +195,7 @@ pub const WORKER_POOL: &str = "worker-pool";
 /// platform has them: what is judged or copied for every pack of the release,
 /// a cluster's requirements and the images of a mirror, leaves them out. It
 /// ends once a charter can allow models.
-pub const MODELS: &[&str] = &["cert-manager", "kserve"];
+pub const MODELS: &[&str] = &["cert-manager", "kserve", "prometheus"];
 
 /// A pack this release does not carry: ops decide, and nothing undoes it.
 const UNKNOWN: (ChangeClass, UndoKind) = (ChangeClass::PlatformUpgrade, UndoKind::None);
@@ -367,6 +367,7 @@ mod tests {
                 "cert-manager",
                 "door",
                 "kserve",
+                "prometheus",
                 "tenir",
                 "worker-pool"
             ]

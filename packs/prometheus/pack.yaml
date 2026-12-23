@@ -1,0 +1,68 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+kind: Pack
+name: prometheus
+pin:
+  release: v3.17.0
+# The numbers that Tenir judges a model by, for a cluster that has no
+# Prometheus. Only models need it, and it reads nothing else: no operator, no
+# alerts, no dashboards. One copy keeps 15 days on a volume.
+#
+# Where the charter names the cluster's own Prometheus (`mustReuse.prometheus`),
+# Tenir reads that one and this pack is no component of the platform.
+# docs/reference/packs.md says what that one has to scrape.
+#
+# It finds pods in the namespaces of the platform's models alone
+# (crates/tenir-packs/src/render/system.rs, `OnPlatform`). Its ClusterRole,
+# `tenir-prometheus-models`, is bound in each of those by a RoleBinding there,
+# and nowhere for the whole cluster.
+#
+# Where the platform has the door for models, this comes after it: a
+# RoleBinding goes into the door's namespace.
+after: [model-door]
+images:
+  # Upstream's image without a shell. It runs as the user 65532.
+  prometheus: quay.io/prometheus/prometheus:v3.17.0-distroless@sha256:733d21052814f68f8d65a336342f7f6e946a9c0575cf5a61da8a5f81dec9dba7
+requires:
+  - id: default-storage-class
+    source: "Prometheus v3.17.0, docs/storage.md, Operational aspects: a local, POSIX-compliant filesystem, so not NFS. Tenir, packs/prometheus/templates/prometheus.yaml: a 10Gi ReadWriteOnce volume without a storage class"
+    check: defaultStorageClass
+    claims: 10Gi
+  - id: node-architecture
+    source: "Prometheus v3.17.0's image on quay.io is built for these and three others. Tenir's own images are built for these two"
+    check:
+      nodeArchitecture: [amd64, arm64]
+  - id: room
+    source: "Tenir, packs/prometheus/templates/prometheus.yaml: what its one pod requests"
+    check:
+      room: { cpu: 100m, memory: 256Mi, largestPod: { name: prometheus, cpu: 100m, memory: 256Mi } }
+moves:
+  patch: { class: platform-patch, undo: revert }
+  # An older minor release may not read what a newer one wrote.
+  other: { class: platform-upgrade, undo: restore }
+steps:
+  install:
+    - id: prometheus
+      class: platform-install
+      undo: revert
+      renders: [namespace.yaml, rights.yaml, config.yaml, prometheus.yaml, network-policy.yaml]
+      checks: [ready, answers]
+  upgrade:
+    - id: prometheus
+      class: platform-upgrade
+      undo: restore
+      renders: [namespace.yaml, rights.yaml, config.yaml, prometheus.yaml, network-policy.yaml]
+      checks: [ready, answers]
+  # The namespace goes with everything in it, the volume and its 15 days
+  # included.
+  remove:
+    - id: prometheus
+      class: platform-remove
+      undo: none
+checks:
+  - id: ready
+    check:
+      ready: { kind: StatefulSet, namespace: tenir-prometheus, name: prometheus }
+  - id: answers
+    check:
+      http: { namespace: tenir-prometheus, service: prometheus, port: 9090, path: /-/ready }
