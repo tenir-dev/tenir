@@ -606,9 +606,10 @@ func (w *world) routerDies(chat call) {
 		v.router.health.die()
 	}
 	// The request that finds out cannot go on: its prompt is on its way to
-	// the router already.
+	// the router already. Each version has a router of its own, and the door
+	// finds out about each apart.
 	first := tally(w.many(60, chat), byPod)
-	check(first["503"] <= atOnce, "as its router dies, only requests of that moment are told to come again: %v", first)
+	check(first["503"] <= len(routers)*atOnce, "as its router dies, only requests of that moment are told to come again: %v", first)
 	answers := w.many(200, chat)
 	pods := tally(answers, byPod)
 	slowest := time.Duration(0)
@@ -918,7 +919,7 @@ func (w *world) variants() []variant {
 					v.router.health.die()
 				}
 				first := tally(w.many(60, chat), byPod)
-				check(first["503"] > atOnce, "%s, more requests fail until its health does: %v", name, first)
+				check(first["503"] > 2*atOnce, "%s, more requests fail until its health does: %v", name, first)
 				for _, v := range []*version{older, newer} {
 					_ = errors.Join(v.router.questions.back(), v.router.health.back())
 				}
