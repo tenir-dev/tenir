@@ -23,18 +23,26 @@
 //! beside the one that serves comes and goes. Whatever would move callers
 //! from one version to another is refused: nothing judges it yet.
 //!
+//! **An id is no proof of what it names.** It is short, and whoever writes the
+//! entry picks the settings that give it. Two versions are the same only when
+//! every setting is.
+//!
+//! **What a team promises is proven before it counts.** The classes of a model
+//! that answers its callers stay as they are.
+//!
 //! **A model leaves the platform** once the record no longer accepts it, and
 //! not before.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use tenir_record::agent::Caller;
 use tenir_record::charter::{Authority, AuthorityClass, Charter, WorkloadType};
-use tenir_record::model::{ModelPhase, ModelVersion, PlacedModel, Router};
+use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, Router};
 use tenir_record::scenario::Check;
 use tenir_record::snapshot::{RecordError, Snapshot, WorkloadDir};
 use tenir_record::values::WorkloadRef;
 use tenir_record::workload::{Completeness, ModelWorkload, Workload};
-use tenir_record::{ChangeClass, Name, changelog};
+use tenir_record::{ChangeClass, Id, Name, changelog};
 
 use crate::change::{Change, changed_fields};
 
@@ -108,7 +116,10 @@ pub(crate) fn how_to_complete(w: &WorkloadRef, model: &ModelWorkload, charter: &
                 .to_owned(),
         );
     }
-    let gpu = charter.gpus.keys().next();
+    // One that the team has a share of, when there is one.
+    let share = charter.team_allocation(&w.team);
+    let mine = share.and_then(|a| a.gpus.keys().find(|g| charter.gpus.contains_key(*g)));
+    let gpu = mine.or_else(|| charter.gpus.keys().next());
     if let Some(gpu) = gpu.filter(|_| model.gpus.is_empty()) {
         lines.push(format!("allocation: {{ gpus: {{ {gpu}: 1 }} }}"));
     }
@@ -186,7 +197,8 @@ pub(crate) fn beyond_share(
 /// models that the record accepts, or one that is retired and still on the
 /// platform. It has one sentence for each model, and one for each team and
 /// type of GPU whose share no longer holds the team's models. What the base
-/// already lacked is not this change's doing, and is not told.
+/// already lacked is not this change's doing, and is not told. Each part ends
+/// with who acts first: the team, or Tenir.
 pub(crate) fn broken_by_charter(
     base: &Snapshot,
     head: &Snapshot,
@@ -194,60 +206,69 @@ pub(crate) fn broken_by_charter(
 ) -> Option<String> {
     let (was, now) = (base.charters.get(cluster)?, head.charters.get(cluster)?);
     let accepted = accepted_models(head);
-    let mut held: BTreeMap<WorkloadRef, Vec<&Name>> = BTreeMap::new();
-    for (w, model) in &accepted {
-        held.entry((*w).clone())
-            .or_default()
-            .extend(model.gpus.keys());
-    }
-    // A model that was retired stays on the platform until Tenir takes it
-    // off, and is rendered until then.
     let placed = placed_models(head, cluster);
-    for entry in placed {
-        let types = held.entry(entry.workload()).or_default();
-        for version in &entry.versions {
-            if !types.contains(&&version.gpu.kind) {
-                types.push(&version.gpu.kind);
-            }
-        }
-    }
+    let models: BTreeSet<WorkloadRef> = accepted
+        .iter()
+        .map(|(w, _)| (*w).clone())
+        // A model that was retired stays on the platform until Tenir takes
+        // it off, and is rendered until then.
+        .chain(placed.iter().map(PlacedModel::workload))
+        .collect();
 
     let kind = WorkloadType::Model;
     let forbids = was.allows(kind, kind.sandbox()) && !now.allows(kind, kind.sandbox());
-    let (mut broken, mut retired) = (Vec::new(), Vec::new());
-    for (w, types) in &held {
-        let mut why = Vec::new();
+    let gone = |gpu: &Name| was.gpus.contains_key(gpu) && !now.gpus.contains_key(gpu);
+    let (mut broken, mut moving, mut retired) = (Vec::new(), Vec::new(), Vec::new());
+    for w in &models {
+        let file = head.workloads.get(w).and_then(accepted_model);
+        // What the file asks for, and what only a version that runs does.
+        let (mut asked, mut runs) = (Vec::new(), Vec::new());
         if forbids {
-            why.push("mayRun no longer allows models".to_owned());
+            asked.push("mayRun no longer allows models".to_owned());
         }
-        for gpu in types {
-            if was.gpus.contains_key(*gpu) && !now.gpus.contains_key(*gpu) {
-                why.push(format!(
-                    "gpus no longer describes {gpu}, which it runs on or may run on"
+        for gpu in file.iter().flat_map(|m| m.gpus.keys()) {
+            if gone(gpu) {
+                asked.push(format!(
+                    "gpus no longer describes {gpu}, which its file asks for"
                 ));
             }
         }
         for version in find(placed, w).iter().flat_map(|m| &m.versions) {
-            let (gpu, count) = (&version.gpu.kind, version.gpu.count);
+            let (id, gpu, count) = (&version.id, &version.gpu.kind, version.gpu.count);
             let fits = |c: &Charter| c.gpus.get(gpu).is_none_or(|g| count <= g.per_node);
-            if fits(was) && !fits(now) {
-                why.push(format!(
-                    "gpus.{gpu}.perNode is less than the {count} that one copy of its version {} has",
-                    version.id
+            let allowed = file.and_then(|m| m.gpus.get(gpu)).copied();
+            if gone(gpu) && allowed.is_none() {
+                runs.push(format!(
+                    "gpus no longer describes {gpu}, which its version {id} runs on"
+                ));
+            } else if fits(was) && !fits(now) {
+                // A file that allows fewer than one copy has asks for
+                // another version already.
+                let into = if allowed.is_some_and(|n| n >= count) {
+                    &mut asked
+                } else {
+                    &mut runs
+                };
+                into.push(format!(
+                    "gpus.{gpu}.perNode is less than the {count} that one copy of its version {id} has"
                 ));
             }
         }
-        if why.is_empty() {
-            continue;
-        }
-        let why = format!("model {w}: {}", why.join("; "));
-        // A model that this same change retires is still its team's to
-        // retire first.
-        let gone = |record: &Snapshot| record.workloads.get(w).and_then(accepted_model).is_none();
-        if gone(head) && gone(base) {
-            retired.push(why);
-        } else {
-            broken.push(why);
+        let tell = |into: &mut Vec<String>, why: Vec<String>| {
+            if !why.is_empty() {
+                into.push(format!("model {w}: {}", why.join("; ")));
+            }
+        };
+        let accepted_before = base.workloads.get(w).and_then(accepted_model).is_some();
+        match (file, accepted_before) {
+            (Some(_), _) => {
+                tell(&mut broken, asked);
+                tell(&mut moving, runs);
+            }
+            // One that this same change retires is still its team's to
+            // retire first.
+            (None, true) => tell(&mut broken, [asked, runs].concat()),
+            (None, false) => tell(&mut retired, [asked, runs].concat()),
         }
     }
 
@@ -270,58 +291,100 @@ pub(crate) fn broken_by_charter(
         }
     }
 
-    let mut said = Vec::new();
-    if !broken.is_empty() {
-        said.push(format!(
-            "the change would break what the record accepts: {}. Ops can keep what the charter says there, or the team changes or retires the model first",
-            broken.join(". ")
-        ));
-    }
-    if !retired.is_empty() {
-        said.push(format!(
-            "{} would break what is retired and still on the platform: {}. Tenir takes {} off first: make this change again after that",
-            if said.is_empty() { "the change" } else { "It" },
-            retired.join(". "),
-            if retired.len() == 1 { "it" } else { "them" }
-        ));
-    }
+    let mut said: Vec<String> = Vec::new();
+    let mut say = |what: &str, models: &[String], then: &dyn Fn(&str) -> String| {
+        if !models.is_empty() {
+            let it = if said.is_empty() { "the change" } else { "It" };
+            let them = if models.len() == 1 { "it" } else { "them" };
+            said.push(format!(
+                "{it} would break {what}: {}. {}",
+                models.join(". "),
+                then(them)
+            ));
+        }
+    };
+    say("what the record accepts", &broken, &|_| {
+        "Ops can keep what the charter says there, or the team changes or retires the model first"
+            .to_owned()
+    });
+    say("what runs, and no file asks for it", &moving, &|them| {
+        format!(
+            "Tenir has to move {them} to another version first: make this change again after that"
+        )
+    });
+    say(
+        "what is retired and still on the platform",
+        &retired,
+        &|them| format!("Tenir takes {them} off first: make this change again after that"),
+    );
     (!said.is_empty()).then(|| said.join(". "))
 }
 
 /// The callers that a change of the charter of `cluster` no longer lets
-/// call, one sentence for each accepted model that names some. Nothing ends
-/// their access but the model's own file: ops may have approved a caller for
-/// one model without giving it to the team in the charter, so the charter
-/// alone does not say who calls.
+/// call, for each accepted model that names some, and what becomes of them.
+/// Nothing but the model's own file ends their access: ops may have approved
+/// a caller for one model without giving it to the team in the charter, so
+/// the charter alone does not say who calls.
 pub(crate) fn callers_kept(base: &Snapshot, head: &Snapshot, cluster: &Name) -> Vec<String> {
     let (Some(was), Some(now)) = (base.charters.get(cluster), head.charters.get(cluster)) else {
         return Vec::new();
     };
-    accepted_models(head)
-        .into_iter()
-        .filter_map(|(w, model)| {
-            let team = &w.team;
-            let dropped: Vec<String> = model
-                .callers
-                .iter()
-                .filter(|c| was.lets_call(team, c) && !now.lets_call(team, c))
-                .map(ToString::to_string)
-                .collect();
-            let keep = match dropped.len() {
-                0 => return None,
+    let mut told = Vec::new();
+    for (w, model) in accepted_models(head) {
+        let team = &w.team;
+        let file = format!("workloads/{w}/workload.yaml");
+        let open = find(placed_models(head, cluster), w).filter(|m| serves(m));
+        // A caller has access once the model serves and its entry names it.
+        let (call, wait): (Vec<&Caller>, Vec<&Caller>) = model
+            .callers
+            .iter()
+            .filter(|c| was.lets_call(team, c) && !now.lets_call(team, c))
+            .partition(|c| open.is_some_and(|m| m.callers.contains(c)));
+        let names = |callers: &[&Caller]| {
+            let names: Vec<String> = callers.iter().map(ToString::to_string).collect();
+            format!(
+                "callers.{team} no longer lets {} call model {w}",
+                names.join(", ")
+            )
+        };
+        if !call.is_empty() {
+            let keep = match call.len() {
                 1 => format!("that caller keeps its access until {team} takes it"),
                 _ => format!("those callers keep their access until {team} takes them"),
             };
-            Some(format!(
-                "callers.{team} no longer lets {} call model {w}, and {keep} out of serve.callers in workloads/{w}/workload.yaml",
-                dropped.join(", ")
-            ))
-        })
-        .collect()
+            told.push(format!(
+                "{}, and {keep} out of serve.callers in {file}",
+                names(&call)
+            ));
+        }
+        if !wait.is_empty() {
+            let them = if wait.len() == 1 { "it" } else { "them" };
+            let when = match open {
+                None => "when the model opens",
+                Some(_) => "with its next change of the model",
+            };
+            told.push(format!(
+                "{}, and {file} still names {them}: Tenir lets {them} in {when}, unless {team} takes {them} out of serve.callers, which ops can ask for",
+                names(&wait)
+            ));
+        }
+    }
+    told
 }
 
-/// Why ops are asked for a proof: the change brings a version to prove, and
-/// the base's charter gives the model's team no budget for its proofs.
+/// Whether a version answers the model's callers.
+fn serves(model: &PlacedModel) -> bool {
+    model
+        .versions
+        .iter()
+        .any(|v| v.phase == ModelPhase::Serving)
+}
+
+/// Why ops are asked for a proof: the change brings something new to prove,
+/// and the base's charter gives the model's team no budget for its proofs.
+/// New is a version that comes, more copies of one on trial, and other
+/// classes while one is on trial. The gate does not see each try, so another
+/// one of the same asks nobody.
 pub(crate) fn proof_without_budget(
     charter: &Charter,
     base: &Snapshot,
@@ -338,20 +401,32 @@ pub(crate) fn proof_without_budget(
         return None;
     };
     let team = &workload.team;
-    let was = find(placed_models(base, cluster), workload);
-    // A version that comes is one to prove: any other is refused.
-    let comes = |v: &&ModelVersion| was.is_none_or(|was| was.versions.iter().all(|b| b.id != v.id));
-    let budget = charter
+    if charter
         .team_allocation(team)
-        .and_then(|a| a.proofs.as_ref());
+        .is_some_and(|a| a.proofs.is_some())
+    {
+        return None;
+    }
+    let was = find(placed_models(base, cluster), workload);
     let entry = find(placed_models(head, cluster), workload)?;
-    let version = entry.versions.iter().find(comes)?;
-    budget.is_none().then(|| {
-        format!(
-            "proving version {} takes GPU time, and the charter gives {team} no budget for it (allocations.{team}.proofs), so ops approve each proof",
-            version.id
-        )
-    })
+    let proven = entry.versions.iter().find_map(|v| {
+        let old = was.and_then(|was| was.versions.iter().find(|b| same_version(b, v)));
+        let Some(old) = old else {
+            // One that comes is one to prove: any other is refused.
+            return Some(format!("version {}", v.id));
+        };
+        if v.phase != ModelPhase::Proving {
+            return None;
+        }
+        if v.replicas > old.replicas {
+            return Some(format!("version {} with {} copies", v.id, v.replicas));
+        }
+        was.is_some_and(|was| was.classes != entry.classes)
+            .then(|| format!("version {} for other classes", v.id))
+    })?;
+    Some(format!(
+        "proving {proven} takes GPU time, and the charter gives {team} no budget for it (allocations.{team}.proofs), so ops approve what is proven: each version, more copies of one on trial, and other classes for it. Another try of the same asks nobody"
+    ))
 }
 
 /// What the entries of `models` in the head may not be, against the base.
@@ -505,32 +580,92 @@ fn entry_faults(
     // not this change's to meet: the file may ask for one that failed its
     // proof, and what it says of the callers is placed all the same.
     let stays = was.is_some_and(|was| same_versions(was, entry));
+    // The file may promise by now what nothing proved. A model that answers
+    // its callers keeps the classes it had, beside a new version too.
+    let keeps = was.is_some_and(|was| was.classes == entry.classes && (stays || answers(was)));
     let mut differs = entry.differs(accepted);
-    differs.retain(|field| !(stays && *field == "model.source"));
+    differs.retain(|field| match *field {
+        "model.source" => !stays,
+        "traffic" => !keeps,
+        _ => true,
+    });
     if !differs.is_empty() {
         faults.push(format!(
             "places {w} with another {} than its accepted file",
             differs.join(", ")
         ));
     }
-    faults.extend(gpu_faults(entry, model));
+    if !was.is_some_and(|was| takes_no_more(was, entry)) {
+        faults.extend(gpu_faults(entry, model));
+    }
     if !stays {
         faults.extend(length_faults(entry, model));
     }
     faults
 }
 
-/// Whether the entry has the versions it had, each with its phase and its
+/// Whether the two are one version: every setting is the same. The id alone
+/// does not say so, since other settings can be found that give it.
+fn same_version(a: &ModelVersion, b: &ModelVersion) -> bool {
+    // Each field is named, so that one that is added later does not build
+    // before someone says here whether it makes another version.
+    let ModelVersion {
+        id,
+        source,
+        gpu: ModelGpu { kind, count },
+        max_model_len,
+        router,
+        cpu_tier,
+        kv_cache,
+        mtp,
+        replicas: _,
+        weight: _,
+        phase: _,
+    } = a;
+    *id == b.id
+        && *source == b.source
+        && *kind == b.gpu.kind
+        && *count == b.gpu.count
+        && *max_model_len == b.max_model_len
+        && *router == b.router
+        && *cpu_tier == b.cpu_tier
+        && *kv_cache == b.kv_cache
+        && *mtp == b.mtp
+}
+
+/// Whether each version of the entry was there, in its phase and with its
+/// weight.
+fn none_moves(was: &PlacedModel, entry: &PlacedModel) -> bool {
+    entry.versions.iter().all(|v| {
+        was.versions
+            .iter()
+            .any(|b| same_version(b, v) && b.phase == v.phase && b.weight == v.weight)
+    })
+}
+
+/// Whether the entry has the versions it had, each in its phase and with its
 /// weight. The number of copies may differ.
 fn same_versions(was: &PlacedModel, entry: &PlacedModel) -> bool {
-    let same = |a: &ModelVersion, b: &ModelVersion| {
-        a.id == b.id && a.phase == b.phase && a.weight == b.weight
-    };
-    was.versions.len() == entry.versions.len()
-        && was
-            .versions
+    was.versions.len() == entry.versions.len() && none_moves(was, entry)
+}
+
+/// Whether the entry has only versions that were there and did not move, and
+/// takes no more GPUs of any type than it did. What the file says of the GPUs
+/// by now does not hold back what else changes, such as a caller that goes.
+fn takes_no_more(was: &PlacedModel, entry: &PlacedModel) -> bool {
+    let before = held_by_entry(was);
+    none_moves(was, entry)
+        && held_by_entry(entry)
             .iter()
-            .all(|a| entry.versions.iter().any(|b| same(a, b)))
+            .all(|(gpu, held)| before.get(gpu).is_some_and(|b| held <= b))
+}
+
+/// Whether a version answers callers, or did until another took over.
+fn answers(model: &PlacedModel) -> bool {
+    model
+        .versions
+        .iter()
+        .any(|v| v.phase != ModelPhase::Proving)
 }
 
 /// `was` without the version on trial beside the one that serves, if it has
@@ -613,8 +748,29 @@ fn move_faults(
     proof: impl Fn(&str) -> Proof,
 ) -> Vec<String> {
     let w = entry.workload();
-    let before = |id: &str| was.versions.iter().find(|v| v.id == id);
-    let come = || entry.versions.iter().filter(|v| before(&v.id).is_none());
+    let before = |v: &ModelVersion| was.versions.iter().find(|b| same_version(b, v));
+    let swapped: Vec<String> = entry
+        .versions
+        .iter()
+        .filter_map(|v| {
+            let old = was.versions.iter().find(|b| b.id == v.id)?;
+            let changed: Vec<String> = changed_fields(old, v, &["gpu"])
+                .into_iter()
+                .filter(|f| !matches!(f.as_str(), "replicas" | "weight" | "phase"))
+                .collect();
+            (!same_version(old, v)).then(|| {
+                format!(
+                    "changes the {} of version {} of {w} and keeps its id: an id stands for the settings that its version came with. Other settings are another version, which is proven first, under an id of its own",
+                    changed.join(", "),
+                    v.id
+                )
+            })
+        })
+        .collect();
+    if !swapped.is_empty() {
+        return swapped;
+    }
+    let come = || entry.versions.iter().filter(|v| before(v).is_none());
     let mut faults = comes_faults(&w, come());
     // What nothing judges yet: the end of every sentence about it.
     const NOT_YET: &str = "this build of Tenir does not move callers from one version of a model to another, so the versions that answer them keep their phase and their weight";
@@ -622,11 +778,12 @@ fn move_faults(
     if first {
         faults.extend(later_settings(&w, come()));
     }
-    for (version, old) in entry
-        .versions
-        .iter()
-        .filter_map(|v| Some((v, before(&v.id)?)))
-    {
+    if answers(was) && was.classes != entry.classes {
+        faults.push(format!(
+            "changes the classes of {w} while it answers its callers: a new class or promise needs a proof first, and this release proves none for a model that serves. Its entry keeps the classes it had"
+        ));
+    }
+    for (version, old) in entry.versions.iter().filter_map(|v| Some((v, before(v)?))) {
         let id = &version.id;
         match (old.phase, version.phase) {
             (from, to) if from == to && old.weight == version.weight => {}
@@ -634,7 +791,7 @@ fn move_faults(
                 match proof(id) {
                     Proof::Passed => {}
                     Proof::Missing(why) => faults.push(format!(
-                        "lets the callers of {w} in to version {id}, {why}: a version serves from the change that records its passed proof, the changelog entry {}<number> with the outcome done",
+                        "lets the callers of {w} in to version {id}, {why}: a version serves from the change that records its passed proof, the changelog entry {}<number> with the outcome done and, for each class with an slo, a passed step named after the class",
                         proof_stem(&w, id)
                     )),
                 }
@@ -662,7 +819,7 @@ fn move_faults(
         .versions
         .iter()
         .filter(|v| v.phase != ModelPhase::Proving)
-        .filter(|v| entry.versions.iter().all(|e| e.id != v.id))
+        .filter(|v| entry.versions.iter().all(|e| !same_version(e, v)))
     {
         faults.push(format!(
             "removes version {} of {w}, which is {}: {NOT_YET}. To take the whole model off, its team retires it, by removing workloads/{w}/",
@@ -721,9 +878,25 @@ fn gpu_faults(entry: &PlacedModel, model: &ModelWorkload) -> Vec<String> {
             None => Some(format!(
                 "places {w} on {count} {gpu}, a type that its accepted file does not name: as long as a version runs on {gpu}, the file names it under allocation.gpus"
             )),
-            Some(allowed) if count > u128::from(*allowed) => Some(format!(
-                "places {w} on {count} {gpu}, all its versions and copies together, and its accepted file allows {allowed}: run fewer copies, or have its team accept more under allocation.gpus"
-            )),
+            Some(allowed) if count > u128::from(*allowed) => {
+                let least = least_of(entry, gpu);
+                let how = if least <= u128::from(*allowed) {
+                    "run fewer copies".to_owned()
+                } else {
+                    match entry.versions.as_slice() {
+                        [v] => format!(
+                            "one copy of its version {} takes {least}, so it needs a version with fewer in each copy",
+                            v.id
+                        ),
+                        _ => format!(
+                            "one copy of each of its versions takes {least}, so it needs one version less"
+                        ),
+                    }
+                };
+                Some(format!(
+                    "places {w} on {count} {gpu}, all its versions and copies together, and its accepted file allows {allowed}: {how}, or have its team accept more under allocation.gpus"
+                ))
+            }
             Some(_) => None,
         })
         .collect()
@@ -737,7 +910,7 @@ fn node_faults(entry: &PlacedModel, was: Option<&PlacedModel>, charter: &Charter
         .versions
         .iter()
         // The ones that stay were held to it when they came.
-        .filter(|v| was.is_none_or(|was| was.versions.iter().all(|b| b.id != v.id)))
+        .filter(|v| was.is_none_or(|was| was.versions.iter().all(|b| !same_version(b, v))))
         .filter_map(|v| {
             let (gpu, count) = (&v.gpu.kind, v.gpu.count);
             let node = charter.gpus.get(gpu)?.per_node;
@@ -802,14 +975,7 @@ fn team_faults(
                         "{other} still runs on {holds}, and the record no longer accepts it: Tenir takes it off first"
                     ));
                 };
-                // One copy of each version is the least that Tenir can leave
-                // without moving callers.
-                let least: u128 = m
-                    .versions
-                    .iter()
-                    .filter(|v| v.gpu.kind == *gpu && v.replicas > 0)
-                    .map(|v| u128::from(v.gpu.count))
-                    .sum();
+                let least = least_of(m, gpu);
                 (holds > allowed).then(|| {
                     let how = if least <= allowed {
                         "Tenir runs fewer copies of it first".to_owned()
@@ -826,6 +992,17 @@ fn team_faults(
         ));
     }
     faults
+}
+
+/// The least GPUs of the type that a placed model can come down to with the
+/// versions it has: one copy of each that runs.
+fn least_of(entry: &PlacedModel, gpu: &Name) -> u128 {
+    entry
+        .versions
+        .iter()
+        .filter(|v| v.gpu.kind == *gpu && v.replicas > 0)
+        .map(|v| u128::from(v.gpu.count))
+        .sum()
 }
 
 /// The GPUs that a placed model holds, by type, all its versions and copies
@@ -910,46 +1087,63 @@ fn proof_stem(w: &WorkloadRef, id: &str) -> String {
     format!("prove-{}-{}-{id}-", w.team, w.name)
 }
 
-/// What the change says of the proof of version `id`. The proof is recorded
-/// by the change itself: one that `main` holds already was made for what the
-/// record said then.
+/// What the change says of the proof of version `id`: the last one of them
+/// decides. The proof is recorded by the change itself: one that `main` holds
+/// already was made for what the record said then. It has a step for each
+/// class that is promised something, named after the class. That those steps
+/// measured the promises that the entry has now is not in the entry of the
+/// changelog: the keeper sees to it, as it does for the proof of an agent.
 fn proof(base: &Snapshot, head: &Snapshot, cluster: &Name, entry: &PlacedModel, id: &str) -> Proof {
     let w = entry.workload();
     let stem = proof_stem(&w, id);
-    let mut missing = "with no proof of it".to_owned();
-    for (key, recorded) in &head.changelog {
-        let numbered = key.1.as_str().strip_prefix(&stem).is_some_and(|n| {
-            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0')
-        });
+    let number = |key: &(Name, Id)| {
+        let n = key.1.as_str().strip_prefix(&stem)?;
+        let digits = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        // Without a leading zero, the longer number is the higher one.
+        (digits && !n.starts_with('0')).then(|| (n.len(), n.to_owned()))
+    };
+    let last = head
+        .changelog
+        .iter()
         // Two teams and models can share a stem: the entry says whose it is.
-        if key.0 != *cluster || !numbered || !recorded.workloads.contains(&w) {
-            continue;
-        }
-        let name = &key.1;
-        if !passed(recorded) {
-            missing = format!("and its proof {name} did not pass");
-        } else if base
-            .changelog
-            .get(key)
-            .is_some_and(|before| before.outcome.is_some())
-        {
-            missing = format!("and its proof {name} was recorded by an earlier change");
-        } else {
-            return Proof::Passed;
-        }
-    }
-    Proof::Missing(missing)
+        .filter(|(key, recorded)| key.0 == *cluster && recorded.workloads.contains(&w))
+        .filter_map(|(key, recorded)| Some((number(key)?, key, recorded)))
+        .max_by(|a, b| a.0.cmp(&b.0));
+    let Some((_, key, recorded)) = last else {
+        return Proof::Missing("with no proof of it".to_owned());
+    };
+    let name = &key.1;
+    let earlier = base.changelog.get(key).is_some_and(|b| b.outcome.is_some());
+    let steps = last_results(recorded);
+    let passed = |r: &Option<changelog::StepResult>| *r == Some(changelog::StepResult::Passed);
+    let unproven: Vec<&str> = entry
+        .classes
+        .iter()
+        .filter(|c| c.promise.slo().is_some() && !steps.contains_key(&c.name))
+        .map(|c| c.name.as_str())
+        .collect();
+    Proof::Missing(if recorded.outcome.is_none() {
+        format!("and its proof {name} is not over")
+    } else if recorded.outcome != Some(changelog::Outcome::Done) || !steps.values().all(passed) {
+        format!("and its proof {name} did not pass")
+    } else if earlier {
+        format!("and its proof {name} was recorded by an earlier change")
+    } else if !unproven.is_empty() {
+        format!(
+            "and its proof {name} has no step for its class{} {}",
+            if unproven.len() == 1 { "" } else { "es" },
+            unproven.join(", ")
+        )
+    } else {
+        return Proof::Passed;
+    })
 }
 
-/// Whether a proof is over and every step of it passed, at its last try.
-fn passed(entry: &changelog::ChangelogEntry) -> bool {
-    let last: BTreeMap<&Name, Option<changelog::StepResult>> =
-        entry.steps.iter().map(|s| (&s.id, s.result)).collect();
-    entry.outcome == Some(changelog::Outcome::Done)
-        && !last.is_empty()
-        && last
-            .values()
-            .all(|r| *r == Some(changelog::StepResult::Passed))
+/// The result of each step of a proof, at its last try.
+fn last_results(
+    entry: &changelog::ChangelogEntry,
+) -> BTreeMap<&Name, Option<changelog::StepResult>> {
+    entry.steps.iter().map(|s| (&s.id, s.result)).collect()
 }
 
 fn word(phase: ModelPhase) -> &'static str {
@@ -1110,7 +1304,7 @@ mod tests {
         // A proof without a step proves nothing.
         let empty = format!("{}outcome: done\n", PROOF.split("steps:").next().unwrap());
         let (base, head, _) = opened_with(id, &empty);
-        assert!(faults(&base, &head)[0].contains("did not pass"));
+        assert!(faults(&base, &head)[0].contains("has no step for its class chat"));
     }
 
     /// The version on trial is the one that the accepted file asks for: a
@@ -1322,6 +1516,18 @@ mod tests {
         entry(&mut others).team = Name::new("claims").unwrap();
         let said = faults(&base, &others).join("\n");
         assert!(!said.contains("for all of growth's models"), "{said}");
+        // And what another team's files allow is not this team's.
+        let (base, mut head) = placed(2, 1);
+        let mut file = head.workloads[&answers()].clone();
+        file.workload.team = Name::new("claims").unwrap();
+        head.workloads
+            .insert(WorkloadRef::parse("claims/answers").unwrap(), file);
+        let said = faults(&base, &head);
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(
+            said[0].contains("and their accepted files allow 2."),
+            "{said:#?}"
+        );
         // One copy has both: no copy less helps.
         let (mut base, mut head) = placed(1, 1);
         for record in [&mut base, &mut head] {
@@ -1543,7 +1749,7 @@ mod tests {
         let (base, head) = charters(|_| {}, no_gpu, &retired);
         assert_eq!(
             broken_by_charter(&base, &head, &lab()).unwrap(),
-            "the change would break what is retired and still on the platform: model growth/answers: gpus no longer describes nvidia-h100-80gb, which it runs on or may run on. Tenir takes it off first: make this change again after that"
+            "the change would break what is retired and still on the platform: model growth/answers: gpus no longer describes nvidia-h100-80gb, which its version 5e4673b0 runs on. Tenir takes it off first: make this change again after that"
         );
         // One that this same change retires is not retired yet.
         let (base, _) = charters(|_| {}, |_| {}, &accepted);
@@ -1583,7 +1789,9 @@ mod tests {
         );
     }
 
-    /// Ops read each caller that a charter drops and the model keeps.
+    /// Ops read what becomes of each caller that a charter drops: one of a
+    /// model that serves keeps its access, and one of a model that is not
+    /// open yet has none.
     #[test]
     fn a_dropped_caller_keeps_its_access_until_the_file_drops_it() {
         let record = tree("models-serving");
@@ -1593,10 +1801,462 @@ mod tests {
             callers_kept(&base, &head, &lab()),
             [
                 "callers.growth no longer lets support/triage, pod:helpdesk/web call model growth/answers, and those callers keep their access until growth takes them out of serve.callers in workloads/growth/answers/workload.yaml",
-                "callers.growth no longer lets pod:helpdesk/web call model growth/notes, and that caller keeps its access until growth takes it out of serve.callers in workloads/growth/notes/workload.yaml"
+                "callers.growth no longer lets pod:helpdesk/web call model growth/notes, and workloads/growth/notes/workload.yaml still names it: Tenir lets it in when the model opens, unless growth takes it out of serve.callers, which ops can ask for"
             ]
         );
         assert_eq!(callers_kept(&head, &head, &lab()), Vec::<String>::new());
+
+        // On trial, it answers nobody.
+        let record = tree("models-proving");
+        let (base, head) = charters(|_| {}, |charter| charter.callers.clear(), &record);
+        let said = callers_kept(&base, &head, &lab());
+        assert!(
+            said[0].ends_with("workloads/growth/answers/workload.yaml still names them: Tenir lets them in when the model opens, unless growth takes them out of serve.callers, which ops can ask for"),
+            "{said:#?}"
+        );
+
+        // It serves, and one caller of its file is not in its entry yet.
+        let mut record = tree("models-serving");
+        let web = Caller::parse("pod:helpdesk/web").unwrap();
+        entry(&mut record).callers.retain(|c| *c != web);
+        let (base, head) = charters(|_| {}, |charter| charter.callers.clear(), &record);
+        let said = callers_kept(&base, &head, &lab());
+        assert_eq!(said.len(), 3, "{said:#?}");
+        assert!(
+            said[0].contains("support/triage call model growth/answers, and that caller keeps"),
+            "{said:#?}"
+        );
+        assert_eq!(
+            said[1],
+            "callers.growth no longer lets pod:helpdesk/web call model growth/answers, and workloads/growth/answers/workload.yaml still names it: Tenir lets it in with its next change of the model, unless growth takes it out of serve.callers, which ops can ask for"
+        );
+    }
+
+    fn gpu(name: &str) -> Name {
+        Name::new(name).unwrap()
+    }
+
+    const H100: &str = "nvidia-h100-80gb";
+    const L4: &str = "nvidia-l4";
+
+    /// The team moved its file to another GPU, and the version that runs is
+    /// still on the one before: Tenir acts next, not the team.
+    #[test]
+    fn a_charter_waits_for_tenir_to_move_a_model_that_its_team_moved() {
+        let no_h100 = |charter: &mut Charter| {
+            charter.gpus.remove(&gpu(H100));
+        };
+        let mut record = tree("models-serving");
+        accepted(&mut record).gpus = BTreeMap::from([(gpu(L4), 2)]);
+        let (base, head) = charters(|_| {}, no_h100, &record);
+        assert_eq!(
+            broken_by_charter(&base, &head, &lab()).unwrap(),
+            "the change would break what runs, and no file asks for it: model growth/answers: gpus no longer describes nvidia-h100-80gb, which its version 5e4673b0 runs on. Tenir has to move it to another version first: make this change again after that"
+        );
+        // So it is for a copy that is larger than what the file allows.
+        let mut record = tree("models-serving");
+        entry(&mut record).versions[0].gpu.count = 2;
+        accepted(&mut record).gpus = BTreeMap::from([(gpu(H100), 1)]);
+        let per_node = |n: u32| {
+            move |charter: &mut Charter| {
+                charter.gpus.get_mut(&gpu(H100)).unwrap().per_node = n;
+            }
+        };
+        let (base, head) = charters(per_node(2), per_node(1), &record);
+        assert_eq!(
+            broken_by_charter(&base, &head, &lab()).unwrap(),
+            "the change would break what runs, and no file asks for it: model growth/answers: gpus.nvidia-h100-80gb.perNode is less than the 2 that one copy of its version 5e4673b0 has. Tenir has to move it to another version first: make this change again after that"
+        );
+    }
+
+    /// What the base's charter lacks already is not told of a change that
+    /// leaves it so.
+    #[test]
+    fn a_charter_is_not_judged_for_what_it_lacked() {
+        let record = tree("models-serving");
+        let no_models = |charter: &mut Charter| {
+            charter.may_run.retain(|m| m.kind != WorkloadType::Model);
+        };
+        let no_h100 = |charter: &mut Charter| {
+            charter.gpus.remove(&gpu(H100));
+        };
+        let broken = |was: &dyn Fn(&mut Charter), now: &dyn Fn(&mut Charter)| {
+            let (base, head) = charters(was, now, &record);
+            broken_by_charter(&base, &head, &lab())
+        };
+        assert!(broken(&|_| {}, &no_models).is_some());
+        assert_eq!(broken(&no_models, &no_models), None);
+        assert!(broken(&|_| {}, &no_h100).is_some());
+        assert_eq!(broken(&no_h100, &no_h100), None);
+    }
+
+    /// A model whose accepted file is another type's by now is on its way
+    /// off, as one that was retired.
+    #[test]
+    fn a_model_whose_file_became_another_type_goes_off() {
+        let mut record = tree("models-serving");
+        record.workloads.insert(answers(), an_agent().1);
+        let (base, head) = charters(
+            |_| {},
+            |charter| {
+                charter.gpus.remove(&gpu(H100));
+            },
+            &record,
+        );
+        let said = broken_by_charter(&base, &head, &lab()).unwrap();
+        assert!(
+            said.starts_with("the change would break what is retired and still on the platform: model growth/answers: gpus no longer describes nvidia-h100-80gb"),
+            "{said}"
+        );
+        let mut off = record.clone();
+        off.platforms.get_mut(&lab()).unwrap().models.clear();
+        assert_eq!(faults(&record, &off), Vec::<String>::new());
+    }
+
+    /// The mirror whose version 5e4673b0 the settings of `models-serving`
+    /// share the id with.
+    fn mirror() -> ModelSource {
+        ModelSource::parse("s3://acme-mirror/m-1453966002").unwrap()
+    }
+
+    /// An id is short, and other settings are found that give it: they are
+    /// another version all the same.
+    #[test]
+    fn an_id_that_stays_keeps_its_settings() {
+        for phase in [
+            ModelPhase::Serving,
+            ModelPhase::Proving,
+            ModelPhase::Leaving,
+        ] {
+            let mut base = tree("models-serving");
+            let version = &mut entry(&mut base).versions[0];
+            version.phase = phase;
+            version.weight = if phase == ModelPhase::Serving { 100 } else { 0 };
+            accepted(&mut base).source = mirror();
+            let mut head = base.clone();
+            let version = &mut entry(&mut head).versions[0];
+            version.source = mirror();
+            assert_eq!(version.id, version.computed_id());
+            assert_eq!(
+                faults(&base, &head)[0],
+                "changes the source of version 5e4673b0 of growth/answers and keeps its id: an id stands for the settings that its version came with. Other settings are another version, which is proven first, under an id of its own",
+                "{phase:?}"
+            );
+        }
+        // Nor does a proof of the one open the model with the other.
+        let (mut base, mut head, _) = opened_with("prove-growth-answers-5e4673b0-1", PROOF);
+        accepted(&mut base).source = mirror();
+        accepted(&mut head).source = mirror();
+        entry(&mut head).versions[0].source = mirror();
+        let said = faults(&base, &head);
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(said[0].starts_with("changes the source of version 5e4673b0"));
+    }
+
+    /// Every setting makes another version, and what moves with the load
+    /// makes none.
+    #[test]
+    fn a_version_is_the_same_only_with_every_setting() {
+        let was = entry(&mut tree("models-serving")).versions[0].clone();
+        let changed = |change: &dyn Fn(&mut ModelVersion)| {
+            let mut version = was.clone();
+            change(&mut version);
+            assert_ne!(version, was);
+            same_version(&was, &version) && same_version(&version, &was)
+        };
+        assert!(!changed(&|v| v.id = "00000000".to_owned()));
+        assert!(!changed(&|v| v.source = mirror()));
+        assert!(!changed(&|v| v.gpu.kind = gpu(L4)));
+        assert!(!changed(&|v| v.gpu.count = 2));
+        assert!(!changed(&|v| v.max_model_len = 4096));
+        assert!(!changed(&|v| v.router = Router::CacheAware));
+        assert!(!changed(&|v| v.cpu_tier = Some(quantity("8Gi"))));
+        assert!(!changed(
+            &|v| v.kv_cache = Some(tenir_record::model::KvCache::Fp8)
+        ));
+        assert!(!changed(&|v| v.mtp = Some(1)));
+        assert!(changed(&|v| v.replicas = 2));
+        assert!(changed(&|v| v.weight = 50));
+        assert!(changed(&|v| v.phase = ModelPhase::Leaving));
+    }
+
+    fn quantity(text: &str) -> tenir_record::values::Quantity {
+        tenir_record::values::Quantity::parse(text).unwrap()
+    }
+
+    /// The settings that are added to a version that serves are not in the
+    /// first one, each on its own.
+    #[test]
+    fn a_first_version_has_no_later_setting() {
+        let base = tree("models-accepted");
+        type Setting = (&'static str, fn(&mut ModelVersion));
+        let settings: [Setting; 4] = [
+            ("router cacheAware", |v| v.router = Router::CacheAware),
+            ("cpuTier 8Gi", |v| v.cpu_tier = Some(quantity("8Gi"))),
+            ("kvCache fp8", |v| {
+                v.kv_cache = Some(tenir_record::model::KvCache::Fp8);
+            }),
+            ("mtp 1", |v| v.mtp = Some(1)),
+        ];
+        for (words, set) in settings {
+            let mut head = tree("models-proving");
+            let version = &mut entry(&mut head).versions[0];
+            set(version);
+            version.id = version.computed_id();
+            let said = faults(&base, &head);
+            assert_eq!(said.len(), 1, "{words}: {said:#?}");
+            assert!(
+                said[0].contains(&format!(
+                    "of growth/answers with {words}, and no version of it serves"
+                )),
+                "{words}: {said:#?}"
+            );
+        }
+    }
+
+    const BATCH: &str =
+        "  batch:\n    shape: { prompt: 4000-30000, output: 500 }\n    sheddable: true\n";
+
+    /// The classes of the file of `growth/answers`, with `from` as `to`.
+    fn traffic(from: &str, to: &str) -> tenir_record::traffic::Traffic {
+        let file = include_str!(
+            "../../../fixtures/records/trees/models-accepted/workloads/growth/answers/workload.yaml"
+        );
+        assert!(file.contains(from));
+        let file: Workload = tenir_record::parse::from_yaml(&file.replace(from, to)).unwrap();
+        file.model.unwrap().traffic
+    }
+
+    /// The change that opens a model does nothing else, though the accepted
+    /// file asks for it.
+    #[test]
+    fn a_model_opens_with_the_words_it_was_proven_with() {
+        let id = "prove-growth-answers-5e4673b0-1";
+        let asks = |words: &str, change: &dyn Fn(&mut ModelWorkload)| {
+            let (mut base, mut head, _) = opened_with(id, PROOF);
+            change(accepted(&mut base));
+            change(accepted(&mut head));
+            let file = &head.workloads[&answers()].workload;
+            let versions = entry(&mut head.clone()).versions.clone();
+            *entry(&mut head) = PlacedModel::of(&answers(), file, versions).unwrap();
+            let said = faults(&base, &head);
+            assert_eq!(
+                said,
+                [format!(
+                    "lets the callers of growth/answers in and changes its {words} too: that change makes the version serve, with a weight of 100, and does nothing else"
+                )]
+            );
+        };
+        asks("callers", &|m| {
+            m.callers.pop();
+        });
+        asks("classes", &|m| {
+            m.traffic = traffic(BATCH, "");
+        });
+        asks("servedName", &|m| m.name = Some(gpu("other")));
+    }
+
+    /// Each class that is promised something has its own step in the proof,
+    /// and one that is promised nothing needs none.
+    #[test]
+    fn a_proof_has_a_step_for_each_class_with_an_slo() {
+        let id = "prove-growth-answers-5e4673b0-1";
+        let (mut base, mut head, _) = opened_with(id, PROOF);
+        for record in [&mut base, &mut head] {
+            accepted(record).traffic = traffic(
+                "  batch:",
+                "  documents:\n    shape: { prompt: 2000, output: 300 }\n    slo: { ttft: 5s, tpot: 80ms, goodput: 95% }\n  batch:",
+            );
+            let file = record.workloads[&answers()].workload.clone();
+            let versions = entry(record).versions.clone();
+            *entry(record) = PlacedModel::of(&answers(), &file, versions).unwrap();
+        }
+        assert_eq!(
+            faults(&base, &head),
+            [
+                "lets the callers of growth/answers in to version 5e4673b0, and its proof prove-growth-answers-5e4673b0-1 has no step for its class documents: a version serves from the change that records its passed proof, the changelog entry prove-growth-answers-5e4673b0-<number> with the outcome done and, for each class with an slo, a passed step named after the class"
+            ]
+        );
+        let both = PROOF.replace(
+            "outcome: done",
+            "  - id: documents\n    summary: s\n    startedAt: 2026-11-21T08:30:00Z\n    finishedAt: 2026-11-21T08:40:00Z\n    result: passed\noutcome: done",
+        );
+        let (_, other, key) = opened_with(id, &both);
+        head.changelog
+            .insert(key.clone(), other.changelog[&key].clone());
+        assert_eq!(faults(&base, &head), Vec::<String>::new());
+    }
+
+    /// A proof is one that ended well, and the last one of a version says
+    /// whether it is proven.
+    #[test]
+    fn the_last_proof_of_a_version_decides() {
+        let id = |n: u32| format!("prove-growth-answers-5e4673b0-{n}");
+        for outcome in ["undone", "declined", "failed"] {
+            let text = PROOF.replace("outcome: done", &format!("outcome: {outcome}"));
+            let (base, head, _) = opened_with(&id(1), &text);
+            let said = faults(&base, &head);
+            assert_eq!(said.len(), 1, "{said:#?}");
+            assert!(said[0].contains("-5e4673b0-1 did not pass"), "{said:#?}");
+        }
+        let failed = PROOF
+            .replace("result: passed", "result: failed")
+            .replace("outcome: done", "outcome: failed");
+        let open = PROOF.replace("outcome: done\n", "");
+        // (the number and text of one, the ones of another, what is said)
+        for (one, two, why) in [
+            ((1, PROOF), (2, failed.as_str()), Some("-2 did not pass")),
+            ((9, PROOF), (10, failed.as_str()), Some("-10 did not pass")),
+            ((1, PROOF), (2, open.as_str()), Some("-2 is not over")),
+            ((9, failed.as_str()), (10, PROOF), None),
+        ] {
+            let (base, mut head, _) = opened_with(&id(one.0), one.1);
+            let (_, other, key) = opened_with(&id(two.0), two.1);
+            head.changelog
+                .insert(key.clone(), other.changelog[&key].clone());
+            let said = faults(&base, &head);
+            match why {
+                None => assert_eq!(said, Vec::<String>::new()),
+                Some(why) => {
+                    assert_eq!(said.len(), 1, "{said:#?}");
+                    assert!(said[0].contains(why), "{said:#?}");
+                }
+            }
+        }
+    }
+
+    /// The team lowered its file, or moved it to another GPU, and took a
+    /// caller out: the caller goes, whatever the version that serves holds.
+    #[test]
+    fn a_caller_goes_though_the_file_allows_less_than_what_runs() {
+        for gpus in [
+            BTreeMap::from([(gpu(H100), 1)]),
+            BTreeMap::from([(gpu(L4), 2)]),
+        ] {
+            let mut base = tree("models-serving");
+            entry(&mut base).versions[0].gpu.count = 2;
+            accepted(&mut base).gpus = gpus.clone();
+            accepted(&mut base).callers.pop();
+            let mut head = base.clone();
+            entry(&mut head).callers.pop();
+            assert_eq!(faults(&base, &head), Vec::<String>::new());
+            // One that takes more is held to the file.
+            entry(&mut head).versions[0].replicas = 2;
+            let said = faults(&base, &head);
+            assert_eq!(said.len(), 1, "{said:#?}");
+            assert_eq!(
+                said[0],
+                if gpus.contains_key(&gpu(H100)) {
+                    "places growth/answers on 4 nvidia-h100-80gb, all its versions and copies together, and its accepted file allows 1: one copy of its version 5e4673b0 takes 2, so it needs a version with fewer in each copy, or have its team accept more under allocation.gpus"
+                } else {
+                    "places growth/answers on 4 nvidia-h100-80gb, a type that its accepted file does not name: as long as a version runs on nvidia-h100-80gb, the file names it under allocation.gpus"
+                }
+            );
+        }
+        // Two versions of one GPU each, where the file allows one.
+        let mut base = tree("models-serving");
+        let mut head = tree("models-beside");
+        for record in [&mut base, &mut head] {
+            accepted(record).gpus = BTreeMap::from([(gpu(H100), 1)]);
+        }
+        let said = faults(&base, &head);
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(
+            said[0].contains("allows 1: one copy of each of its versions takes 2, so it needs one version less, or have its team accept more"),
+            "{said:#?}"
+        );
+    }
+
+    /// A model that answers its callers keeps its classes: the file may
+    /// promise something else by now, and everything but that is placed.
+    #[test]
+    fn a_model_that_serves_keeps_the_classes_it_had() {
+        let mut base = tree("models-serving");
+        accepted(&mut base).traffic = traffic(BATCH, "");
+        let placed = |record: &mut Snapshot| {
+            let file = record.workloads[&answers()].workload.clone();
+            let versions = entry(record).versions.clone();
+            PlacedModel::of(&answers(), &file, versions).unwrap()
+        };
+        let mut head = base.clone();
+        *entry(&mut head) = placed(&mut head);
+        const REFUSED: &str = "changes the classes of growth/answers while it answers its callers: a new class or promise needs a proof first, and this release proves none for a model that serves. Its entry keeps the classes it had";
+        assert_eq!(faults(&base, &head), [REFUSED]);
+        // Not with a new version beside it either, which comes with the
+        // classes that the entry had.
+        let mut beside = head.clone();
+        let version = tree("models-beside").platforms[&lab()].models[0].versions[1].clone();
+        entry(&mut beside).versions.push(version);
+        assert_eq!(faults(&base, &beside), [REFUSED]);
+        entry(&mut beside).classes = entry(&mut base).classes.clone();
+        assert_eq!(faults(&base, &beside), Vec::<String>::new());
+        // A caller and a copy need no proof, and come and go.
+        accepted(&mut base).callers.pop();
+        let mut head = base.clone();
+        entry(&mut head).callers.pop();
+        entry(&mut head).versions[0].replicas = 2;
+        assert_eq!(faults(&base, &head), Vec::<String>::new());
+
+        // One on trial follows its file, and may be changed without it too.
+        let mut base = tree("models-proving");
+        accepted(&mut base).traffic = traffic(BATCH, "");
+        accepted(&mut base).callers.pop();
+        let mut head = base.clone();
+        *entry(&mut head) = placed(&mut head);
+        assert_eq!(faults(&base, &head), Vec::<String>::new());
+        entry(&mut head).classes = entry(&mut base).classes.clone();
+        assert_eq!(faults(&base, &head), Vec::<String>::new());
+        // Its first version comes with what the file promises, and so does
+        // another that takes its place.
+        let nothing = {
+            let mut nothing = base.clone();
+            nothing.platforms.get_mut(&lab()).unwrap().models.clear();
+            nothing
+        };
+        const OTHER: &str = "places growth/answers with another traffic than its accepted file";
+        assert_eq!(faults(&nothing, &head), [OTHER]);
+        let version = &mut entry(&mut head).versions[0];
+        version.max_model_len = 65_536;
+        version.id = version.computed_id();
+        assert_eq!(faults(&base, &head), [OTHER]);
+    }
+
+    /// The versions that stay are not held to the size of a node again: a
+    /// charter may have changed since, and a caller comes and goes anyway.
+    #[test]
+    fn a_version_that_stays_is_not_held_to_a_node_again() {
+        let mut base = tree("models-serving");
+        entry(&mut base).versions[0].gpu.count = 2;
+        accepted(&mut base).callers.pop();
+        let mut head = base.clone();
+        entry(&mut head).callers.pop();
+        assert_eq!(base.charters[&lab()].gpus[&gpu(H100)].per_node, 1);
+        assert_eq!(faults(&base, &head), Vec::<String>::new());
+        // One that comes is.
+        base.platforms.get_mut(&lab()).unwrap().models.clear();
+        let version = &mut entry(&mut head).versions[0];
+        (version.phase, version.weight) = (ModelPhase::Proving, 0);
+        let said = faults(&base, &head);
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(said[0].contains("and a node of lab has 1"), "{said:#?}");
+    }
+
+    /// The example that a team reads has a GPU that the team may use.
+    #[test]
+    fn a_team_reads_an_example_with_a_gpu_it_has() {
+        let mut record = tree("models-accepted");
+        let mut charter = record.charters[&lab()].clone();
+        let model = accepted(&mut record);
+        model.gpus.clear();
+        let growth = gpu("growth");
+        let shares = &mut charter.allocations.get_mut(&growth).unwrap().gpus;
+        shares.remove(&gpu(H100));
+        let said = how_to_complete(&answers(), model, &charter);
+        assert!(said.contains(L4) && !said.contains(H100), "{said}");
+        // Without a share, any that the charter describes.
+        charter.allocations.remove(&growth);
+        let said = how_to_complete(&answers(), model, &charter);
+        assert!(said.contains(H100), "{said}");
     }
 
     /// The gate as people meet it refuses the head of every model, whatever

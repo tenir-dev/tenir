@@ -1,9 +1,9 @@
-# support/triage calls the model, and the charter would no longer let it: ops read that the
-# model's own file still does.
+# support/triage may call the model once it opens, and the charter would no longer let it: ops
+# read that the model's own file still names it.
 base: models-accepted
 modelsServed: true
 author: avery
 approvals: []
 passes: true
 expect:
-  - { change: "charter lab changed: callers", outcome: allowed, why: "ops: avery is the author; callers.growth no longer lets support/triage call model growth/answers, and that caller keeps its access until growth takes it out of serve.callers in workloads/growth/answers/workload.yaml" }
+  - { change: "charter lab changed: callers", outcome: allowed, why: "ops: avery is the author; callers.growth no longer lets support/triage call model growth/answers, and workloads/growth/answers/workload.yaml still names it: Tenir lets it in when the model opens, unless growth takes it out of serve.callers, which ops can ask for" }
