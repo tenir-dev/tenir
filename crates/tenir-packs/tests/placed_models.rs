@@ -485,7 +485,8 @@ fn the_wait_for_a_checkpoint_ends() {
     assert!(sent.success());
     // By its own word: the first process of a container has no other end.
     assert_eq!(waiting.wait().unwrap().code(), Some(143));
-    assert!(stopped.elapsed() < Duration::from_secs(4));
+    // Its five seconds of sleep would take four more.
+    assert!(stopped.elapsed() < Duration::from_secs(3));
 
     std::fs::write(&file, "").unwrap();
     assert!(run().wait().unwrap().success());
