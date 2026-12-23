@@ -1,0 +1,6 @@
+---
+source: crates/tenir/tests/night.rs
+expression: said
+---
+agent-substrate is not pinned yet. To pin it at v1.0.1, merge #4: https://github.com/acme/record/pull/4
+Tenir is held on lab, so it moves nothing there now. Merge #4 yourself once the gate has passed.

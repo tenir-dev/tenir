@@ -181,7 +181,7 @@ impl Desk {
                 Some(people) => people.act(taken).await.unwrap_or_default(),
                 None => unreachable_line().into(),
             },
-            request => by_hand(request).into(),
+            request => by_hand(request, &taken.listing.cluster).into(),
         }
     }
 }
@@ -191,7 +191,7 @@ fn unreachable_line() -> String {
 }
 
 /// What to do instead, where Slack does not act in a person's name.
-fn by_hand(request: &Request) -> String {
+fn by_hand(request: &Request, cluster: &str) -> String {
     let instead = match request {
         Request::Declare { image, team, name } => format!(
             "A declaration is its team's to make. A member of {team} runs: tenir declare {image} --team {team} --name {name}"
@@ -205,10 +205,12 @@ fn by_hand(request: &Request) -> String {
         Request::Approve { change } => {
             format!("An approval is a person's own. Approve #{change} on GitHub.")
         }
-        Request::Hold => "Holding Tenir is for ops, in their own name. Run: tenir hold".to_owned(),
-        Request::Release => {
-            "Releasing Tenir is for ops, in their own name. Run: tenir release".to_owned()
-        }
+        Request::Hold => format!(
+            "Holding Tenir is for ops, in their own name. Run: tenir hold --cluster {cluster}"
+        ),
+        Request::Release => format!(
+            "Releasing Tenir is for ops, in their own name. Run: tenir release --cluster {cluster}"
+        ),
         Request::Run { .. }
         | Request::NewVersion { .. }
         | Request::Retire { .. }

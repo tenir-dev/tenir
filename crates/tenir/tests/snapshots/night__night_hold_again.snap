@@ -1,0 +1,5 @@
+---
+source: crates/tenir/tests/night.rs
+expression: said
+---
+Tenir is held on lab already. #3 changes nothing, so you can close it: https://github.com/acme/record/pull/3
