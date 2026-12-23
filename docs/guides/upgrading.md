@@ -94,7 +94,7 @@ Tenir's keeper tests run both cases against a local Git host. On a cluster, only
 
 ### Planning
 
-On each tick with nothing of Tenir's open, the keeper compares the version of each component in `platform.yaml` with the version its pack pins. A component at another version, with no change under way, gets an upgrade: the pack's upgrade steps, in the pack's order. Argo CD comes first; otherwise a component that needs others comes after them. Only one component changes at a time, and while one change waits for an approval, the keeper opens no other change.
+On each tick with nothing of Tenir's open, the keeper compares the version of each component in `platform.yaml` with the version its pack pins. A component at another version, with no change under way, gets an upgrade: the pack's upgrade steps, in the pack's order. Argo CD comes first; otherwise a component that needs others comes after them. Only one component changes at a time, and while one change waits for an approval, the keeper opens no other change. What only models need is the one exception: it changes after the rest, and nothing else waits for it.
 
 Every move takes every step, a move within one minor release, such as `v1.0.0` to `v1.0.1`, too. A pack can mark a step `minorOnly`, which such a move then leaves out; no pack of this release does.
 
@@ -314,6 +314,14 @@ From the release that places agents, `platform/<cluster>/platform.yaml` lists th
 - **An earlier release cannot read a platform file that lists an agent.** Its keeper stops on the record, as on any record it cannot read, and its gate fails every pull request.
 - **Tenir takes no placed agent off yet, and nobody may change the platform file by hand.** Taking an agent off comes with retiring, and the gate refuses any person's change to `platform.yaml` or to a generated file.
 - **So a roll back past this release with an agent placed needs a change that goes round the gate:** a change, merged without the gate, that takes every agent out of the platform file and its generated files, before you go back to the earlier release. With no agent placed, roll back as before.
+
+## A charter that names anything for models
+
+This release serves no model yet, and its charter can already hold what models need. `tenir init` writes none of it.
+
+- **Release 0.9.0 cannot read such a charter.** It refuses any of these: the classes `model-climb` and `model-expose` under `authority`, `gpus`, `checkpoints`, `gpus` or `proofs` in an allocation, `mustReuse.prometheus`, and a `mayRun` entry of type `model`.
+- **Its keeper stops on the record,** as on any record it cannot read, and its gate fails every pull request.
+- **So take all of it out of the charter before you go back to 0.9.0,** in a pull request that this release's gate still judges. With none of it in the charter, go back as before.
 
 ## A platform with tasks only gets a new installer image
 

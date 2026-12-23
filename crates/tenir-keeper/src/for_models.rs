@@ -9,7 +9,6 @@
 //! before, so that a moment when the API server does not answer neither
 //! closes a pull request nor opens one. What is still being served is the
 //! exception: nothing is removed on an old answer.
-
 //!
 //! Here too is the part of a tick that carries what only models need. It
 //! comes after everything else of the platform, and what holds it holds
@@ -196,6 +195,10 @@ where
     /// the change under way, then the plan's next. Nothing when there is
     /// nothing to do. A failure is a status here, so that a tick goes on past
     /// it with the rest.
+    ///
+    /// No tick comes here while a change of the rest is under way or held
+    /// back. Such a change may still go back whole, to the commit it began
+    /// from, and what had moved here meanwhile would go back with it.
     pub(crate) async fn models_part(
         &self,
         record: &Snapshot,
@@ -319,9 +322,7 @@ where
         let of = |marker: &InChange| {
             branch.starts_with(&format!("{}{}-", self.branch_prefix, marker.entry))
         };
-        if under_way
-            .and_then(|c| c.change.as_ref())
-            .is_some_and(|marker| of(marker))
+        if under_way.and_then(|c| c.change.as_ref()).is_some_and(of)
             || branch.ends_with("-declined")
         {
             return Ok(Leads::Still);

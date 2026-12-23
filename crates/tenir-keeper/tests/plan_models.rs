@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use tenir_cluster::for_models::{Seen, Served, There};
-use tenir_keeper::plan::{ForModels, Inputs, Issuer, Plan, plan};
+use tenir_keeper::plan::{ForModels, Inputs, Issuer, Part, Plan, part, plan};
 use tenir_packs::Index;
 use tenir_packs::render::{ArgoCd, render};
 use tenir_record::charter::WorkloadType;
@@ -135,10 +135,12 @@ fn said(plan: &Plan) -> &str {
 /// Nothing that models run on is planned, and `why` is said once.
 fn nothing_for_models(plan: &Plan, why: &str) {
     assert!(
-        said(plan).starts_with("No model is placed, and nothing more is installed for one: "),
+        said(plan).starts_with("No new model is placed, and nothing more is installed for one. "),
         "{:#?}",
         plan.blocked
     );
+    // Each reason is a sentence of its own, so its first letter is a capital.
+    let why = &why[1..];
     assert!(said(plan).contains(why), "{:#?}", plan.blocked);
     assert_eq!(installs(plan), ["argo-cd", "tenir"]);
     assert!(plan.no_model.as_deref().unwrap().contains(why));
@@ -460,7 +462,7 @@ fn a_reused_argo_cd_without_the_models_application_gets_no_model() {
     assert_eq!(plan.held.len(), 4);
     let why = said(&plan);
     assert!(
-        why.contains("the cluster's own Argo CD has no application tenir-models")
+        why.contains("The cluster's own Argo CD has no application tenir-models")
             && why.contains(
                 "`tenir install --cluster lab --repository https://github.com/acme/record.git --gitops argo-cd --charter charter/lab.yaml`"
             ),
@@ -592,6 +594,237 @@ fn what_models_run_on_leaves_after_the_last_model_kserve_before_cert_manager() {
         .components
         .retain(|c| c.name.as_str() != "cert-manager");
     assert!(planned(&record, &serving(&[])).is_empty());
+}
+
+/// `record` with the charter's pins.
+fn pinning(record: &Snapshot, pins: serde_json::Value) -> Snapshot {
+    let mut record = record.clone();
+    record.charters.get_mut(&lab()).unwrap().pins = serde_json::from_value(pins).unwrap();
+    record
+}
+
+/// A pin of one holds all four, on an empty cluster too, and the rest of the
+/// platform goes on.
+#[test]
+fn a_pin_of_one_at_another_version_holds_all_four() {
+    let record = accepted();
+    let first = planned(&record, &inputs(seen()));
+    let mut based = record.clone();
+    based.platforms.get_mut(&lab()).unwrap().components = first
+        .components
+        .iter()
+        .filter(|c| matches!(c.component.name.as_str(), "argo-cd" | "tenir"))
+        .map(|c| c.component.clone())
+        .collect();
+    for (pack, called) in [
+        ("cert-manager", "cert-manager"),
+        ("kserve", "KServe"),
+        ("model-door", "the door in front of models"),
+        ("prometheus", "Tenir's Prometheus"),
+    ] {
+        let version = Index::builtin()
+            .unwrap()
+            .get(pack)
+            .unwrap()
+            .pin
+            .version()
+            .to_owned();
+        let pin = |version: &str| {
+            serde_json::json!([
+                { "component": pack, "version": version, "until": "2027-01-31", "reason": "a change freeze" }
+            ])
+        };
+        let why = format!(
+            "the charter pins {called} at v0.0.1 until 2027-01-31 (a change freeze), and this release of Tenir serves models with {version} alone. Models start once the pin is gone, or names {version}"
+        );
+        let plan = planned(&pinning(&record, pin("v0.0.1")), &inputs(seen()));
+        nothing_for_models(&plan, &why);
+        assert_eq!(plan.held.len(), 4, "{pack}: {:#?}", plan.held);
+        // With the platform there and nothing of the four, the same.
+        let plan = planned(&pinning(&based, pin("v0.0.1")), &inputs(seen()));
+        assert!(plan.is_empty(), "{pack}: {plan:#?}");
+        assert!(said(&plan).contains(&why), "{}", said(&plan));
+        assert_eq!(plan.held.len(), 4, "{pack}");
+        // A pin at this release's own version holds nothing.
+        let plan = planned(&pinning(&record, pin(&version)), &inputs(seen()));
+        assert_eq!(plan.no_model, None, "{pack}: {:#?}", plan.blocked);
+        assert_eq!(installs(&plan).len(), 6, "{pack}");
+        // One in place at the pinned, older version holds the next model.
+        let mut older = running();
+        for component in &mut older.platforms.get_mut(&lab()).unwrap().components {
+            if component.name.as_str() == pack {
+                component.version = "v0.0.1".into();
+            }
+        }
+        let plan = planned(&pinning(&older, pin("v0.0.1")), &inputs(seen()));
+        assert!(plan.is_empty(), "{pack}: {plan:#?}");
+        assert!(
+            plan.no_model.as_deref().unwrap().contains(&why[1..]),
+            "{pack}"
+        );
+    }
+    // A pin of what the cluster has itself is a pin of nothing of Tenir's.
+    let theirs = inputs(Seen {
+        cert_manager: There::Usable {
+            version: "v1.12.0".into(),
+            namespace: "certs".into(),
+        },
+        ..seen()
+    });
+    let pinned = pinning(
+        &record,
+        serde_json::json!([{ "component": "cert-manager", "version": "v1.12.0" }]),
+    );
+    assert_eq!(planned(&pinned, &theirs).no_model, None);
+}
+
+/// Two reasons are two sentences, and neither hides the other.
+#[test]
+fn each_reason_reads_as_a_sentence_of_its_own() {
+    let record = pinning(
+        &accepted(),
+        serde_json::json!([{ "component": "model-door", "version": "v0.0.1" }]),
+    );
+    let plan = planned(
+        &record,
+        &inputs(Seen {
+            kserve: There::Unusable("the cluster has KServe v0.20.0. Bring it to v0.21.0".into()),
+            ..seen()
+        }),
+    );
+    assert!(
+        said(&plan).starts_with(
+            "No new model is placed, and nothing more is installed for one. The cluster has KServe v0.20.0. Bring it to v0.21.0. The charter pins the door in front of models at v0.0.1, "
+        ),
+        "{}",
+        said(&plan)
+    );
+    assert!(said(&plan).ends_with('.') && !said(&plan).ends_with(".."));
+}
+
+/// Ops said no to one: closed its first pull request, or left it after a
+/// failure. The four are held, and nothing else of the platform is.
+#[test]
+fn a_no_from_ops_to_one_holds_all_four() {
+    let record = accepted();
+    let mut declined = record.clone();
+    declined.changelog.insert(
+        (
+            lab(),
+            tenir_record::Id::new("install-cert-manager-v1-21-4").unwrap(),
+        ),
+        serde_json::from_value(serde_json::json!({
+            "kind": "ChangelogEntry", "version": "v1alpha1",
+            "summary": "Install cert-manager v1.21.4", "reason": "Models need it.",
+            "class": "platform-install", "undo": "revert",
+            "rule": { "field": "authority.platform-install", "authority": "ask" },
+            "openedAt": "2026-12-23T08:00:00Z", "outcome": "declined",
+        }))
+        .unwrap(),
+    );
+    let plan = planned(&declined, &inputs(seen()));
+    assert!(
+        said(&plan).contains(
+            "Ops declined the install of cert-manager v1.21.4, as changelog/lab/install-cert-manager-v1-21-4.yaml holds. Models start once that is taken back, as the list of closed changes says"
+        ),
+        "{}",
+        said(&plan)
+    );
+    // It stays in the plan, where the status finds how to take it back.
+    assert_eq!(installs(&plan), ["argo-cd", "tenir", "cert-manager"]);
+    assert_eq!(
+        plan.held.keys().collect::<Vec<_>>(),
+        ["kserve", "model-door", "prometheus"]
+    );
+
+    let mut left = record.clone();
+    left.decisions.insert(
+        tenir_record::Id::new("install-kserve-v0-21-0-controller-check").unwrap(),
+        serde_json::from_value(serde_json::json!({
+            "kind": "Decision", "version": "v1alpha1", "cluster": "lab",
+            "cause": "check/kserve/v0.21.0/controller", "owner": "ops",
+            "question": "Try again?", "openedAt": "2026-12-23T08:00:00Z",
+            "options": [
+                { "id": "retry", "summary": "Try again.", "cost": "None." },
+                { "id": "leave", "summary": "Leave it.", "cost": "No model." },
+            ],
+            "fallback": "KServe stays out.",
+            "answer": { "option": "leave", "by": "avery", "at": "2026-12-23T09:00:00Z" },
+        }))
+        .unwrap(),
+    );
+    let plan = planned(&left, &inputs(seen()));
+    assert!(
+        said(&plan)
+            .contains("The install of KServe v0.21.0 failed, and ops answered leave, so Tenir does not try that version again"),
+        "{}",
+        said(&plan)
+    );
+    assert_eq!(installs(&plan)[..2], ["argo-cd", "tenir"]);
+    assert!(!installs(&plan).contains(&"model-door"));
+    assert!(!installs(&plan).contains(&"prometheus"));
+}
+
+/// The keeper goes by its last answer for a while, and then says so.
+#[test]
+fn what_was_read_long_ago_is_still_used_and_is_said() {
+    let old = |seen: Seen| with(Some(ForModels::Old(Box::new(seen), "503".into())));
+    let plan = planned(&running(), &old(seen()));
+    assert!(plan.is_empty() && plan.no_model.is_none(), "{plan:#?}");
+    assert_eq!(
+        plan.blocked,
+        [
+            "The keeper cannot read any more what the cluster has of what models run on (503). It goes by its last answer, and removes nothing of it, until it can."
+        ]
+    );
+}
+
+/// Each part of the plan holds its own components, settings and images.
+#[test]
+fn the_models_part_and_the_rest_of_the_plan_ask_for_their_own_images() {
+    let mut record = tree("agents");
+    let platform = record.platforms.get_mut(&lab()).unwrap();
+    platform.components.clear();
+    platform.workloads.clear();
+    platform.agents.clear();
+    let models = accepted();
+    let charter = record.charters.get_mut(&lab()).unwrap();
+    charter
+        .may_run
+        .extend(models.charters[&lab()].may_run.iter().cloned());
+    charter.must_reuse.registry = None;
+    charter.registry = serde_json::from_value(serde_json::json!({
+        "wraps": "registry.example.com/wraps", "mirror": "registry.example.com/mirror",
+        "pushSecret": "push",
+    }))
+    .unwrap();
+    record.workloads.extend(models.workloads);
+    let packs = Index::builtin().unwrap();
+    let of = |which| part(which, &record, &lab(), &packs, &inputs(seen()));
+    let all = of(Part::All);
+    let (rest, models) = (of(Part::Platform), of(Part::Models));
+    assert_eq!(
+        installs(&models),
+        ["cert-manager", "kserve", "model-door", "prometheus"]
+    );
+    assert!(installs(&rest).contains(&"agent-substrate"));
+    assert!(
+        installs(&rest)
+            .iter()
+            .all(|n| !installs(&models).contains(n))
+    );
+    assert_eq!(
+        all.components.len(),
+        rest.components.len() + models.components.len()
+    );
+    assert_eq!(all.held, rest.held);
+    let asks = |plan: &Plan, name: &str| plan.copies.iter().any(|c| c.to.contains(name));
+    for image in ["llmisvc-controller", "cert-manager-controller"] {
+        assert!(asks(&models, image), "{image}: {:#?}", models.copies);
+        assert!(!asks(&rest, image), "{image}: {:#?}", rest.copies);
+    }
+    assert!(asks(&rest, "substrate"), "{:#?}", rest.copies);
+    assert!(!asks(&models, "substrate"), "{:#?}", models.copies);
 }
 
 /// While a model is placed, all of it stays, whatever became of its file

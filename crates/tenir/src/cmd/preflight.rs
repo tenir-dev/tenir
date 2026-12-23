@@ -908,17 +908,28 @@ fn for_models_judged(index: &Index, observed: &Observed, judging: Judging<'_>) -
         ),
     }
     let namespaces = observed.collection.namespaces.value();
+    let needed = |pack: &str| judging.needs.is_none_or(|needs| needs.contains(pack));
     for (pack, namespace, what) in OWN_NAMESPACES {
+        if !needed(pack) {
+            continue;
+        }
         if namespaces.is_some_and(|all| all.iter().any(|n| n.name == namespace)) {
             judged.theirs.push(pack);
             judged.there.push(what.to_owned());
         }
     }
     // A pin counts for what Tenir would install, not for what is used.
-    for pin in judging.charter.iter().flat_map(|charter| &charter.pins) {
+    let today = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
+    let pins = judging.charter.iter().flat_map(|charter| &charter.pins);
+    for pin in pins.filter(|p| {
+        p.until
+            .as_ref()
+            .is_none_or(|u| u.as_str() >= today.as_str())
+    }) {
         let pack = only_for_models(index)
             .into_iter()
-            .filter(|pack| *pack == pin.component.as_str() && !judged.theirs.contains(pack))
+            .filter(|pack| *pack == pin.component.as_str())
+            .filter(|pack| needed(pack) && !judged.theirs.contains(pack))
             .find_map(|pack| index.get(pack));
         if let Some(pack) = pack.filter(|pack| pack.pin.version() != pin.version) {
             judged.also.push(format!(
@@ -944,11 +955,15 @@ fn models_line(
     let packs = only_for_models(index);
     let held: Vec<String> = findings
         .iter()
-        .filter(|f| f.status != Status::Met && packs.contains(&f.pack.as_str()))
-        .filter(|f| {
-            // Any other requirement of these packs does not keep the plan
-            // from installing them.
-            f.id.as_str() == "one-there" || f.id.as_str() == "default-storage-class"
+        .filter(|f| packs.contains(&f.pack.as_str()))
+        // What the plan holds back too: one that is in the way or could not
+        // be read, and no default StorageClass. That one is there and its
+        // quota is not known keeps nothing back, nor does any other
+        // requirement of these packs.
+        .filter(|f| match f.id.as_str() {
+            "one-there" => f.status != Status::Met,
+            "default-storage-class" => f.status == Status::NotMet,
+            _ => false,
         })
         .map(|f| format!("{}/{}", f.pack, f.id))
         .collect();
