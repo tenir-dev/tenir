@@ -497,7 +497,7 @@ fn the_guard_holds_the_keeper_s_jobs() {
     );
     let binding: ValidatingAdmissionPolicyBinding =
         typed(&object(&tree, FETCH, "ValidatingAdmissionPolicyBinding"));
-    let binding = binding.spec.unwrap();
+    let binding = binding.spec;
     assert_eq!(binding.policy_name, GUARD);
     assert_eq!(binding.validation_actions, ["Deny"]);
     assert_eq!(objects(&tree, FETCH).len(), 4);
@@ -556,6 +556,7 @@ fn the_guard_refuses_every_other_job() {
     let refused_by = |at: &str, value: Value| {
         let mut bad = good.clone();
         let (parent, field) = at.rsplit_once('/').unwrap();
+        let field = field.replace("~1", "/");
         let parent = bad.pointer_mut(parent).unwrap_or_else(|| panic!("no {at}"));
         match parent {
             Value::Array(items) => match field.parse::<usize>().unwrap() {
@@ -563,9 +564,9 @@ fn the_guard_refuses_every_other_job() {
                 _ => items.push(value),
             },
             _ if value.is_null() => {
-                parent.as_object_mut().unwrap().remove(field);
+                parent.as_object_mut().unwrap().remove(&field);
             }
-            _ => parent[field] = value,
+            _ => parent[&field] = value,
         }
         refusals(&policy, "CREATE", &bad)
     };
