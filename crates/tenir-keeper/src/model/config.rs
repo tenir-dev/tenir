@@ -597,10 +597,14 @@ fn count(
         of.last = own - of.every;
         return Ok((of, None));
     }
-    let mixed = settings
-        .text_part()
-        .iter()
-        .any(|(name, value)| !value.is_null() && MIXED.iter().any(|m| name.starts_with(m)));
+    // A list that says 1, for full attention, of every layer.
+    let alike = |value: &Value| {
+        let each = value.as_array().filter(|of| of.len() >= layers as usize);
+        each.is_some_and(|of| of.iter().all(|kind| kind == 1))
+    };
+    let mixed = settings.text_part().iter().any(|(name, value)| {
+        !value.is_null() && !alike(value) && MIXED.iter().any(|m| name.starts_with(m))
+    });
     if mixed {
         of.perhaps = own;
         of.state = true;
@@ -658,11 +662,14 @@ fn kv_cache(
         (None, Some(_)) => (CacheType::Bits16, CacheType::Fp8),
     };
     if of_type.is_none() {
-        unsure = Some(if sparse {
-            "how it keeps its cache depends on the GPU".into()
+        let why = if sparse {
+            "how it keeps its cache depends on the GPU"
+        } else if rank.is_some() {
+            "it compresses its cache and declares a type for it, and Tenir does not count both"
         } else {
-            "it declares a type for its cache that Tenir does not know".into()
-        });
+            "it declares a type for its cache that Tenir does not know"
+        };
+        unsure = Some(why.into());
     }
 
     // The layers that keep every token have heads of their own in Gemma 4.
@@ -880,11 +887,13 @@ mod tests {
             json!({ "mamba_d_state": 16 }),
             json!({ "full_attn_idxs": [1] }),
             json!({ "hybrid_override_pattern": "M*M*" }),
+            json!({ "attn_type_list": [1, 1, 0, 1] }),
         ] {
             let kv = read(small(more.clone())).unwrap().kv;
             assert_eq!((kv.most, kv.least), (vec![all(4)], vec![]), "{more}");
             assert!(kv.unsure.is_some() && kv.state, "{more}");
         }
+        assert_eq!(sure(json!({ "attn_type_list": [1, 1, 1, 1] })), [all(4)]);
         let window = json!({ "sliding_window": 1024 });
         let kv = read(small(window)).unwrap().kv;
         assert_eq!((kv.most, kv.least), (vec![all(4)], vec![last(4, 1024)]));
