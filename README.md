@@ -91,7 +91,7 @@ Everything outside Tenir's own namespaces reaches your cluster as a pull request
 - **No cluster-wide write access.** The keeper writes only in Tenir's own namespaces and the runs namespaces it renders. Everything else reaches the cluster as a merged commit.
 - **Runs in sandboxes.** Each run is an AX task in a gVisor sandbox, with a CPU and memory allocation from its team, and egress limited to the hosts and models its reach names.
 - **Secrets stay out of the model.** What the drafting engine reads is passed through a secret filter first; credentials reach a run only through the gateway that injects them.
-- **People stay in charge.** `tenir hold` stops every change at once, `tenir pin` keeps a component at a version, and every decision Tenir cannot take alone waits for the person the charter names.
+- **People stay in charge.** `tenir hold` stops every change once its pull request is merged, `tenir pin` keeps a component at a version, and every decision Tenir cannot take alone waits for the person the charter names.
 
 The [security model](docs/security-model.md) says exactly who may do what, and lists plainly what this release does not protect against.
 

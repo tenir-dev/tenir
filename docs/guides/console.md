@@ -58,7 +58,7 @@ Once the change is merged, Tenir renders the console's Deployment, its Service a
 ## What people do there
 
 - **Sign in with GitHub,** through your `tenir` app. Only a person who can read the record repository gets a session; anyone else is told so, with the repository's name. A session lasts eight hours, or until the console restarts.
-- **Look.** Home starts with what waits for the reader, in the words Slack uses for the same matter, then every workload by team, the reader's teams first. Each workload has a page with its card, its runs as a chart and a table, its proof and what Tenir is changing about it; a run's log is read from the cluster when someone opens it. The Platform page, the decisions, the changelog and a search cover the rest. The header says when the keeper last looked at the cluster, and when the keeper does not answer, the page says since when.
+- **Look.** Home starts with what waits for the reader, in the words Slack uses for the same matter, then every workload by team, the reader's teams first. Each workload has a page with its card, its runs as a chart and a table, its proof and what Tenir is changing about it; a run's log is read from the cluster when someone opens it. Home and the Platform page say what Tenir does now, and count what is open beside it: decisions, approvals, unmet workloads and changes that someone closed. The Platform page, the decisions, the changelog and a search cover the rest. The header says when the keeper last looked at the cluster, and when the keeper does not answer, the page says since when.
 - **Ask.** The ask box is on every page. The same agent as in Slack answers, with tools that only read, and says where its facts come from.
 - **Ask for things.** Anyone signed in may start a run of an accepted workload and have Tenir prepare a new version or a retirement, as its own pull request that the gate judges and a person the charter names approves on GitHub. The page follows the pull request.
 
@@ -74,7 +74,9 @@ console:
   actForPeople: true
 ```
 
-Then the console keeps a person's GitHub sign-in in its memory for as long as their session lasts, and what they ask for is done as them, as the CLI would do it: their own pull request at their private address, their own review. The charter is asked first, so an action it does not name them for opens nothing. Answering a decision, holding Tenir and retiring a workload ask once more before they count.
+Then the console keeps a person's GitHub sign-in in its memory for as long as their session lasts, and what they ask for is done as them, as the CLI would do it: their own pull request at their private address, their own review. The charter is asked first, so an action it does not name them for opens nothing. Answering a decision, holding Tenir and retiring a workload ask once more before they open anything.
+
+What they ask for counts once its pull request is merged, and the page says first what is so until then, such as "Tenir is not held on lab until #42 is merged." An answer, a hold, a release and a pin the console merges in their name, if the gate passes them within three minutes; after that, and for a new version or a retirement, they merge it on GitHub themselves. A declaration they accept once Tenir has drafted it.
 
 Without `actForPeople`, the console forgets a person's GitHub token as soon as it has checked who they are. Turning the switch off makes the console forget every sign-in it holds within twenty seconds.
 

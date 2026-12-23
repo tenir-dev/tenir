@@ -159,7 +159,7 @@ pub fn cannot_amend(request: &Request) -> Option<String> {
 
 /// Why a request needs the person's own name, where the console does not
 /// act in it: what to do instead.
-pub fn instead(request: &Request) -> String {
+pub fn instead(request: &Request, cluster: &str) -> String {
     if let Some(refused) = cannot_amend(request) {
         return refused;
     }
@@ -167,8 +167,8 @@ pub fn instead(request: &Request) -> String {
         Request::Decide { decision, option } => format!("tenir decide {decision} {option}"),
         Request::Accept { workload } => format!("tenir accept {workload}"),
         Request::Approve { change } => format!("approve #{change} on GitHub"),
-        Request::Hold => "tenir hold".to_owned(),
-        Request::Release => "tenir release".to_owned(),
+        Request::Hold => format!("tenir hold --cluster {cluster}"),
+        Request::Release => format!("tenir release --cluster {cluster}"),
         Request::Declare { image, team, name } => {
             format!("tenir declare {image} --team {team} --name {name}")
         }
@@ -184,7 +184,7 @@ pub fn instead(request: &Request) -> String {
 }
 
 /// The button for a request, or why there is none.
-pub fn button(request: &Request, acts: bool) -> Result<Button, String> {
+pub fn button(request: &Request, acts: bool, cluster: &str) -> Result<Button, String> {
     let field = |k: &str, v: &str| (k.to_owned(), v.to_owned());
     // A change to the charter has no button: Tenir cannot make it.
     if let Some(refused) = cannot_amend(request) {
@@ -192,7 +192,7 @@ pub fn button(request: &Request, acts: bool) -> Result<Button, String> {
     }
     let in_own_name = request.needs_a_person() || matches!(request, Request::Declare { .. });
     if in_own_name && !acts {
-        return Err(instead(request));
+        return Err(instead(request, cluster));
     }
     let (label, fields) = match request {
         Request::Run { workload } => (
@@ -299,7 +299,7 @@ fn parts(answer: &Answer) -> Vec<Part> {
 pub const NO_MODEL: &str = "No model is set up for this cluster, so Tenir cannot answer questions here. The pages show everything it keeps.";
 
 /// An answer as the page shows it.
-pub fn shown(asked: &Asked, acts: bool) -> Shown {
+pub fn shown(asked: &Asked, acts: bool, cluster: &str) -> Shown {
     match asked {
         Asked::Answer(answer) => {
             let sources: Vec<&str> = answer
@@ -308,7 +308,8 @@ pub fn shown(asked: &Asked, acts: bool) -> Shown {
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .collect();
-            let (button, why_not) = match answer.request.as_ref().map(|r| button(r, acts)) {
+            let (button, why_not) = match answer.request.as_ref().map(|r| button(r, acts, cluster))
+            {
                 Some(Ok(button)) => (Some(button), None),
                 Some(Err(why)) => (None, Some(why)),
                 None => (None, None),
@@ -464,7 +465,7 @@ pub async fn ask(
         page: Some(from.clone()),
     };
     let Some(agent) = console.agent.clone() else {
-        let shown = shown(&Asked::NoModel, acts);
+        let shown = shown(&Asked::NoModel, acts, &console.config.cluster);
         return if streamed {
             ndjson(vec![Streamed::Answer(shown)])
         } else {
@@ -487,7 +488,11 @@ pub async fn ask(
             drop(progress);
             let _ = forward.await;
             let _ = lines
-                .send(line(&Streamed::Answer(shown(&asked, acts))))
+                .send(line(&Streamed::Answer(shown(
+                    &asked,
+                    acts,
+                    &console.config.cluster,
+                ))))
                 .await;
         });
         let stream = lines_of(out);
@@ -508,7 +513,7 @@ pub async fn ask(
         &from,
         thread,
         question_text,
-        shown(&asked, acts),
+        shown(&asked, acts, &console.config.cluster),
     )
     .await
 }
@@ -624,7 +629,7 @@ mod tests {
         let run = Request::Run {
             workload: "growth/weekly-digest".into(),
         };
-        let b = button(&run, false).unwrap();
+        let b = button(&run, false, "lab").unwrap();
         assert_eq!(b.label, "Start a run of growth/weekly-digest");
         assert_eq!(b.fields[0], ("kind".to_owned(), "run".to_owned()));
         let version = Request::NewVersion {
@@ -632,16 +637,16 @@ mod tests {
             image: "ghcr.io/acme/triage:2".into(),
         };
         assert_eq!(
-            button(&version, false).unwrap().label,
+            button(&version, false, "lab").unwrap().label,
             "Prepare a new version of growth/triage"
         );
         let decide = Request::Decide {
             decision: "d1".into(),
             option: "raise".into(),
         };
-        let why = button(&decide, false).unwrap_err();
+        let why = button(&decide, false, "lab").unwrap_err();
         assert!(why.contains("tenir decide d1 raise"), "{why}");
-        assert!(button(&decide, true).is_ok());
+        assert!(button(&decide, true, "lab").is_ok());
         // Nobody's name makes a change to the charter Tenir's to make.
         let amend = Request::Amend {
             part: tenir_chat::CharterPart::Reach,
@@ -650,7 +655,7 @@ mod tests {
         };
         for acts in [false, true] {
             assert_eq!(
-                button(&amend, acts).unwrap_err(),
+                button(&amend, acts, "lab").unwrap_err(),
                 "I cannot change growth's reach: it is in the charter, which only ops change. Until they do, growth's reach stays as it is."
             );
         }
@@ -658,11 +663,15 @@ mod tests {
 
     #[test]
     fn a_model_that_fails_or_is_missing_reads_in_plain_words() {
-        assert_eq!(shown(&Asked::NoModel, false).failed.unwrap(), NO_MODEL);
+        assert_eq!(
+            shown(&Asked::NoModel, false, "lab").failed.unwrap(),
+            NO_MODEL
+        );
         assert_eq!(
             shown(
                 &Asked::Failed("it took longer than its 180s.".into()),
-                false
+                false,
+                "lab"
             )
             .failed
             .unwrap(),
