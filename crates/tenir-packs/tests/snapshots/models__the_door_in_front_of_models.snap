@@ -1116,7 +1116,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       connect_timeout: 2s
       load_assignment:
-        cluster_name: routes-829f431260646d5f2ec3083f8068b775a736886b3d0f20cf3de0faf23f7f5920
+        cluster_name: routes-4f9ec3d524526630dfc8398d55c906e83b162de1db6aea97e5c6b793173c534f
         endpoints:
         - lb_endpoints:
           - endpoint:
@@ -1124,7 +1124,7 @@ data:
                 socket_address:
                   address: "127.0.0.1"
                   port_value: 8081
-      name: routes-829f431260646d5f2ec3083f8068b775a736886b3d0f20cf3de0faf23f7f5920
+      name: routes-4f9ec3d524526630dfc8398d55c906e83b162de1db6aea97e5c6b793173c534f
       type: STATIC
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       circuit_breakers:
@@ -1489,9 +1489,9 @@ data:
           keepalive_interval: 2
           keepalive_probes: 3
           keepalive_time: 5
-    version_info: 829f431260646d5f2ec3083f8068b775a736886b3d0f20cf3de0faf23f7f5920
+    version_info: 4f9ec3d524526630dfc8398d55c906e83b162de1db6aea97e5c6b793173c534f
   routes-version: |
-    829f431260646d5f2ec3083f8068b775a736886b3d0f20cf3de0faf23f7f5920
+    4f9ec3d524526630dfc8398d55c906e83b162de1db6aea97e5c6b793173c534f
   routes.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
@@ -1511,13 +1511,13 @@ data:
               present_match: true
             - name: ":path"
               string_match:
-                exact: /routes/829f431260646d5f2ec3083f8068b775a736886b3d0f20cf3de0faf23f7f5920
+                exact: /routes/4f9ec3d524526630dfc8398d55c906e83b162de1db6aea97e5c6b793173c534f
             - name: ":method"
               string_match:
                 exact: GET
-            path: /routes/829f431260646d5f2ec3083f8068b775a736886b3d0f20cf3de0faf23f7f5920
+            path: /routes/4f9ec3d524526630dfc8398d55c906e83b162de1db6aea97e5c6b793173c534f
           route:
-            cluster: routes-829f431260646d5f2ec3083f8068b775a736886b3d0f20cf3de0faf23f7f5920
+            cluster: routes-4f9ec3d524526630dfc8398d55c906e83b162de1db6aea97e5c6b793173c534f
             prefix_rewrite: /ready
             timeout: 5s
         - match:
@@ -1597,7 +1597,7 @@ data:
                 regex: ^/[^/]+/[^/]+/v1/
               substitution: /v1/
             retry_policy:
-              host_selection_retry_max_attempts: 5
+              host_selection_retry_max_attempts: 64
               num_retries: 2
               retry_host_predicate:
               - name: envoy.retry_host_predicates.previous_hosts
@@ -1693,7 +1693,7 @@ data:
                 regex: ^/[^/]+/[^/]+/v1/
               substitution: /v1/
             retry_policy:
-              host_selection_retry_max_attempts: 5
+              host_selection_retry_max_attempts: 64
               num_retries: 2
               retry_host_predicate:
               - name: envoy.retry_host_predicates.previous_hosts
@@ -1769,7 +1769,7 @@ data:
                 regex: ^/[^/]+/[^/]+/v1/
               substitution: /v1/
             retry_policy:
-              host_selection_retry_max_attempts: 5
+              host_selection_retry_max_attempts: 64
               num_retries: 2
               retry_host_predicate:
               - name: envoy.retry_host_predicates.previous_hosts
@@ -1843,7 +1843,7 @@ data:
                 regex: ^/[^/]+/[^/]+/v1/
               substitution: /v1/
             retry_policy:
-              host_selection_retry_max_attempts: 5
+              host_selection_retry_max_attempts: 64
               num_retries: 2
               retry_host_predicate:
               - name: envoy.retry_host_predicates.previous_hosts
@@ -1930,7 +1930,7 @@ data:
                 regex: ^/[^/]+/[^/]+/v1/
               substitution: /v1/
             retry_policy:
-              host_selection_retry_max_attempts: 5
+              host_selection_retry_max_attempts: 64
               num_retries: 2
               retry_host_predicate:
               - name: envoy.retry_host_predicates.previous_hosts
@@ -1999,7 +1999,7 @@ data:
                 regex: ^/[^/]+/[^/]+/v1/
               substitution: /v1/
             retry_policy:
-              host_selection_retry_max_attempts: 5
+              host_selection_retry_max_attempts: 64
               num_retries: 2
               retry_host_predicate:
               - name: envoy.retry_host_predicates.previous_hosts
@@ -2057,7 +2057,7 @@ data:
                 regex: ^/[^/]+/[^/]+/v1/
               substitution: /v1/
             retry_policy:
-              host_selection_retry_max_attempts: 5
+              host_selection_retry_max_attempts: 64
               num_retries: 2
               retry_host_predicate:
               - name: envoy.retry_host_predicates.previous_hosts
@@ -2113,7 +2113,7 @@ data:
                 regex: ^/[^/]+/[^/]+/v1/
               substitution: /v1/
             retry_policy:
-              host_selection_retry_max_attempts: 5
+              host_selection_retry_max_attempts: 64
               num_retries: 2
               retry_host_predicate:
               - name: envoy.retry_host_predicates.previous_hosts
@@ -2216,7 +2216,7 @@ data:
                       - any: true
                       principals:
                       - any: true
-    version_info: 829f431260646d5f2ec3083f8068b775a736886b3d0f20cf3de0faf23f7f5920
+    version_info: 4f9ec3d524526630dfc8398d55c906e83b162de1db6aea97e5c6b793173c534f
 kind: ConfigMap
 metadata:
   annotations:
