@@ -53,6 +53,9 @@ images:
   storageInitializer: docker.io/kserve/storage-initializer:v0.21.0@sha256:3a3a6a8053478c8d8d90f96fc5e54c1892c07784102dda70104374d4f89a3672
   # The model server the preset runs: vLLM as llm-d builds it, for NVIDIA GPUs.
   server: ghcr.io/llm-d/llm-d-cuda:v0.9.0@sha256:094fb7bc018af54cb6a93999f72b0f38b7c89960f285f3718fbd95adc192fc27
+  # What says which of a model's pods should answer a request, one for each
+  # version. No file of this pack names it: Tenir renders it with the model.
+  router: ghcr.io/llm-d/llm-d-router-endpoint-picker:v0.10.0@sha256:2e516fa1310da7be59b82beb1445362139597d6d553ef04d546716abe3aaaa70
   # What asks the webhook. The same image as Agent Substrate's backup step.
   kubectl: registry.k8s.io/kubectl:v1.37.0@sha256:5ed410ebac5dc976cc717098994dcdb29bbbd38f6bd65f582311f5be4ba719cf
 requires:
