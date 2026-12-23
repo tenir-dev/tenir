@@ -1,0 +1,9 @@
+# support/triage calls the model, and the charter would no longer let it: ops read that the
+# model's own file still does.
+base: models-accepted
+modelsServed: true
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: callers", outcome: allowed, why: "ops: avery is the author; callers.growth no longer lets support/triage call model growth/answers, and that caller keeps its access until growth takes it out of serve.callers in workloads/growth/answers/workload.yaml" }

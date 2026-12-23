@@ -1,0 +1,10 @@
+# The callers come in to what was proven, and nothing else moves with them.
+base: models-proving
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed }
+  - { change: "changelog lab/prove-growth-answers-5e4673b0-1 added", outcome: allowed, why: "Tenir writes the changelog" }
+errors: ["lets the callers of growth/answers in and changes its replicas too"]

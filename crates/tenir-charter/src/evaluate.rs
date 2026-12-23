@@ -61,6 +61,29 @@ pub fn verdict(
     request: Request<'_>,
     packs: &dyn PackIndex,
 ) -> Report {
+    // A head that asks for a model is refused, before anything else is said
+    // of it, until something serves one.
+    let not_ready = crate::models::refusals(head.snapshot);
+    let errors: Vec<RecordError> = not_ready.iter().chain(head.errors).cloned().collect();
+    let head = Revision {
+        errors: &errors,
+        ..head
+    };
+    verdict_as_if_models_were_served(base, head, request, packs)
+}
+
+/// The verdict that [`verdict`] will give once something serves a model: all
+/// of it but the one refusal of [`crate::models`]. It is for the tests of
+/// the rules about models alone. No command, no setting and no field of the
+/// record leads here, and `tenir verify` runs the same cases and refuses
+/// every one of them.
+#[doc(hidden)]
+pub fn verdict_as_if_models_were_served(
+    base: Revision<'_>,
+    head: Revision<'_>,
+    request: Request<'_>,
+    packs: &dyn PackIndex,
+) -> Report {
     let judge = Judge {
         base: base.snapshot,
         head: head.snapshot,
@@ -78,13 +101,7 @@ pub fn verdict(
     // What the head's markers are, which needs the packs: a marker at its
     // component's version is the keeper's settings change's alone.
     let markers = crate::settings::settings_markers(head.snapshot, packs);
-    let head_errors: Vec<RecordError> = head
-        .errors
-        .iter()
-        .cloned()
-        .chain(markers)
-        .chain(crate::models::refusals(head.snapshot))
-        .collect();
+    let head_errors: Vec<RecordError> = head.errors.iter().cloned().chain(markers).collect();
     let errors: Vec<RevisionError> = [("base", base.errors), ("head", head_errors.as_slice())]
         .into_iter()
         .flat_map(|(revision, errors)| {
@@ -181,7 +198,20 @@ impl Judge<'_> {
                 let (Some(class), Some(undo)) = (c.class, c.undo) else {
                     return refused("the change has no class");
                 };
-                self.by_authority(charter, class, undo, None)
+                let mut needs = Vec::new();
+                if let Some(outcome) = self.authority_need(charter, class, undo, None, &mut needs) {
+                    return outcome;
+                }
+                // No setting of the table pays for a proof.
+                needs.extend(
+                    crate::model::proof_without_budget(charter, self.base, self.head, &c.change)
+                        .map(|why| self.need(Crew::Ops, charter, &why)),
+                );
+                let alone = match class.authority_class() {
+                    Some(ac) => format!("authority.{ac} is alone"),
+                    None => "allowed".to_owned(),
+                };
+                self.decide(needs, &alone)
             }
             Subject::PlatformNote { .. } => unreachable!("handled above for both authors"),
             Subject::Generated { .. } if !self.tenirs() => refused(
@@ -278,13 +308,24 @@ impl Judge<'_> {
                     if broken.len() == 1 { "s" } else { "" },
                 ));
             }
+            // They hold GPUs by what the charter says, so ops do not take
+            // that away under them by mistake.
+            if self.base.charters.len() == 1
+                && let Some(why) = crate::model::broken_by_charter(self.base, self.head, cluster)
+            {
+                return refused(why);
+            }
         }
-        match self.base.charters.get(cluster) {
-            None => no_charter(cluster),
-            Some(charter) => self.decide(
-                vec![self.need(Crew::Ops, charter, "only ops change the charter")],
-                "",
-            ),
+        let Some(charter) = self.base.charters.get(cluster) else {
+            return no_charter(cluster);
+        };
+        // What ops read, whether one of them approves the change or made it.
+        let kept = crate::model::callers_kept(self.base, self.head, cluster);
+        let with_kept = |why: String| [&[why], kept.as_slice()].concat().join("; ");
+        let why = with_kept("only ops change the charter".to_owned());
+        match self.decide(vec![self.need(Crew::Ops, charter, &why)], "") {
+            Outcome::Allowed { why } => allowed(with_kept(why)),
+            outcome => outcome,
         }
     }
 
@@ -340,14 +381,17 @@ impl Judge<'_> {
         let kind = workload.workload_type;
         let sandbox = kind.sandbox();
         if !charter.allows(kind, sandbox) {
-            return refused(format!(
-                "the charter of {} does not allow {kind}s{}",
-                charter.cluster,
-                match sandbox {
-                    Sandbox::Gvisor => " in gVisor sandboxes",
-                    Sandbox::None => "",
+            let cluster = &charter.cluster;
+            return refused(match sandbox {
+                Sandbox::Gvisor => {
+                    format!("the charter of {cluster} does not allow {kind}s in gVisor sandboxes")
                 }
-            ));
+                // A team that asks for a model reads what ops have to write.
+                Sandbox::None => format!(
+                    "the charter of {cluster} does not allow {kind}s: ask ops to add {{ type: {kind}, sandbox: {} }} to mayRun in charter/{cluster}.yaml, in a pull request of its own",
+                    sandbox.as_str()
+                ),
+            });
         }
         // Before what it still needs: a name that no draft mends.
         if kind.has_sessions() && w.name.as_str().contains("--") {
@@ -379,18 +423,21 @@ impl Judge<'_> {
                 team = w.team
             ));
         }
-        let reserved = workload
-            .serve
-            .iter()
-            .flat_map(|s| &s.callers)
-            .find_map(|c| match c {
-                Caller::Workload(r) => tenir_atespace(r.team.as_str()).map(|holds| (r, holds)),
-                Caller::Pod { .. } => None,
-            });
+        let reserved = callers_of(workload).iter().find_map(|c| match c {
+            Caller::Workload(r) => tenir_atespace(r.team.as_str()).map(|holds| (r, holds)),
+            Caller::Pod { .. } => None,
+        });
         if let Some((caller, holds)) = reserved {
+            let team = &caller.team;
+            let why = if kind == WorkloadType::Model {
+                format!("Tenir keeps the name {team} for itself, as the place {holds}")
+            } else {
+                format!(
+                    "its runs and sessions are actors of the atespace {team}, which Tenir names itself, {holds}"
+                )
+            };
             return refused(format!(
-                "it lists {caller} among its callers, and team {team} may not call agents: its runs and sessions are actors of the atespace {team}, which Tenir names itself, {holds}",
-                team = caller.team
+                "it lists {caller} among its callers, and team {team} may not call {kind}s: {why}"
             ));
         }
         if kind.has_sessions() && w.name.as_str().len() > AGENT_NAME_MAX {
@@ -401,8 +448,11 @@ impl Judge<'_> {
         }
         let missing = workload.missing(dir.scenarios.len());
         if !missing.is_empty() {
+            let how = workload.model.as_ref().map_or_else(String::new, |model| {
+                crate::model::how_to_complete(w, model, charter)
+            });
             return refused(format!(
-                "not ready to accept: it still needs {}",
+                "not ready to accept: it still needs {}{how}",
                 missing.join(", ")
             ));
         }
@@ -426,6 +476,9 @@ impl Judge<'_> {
             Change::WorkloadChanged { fields, .. } if fields.iter().all(|f| f == "allocation")
         );
         if let Some(why) = self.misplaced(w, dir, resize) {
+            return refused(why);
+        }
+        if let Some(why) = crate::model::misplaced(charter, self.head, dir) {
             return refused(why);
         }
         // Before ops are asked about the reach: no approval makes an agent's
@@ -781,26 +834,6 @@ impl Judge<'_> {
         self.decide(vec![ops], "")
     }
 
-    /// The outcome for a change that Tenir makes under the charter's
-    /// authority table. `owner` is the crew to ask for workload classes.
-    fn by_authority(
-        &self,
-        charter: &Charter,
-        class: ChangeClass,
-        undo: UndoKind,
-        owner: Option<&Crew>,
-    ) -> Outcome {
-        let mut needs = Vec::new();
-        if let Some(outcome) = self.authority_need(charter, class, undo, owner, &mut needs) {
-            return outcome;
-        }
-        let alone = match class.authority_class() {
-            Some(ac) => format!("authority.{ac} is alone"),
-            None => "allowed".to_owned(),
-        };
-        self.decide(needs, &alone)
-    }
-
     /// Adds the approval that the authority table asks for. Returns the
     /// outcome when the table refuses the change.
     fn authority_need(
@@ -991,6 +1024,15 @@ impl Judge<'_> {
     }
 }
 
+/// Who may call the workload: the callers of an agent or of a model.
+fn callers_of(workload: &Workload) -> &[Caller] {
+    match (&workload.model, &workload.serve) {
+        (Some(model), _) => &model.callers,
+        (None, Some(serve)) => &serve.callers,
+        (None, None) => &[],
+    }
+}
+
 /// What a workload asks for beyond its team's part of the charter, by class.
 fn beyond_charter(
     charter: &Charter,
@@ -1029,22 +1071,20 @@ fn beyond_charter(
             format!("beyond {team}'s reach: {}", beyond.join(", ")),
         ));
     }
-    if let Some(serve) = &workload.serve {
-        let outside: Vec<String> = serve
-            .callers
-            .iter()
-            .filter(|c| !charter.lets_call(team, c))
-            .map(Caller::to_string)
-            .collect();
-        if !outside.is_empty() {
-            out.push((
-                ChangeClass::Reach,
-                format!(
-                    "callers beyond what the charter lets call {team}'s agents: {}",
-                    outside.join(", ")
-                ),
-            ));
-        }
+    let outside: Vec<String> = callers_of(workload)
+        .iter()
+        .filter(|c| !charter.lets_call(team, c))
+        .map(Caller::to_string)
+        .collect();
+    if !outside.is_empty() {
+        out.push((
+            ChangeClass::Reach,
+            format!(
+                "callers beyond what the charter lets call {team}'s {}s: {}",
+                workload.workload_type,
+                outside.join(", ")
+            ),
+        ));
     }
     // The charter from the caller's side too: an agent that lists this
     // workload as a caller was approved on its own team's terms, and the
@@ -1066,6 +1106,11 @@ fn beyond_charter(
             ),
         ));
     }
+    if let Some(model) = &workload.model {
+        out.extend(crate::model::beyond_share(charter, team, model, others));
+    }
+    // A model has no allocation of this kind: its CPU and memory come with
+    // each GPU, from the charter's `gpus`, and are none of the team's.
     if let Some(a) = &workload.allocation {
         match charter.team_allocation(team) {
             None => out.push((ChangeClass::Allocation, format!("{team} has no allocation"))),

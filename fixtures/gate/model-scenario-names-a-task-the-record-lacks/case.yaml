@@ -1,0 +1,8 @@
+# The scenario has a task put its questions, and the record has no such task.
+base: models
+modelsServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers declared", outcome: refused, why: "scenario eval has the task growth/contract-eval put its questions to the model, and the record has no growth/contract-eval: the task comes first" }

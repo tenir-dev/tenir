@@ -1,0 +1,9 @@
+# Ops let those callers in.
+base: models
+head: model-caller-outside-charter
+modelsServed: true
+author: alice
+approvals: [avery]
+passes: true
+expect:
+  - { change: "workload growth/answers declared", outcome: allowed, why: "ops: approved by avery" }

@@ -1,0 +1,9 @@
+# The team retired the model already: what is left is for Tenir to do.
+base: models-retired
+head: model-charter-stops-allowing-models
+modelsServed: true
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: mayRun", outcome: refused, why: "It would break what is retired and still on the platform: model growth/answers: mayRun no longer allows models. Tenir takes it off first: make this change again after that" }

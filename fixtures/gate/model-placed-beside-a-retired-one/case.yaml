@@ -1,0 +1,10 @@
+# By the files alone, growth's models hold one H100 of its share of two. The retired one still
+# runs on both.
+base: models-retired
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/notes placed on lab", outcome: allowed, class: workload-same-version }
+errors: ["places growth/notes on 1 nvidia-h100-80gb, which makes 3 for all of growth's models on lab: the charter gives them 2 (allocations.growth.gpus), and their accepted files allow 1. growth/answers still runs on 2, and the record no longer accepts it: Tenir takes it off first"]
