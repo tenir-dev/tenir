@@ -79,7 +79,7 @@ Tenir's pack workflows build these images from upstream source and publish them,
 | `ax-server`, `ax-task-runner`, `ax-cli`, `ax-runner-layer` | AX at the pinned commit (`.github/workflows/pack-ax.yml`) | Apache-2.0 | `/usr/local/share/licenses/ax/LICENSE` |
 | `agent-substrate-installer` | `ate-setup` and `kubectl-ate` from Agent Substrate v1.0.1 (`packs/agent-substrate/installer/Dockerfile`) | Apache-2.0 | `/usr/local/share/licenses/agent-substrate/LICENSE` |
 
-Their base images, pinned by digest in the Dockerfiles (Alpine Linux and the Python image), and the images the packs pull unchanged from their publishers (Agent Substrate's, Argo CD's, PostgreSQL's, cert-manager's, KServe's, llm-d's, Envoy's), keep their own licences.
+Their base images, pinned by digest in the Dockerfiles (Alpine Linux and the Python image), and the images the packs pull unchanged from their publishers (Agent Substrate's, Argo CD's, PostgreSQL's, cert-manager's, KServe's, llm-d's, Envoy's, Prometheus's), keep their own licences.
 
 ## The Apache License, Version 2.0
 
