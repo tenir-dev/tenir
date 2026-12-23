@@ -834,9 +834,11 @@ fn router(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
     Ok(objects)
 }
 
-/// The volume of a model's checkpoints, as large as the charter's GPUs make
-/// it ([`Charter::checkpoints_mi`]).
-fn checkpoints(model: &PlacedModel, class: &str, charter: &Charter) -> Value {
+/// The volume of a model's checkpoints, as large as the model's entry says.
+/// The charter gave that size when the model came, and moves it no more: a
+/// volume never gets smaller, and one file that the cluster refuses would
+/// stop those of every team's models.
+fn checkpoints(model: &PlacedModel, class: &str, size: &Quantity) -> Value {
     json!({
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
@@ -848,7 +850,7 @@ fn checkpoints(model: &PlacedModel, class: &str, charter: &Charter) -> Value {
         "spec": {
             "accessModes": ["ReadWriteMany"],
             "storageClassName": class,
-            "resources": { "requests": { "storage": memory(charter.checkpoints_mi()) } },
+            "resources": { "requests": { "storage": memory(mi(size)) } },
         },
     })
 }
@@ -1017,17 +1019,31 @@ pub(super) fn render(
                 }
             }
         }
-        let fetched = model
-            .versions
-            .iter()
-            .any(|version| checkpoint_folder(&version.source).is_some());
-        if let Some(class) = making.storage_class().filter(|_| fetched) {
-            files.push((
+        let fetched = model.versions.iter().any(|v| charter.fetches(&v.source));
+        let class = making.storage_class().filter(|_| fetched);
+        let at = format!("{file}: models[{i}].volumeSize");
+        match (class, &model.volume_size) {
+            (Some(class), Some(size)) => files.push((
                 Tree::Models,
                 0,
                 format!("{folder}/checkpoints.yaml"),
-                vec![checkpoints(model, class, charter)],
-            ));
+                vec![checkpoints(model, class, size)],
+            )),
+            (Some(_), None) => errors.push(RenderError::new(
+                at,
+                "is missing, and the charter keeps the models' files in a volume (checkpoints.storageClass): it says how large the model's is",
+            )),
+            // A version that is still fetched there has its own error.
+            (None, Some(_))
+                if model
+                    .versions
+                    .iter()
+                    .any(|v| v.phase == ModelPhase::Fetching) => {}
+            (None, Some(_)) => errors.push(RenderError::new(
+                at,
+                "is there, and nothing goes into a volume: either the files are in one already, or the charter names no checkpoints.storageClass",
+            )),
+            (None, None) => {}
         }
     }
     let tenir_image = door::tenir_image(platform, packs);

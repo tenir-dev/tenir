@@ -62,6 +62,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::Version;
 use crate::agent::Caller;
+use crate::model::ModelVersion;
 use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate};
 use crate::values::{
@@ -1057,10 +1058,23 @@ impl Charter {
         self.checkpoint_class().is_some() && !source.is_a_volume()
     }
 
-    /// The size of a model's volume of files, in whole MiB: two of the
-    /// largest that one node's GPUs hold, the one that serves and the one
-    /// that takes over. A volume never gets smaller, so its size follows the
-    /// charter's GPUs and not the versions that run.
+    /// The size that the volume of a model's files has when the model comes,
+    /// written into its entry: none when Tenir fetches no file of these
+    /// versions. A version that comes later may raise it to what this gives
+    /// then, and nothing else moves it.
+    pub fn volume_size<'a>(
+        &self,
+        versions: impl IntoIterator<Item = &'a ModelVersion>,
+    ) -> Option<Quantity> {
+        let mut versions = versions.into_iter();
+        versions
+            .any(|v| self.fetches(&v.source))
+            .then(|| Quantity::of_mi(self.checkpoints_mi()))
+    }
+
+    /// The size that these GPUs give a model's volume of files, in whole MiB:
+    /// two of the largest that one node's GPUs hold, the one that serves and
+    /// the one that takes over.
     pub fn checkpoints_mi(&self) -> u64 {
         let largest = self
             .gpus

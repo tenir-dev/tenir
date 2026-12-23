@@ -207,6 +207,11 @@ impl Judge<'_> {
                     crate::model::proof_without_budget(charter, self.base, self.head, &c.change)
                         .map(|why| self.need(Crew::Ops, charter, &why)),
                 );
+                // Nor does any allow what only the volume's class can.
+                needs.extend(
+                    crate::model::volume_grows(charter, self.base, self.head, &c.change)
+                        .map(|why| self.need(Crew::Ops, charter, &why)),
+                );
                 let alone = match class.authority_class() {
                     Some(ac) => format!("authority.{ac} is alone"),
                     None => "allowed".to_owned(),

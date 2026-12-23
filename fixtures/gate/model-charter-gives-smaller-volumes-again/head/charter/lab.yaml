@@ -17,7 +17,7 @@ mayRun:
 gpus:
   nvidia-h100-80gb:
     nodes: { cloud.google.com/gke-accelerator: nvidia-h100-80gb }
-    memory: 40Gi
+    memory: 80Gi
     perNode: 1
     cpuPerGpu: "20"
     memoryPerGpu: 200Gi

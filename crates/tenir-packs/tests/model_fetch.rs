@@ -20,7 +20,7 @@ use tenir_packs::Index;
 use tenir_packs::render::model_fetch::{self, Fetch};
 use tenir_packs::render::{ArgoCd, Generated, RenderError, door, model, model_door, render};
 use tenir_record::model::ModelPhase;
-use tenir_record::values::{ModelSource, StorageClassName};
+use tenir_record::values::{ModelSource, Quantity, StorageClassName};
 use tenir_record::{Charter, Name, Platform, Snapshot};
 
 const NAMESPACE: &str = "tenir-models-support";
@@ -32,8 +32,21 @@ fn lab() -> Name {
     Name::new("lab").unwrap()
 }
 
-/// The record of the fixture, changed by `edit`.
+/// The record of the fixture, changed by `edit`. A model whose files are no
+/// longer fetched has no size of a volume, as the keeper would leave it.
 fn record(edit: impl Fn(&mut Platform, &mut Charter)) -> Snapshot {
+    as_written(|platform, charter| {
+        edit(platform, charter);
+        for model in &mut platform.models {
+            if charter.volume_size(&model.versions).is_none() {
+                model.volume_size = None;
+            }
+        }
+    })
+}
+
+/// The record of the fixture, changed by `edit` and by nothing else.
+fn as_written(edit: impl Fn(&mut Platform, &mut Charter)) -> Snapshot {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/packs/models");
     let (mut record, errors) = Snapshot::from_dir(&root).expect("readable");
     assert!(errors.is_empty(), "{errors:#?}");
@@ -134,10 +147,12 @@ fn a_version_that_is_fetched_holds_no_gpu() {
     assert!(paths(&tree).contains(&volume.to_owned()));
 }
 
-/// The door has no address, no route and no cluster of it, and lets no caller
-/// of it in. Beside a version that serves, that one keeps what it has.
+/// The door has no route to a version whose files are fetched, not even the
+/// one that a proof calls. The model has its address all the same, which says
+/// what it waits for, and lets in who may call it. Beside a version that
+/// serves, that one keeps what it has.
 #[test]
-fn the_door_knows_nothing_of_a_version_that_is_fetched() {
+fn the_door_says_that_a_model_s_files_are_fetched() {
     let doors = |tree: &Generated| -> String {
         let files = tree.files.iter();
         let of_door = files.filter(|(p, _)| p.to_string().contains("/door/"));
@@ -146,10 +161,14 @@ fn the_door_knows_nothing_of_a_version_that_is_fetched() {
     };
     let proving = doors(&rendered(|_, _| {}));
     let first = doors(&rendered(fetching));
-    assert!(proving.contains("support/triage") && proving.contains("triage-9667cf89"));
-    assert!(!first.contains("support/triage") && !first.contains("triage-9667cf89"));
-    // Nor does it say that such a model was retired.
-    assert!(!first.contains("was retired. Ask the team support"));
+    assert!(proving.contains("triage-9667cf89") && proving.contains("triage@9667cf89"));
+    assert!(!first.contains("9667cf89"), "{first}");
+    let says = "The model support/triage serves nobody yet: its files are still being fetched, which can take hours, and its first version is proven after that. Its address answers once that version has passed its proof.";
+    assert!(first.contains(says) && !proving.contains(says));
+    assert!(first.contains("model_being_proven"));
+    for untrue in ["is still being proven", "was retired. Ask the team support"] {
+        assert!(!first.contains(untrue), "{untrue}");
+    }
 
     let beside = |phase: ModelPhase| {
         doors(&rendered(move |platform, _| {
@@ -163,14 +182,14 @@ fn the_door_knows_nothing_of_a_version_that_is_fetched() {
     assert!(measured.contains("support-assistant-5e4673b0"));
     assert!(!fetched.contains("5e4673b0"), "{fetched}");
     assert!(fetched.contains("support-assistant-fa78ff25"));
-    // Whoever calls a model that has no address yet is let in later.
+    // Who may call it reads that sentence. The proof has nothing to call.
     let callers = |edit: &dyn Fn(&mut Platform, &mut Charter)| {
         let record = record(edit);
         let models = &record.platforms[&lab()].models;
         model_door::config(&models[1..], "https://issuer.example").callers
     };
     assert_eq!(callers(&|_, _| {}), ["support-apps", NAMESPACE]);
-    assert_eq!(callers(&fetching), Vec::<String>::new());
+    assert_eq!(callers(&fetching), ["support-apps"]);
 }
 
 /// What could not run is told before its files are fetched.
@@ -197,6 +216,51 @@ fn what_could_not_run_is_not_fetched() {
         }),
         nothing
     );
+}
+
+/// A volume has the size that the model's entry gives, whatever the charter
+/// would give a new one by now. An entry that gives none where there is a
+/// volume, or one where there is none, is an error.
+#[test]
+fn a_volume_is_as_large_as_its_model_says() {
+    let size = |edit: &dyn Fn(&mut Platform, &mut Charter)| {
+        let volume = object(
+            &rendered(edit),
+            "platform/lab/models/support/triage/checkpoints.yaml",
+            "PersistentVolumeClaim",
+        );
+        volume["spec"]["resources"]["requests"]["storage"].clone()
+    };
+    let gpus = |charter: &mut Charter, memory: &str| {
+        for gpu in charter.gpus.values_mut() {
+            gpu.memory = Quantity::parse(memory).unwrap();
+        }
+    };
+    assert_eq!(size(&|_, _| {}), "192Gi");
+    assert_eq!(size(&|_, c| gpus(c, "1Gi")), "192Gi");
+    assert_eq!(size(&|_, c| gpus(c, "900Gi")), "192Gi");
+    let larger = |p: &mut Platform, _: &mut Charter| {
+        p.models[1].volume_size = Some(Quantity::parse("2Ti").unwrap());
+    };
+    assert_eq!(size(&larger), "2Ti");
+
+    let why = |edit: &dyn Fn(&mut Platform, &mut Charter)| {
+        let errors = attempt(&as_written(edit)).expect_err("an error");
+        let texts: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        texts.join("\n")
+    };
+    assert_eq!(
+        why(&|p, _| p.models[1].volume_size = None),
+        "platform/lab/platform.yaml: models[1].volumeSize: is missing, and the charter keeps the models' files in a volume (checkpoints.storageClass): it says how large the model's is"
+    );
+    let nothing = "platform/lab/platform.yaml: models[1].volumeSize: is there, and nothing goes into a volume: either the files are in one already, or the charter names no checkpoints.storageClass";
+    assert_eq!(
+        why(&|p, _| {
+            p.models[1].versions[0].source = ModelSource::parse("pvc://acme/triage").unwrap();
+        }),
+        nothing
+    );
+    assert!(why(&|_, c| c.checkpoints = None).contains(nothing));
 }
 
 /// The files around a fetch are there only where one can be: the charter names
@@ -333,6 +397,70 @@ fn the_job_that_fetches_a_model() {
     insta::assert_snapshot!(serde_saphyr::to_string(&job).unwrap());
 }
 
+/// A fetch is told which folders of the volume belong to a version that the
+/// record places, in one order whatever the versions' is: it removes the
+/// others that Tenir made, and nothing else.
+#[test]
+fn a_fetch_keeps_the_files_of_every_placed_version() {
+    let two = |turned: bool| {
+        record(move |p, _| {
+            let versions = &mut p.models[0].versions;
+            versions[1].source =
+                ModelSource::parse("hf://Qwen/Qwen3-8B:1c925d64d72725edaf899c6cb9c377fd0709d9c5")
+                    .unwrap();
+            if turned {
+                versions.reverse();
+            }
+        })
+    };
+    let args = |record: &Snapshot, model: usize| {
+        let job = job_of(record, model, false).unwrap();
+        let args = &job["spec"]["template"]["spec"]["containers"][0]["args"];
+        serde_json::from_value::<Vec<String>>(args.clone()).unwrap()
+    };
+    let kept = ["--keep", "1c925d64d727", "--keep", "9c925d64d727"];
+    for (turned, into) in [(false, kept[1]), (true, kept[3])] {
+        let args = args(&two(turned), 0);
+        assert_eq!(
+            args[3..5],
+            ["--into".to_owned(), format!("/checkpoints/{into}")]
+        );
+        assert_eq!(args[5..], kept);
+    }
+    // Two versions of the same files have one folder, and files that are in a
+    // volume of the team's own have none.
+    assert_eq!(args(&record(|_, _| {}), 0)[5..], ["--keep", "9c925d64d727"]);
+    let mixed = record(|p, _| {
+        p.models[0].versions[0].source = ModelSource::parse("pvc://acme/qwen").unwrap();
+    });
+    assert_eq!(args(&mixed, 0)[5..], ["--keep", "9c925d64d727"]);
+
+    // A folder that is kept has a name that a fetch may remove once no
+    // version has it, and what is not Tenir's has none.
+    for model in [0, 1] {
+        let args = args(&two(false), model);
+        for folder in args[5..].iter().filter(|a| *a != "--keep") {
+            assert!(model_fetch::is_checkpoint_folder(folder), "{folder}");
+        }
+    }
+    for other in [
+        "lost+found",
+        "",
+        ".",
+        "..",
+        "9c925d64d72",
+        "9c925d64d7277",
+        "9C925D64D727",
+        "9c925d64d72g",
+        "9c925d64d72/",
+        "../5d64d7277",
+        ".9c925d64d72",
+        "tokenizer.js",
+    ] {
+        assert!(!model_fetch::is_checkpoint_folder(other), "{other}");
+    }
+}
+
 /// The same files have one Job, whichever version reads them, and files in
 /// another place have another.
 #[test]
@@ -432,6 +560,12 @@ fn refusals(policy: &Value, operation: &str, job: &Value) -> Vec<String> {
 /// The Job as the API server holds it when the guard reads it, with what it
 /// fills in itself.
 fn as_stored(mut job: Value) -> Value {
+    let metadata = &mut job["metadata"];
+    metadata["uid"] = json!("u");
+    metadata["resourceVersion"] = json!("7");
+    metadata["generation"] = json!(1);
+    metadata["creationTimestamp"] = json!("2026-12-23T12:00:00Z");
+    metadata["managedFields"] = json!([{ "manager": "tenir" }]);
     let spec = &mut job["spec"];
     spec["parallelism"] = json!(1);
     spec["completions"] = json!(1);
@@ -519,7 +653,9 @@ fn the_guard_admits_the_fetch_of_a_placed_version() {
         for signs_in in [false, true] {
             let job = job_of(&placed, model, signs_in).unwrap();
             assert_eq!(refusals(&policy, "CREATE", &job), none);
-            assert_eq!(refusals(&policy, "CREATE", &as_stored(job.clone())), none);
+            let stored = as_stored(job.clone());
+            assert_eq!(refusals(&policy, "CREATE", &stored), none);
+            assert_eq!(refusals(&policy, "UPDATE", &stored), none);
             assert_eq!(refusals(&policy, "DELETE", &job), none);
         }
     }
@@ -600,7 +736,15 @@ fn the_guard_refuses_every_other_job() {
             json!("/checkpoints/other"),
             what,
         ),
-        (format!("{CONTAINER}/args/5"), json!("--more"), what),
+        (format!("{CONTAINER}/args/7"), json!("--more"), what),
+        // Without its folder among those that are kept, the files of a version
+        // that serves would go.
+        (format!("{CONTAINER}/args/6"), json!("000000000000"), what),
+        (
+            format!("{CONTAINER}/args"),
+            json!(good.pointer(CONTAINER).unwrap()["args"].as_array().unwrap()[..5]),
+            what,
+        ),
         (format!("{CONTAINER}/args"), Value::Null, what),
         (
             format!("{POD}/serviceAccountName"),
@@ -640,6 +784,31 @@ fn the_guard_refuses_every_other_job() {
         ),
         (
             format!("{CONTAINER}/resources/requests/nvidia.com~1gpu"),
+            json!("1"),
+            container,
+        ),
+        (
+            format!("{CONTAINER}/resources/requests/cpu"),
+            json!("64"),
+            container,
+        ),
+        (
+            format!("{CONTAINER}/resources/requests/cpu"),
+            Value::Null,
+            container,
+        ),
+        (
+            format!("{CONTAINER}/resources/requests/memory"),
+            json!("1Ti"),
+            container,
+        ),
+        (
+            format!("{CONTAINER}/resources/limits/memory"),
+            json!("1Ti"),
+            container,
+        ),
+        (
+            format!("{CONTAINER}/resources/limits/cpu"),
             json!("1"),
             container,
         ),
@@ -721,6 +890,16 @@ fn the_guard_refuses_every_other_job() {
         ),
         ("/spec/successPolicy".into(), json!({ "rules": [] }), once),
         ("/spec/backoffLimitPerIndex".into(), json!(9), once),
+        (
+            format!("{POD}/terminationGracePeriodSeconds"),
+            json!(86_400),
+            pod,
+        ),
+        (
+            format!("{POD}/terminationGracePeriodSeconds"),
+            json!(0),
+            pod,
+        ),
         (format!("{POD}/dnsPolicy"), json!("None"), pod),
         (format!("{POD}/schedulerName"), json!("mine"), pod),
         (
@@ -756,6 +935,11 @@ fn the_guard_refuses_every_other_job() {
             labels,
         ),
     ];
+    for at in ["/metadata", "/spec/template/metadata"] {
+        wrong.push((format!("{at}/finalizers"), json!(["acme.dev/x"]), labels));
+        let owner = json!([{ "apiVersion": "v1", "kind": "ConfigMap", "name": "x", "uid": "u" }]);
+        wrong.push((format!("{at}/ownerReferences"), owner, labels));
+    }
     for at in ["/metadata/labels", "/spec/template/metadata/labels"] {
         for label in [
             "app.kubernetes.io~1managed-by",
@@ -777,6 +961,7 @@ fn the_guard_refuses_every_other_job() {
         "ports",
         "volumeDevices",
         "restartPolicy",
+        "restartPolicyRules",
     ] {
         wrong.push((format!("{CONTAINER}/{field}"), json!(["x"]), container));
     }
@@ -791,6 +976,8 @@ fn the_guard_refuses_every_other_job() {
             "capabilities",
             json!({ "drop": ["ALL"], "add": ["NET_ADMIN"] }),
         ),
+        ("capabilities", json!({})),
+        ("capabilities", json!({ "drop": ["CHOWN"] })),
         ("procMount", json!("Unmasked")),
         ("privileged", json!(true)),
         ("runAsUser", json!(0)),
@@ -828,7 +1015,14 @@ fn the_guard_refuses_every_other_job() {
         "affinity",
         "tolerations",
         "topologySpreadConstraints",
+        "schedulingGroup",
+        "priority",
         "priorityClassName",
+        "preemptionPolicy",
+        "readinessGates",
+        "os",
+        "overhead",
+        "setHostnameAsFQDN",
         "runtimeClassName",
         "resourceClaims",
         "resources",
@@ -880,6 +1074,337 @@ fn the_guard_refuses_every_other_job() {
     metadata.remove("name");
     metadata.insert("generateName".into(), json!("fetch-"));
     assert!(!refusals(&policy, "CREATE", &generated).is_empty());
+}
+
+/// Reads the names of a type's fields: it is what each type of Kubernetes
+/// asks a deserializer for first.
+struct Fields;
+
+#[derive(Debug)]
+struct Asked(&'static [&'static str]);
+
+impl std::fmt::Display for Asked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+impl std::error::Error for Asked {}
+
+impl serde::de::Error for Asked {
+    fn custom<T: std::fmt::Display>(said: T) -> Self {
+        panic!("{said}")
+    }
+}
+
+impl<'de> serde::Deserializer<'de> for Fields {
+    type Error = Asked;
+
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(
+        self,
+        _: &'static str,
+        fields: &'static [&'static str],
+        _: V,
+    ) -> Result<V::Value, Asked> {
+        Err(Asked(fields))
+    }
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Asked> {
+        panic!("not a type with fields")
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map enum identifier ignored_any
+    }
+}
+
+fn fields_of<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
+    match T::deserialize(Fields) {
+        Err(Asked(fields)) => fields,
+        Ok(_) => panic!("read from nothing"),
+    }
+}
+
+/// Every field that a Job can have in this version of Kubernetes is one that
+/// the guard speaks of, or is here with the reason that it does no harm. A
+/// field that a later version adds is neither, and fails this test.
+#[test]
+fn the_guard_knows_every_field_of_a_job() {
+    use k8s_openapi::api::batch::v1::{Job, JobSpec};
+    use k8s_openapi::api::core::v1 as core;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+    let tree = rendered(|_, _| {});
+    let policy = object(&tree, FETCH, "ValidatingAdmissionPolicy");
+    let rules = policy["spec"]["validations"].as_array().unwrap();
+    let rules: Vec<&str> = rules
+        .iter()
+        .map(|rule| rule["expression"].as_str().unwrap())
+        .collect();
+    let rules = rules
+        .join("\n")
+        .replace("object.spec.template.spec", "pod")
+        .replace("object.spec.template.metadata", "podMeta")
+        .replace("pod.containers[0]", "c")
+        .replace("pod.volumes[0]", "v")
+        .replace("c.volumeMounts[0]", "m");
+    let named = |at: &str, field: &str| {
+        let path = format!("{at}.{field}");
+        let whole = |c: Option<char>| !c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '.');
+        rules.match_indices(&path).any(|(i, _)| {
+            whole(rules[..i].chars().next_back())
+                && !rules[i + path.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+        })
+    };
+
+    let written = "the API server writes it, whatever the request says";
+    let made = "the Job's controller gives each pod its own";
+    let one_kind = "Kubernetes takes one kind for a volume, and the rule asks for a claim";
+    let one_source =
+        "Kubernetes takes one source for a value, and the rule asks for a Secret's key";
+    let sooner = "it can only end the fetch, or take its Job away, sooner";
+    let less = "it can only take from the pod what the fetch needs";
+    let volume = "it says how the files of the one volume become the group's, and gives no right";
+    let output = "it says where the container's last words and its terminal are";
+    type Walk<'a> = (
+        &'a str,
+        &'static [&'static str],
+        Vec<(&'a str, &'a [&'a str])>,
+    );
+    let walks: Vec<Walk<'_>> = vec![
+        (
+            "object",
+            fields_of::<Job>(),
+            vec![
+                ("the policy is on Jobs alone", &["apiVersion", "kind"]),
+                (written, &["status"]),
+            ],
+        ),
+        (
+            "object.metadata",
+            fields_of::<ObjectMeta>(),
+            vec![
+                ("nothing reads them of a Job", &["annotations"]),
+                (
+                    "the name is held, so nothing is made from it",
+                    &["generateName"],
+                ),
+                ("the policy is on one namespace", &["namespace"]),
+                (
+                    written,
+                    &[
+                        "creationTimestamp",
+                        "deletionGracePeriodSeconds",
+                        "deletionTimestamp",
+                        "generation",
+                        "managedFields",
+                        "resourceVersion",
+                        "selfLink",
+                        "uid",
+                    ],
+                ),
+            ],
+        ),
+        (
+            "object.spec",
+            fields_of::<JobSpec>(),
+            vec![
+                (
+                    "a Job of one pod is the same in both modes",
+                    &["completionMode"],
+                ),
+                (
+                    "it counts with backoffLimitPerIndex alone",
+                    &["maxFailedIndexes"],
+                ),
+                ("one pod at a time in either way", &["podReplacementPolicy"]),
+                (
+                    "without manualSelector the API server writes it",
+                    &["selector"],
+                ),
+                (sooner, &["ttlSecondsAfterFinished"]),
+                ("its own fields are below", &["template"]),
+            ],
+        ),
+        (
+            "podMeta",
+            fields_of::<ObjectMeta>(),
+            vec![(
+                made,
+                &[
+                    "creationTimestamp",
+                    "deletionGracePeriodSeconds",
+                    "deletionTimestamp",
+                    "generateName",
+                    "generation",
+                    "managedFields",
+                    "name",
+                    "namespace",
+                    "resourceVersion",
+                    "selfLink",
+                    "uid",
+                ],
+            )],
+        ),
+        (
+            "pod",
+            fields_of::<core::PodSpec>(),
+            vec![
+                (sooner, &["activeDeadlineSeconds"]),
+                (
+                    "it only adds the names of the namespace's Services",
+                    &["enableServiceLinks"],
+                ),
+            ],
+        ),
+        (
+            "pod.securityContext",
+            fields_of::<core::PodSecurityContext>(),
+            vec![
+                (volume, &["fsGroupChangePolicy", "seLinuxChangePolicy"]),
+                (
+                    "the image's user has no other group",
+                    &["supplementalGroupsPolicy"],
+                ),
+            ],
+        ),
+        (
+            "pod.securityContext.seccompProfile",
+            fields_of::<core::SeccompProfile>(),
+            vec![(
+                "it counts with the type Localhost alone",
+                &["localhostProfile"],
+            )],
+        ),
+        (
+            "c",
+            fields_of::<core::Container>(),
+            vec![
+                ("a name alone", &["name"]),
+                ("the image is held", &["imagePullPolicy"]),
+                (
+                    "it counts when a running pod gets another size",
+                    &["resizePolicy"],
+                ),
+                (
+                    output,
+                    &[
+                        "stdin",
+                        "stdinOnce",
+                        "terminationMessagePath",
+                        "terminationMessagePolicy",
+                        "tty",
+                    ],
+                ),
+            ],
+        ),
+        (
+            "c.resources",
+            fields_of::<core::ResourceRequirements>(),
+            vec![],
+        ),
+        (
+            "c.securityContext",
+            fields_of::<core::SecurityContext>(),
+            vec![],
+        ),
+        (
+            "c.securityContext.capabilities",
+            fields_of::<core::Capabilities>(),
+            vec![],
+        ),
+        (
+            "m",
+            fields_of::<core::VolumeMount>(),
+            vec![(less, &["readOnly", "recursiveReadOnly"])],
+        ),
+        ("e", fields_of::<core::EnvVar>(), vec![]),
+        (
+            "e.valueFrom",
+            fields_of::<core::EnvVarSource>(),
+            vec![(
+                one_source,
+                &[
+                    "configMapKeyRef",
+                    "fieldRef",
+                    "fileKeyRef",
+                    "resourceFieldRef",
+                ],
+            )],
+        ),
+        (
+            "e.valueFrom.secretKeyRef",
+            fields_of::<core::SecretKeySelector>(),
+            vec![("without it the fetch does not start", &["optional"])],
+        ),
+        (
+            "v",
+            fields_of::<core::Volume>(),
+            vec![(
+                one_kind,
+                &[
+                    "awsElasticBlockStore",
+                    "azureDisk",
+                    "azureFile",
+                    "cephfs",
+                    "cinder",
+                    "configMap",
+                    "csi",
+                    "downwardAPI",
+                    "emptyDir",
+                    "ephemeral",
+                    "fc",
+                    "flexVolume",
+                    "flocker",
+                    "gcePersistentDisk",
+                    "gitRepo",
+                    "glusterfs",
+                    "hostPath",
+                    "image",
+                    "iscsi",
+                    "nfs",
+                    "photonPersistentDisk",
+                    "portworxVolume",
+                    "projected",
+                    "quobyte",
+                    "rbd",
+                    "scaleIO",
+                    "secret",
+                    "storageos",
+                    "vsphereVolume",
+                ],
+            )],
+        ),
+        (
+            "v.persistentVolumeClaim",
+            fields_of::<core::PersistentVolumeClaimVolumeSource>(),
+            vec![(less, &["readOnly"])],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (at, fields, harmless) in walks {
+        assert!(!fields.is_empty(), "{at}");
+        let harmless: Vec<&str> = harmless
+            .iter()
+            .flat_map(|(_, f)| f.iter().copied())
+            .collect();
+        for field in fields {
+            match (named(at, field), harmless.contains(field)) {
+                (true, true) => wrong.push(format!("{at}.{field} is held, and listed as harmless")),
+                (false, false) => wrong.push(format!("{at}.{field} is neither held nor listed")),
+                _ => {}
+            }
+        }
+        for field in harmless.iter().filter(|field| !fields.contains(field)) {
+            wrong.push(format!("{at}.{field} is listed, and is no field of a Job"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The keeper deletes a fetch's Job, whatever became of its version, and no

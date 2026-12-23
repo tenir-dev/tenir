@@ -34,9 +34,11 @@
 //! **What a team promises is proven before it counts.** The classes of a model
 //! that answers its callers stay as they are.
 //!
-//! **A volume of files stays as it is.** Its class never changes and it never
-//! gets smaller, so a charter that says otherwise waits until the model is
-//! off.
+//! **A volume of files stays as it is.** Its class never changes, so a charter
+//! that says otherwise waits until the model is off. Its size is the entry's:
+//! the one that the charter gives when the model comes. Nothing of the
+//! charter moves it after that. A version that comes may raise it to what the
+//! charter gives then, and it never gets smaller.
 //!
 //! **A model leaves the platform** once the record no longer accepts it, and
 //! not before.
@@ -48,7 +50,7 @@ use tenir_record::charter::{Authority, AuthorityClass, Charter, WorkloadType};
 use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, Router};
 use tenir_record::scenario::Check;
 use tenir_record::snapshot::{RecordError, Snapshot, WorkloadDir};
-use tenir_record::values::WorkloadRef;
+use tenir_record::values::{Quantity, WorkloadRef};
 use tenir_record::workload::{Completeness, ModelWorkload, Workload};
 use tenir_record::{ChangeClass, Id, Name, changelog};
 
@@ -426,9 +428,10 @@ pub(crate) fn callers_kept(base: &Snapshot, head: &Snapshot, cluster: &Name) -> 
 }
 
 /// Why a change of the charter of `cluster` is refused for the volumes that
-/// hold the files of the placed models. The cluster changes no volume's class
-/// and makes none smaller, and a volume that comes under a model that runs
-/// holds nothing that its copies could start with.
+/// hold the files of the placed models. The cluster changes no volume's
+/// class, and a volume that comes under a model that runs holds nothing that
+/// its copies could start with. How large they are is the entries' to say, so
+/// no charter moves that.
 pub(crate) fn volumes_broken(base: &Snapshot, head: &Snapshot, cluster: &Name) -> Option<String> {
     let (was, now) = (base.charters.get(cluster)?, head.charters.get(cluster)?);
     let models = with_files(placed_models(head, cluster));
@@ -453,28 +456,20 @@ pub(crate) fn volumes_broken(base: &Snapshot, head: &Snapshot, cluster: &Name) -
             "checkpoints.storageClass would become {new}. {volumes} with the files of {names} {have} the class {old}, and a volume keeps the class it came with: {STUCK}. Ops can keep {old} there, or {retire}"
         )),
         (Some(old), None) => Some(format!(
-            "checkpoints.storageClass would go. {volumes} with the files of {names} {have} the class {old}, and without a class Tenir keeps no volume: every copy would start again and download its own files. Ops can keep {old} there, or {retire}"
+            "checkpoints.storageClass would go. {volumes} with the files of {names} {have} the class {old}, and without a class Tenir keeps no volume: each copy would download its own files, while it holds its GPUs. Ops can keep {old} there, or {retire}"
         )),
         (None, Some(new)) => Some(format!(
             "checkpoints.storageClass would come, as {new}. The copies of {names} downloaded their own files, and with a class each would start again and wait for a volume that nothing filled. Ops can leave the class out, or {retire}"
         )),
-        (Some(_), Some(_)) => {
-            let (before, after) = (was.checkpoints_mi(), now.checkpoints_mi());
-            (after < before).then(|| {
-                format!(
-                    "gpus would make the volume of a model's files {} instead of {}: it holds two of the largest model that one node's GPUs hold (memory times perNode). {volumes} with the files of {names} {have} {}, and a volume never gets smaller: {STUCK}. Ops can keep the GPU that the size comes from, or {retire}",
-                    amount(after),
-                    amount(before),
-                    amount(before)
-                )
-            })
-        }
+        (Some(_), Some(_)) => None,
     }
 }
 
 /// What a change of the charter of `cluster` does to the placed models that
-/// ops read before they approve it: which start again, which answer nobody
-/// meanwhile, and what a larger volume asks of its class.
+/// ops read before they approve it: which start again, and which answer
+/// nobody meanwhile. Whatever of the charter ends in the pod of a model
+/// server is here: a test of the renderer changes each of its fields and
+/// compares.
 pub(crate) fn moved_by_charter(base: &Snapshot, head: &Snapshot, cluster: &Name) -> Vec<String> {
     let (Some(was), Some(now)) = (base.charters.get(cluster), head.charters.get(cluster)) else {
         return Vec::new();
@@ -495,76 +490,85 @@ pub(crate) fn moved_by_charter(base: &Snapshot, head: &Snapshot, cluster: &Name)
         .filter(|(_, changed)| *changed)
         .map(|(field, _)| format!("gpus.{gpu}.{field}"))
         .collect();
-        if changed.is_empty() {
-            continue;
-        }
-        // The ones whose files are fetched have no copy yet.
-        let runs = |v: &&ModelVersion| match v.phase {
-            ModelPhase::Fetching => false,
-            ModelPhase::Proving | ModelPhase::Serving | ModelPhase::Leaving => {
-                v.gpu.kind == *gpu && v.replicas > 0
-            }
-        };
-        let restart: Vec<&PlacedModel> = placed
-            .iter()
-            .filter(|m| m.versions.iter().any(|v| runs(&v)))
-            .collect();
-        if restart.is_empty() {
-            continue;
-        }
-        let names = |models: &[&PlacedModel]| {
-            let names: Vec<String> = models.iter().map(|m| m.workload().to_string()).collect();
-            names.join(", ")
-        };
-        let mut said = format!(
-            "{} {}, so every copy of {} on {gpu} starts again, one at a time for each version",
-            changed.join(" and "),
-            if changed.len() == 1 {
-                "changes"
-            } else {
-                "change"
-            },
-            names(&restart)
-        );
-        // The only copy that answers is one of those.
-        let alone: Vec<&PlacedModel> = restart
-            .into_iter()
-            .filter(|m| {
-                let answering: Vec<&ModelVersion> = m
-                    .versions
-                    .iter()
-                    .filter(|v| v.weight > 0 && v.replicas > 0)
-                    .collect();
-                matches!(answering.as_slice(), [v] if v.replicas == 1 && runs(v))
-            })
-            .collect();
-        if !alone.is_empty() {
-            let has = match alone.len() {
-                1 => "has a single copy, and answers",
-                _ => "have a single copy each, and answer",
-            };
-            said.push_str(&format!(
-                ": {} {has} nobody until it runs again",
-                names(&alone)
-            ));
-        }
-        told.push(said);
+        let on = format!(" on {gpu}");
+        told.extend(start_again(placed, &changed, &on, |v| v.gpu.kind == *gpu));
     }
-    let kept = was.checkpoint_class().zip(now.checkpoint_class());
-    let (before, after) = (was.checkpoints_mi(), now.checkpoints_mi());
-    let models = with_files(placed);
-    if let Some((_, class)) = kept.filter(|(old, new)| old == new)
-        && before < after
-        && !models.is_empty()
-    {
-        told.push(format!(
-            "the volume with the files of each model grows from {} to {} ({}): the StorageClass {class} has to allow it, with allowVolumeExpansion: true, or the cluster refuses the change and Argo CD applies no team's models any more",
-            amount(before),
-            amount(after),
-            models.join(", ")
-        ));
+    // Where the nodes pull the server's image and the ones beside it from.
+    let mirror = |c: &Charter| c.registry().and_then(|r| r.mirror().cloned());
+    if mirror(was) != mirror(now) {
+        let field = if was.registry == now.registry {
+            "mustReuse.registry"
+        } else {
+            "registry.mirror"
+        };
+        told.extend(start_again(placed, &[field.to_owned()], "", |_| true));
+    }
+    // What KServe reads the files with, where each copy downloads its own.
+    let secret = |c: &Charter| c.checkpoints.as_ref().and_then(|c| c.read_secret.clone());
+    if now.checkpoint_class().is_none() && secret(was) != secret(now) {
+        let field = "checkpoints.readSecret".to_owned();
+        told.extend(start_again(placed, &[field], "", |v| {
+            !v.source.is_a_volume()
+        }));
     }
     told
+}
+
+/// What ops read of the models that start again when these fields of the
+/// charter change, `of` telling the versions whose pods they are in and `on`
+/// ending the names. None when no copy of such a version is there.
+fn start_again(
+    placed: &[PlacedModel],
+    changed: &[String],
+    on: &str,
+    of: impl Fn(&ModelVersion) -> bool,
+) -> Option<String> {
+    // The ones whose files are fetched have no copy yet.
+    let runs = |v: &ModelVersion| match v.phase {
+        ModelPhase::Fetching => false,
+        ModelPhase::Proving | ModelPhase::Serving | ModelPhase::Leaving => of(v) && v.replicas > 0,
+    };
+    let restart: Vec<&PlacedModel> = placed
+        .iter()
+        .filter(|m| m.versions.iter().any(&runs))
+        .collect();
+    if changed.is_empty() || restart.is_empty() {
+        return None;
+    }
+    let names = |models: &[&PlacedModel]| {
+        let names: Vec<String> = models.iter().map(|m| m.workload().to_string()).collect();
+        names.join(", ")
+    };
+    let mut said = format!(
+        "{} {}, so every copy of {}{on} starts again, one at a time for each version",
+        changed.join(" and "),
+        if changed.len() == 1 {
+            "changes"
+        } else {
+            "change"
+        },
+        names(&restart)
+    );
+    // The only copy that answers is one of those.
+    let alone: Vec<&PlacedModel> = restart
+        .into_iter()
+        .filter(|m| {
+            let mut answering = m.versions.iter().filter(|v| v.weight > 0 && v.replicas > 0);
+            let only = answering.next().filter(|_| answering.next().is_none());
+            only.is_some_and(|v| v.replicas == 1 && runs(v))
+        })
+        .collect();
+    if !alone.is_empty() {
+        let has = match alone.len() {
+            1 => "has a single copy, and answers",
+            _ => "have a single copy each, and answer",
+        };
+        said.push_str(&format!(
+            ": {} {has} nobody until it runs again",
+            names(&alone)
+        ));
+    }
+    Some(said)
 }
 
 /// The placed models whose files Tenir keeps in a volume, where the charter
@@ -576,15 +580,6 @@ fn with_files(models: &[PlacedModel]) -> Vec<String> {
         .filter(|m| m.versions.iter().any(|v| !v.source.is_a_volume()))
         .map(|m| m.workload().to_string())
         .collect()
-}
-
-/// An amount of memory or of a volume, from MiB, as people write it.
-fn amount(mi: u64) -> String {
-    if mi.is_multiple_of(1_024) {
-        format!("{}Gi", mi / 1_024)
-    } else {
-        format!("{mi}Mi")
-    }
 }
 
 /// Whether a version answers the model's callers.
@@ -643,6 +638,32 @@ pub(crate) fn proof_without_budget(
     Some(format!(
         "proving {proven} takes GPU time, and the charter gives {team} no budget for it (allocations.{team}.proofs), so ops approve what is proven: each version, more copies of one on trial, and other classes for it. Another try of the same asks nobody"
     ))
+}
+
+/// Why ops are asked for a change that makes the volume of a model's files
+/// larger: only its class can let that happen, and the class is theirs.
+pub(crate) fn volume_grows(
+    charter: &Charter,
+    base: &Snapshot,
+    head: &Snapshot,
+    change: &Change,
+) -> Option<String> {
+    let Change::WorkloadReplaced {
+        cluster, workload, ..
+    } = change
+    else {
+        return None;
+    };
+    let size = |record| {
+        find(placed_models(record, cluster), workload).and_then(|m| m.volume_size.as_ref())
+    };
+    let (before, after) = (size(base)?, size(head)?);
+    let class = charter.checkpoint_class()?;
+    (before < after).then(|| {
+        format!(
+            "the volume with the files of {workload} grows from {before} to {after}: the StorageClass {class} has to allow it, with allowVolumeExpansion: true, or the cluster refuses the change and Argo CD applies no team's models any more"
+        )
+    })
 }
 
 /// What the entries of `models` in the head may not be, against the base.
@@ -803,6 +824,7 @@ fn entry_faults(
             accepted.missing(dir.scenarios.len()).join(", ")
         )];
     };
+    let sizes = charter.and_then(|c| volume_fault(entry, was, c));
     let mut faults = match was {
         None => first_faults(entry, charter),
         // The version on trial goes alone: nothing that stays changes, so
@@ -811,6 +833,7 @@ fn entry_faults(
         Some(was) if without_proving(was).as_ref() == Some(entry) => return Vec::new(),
         Some(was) => move_faults(entry, was, charter, proof),
     };
+    faults.extend(sizes);
     // The versions stay as they are, so what the file asks of a version is
     // not this change's to meet: the file may ask for one that failed its
     // proof, and what it says of the callers is placed all the same.
@@ -905,6 +928,10 @@ fn answers(model: &PlacedModel) -> bool {
 fn without_proving(was: &PlacedModel) -> Option<PlacedModel> {
     let mut rest = was.clone();
     rest.versions.retain(|v| !v.phase.on_trial());
+    // Nothing is left in its volume when it was the only one fetched.
+    if rest.versions.iter().all(|v| v.source.is_a_volume()) {
+        rest.volume_size = None;
+    }
     (!rest.versions.is_empty() && rest.versions.len() < was.versions.len()).then_some(rest)
 }
 
@@ -954,6 +981,77 @@ fn comes_faults<'a>(
             }
         })
         .collect()
+}
+
+/// What is wrong with the size of the volume that Tenir fetches the model's
+/// files into. A model comes with the one that the charter gives. After that
+/// it is the model's: a charter that changes, up or down, moves no volume.
+fn volume_fault(
+    entry: &PlacedModel,
+    was: Option<&PlacedModel>,
+    charter: &Charter,
+) -> Option<String> {
+    let w = entry.workload();
+    let had = was.and_then(|was| was.volume_size.as_ref());
+    let given = charter.volume_size(&entry.versions);
+    let from = format!(
+        "two of the largest model that one node's GPUs hold (gpus.<type>.memory times perNode in charter/{}.yaml)",
+        charter.cluster
+    );
+    let (size, given): (&Quantity, Quantity) = match (&entry.volume_size, given) {
+        (None, None) => return None,
+        (None, Some(given)) => {
+            return Some(match had {
+                Some(had) => format!(
+                    "takes the volumeSize of {w} out, and its files are in that volume: it stays {had}"
+                ),
+                None => format!(
+                    "places {w} without a volumeSize, and Tenir fetches its files into a volume: the entry says how large it is, {given}, which is {from}"
+                ),
+            });
+        }
+        // That it is fetched for nothing is told already.
+        (Some(_), None)
+            if entry
+                .versions
+                .iter()
+                .any(|v| v.phase == ModelPhase::Fetching) =>
+        {
+            return None;
+        }
+        (Some(_), None) => {
+            return Some(format!(
+                "places {w} with a volumeSize, and Tenir fetches none of its files into a volume: leave it out"
+            ));
+        }
+        (Some(size), Some(given)) => (size, given),
+    };
+    let Some(had) = had else {
+        return (*size != given).then(|| {
+            format!(
+                "places {w} with a volume of {size}, and the charter gives it {given}: a model comes with {from}"
+            )
+        });
+    };
+    if size < had {
+        return Some(format!(
+            "makes the volume of {w} smaller, {size} instead of {had}: a volume never gets smaller, whatever the charter gives by now, so its size stays"
+        ));
+    }
+    let comes = entry.versions.iter().any(|v| {
+        charter.fetches(&v.source)
+            && was.is_some_and(|was| was.versions.iter().all(|b| !same_version(b, v)))
+    });
+    if size > had && !comes {
+        return Some(format!(
+            "makes the volume of {w} larger, {size} instead of {had}, and brings no version whose files go there: its size stays until one comes"
+        ));
+    }
+    (size > had && *size != given).then(|| {
+        format!(
+            "makes the volume of {w} larger, {size} instead of {had}, and the charter gives {given}: a version that comes keeps the size, or raises it to what the charter gives, {from}"
+        )
+    })
 }
 
 /// A model starts with none of the settings that are added to one that
@@ -1781,7 +1879,7 @@ mod tests {
             file.gpus = BTreeMap::from([(h100.clone(), 1)]);
             let (callers, classes) = (file.callers.clone(), {
                 let versions = Vec::new();
-                PlacedModel::of(&notes, &base.workloads[&notes].workload, versions)
+                PlacedModel::of(&notes, &base.workloads[&notes].workload, versions, None)
                     .unwrap()
                     .classes
             });
@@ -1794,6 +1892,7 @@ mod tests {
                 name: notes.name,
                 callers,
                 classes,
+                volume_size: None,
                 versions: vec![version],
             });
             (base, head)
@@ -1899,6 +1998,8 @@ mod tests {
         charter.checkpoints = tree("models-with-volumes").charters[&lab()]
             .checkpoints
             .clone();
+        let size = charter.volume_size(&entry(&mut tree(name)).versions);
+        entry(&mut record).volume_size = size;
         record
     }
 
@@ -2035,7 +2136,12 @@ mod tests {
         let model = file.workload.model.as_mut().unwrap();
         model.gpus = BTreeMap::from([(gpu("nvidia-h100-80gb"), 1)]);
         let version = tree("models-fetching").platforms[&lab()].models[0].versions[0].clone();
-        let placed = PlacedModel::of(&notes, &base.workloads[&notes].workload, vec![version]);
+        let placed = PlacedModel::of(
+            &notes,
+            &base.workloads[&notes].workload,
+            vec![version],
+            Some(quantity("160Gi")),
+        );
         let mut head = base.clone();
         let models = &mut head.platforms.get_mut(&lab()).unwrap().models;
         models.push(placed.unwrap());
@@ -2066,6 +2172,7 @@ mod tests {
             let version = &mut entry(&mut head).versions[0];
             (version.source, version.phase) = (volume.clone(), phase);
             version.id = version.computed_id();
+            entry(&mut head).volume_size = None;
             faults(&base, &head)
         };
         assert_eq!(comes(ModelPhase::Proving), Vec::<String>::new());
@@ -2299,7 +2406,7 @@ mod tests {
         );
         assert_eq!(
             judged(Some("a"), None, &serving).unwrap(),
-            "checkpoints.storageClass would go. The volume with the files of growth/answers has the class a, and without a class Tenir keeps no volume: every copy would start again and download its own files. Ops can keep a there, or make this change once its team has retired the model and Tenir has taken it off"
+            "checkpoints.storageClass would go. The volume with the files of growth/answers has the class a, and without a class Tenir keeps no volume: each copy would download its own files, while it holds its GPUs. Ops can keep a there, or make this change once its team has retired the model and Tenir has taken it off"
         );
         assert_eq!(
             judged(None, Some("b"), &serving).unwrap(),
@@ -2329,48 +2436,154 @@ mod tests {
         );
     }
 
-    /// The size of a volume follows the largest of the charter's GPUs, so it
-    /// is the size that is judged, and not which GPU changed.
+    /// The charter of `record` with other GPUs, whose largest node holds
+    /// `memory` in all.
+    fn with_gpus(record: &Snapshot, memory: &str) -> Snapshot {
+        let mut record = record.clone();
+        let charter = record.charters.get_mut(&lab()).unwrap();
+        let h100 = charter.gpus.get_mut(&gpu("nvidia-h100-80gb")).unwrap();
+        h100.memory = quantity(memory);
+        record
+    }
+
+    /// A charter that makes the volumes larger or smaller moves none that is
+    /// there, so a mistake is taken back as it was made.
     #[test]
-    fn a_volume_never_gets_smaller() {
-        let memory = |name: &'static str, amount: &'static str| {
-            move |charter: &mut Charter| {
-                charter.gpus.get_mut(&gpu(name)).unwrap().memory = quantity(amount);
-            }
-        };
+    fn a_charter_moves_no_volume() {
         let record = tree("models-serving-from-volumes");
-        let judged = |to: &dyn Fn(&mut Charter), record: &Snapshot| {
-            let (base, head) = charters(|_| {}, to, record);
-            (
-                volumes_broken(&base, &head, &lab()),
-                moved_by_charter(&base, &head, &lab()),
-            )
+        let (up, down) = (with_gpus(&record, "6400Gi"), with_gpus(&record, "40Gi"));
+        for (base, head) in [(&record, &up), (&up, &record), (&record, &down)] {
+            assert_eq!(broken_by_charter(base, head, &lab()), None);
+            assert_eq!(volumes_broken(base, head, &lab()), None);
+            assert_eq!(moved_by_charter(base, head, &lab()), Vec::<String>::new());
+            assert_eq!(faults(base, head), Vec::<String>::new());
+        }
+    }
+
+    /// A model comes with the volume that the charter gives, and with one
+    /// only when its files are fetched into it.
+    #[test]
+    fn a_model_comes_with_the_volume_of_the_charter() {
+        let base = tree("models-with-volumes");
+        let comes = |size: Option<&str>| {
+            let mut head = tree("models-fetching");
+            entry(&mut head).volume_size = size.map(quantity);
+            faults(&base, &head)
         };
-        let nothing = (None, Vec::new());
+        assert_eq!(comes(Some("160Gi")), Vec::<String>::new());
+        assert_eq!(comes(Some("163840Mi")), Vec::<String>::new());
+        const FROM: &str = "two of the largest model that one node's GPUs hold (gpus.<type>.memory times perNode in charter/lab.yaml)";
+        for other in ["80Gi", "192Gi"] {
+            assert_eq!(
+                comes(Some(other)),
+                [format!(
+                    "places growth/answers with a volume of {other}, and the charter gives it 160Gi: a model comes with {FROM}"
+                )]
+            );
+        }
         assert_eq!(
-            judged(&memory("nvidia-h100-80gb", "79Gi"), &record)
-                .0
-                .unwrap(),
-            "gpus would make the volume of a model's files 158Gi instead of 160Gi: it holds two of the largest model that one node's GPUs hold (memory times perNode). The volume with the files of growth/answers has 160Gi, and a volume never gets smaller: the cluster would refuse the change, and Argo CD would apply no team's models any more. Ops can keep the GPU that the size comes from, or make this change once its team has retired the model and Tenir has taken it off"
+            comes(None),
+            [format!(
+                "places growth/answers without a volumeSize, and Tenir fetches its files into a volume: the entry says how large it is, 160Gi, which is {FROM}"
+            )]
         );
-        // One that the size does not come from.
-        assert_eq!(judged(&memory("nvidia-l4", "20Gi"), &record), nothing);
-        let (broken, told) = judged(&memory("nvidia-h100-80gb", "96Gi"), &record);
-        assert_eq!(broken, None);
+        // Where the charter names no class, nothing is fetched into one.
+        let mut head = tree("models-proving");
         assert_eq!(
-            told,
+            faults(&tree("models-accepted"), &head),
+            Vec::<String>::new()
+        );
+        entry(&mut head).volume_size = Some(quantity("160Gi"));
+        assert_eq!(
+            faults(&tree("models-accepted"), &head),
             [
-                "the volume with the files of each model grows from 160Gi to 192Gi (growth/answers): the StorageClass standard-rwx has to allow it, with allowVolumeExpansion: true, or the cluster refuses the change and Argo CD applies no team's models any more"
+                "places growth/answers with a volumeSize, and Tenir fetches none of its files into a volume: leave it out"
             ]
         );
-        // Without a class, or without a model, there is no volume.
-        for to in ["79Gi", "96Gi"] {
-            let to = memory("nvidia-h100-80gb", to);
-            assert_eq!(judged(&to, &tree("models-serving")), nothing);
-            let mut none = record.clone();
-            none.platforms.get_mut(&lab()).unwrap().models.clear();
-            assert_eq!(judged(&to, &none), nothing);
+    }
+
+    /// The volume of a model that is there keeps its size. Only a version
+    /// that comes raises it, and to what the charter gives by then alone.
+    #[test]
+    fn a_volume_grows_with_a_version_and_never_shrinks() {
+        let sized = |name: &str, size: Option<&str>| {
+            let mut record = with_gpus(&on_volumes(name), "96Gi");
+            entry(&mut record).volume_size = size.map(quantity);
+            record
+        };
+        let serving = sized("models-serving", Some("160Gi"));
+        let beside = |size| {
+            let mut head = sized("models-beside", size);
+            entry(&mut head).versions[1].phase = ModelPhase::Fetching;
+            head
+        };
+        let nothing = Vec::<String>::new();
+        // With a version: as it was, or raised to what the charter gives.
+        assert_eq!(faults(&serving, &beside(Some("160Gi"))), nothing);
+        assert_eq!(faults(&serving, &beside(Some("192Gi"))), nothing);
+        for other in ["176Gi", "200Gi"] {
+            assert_eq!(
+                faults(&serving, &beside(Some(other))),
+                [format!(
+                    "makes the volume of growth/answers larger, {other} instead of 160Gi, and the charter gives 192Gi: a version that comes keeps the size, or raises it to what the charter gives, two of the largest model that one node's GPUs hold (gpus.<type>.memory times perNode in charter/lab.yaml)"
+                )]
+            );
         }
+        let smaller = "makes the volume of growth/answers smaller, 80Gi instead of 160Gi: a volume never gets smaller, whatever the charter gives by now, so its size stays";
+        assert_eq!(faults(&serving, &beside(Some("80Gi"))), [smaller]);
+        // And without one.
+        let alone = |size| faults(&serving, &sized("models-serving", size));
+        assert_eq!(alone(Some("160Gi")), nothing);
+        assert_eq!(alone(Some("80Gi")), [smaller]);
+        assert_eq!(
+            alone(Some("192Gi")),
+            [
+                "makes the volume of growth/answers larger, 192Gi instead of 160Gi, and brings no version whose files go there: its size stays until one comes"
+            ]
+        );
+        assert_eq!(
+            alone(None),
+            [
+                "takes the volumeSize of growth/answers out, and its files are in that volume: it stays 160Gi"
+            ]
+        );
+        // The move to the proof leaves it, as every move does.
+        let (mut base, mut head) = (beside(Some("160Gi")), beside(Some("192Gi")));
+        entry(&mut head).versions[1].phase = ModelPhase::Proving;
+        assert!(
+            faults(&base, &head)
+                .iter()
+                .any(|f| f.contains("and changes its volumeSize too"))
+        );
+        // It goes with the only version whose files were fetched.
+        let volume = ModelSource::parse("pvc://acme/qwen").unwrap();
+        for record in [&mut base, &mut head] {
+            let serves = &mut entry(record).versions[0];
+            serves.source = volume.clone();
+            serves.id = serves.computed_id();
+        }
+        entry(&mut head).versions.pop();
+        entry(&mut head).volume_size = None;
+        assert_eq!(faults(&base, &head), nothing);
+    }
+
+    /// Ops approve a volume that grows, whoever makes the change and whatever
+    /// the charter lets Tenir do alone.
+    #[test]
+    fn ops_read_that_a_volume_grows() {
+        let base = on_volumes("models-serving");
+        let mut head = on_volumes("models-beside");
+        let said = |head: &Snapshot| {
+            let charter = &base.charters[&lab()];
+            let change = changes(&base, head).pop().unwrap();
+            volume_grows(charter, &base, head, &change)
+        };
+        assert_eq!(said(&head), None);
+        entry(&mut head).volume_size = Some(quantity("192Gi"));
+        assert_eq!(
+            said(&head).unwrap(),
+            "the volume with the files of growth/answers grows from 160Gi to 192Gi: the StorageClass standard-rwx has to allow it, with allowVolumeExpansion: true, or the cluster refuses the change and Argo CD applies no team's models any more"
+        );
     }
 
     /// Ops read which models start again when what goes with a GPU changes,
@@ -2426,6 +2639,78 @@ mod tests {
             "{said:#?}"
         );
         assert_eq!(told(&more, &tree("models-fetching")), Vec::<String>::new());
+        // The only copy that answers is on GPUs that did not change: the ones
+        // that start again are those of the version that is proven.
+        let mut beside = tree("models-beside");
+        entry(&mut beside).versions[0].gpu.kind = gpu("nvidia-l4");
+        let said = told(&more, &beside);
+        assert!(
+            said[0].ends_with("one at a time for each version"),
+            "{said:#?}"
+        );
+    }
+
+    /// What is not a GPU's and ends in the server's pod restarts models too:
+    /// where the nodes pull its image from, and what KServe reads the files
+    /// with.
+    #[test]
+    fn a_charter_tells_who_starts_again_for_an_image_or_a_secret() {
+        let told = |was: &dyn Fn(&mut Charter), now: &dyn Fn(&mut Charter), record: &Snapshot| {
+            let (base, head) = charters(was, now, record);
+            moved_by_charter(&base, &head, &lab())
+        };
+        let nothing = Vec::<String>::new();
+        let same = |_: &mut Charter| {};
+        let older = |charter: &mut Charter| {
+            charter.must_reuse.registry =
+                Some(tenir_record::values::RegistryPath::parse("registry.acme.dev/tenir").unwrap());
+        };
+        let named = |text: &'static str| {
+            move |charter: &mut Charter| {
+                charter.registry = Some(serde_saphyr::from_str(text).unwrap());
+            }
+        };
+        let mirrored = named(
+            "{ wraps: registry.acme.dev/agents, mirror: registry.acme.dev/tenir, pushSecret: push }",
+        );
+        let serving = tree("models-serving");
+        let restarts = |field: &str| {
+            [format!(
+                "{field} changes, so every copy of growth/answers starts again, one at a time for each version: growth/answers has a single copy, and answers nobody until it runs again"
+            )]
+        };
+        assert_eq!(
+            told(&same, &mirrored, &serving),
+            restarts("registry.mirror")
+        );
+        assert_eq!(
+            told(&same, &older, &serving),
+            restarts("mustReuse.registry")
+        );
+        assert_eq!(told(&older, &mirrored, &serving), nothing);
+        let pull = named(
+            "{ wraps: registry.acme.dev/agents, mirror: registry.acme.dev/tenir, pushSecret: push, pullSecret: pull }",
+        );
+        assert_eq!(told(&mirrored, &pull, &serving), nothing);
+        assert_eq!(told(&same, &mirrored, &tree("models-fetching")), nothing);
+
+        let secret = |charter: &mut Charter| {
+            let checkpoints = charter.checkpoints.get_or_insert_default();
+            checkpoints.read_secret = Some(Name::new("other").unwrap());
+        };
+        assert_eq!(
+            told(&same, &secret, &serving),
+            restarts("checkpoints.readSecret")
+        );
+        // With a volume the servers read no Secret, and files in a volume of
+        // the team's own ask for none.
+        assert_eq!(
+            told(&same, &secret, &tree("models-serving-from-volumes")),
+            nothing
+        );
+        let mut volume = serving.clone();
+        entry(&mut volume).versions[0].source = ModelSource::parse("pvc://acme/qwen").unwrap();
+        assert_eq!(told(&same, &secret, &volume), nothing);
     }
 
     /// A node with fewer GPUs than one copy has takes the model's place away,
@@ -2754,7 +3039,7 @@ mod tests {
             change(accepted(&mut head));
             let file = &head.workloads[&answers()].workload;
             let versions = entry(&mut head.clone()).versions.clone();
-            *entry(&mut head) = PlacedModel::of(&answers(), file, versions).unwrap();
+            *entry(&mut head) = PlacedModel::of(&answers(), file, versions, None).unwrap();
             let said = faults(&base, &head);
             assert_eq!(
                 said,
@@ -2785,7 +3070,7 @@ mod tests {
             );
             let file = record.workloads[&answers()].workload.clone();
             let versions = entry(record).versions.clone();
-            *entry(record) = PlacedModel::of(&answers(), &file, versions).unwrap();
+            *entry(record) = PlacedModel::of(&answers(), &file, versions, None).unwrap();
         }
         assert_eq!(
             faults(&base, &head),
@@ -2953,7 +3238,7 @@ mod tests {
         let placed = |record: &mut Snapshot| {
             let file = record.workloads[&answers()].workload.clone();
             let versions = entry(record).versions.clone();
-            PlacedModel::of(&answers(), &file, versions).unwrap()
+            PlacedModel::of(&answers(), &file, versions, None).unwrap()
         };
         let mut head = base.clone();
         *entry(&mut head) = placed(&mut head);

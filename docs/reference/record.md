@@ -1153,6 +1153,7 @@ A model on the platform: what its accepted file says of its callers and of what 
 | `servedName` | `Name` | yes | The name that callers send as `model`, as it was accepted. |
 | `team` | `Name` | yes | The team that owns the model. |
 | `versions` | list of `ModelVersion` | yes | The versions that run: one, or two while one takes over from the other. |
+| `volumeSize` | `Quantity` | no | The size of the volume that Tenir fetches the model's files into, as the charter's GPUs gave it when the model came (`Charter::volume_size`). A volume never gets smaller, so it stays whatever becomes of the charter, and a version that comes may raise it. Left out when Tenir fetches no file of the model: the charter names no `checkpoints.storageClass`, or the files are in a volume already. Tenir writes it. |
 
 ### `PlatformKind`
 

@@ -75,6 +75,9 @@ enum Needed {
 /// The user of Tenir's image.
 const USER: u32 = 10_001;
 
+/// How long Kubernetes gives a pod to stop when nothing says otherwise.
+const GRACE_SECONDS: u32 = 30;
+
 /// The name of the volume in the fetch's pod.
 const VOLUME: &str = "checkpoints";
 
@@ -118,10 +121,24 @@ pub struct Fetch<'a> {
 }
 
 /// The Job that fetches a version's files into the volume of its model, in
-/// the namespace of the team's models. It runs `tenir model-fetch`, which
-/// writes the files into a folder of the volume, and [`super::model::FETCH_DONE`]
-/// last. An error says why there is nothing to fetch, or nothing to read it
-/// with.
+/// the namespace of the team's models. An error says why there is nothing to
+/// fetch, or nothing to read it with.
+///
+/// It runs `tenir model-fetch --source <source> --into <folder> --keep
+/// <folder>...`, which has to do this, in this order:
+///
+/// 1. It refuses an `--into` that is not `/checkpoints/` and one of the
+///    `--keep` folders, before it touches anything.
+/// 2. It removes the files of versions that are gone, so that the volume has
+///    room: each folder of the volume that [`is_checkpoint_folder`] knows and
+///    no `--keep` names. It takes [`super::model::FETCH_DONE`] out of a folder
+///    first, so that one half removed never passes for whole. It removes
+///    nothing else, at any depth: `lost+found`, a file, a link and a folder
+///    with any other name are not Tenir's, and stay.
+/// 3. When the `--into` folder has [`super::model::FETCH_DONE`], it ends.
+/// 4. It fetches [`super::model::FETCHED_FILES`] of the source into that
+///    folder, so that another user can read them, and writes
+///    [`super::model::FETCH_DONE`] last.
 pub fn fetch_job(fetch: &Fetch<'_>) -> Result<Job, String> {
     let Fetch {
         model,
@@ -178,7 +195,7 @@ pub fn fetch_job(fetch: &Fetch<'_>) -> Result<Job, String> {
     let mut container = json!({
         "name": "fetch",
         "image": tenir_image,
-        "args": arguments(source, &into),
+        "args": arguments(source, &into, &kept(model)),
         "resources": {
             "requests": { "cpu": cpu(FETCH_CPU_M), "memory": memory(FETCH_MEMORY_MI) },
             "limits": { "memory": memory(FETCH_MEMORY_MI) },
@@ -225,14 +242,33 @@ fn into(source: &ModelSource) -> Option<String> {
     Some(format!("{FETCH_DIR}/{}", checkpoint_folder(source)?))
 }
 
-fn arguments(source: &ModelSource, into: &str) -> [String; 5] {
-    [
+/// The folders of a model's volume that belong to the versions that the
+/// record places, in the order of their names.
+fn kept(model: &PlacedModel) -> BTreeSet<String> {
+    let sources = model.versions.iter().map(|v| &v.source);
+    sources.filter_map(checkpoint_folder).collect()
+}
+
+/// Whether a folder of a model's volume has the name that Tenir gives to one
+/// that it fetches into ([`checkpoint_folder`]): 12 characters of a commit or
+/// of a SHA-256. A fetch may remove no other.
+pub fn is_checkpoint_folder(name: &str) -> bool {
+    name.len() == 12 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// What the Job's command is told, which the guard holds it to.
+fn arguments(source: &ModelSource, into: &str, kept: &BTreeSet<String>) -> Vec<String> {
+    let mut arguments = vec![
         FETCH_COMMAND.to_owned(),
         "--source".to_owned(),
         source.as_str().to_owned(),
         "--into".to_owned(),
         into.to_owned(),
-    ]
+    ];
+    for folder in kept {
+        arguments.extend(["--keep".to_owned(), folder.clone()]);
+    }
+    arguments
 }
 
 /// The keys that read a source which asks for a sign-in.
@@ -409,7 +445,8 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
         .versions()
         .filter(|(_, v)| on.charter.fetches(&v.source))
         .filter_map(|(model, version)| {
-            let args: Vec<String> = arguments(&version.source, &into(&version.source)?)
+            let into = into(&version.source)?;
+            let args: Vec<String> = arguments(&version.source, &into, &kept(model))
                 .iter()
                 .map(|arg| quoted(arg))
                 .collect();
@@ -445,12 +482,19 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
             )
         }
     };
-    let amounts = |of: &str| {
+    // The API server writes an amount as `cpu` and `memory` do.
+    let amounts = |of: &str, amounts: &[(&str, String)]| {
+        let each: Vec<String> = amounts
+            .iter()
+            .map(|(name, amount)| format!("c.resources.{of}['{name}'] == {}", quoted(amount)))
+            .collect();
         format!(
-            "(!has(c.resources.{of}) || c.resources.{of}.all(k, k in {}))",
-            list(&["cpu", "memory"])
+            "has(c.resources.{of}) && size(c.resources.{of}) == {} && {}",
+            amounts.len(),
+            each.join(" && ")
         )
     };
+    let (fetch_cpu, fetch_memory) = (cpu(FETCH_CPU_M), memory(FETCH_MEMORY_MI));
     let labels = |at: &str| {
         format!(
             "has({at}.labels) && {at}.labels.all(k, k in {}) && {at}.labels['app.kubernetes.io/managed-by'] == 'tenir' && {at}.labels['tenir.dev/team'] == {} && {at}.labels['{}'] == '{}'",
@@ -492,24 +536,28 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
                         "ports",
                         "volumeDevices",
                         "restartPolicy",
+                        "restartPolicyRules",
                     ]
                 ),
-                amounts("requests"),
-                amounts("limits"),
+                amounts(
+                    "requests",
+                    &[("cpu", fetch_cpu.clone()), ("memory", fetch_memory.clone())]
+                ),
+                amounts("limits", &[("memory", fetch_memory.clone())]),
                 absent("c.volumeMounts[0]", &["subPath", "subPathExpr", "mountPropagation"]),
             )),
             match read_secret {
                 Some(secret) => format!(
-                    "the fetch's Job runs one container of Tenir's own image, with no command, hook, probe or port of its own, no GPU, nothing in its environment but the keys of the Secret {secret}, and the volume at {FETCH_DIR}"
+                    "the fetch's Job runs one container of Tenir's own image, with no command, hook, probe or port of its own, {fetch_cpu} CPU and {fetch_memory} of memory and no GPU, nothing in its environment but the keys of the Secret {secret}, and the volume at {FETCH_DIR}"
                 ),
                 None => format!(
-                    "the fetch's Job runs one container of Tenir's own image, with no command, hook, probe or port of its own, no GPU, nothing in its environment, and the volume at {FETCH_DIR}"
+                    "the fetch's Job runs one container of Tenir's own image, with no command, hook, probe or port of its own, {fetch_cpu} CPU and {fetch_memory} of memory and no GPU, nothing in its environment, and the volume at {FETCH_DIR}"
                 ),
             },
         ),
         (
             create(format!(
-                "{spec}.containers.all(c, has(c.securityContext) && has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false && has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem == true && has(c.securityContext.capabilities) && !has(c.securityContext.capabilities.add) && {} && (!has(c.securityContext.procMount) || c.securityContext.procMount == 'Default')) && {spec}.securityContext.runAsNonRoot == true && {spec}.securityContext.runAsUser == {USER} && {spec}.securityContext.runAsGroup == {USER} && {spec}.securityContext.seccompProfile.type == 'RuntimeDefault' && (!has({spec}.securityContext.fsGroup) || {spec}.securityContext.fsGroup == {USER}) && {}",
+                "{spec}.containers.all(c, has(c.securityContext) && has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false && has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem == true && has(c.securityContext.capabilities) && !has(c.securityContext.capabilities.add) && has(c.securityContext.capabilities.drop) && c.securityContext.capabilities.drop == ['ALL'] && {} && (!has(c.securityContext.procMount) || c.securityContext.procMount == 'Default')) && {spec}.securityContext.runAsNonRoot == true && {spec}.securityContext.runAsUser == {USER} && {spec}.securityContext.runAsGroup == {USER} && {spec}.securityContext.seccompProfile.type == 'RuntimeDefault' && (!has({spec}.securityContext.fsGroup) || {spec}.securityContext.fsGroup == {USER}) && {}",
                 absent(
                     "c.securityContext",
                     &[
@@ -556,7 +604,7 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
         ),
         (
             create(format!(
-                "{} && {} && {} && {} && {} && (!has({spec}.dnsPolicy) || {spec}.dnsPolicy == 'ClusterFirst') && (!has({spec}.schedulerName) || {spec}.schedulerName == 'default-scheduler')",
+                "{} && {} && {} && {} && {} && (!has({spec}.terminationGracePeriodSeconds) || {spec}.terminationGracePeriodSeconds == {GRACE_SECONDS}) && (!has({spec}.dnsPolicy) || {spec}.dnsPolicy == 'ClusterFirst') && (!has({spec}.schedulerName) || {spec}.schedulerName == 'default-scheduler')",
                 absent(
                     spec,
                     &[
@@ -567,8 +615,14 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
                         "affinity",
                         "tolerations",
                         "topologySpreadConstraints",
+                        "schedulingGroup",
+                        "priority",
                         "priorityClassName",
+                        "preemptionPolicy",
+                        "readinessGates",
+                        "os",
                         "runtimeClassName",
+                        "overhead",
                         "resourceClaims",
                         "resources",
                         "schedulingGates",
@@ -577,6 +631,7 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
                         "hostUsers",
                         "hostname",
                         "hostnameOverride",
+                        "setHostnameAsFQDN",
                         "subdomain",
                         "dnsConfig",
                     ]
@@ -586,7 +641,7 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
                 off(spec, "hostIPC"),
                 off(spec, "shareProcessNamespace"),
             )),
-            "the fetch's Job has no other container, no access to its node, and no node, toleration, priority, runtime class, device claim, pull Secret, host name or DNS of its own".to_owned(),
+            "the fetch's Job has no other container, no access to its node, and no node, toleration, gate, group, priority, system, runtime class, device claim, pull Secret, host name, DNS or time to stop of its own".to_owned(),
         ),
         (
             create(format!(
@@ -596,11 +651,13 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
         ),
         (
             create(format!(
-                "{} && has({meta}) && {} && object.metadata.labels['tenir.dev/model'] == {meta}.labels['tenir.dev/model'] && (!has({meta}.annotations) || size({meta}.annotations) == 0)",
+                "{} && has({meta}) && {} && {} && {} && object.metadata.labels['tenir.dev/model'] == {meta}.labels['tenir.dev/model'] && (!has({meta}.annotations) || size({meta}.annotations) == 0)",
                 labels("object.metadata"),
-                labels(meta)
+                labels(meta),
+                absent("object.metadata", &["finalizers", "ownerReferences"]),
+                absent(meta, &["finalizers", "ownerReferences"]),
             )),
-            "the fetch's Job and its pod carry the labels that Tenir gives them and no other, and its pod no annotation".to_owned(),
+            "the fetch's Job and its pod carry the labels that Tenir gives them and no other, no finalizer and no owner, and its pod no annotation".to_owned(),
         ),
         (
             format!(

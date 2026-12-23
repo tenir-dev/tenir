@@ -197,6 +197,19 @@ impl Quantity {
         self.millis
     }
 
+    /// An amount of memory from MiB, in Gi where that is a whole number.
+    pub fn of_mi(mi: u64) -> Self {
+        let text = if mi.is_multiple_of(1_024) {
+            format!("{}Gi", mi / 1_024)
+        } else {
+            format!("{mi}Mi")
+        };
+        Self {
+            text,
+            millis: u128::from(mi) * (1 << 20) * 1_000,
+        }
+    }
+
     /// An amount of memory in whole MiB, rounded down.
     pub fn whole_mi(&self) -> u64 {
         u64::try_from(self.millis / 1000 / (1 << 20)).unwrap_or(u64::MAX)

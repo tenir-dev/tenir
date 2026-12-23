@@ -1,0 +1,10 @@
+# Nothing new goes into the volume, so nothing asks for more of it.
+base: models-in-smaller-volumes-than-now
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers replaced on lab: volumeSize", outcome: needs, from: [ops], why: "grows from 160Gi to 192Gi" }
+errors:
+  - "makes the volume of growth/answers larger, 192Gi instead of 160Gi, and brings no version whose files go there"

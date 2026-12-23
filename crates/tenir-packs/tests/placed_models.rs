@@ -43,10 +43,15 @@ fn fixture(path: &str) -> std::path::PathBuf {
 fn attempt(edit: impl Fn(&mut Platform, &mut Charter)) -> Result<Generated, Vec<RenderError>> {
     let (mut record, errors) = Snapshot::from_dir(&fixture("packs/models")).expect("readable");
     assert!(errors.is_empty(), "{errors:#?}");
-    edit(
-        record.platforms.get_mut(&lab()).unwrap(),
-        record.charters.get_mut(&lab()).unwrap(),
-    );
+    let platform = record.platforms.get_mut(&lab()).unwrap();
+    let charter = record.charters.get_mut(&lab()).unwrap();
+    edit(platform, charter);
+    // As the keeper leaves a model whose files are no longer fetched.
+    for model in &mut platform.models {
+        if charter.volume_size(&model.versions).is_none() {
+            model.volume_size = None;
+        }
+    }
     let packs = Index::builtin().expect("the packs in packs/ load");
     render(&record, &lab(), &packs, &ArgoCd)
 }

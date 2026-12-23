@@ -270,12 +270,7 @@ pub fn routes_version(platform: &Platform, packs: &Index) -> String {
 /// The door's files for these models, with `issuer` the API server's issuer
 /// of service account tokens.
 pub fn config(models: &[PlacedModel], issuer: &str) -> Config {
-    // A model that has no version but one whose files are fetched has no
-    // address yet.
-    let mut models: Vec<&PlacedModel> = models
-        .iter()
-        .filter(|model| model.versions.iter().any(runs))
-        .collect();
+    let mut models: Vec<&PlacedModel> = models.iter().collect();
     models.sort_by(|a, b| (&a.team, &a.name).cmp(&(&b.team, &b.name)));
     let render = |version: &str| {
         [
@@ -419,8 +414,14 @@ fn proving(version: &ModelVersion) -> bool {
     version.phase == ModelPhase::Proving
 }
 
+/// Whether the version's files are being fetched. The door says so of a model
+/// that has no other, and has no path of its own for the version.
+fn fetching(version: &ModelVersion) -> bool {
+    version.phase == ModelPhase::Fetching
+}
+
 /// Whether the version has pods that may be called. One whose files are
-/// being fetched has none, and the door knows nothing of it.
+/// being fetched has none.
 fn runs(version: &ModelVersion) -> bool {
     match version.phase {
         ModelPhase::Fetching => false,
@@ -985,6 +986,14 @@ fn model_routes(model: &PlacedModel) -> Vec<Value> {
                 "model_being_proven",
                 format!(
                     "The model {at} is still being proven, and serves nobody yet. Its address answers once its first version is accepted."
+                ),
+            )
+        } else if model.versions.iter().any(fetching) {
+            // For those hours it is not true that it is being proven.
+            (
+                "model_being_proven",
+                format!(
+                    "The model {at} serves nobody yet: its files are still being fetched, which can take hours, and its first version is proven after that. Its address answers once that version has passed its proof."
                 ),
             )
         } else {

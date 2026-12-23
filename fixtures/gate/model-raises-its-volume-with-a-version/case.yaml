@@ -1,0 +1,8 @@
+# A version may bring the size that the charter gives now. Ops allow it in the StorageClass, so they read it first.
+base: models-in-smaller-volumes-than-now
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers replaced on lab: versions, volumeSize", outcome: needs, class: workload-same-version, from: [ops], why: "the volume with the files of growth/answers grows from 160Gi to 192Gi: the StorageClass standard-rwx has to allow it, with allowVolumeExpansion: true" }

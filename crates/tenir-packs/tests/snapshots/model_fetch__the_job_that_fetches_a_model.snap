@@ -31,6 +31,8 @@ spec:
         - hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
         - --into
         - /checkpoints/9c925d64d727
+        - --keep
+        - 9c925d64d727
         env:
         - name: HF_TOKEN
           valueFrom:

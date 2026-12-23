@@ -1,4 +1,4 @@
-# Without a class the volume would go while a model reads its files.
+# Without a class the volume would go while a model's files are fetched into it.
 base: models-fetching
 modelsServed: true
 author: avery

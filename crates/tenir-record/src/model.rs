@@ -13,6 +13,7 @@
 //!     classes:                        # the first class matters most
 //!       - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
 //!       - { name: batch, sheddable: true }
+//!     volumeSize: 160Gi               # left out when Tenir fetches no file of it
 //!     versions:
 //!       - id: fa78ff25
 //!         source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
@@ -117,6 +118,15 @@ pub struct PlacedModel {
     /// The classes of its calls and what each is promised, as they were
     /// accepted, in the order of their priority.
     pub classes: Vec<PlacedClass>,
+    /// The size of the volume that Tenir fetches the model's files into, as
+    /// the charter's GPUs gave it when the model came
+    /// (`Charter::volume_size`). A volume never gets smaller, so it stays
+    /// whatever becomes of the charter, and a version that comes may raise
+    /// it. Left out when Tenir fetches no file of the model: the charter
+    /// names no `checkpoints.storageClass`, or the files are in a volume
+    /// already. Tenir writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_size: Option<Quantity>,
     /// The versions that run: one, or two while one takes over from the
     /// other.
     pub versions: Vec<ModelVersion>,
@@ -251,11 +261,13 @@ impl ModelPhase {
 
 impl PlacedModel {
     /// The entry for `accepted`, the file of `workload`, with the versions
-    /// that run.
+    /// that run and the size of the volume of their files, which
+    /// `Charter::volume_size` gives for a model that comes.
     pub fn of(
         workload: &WorkloadRef,
         accepted: &Workload,
         versions: Vec<ModelVersion>,
+        volume_size: Option<Quantity>,
     ) -> Result<Self, String> {
         let model = accepted
             .model
@@ -270,6 +282,7 @@ impl PlacedModel {
                 .ok_or_else(|| format!("{workload} has no model.name"))?,
             callers: model.callers.clone(),
             classes: classes_of(model),
+            volume_size,
             versions,
         })
     }
@@ -310,6 +323,29 @@ impl PlacedModel {
         .into_iter()
         .filter_map(|(field, differs)| differs.then_some(field))
         .collect()
+    }
+
+    /// What is wrong with the size of the volume, as far as the entry alone
+    /// can say.
+    fn volume_size_problem(&self) -> Option<&'static str> {
+        match &self.volume_size {
+            Some(size) if size.millis() == 0 => {
+                Some("must be more than zero: leave it out when there is no volume")
+            }
+            Some(_) if self.versions.iter().all(|v| v.source.is_a_volume()) => Some(
+                "must be left out: the files of every version are in a volume already, and Tenir makes none",
+            ),
+            None if self
+                .versions
+                .iter()
+                .any(|v| v.phase == ModelPhase::Fetching) =>
+            {
+                Some(
+                    "must be there while a version is fetching: its files go into a volume of this size",
+                )
+            }
+            _ => None,
+        }
     }
 
     /// The model by team and name.
@@ -366,6 +402,9 @@ impl PlacedModel {
                 );
             }
             version.validate(errors, &field);
+        }
+        if let Some(why) = self.volume_size_problem() {
+            errors.push(format!("{field}.volumeSize"), why);
         }
         let total: u64 = self.versions.iter().map(|v| u64::from(v.weight)).sum();
         let serves = self.versions.iter().any(|v| v.phase == ModelPhase::Serving);
