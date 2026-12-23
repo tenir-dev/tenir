@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use serde_json::Value;
@@ -372,9 +373,7 @@ fn charters_renamed(mut files: Files, here: &str, there: &str) -> Files {
 ///
 /// Argo CD would lay both down again from the last record while they go, so
 /// its automated sync is off until the next install applies it anew. The
-/// workers go before their namespace: deleted with its pods in it, the
-/// namespace was only gone at Kubernetes' next look at every namespace, which
-/// comes each five minutes.
+/// workers go before their namespace ([`delete_namespaces`] says why).
 pub fn take_the_task_side_away(cluster: &Cluster) -> anyhow::Result<()> {
     let argo = [
         "-n",
@@ -419,7 +418,7 @@ pub fn take_the_task_side_away(cluster: &Cluster) -> anyhow::Result<()> {
     ];
     // A sync that was under way may still have made one again.
     for _ in 0..3 {
-        cluster.kubectl(&[&["delete"], &both[..], &["--timeout=10m"]].concat())?;
+        delete_namespaces(cluster, &["ax-system", "tenir-workers"])?;
         if cluster
             .kubectl(&[&["get"], &both[..], &["-o", "name"]].concat())?
             .trim()
@@ -430,6 +429,38 @@ pub fn take_the_task_side_away(cluster: &Cluster) -> anyhow::Result<()> {
         }
     }
     bail!("Argo CD lays down again the AX or the worker pool that the scenario before left")
+}
+
+/// Deletes `namespaces` and waits, ten minutes at most, until they are gone.
+///
+/// Kubernetes looks at a namespace that goes once, and again only after half
+/// the time its pods may take to stop: minutes, for a worker. The worker pool
+/// comes back within seconds of its deletion now and then, so its namespace
+/// goes with new pods in it: they stopped in ten seconds, and the namespace
+/// stayed two to five minutes more. A change of the namespace makes Kubernetes
+/// look at once, so each look here is a change of its annotation.
+pub fn delete_namespaces(cluster: &Cluster, namespaces: &[&str]) -> anyhow::Result<()> {
+    let began = Instant::now();
+    let delete = ["delete", "namespace", "--ignore-not-found", "--wait=false"];
+    cluster.kubectl(&[&delete[..], namespaces].concat())?;
+    loop {
+        let get = ["get", "namespace", "--ignore-not-found", "-o", "name"];
+        let left = cluster.kubectl(&[&get[..], namespaces].concat())?;
+        if left.trim().is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            began.elapsed() < Duration::from_secs(600),
+            "still there ten minutes after their deletion: {}",
+            left.split_whitespace().collect::<Vec<_>>().join(", ")
+        );
+        for namespace in left.split_whitespace() {
+            let looked = format!("suite.tenir.dev/looked={}", began.elapsed().as_millis());
+            // It may go between the two.
+            let _ = cluster.kubectl(&["annotate", "--overwrite", namespace, &looked]);
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
 }
 
 /// A fresh record from the build fixture, the pack images the plan needs in

@@ -2,15 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Agents keep serving when Tenir is uninstalled: work does not need Tenir.
-//! It runs last on the platform agent-first leaves, in the same job, after
-//! agent-fault-worker, since it takes Tenir away: nothing runs after it on
-//! that platform. It reads notes and its callers as agent-sessions does,
+//! It runs on the platform agent-first leaves, in the same job, after it, and
+//! takes Tenir away: nothing runs after it on that platform. It reads notes and its callers as agent-sessions does,
 //! from the agent's ConfigMap and the pods agent-first left; run alone on a
 //! cluster without that platform, it says so and fails.
 //!
-//! 0. It starts from no serving session of notes: agent-fault-worker ends
-//!    its own, and any other expires within `expireAfter`, so the scenario
-//!    waits `expireAfter` and a minute at most.
+//! 0. It starts from no serving session of notes: those agent-first left
+//!    expire within `expireAfter`, so the scenario waits `expireAfter` and a
+//!    minute at most.
 //! 1. Before: caller-a keeps a note in `kept-suspended`, then in
 //!    `kept-running`, then opens a third session, `kept-room`. With `atOnce`
 //!    2 the driver makes room by suspending the quietest, `kept-suspended`:
@@ -63,7 +62,7 @@
 //!
 //! What it saw goes under `agent-first/agent-remove-tenir/`, checked for
 //! secrets as agent-first's traces are. It adds about ten minutes to the
-//! job: up to `expireAfter` for the sessions agent-fault-worker left, and
+//! job: up to `expireAfter` for the sessions agent-first left, and
 //! `suspendAfter` for the new session's idle suspend.
 
 use std::collections::{BTreeMap, BTreeSet};

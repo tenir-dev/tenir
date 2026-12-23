@@ -39,8 +39,8 @@ use crate::cluster::Cluster;
 /// failed build (which prunes AX), the adoption over the Agent Substrate the
 /// build left, and the first task on the platform. A scenario that starts
 /// from a fresh record starts without AX and the worker pool
-/// (`common::take_the_task_side_away`); the scenarios of `agent-first`'s
-/// platform go on from it and are not reordered.
+/// (`common::take_the_task_side_away`); a scenario that goes on from
+/// another's platform comes right after it.
 pub const ALL: &[&str] = &[
     "argo-cd-reads-the-record",
     "hold",
@@ -61,36 +61,43 @@ pub const ALL: &[&str] = &[
     "remove-tenir",
     "rebuild-from-record",
     "engine-eval",
+    "engine-allocation",
     "agent-first",
-    "agent-sessions",
-    "agent-fault-worker",
-    "agent-version",
     "agent-remove-tenir",
+    "agent-tried-once",
+    "agent-fault-worker",
+    "agent-refused",
+    "agent-calls-agent",
+    "agent-sessions",
+    "agent-version",
     "agent-upgrade",
     "agent-called-by-task",
 ];
 
 /// The scenarios whose platform needs more nodes than one, and how many.
-/// `agent-first`'s platform (Agent Substrate, the worker pool, the door and
+/// A platform with an agent (Agent Substrate, the worker pool, the door and
 /// a session driver) does not fit one node of a 4-CPU runner
 /// (`suite/cluster/substrate-nodes.patch`, suite run 48725046672), and the
 /// other scenarios stay on one node: on two, the scheduler sees twice the
 /// host's CPU and every DaemonSet runs twice, so their verdicts would no
 /// longer compare with those of runs before.
 ///
-/// `agent-sessions` runs on the platform `agent-first` leaves, after it, in
-/// the same job, `agent-fault-worker` after `agent-sessions`, and
-/// `agent-version` after `agent-fault-worker`. `agent-remove-tenir` runs
-/// last on that platform, since it takes Tenir away. `agent-upgrade` builds
-/// a platform of its own with an agent, at the previous release of Agent
-/// Substrate. `agent-called-by-task` builds one of its own with an agent,
-/// and AX for a task that calls it.
+/// Each builds a platform of its own with an agent, but three, which run in
+/// the same job on the platform the one before them leaves:
+/// `agent-remove-tenir` on `agent-first`'s, `agent-fault-worker` on
+/// `agent-tried-once`'s and `agent-sessions` on `agent-calls-agent`'s.
+/// `agent-upgrade` builds its own at the previous release of Agent
+/// Substrate, and `agent-called-by-task` one with AX too, for a task that
+/// calls the agent.
 const NODES: &[(&str, usize)] = &[
     ("agent-first", 2),
-    ("agent-sessions", 2),
-    ("agent-fault-worker", 2),
-    ("agent-version", 2),
     ("agent-remove-tenir", 2),
+    ("agent-tried-once", 2),
+    ("agent-fault-worker", 2),
+    ("agent-refused", 2),
+    ("agent-calls-agent", 2),
+    ("agent-sessions", 2),
+    ("agent-version", 2),
     ("agent-upgrade", 2),
     ("agent-called-by-task", 2),
 ];
@@ -143,8 +150,12 @@ pub fn says(name: &str) -> &'static str {
         "upgrade" => "AX is upgraded, and both tasks stay kept",
         "remove-tenir" => "Tenir is uninstalled, and the next run still succeeds",
         "rebuild-from-record" => "The record alone brings the platform back on an empty cluster",
-        "engine-eval" => "The faults and conflicts again, with the engine explaining them",
+        "engine-eval" => "The faults and a refused call again, with the engine explaining them",
+        "engine-allocation" => "The outgrown share again, with the engine explaining it",
         "agent-first" => "An agent is declared, kept and called",
+        "agent-tried-once" => "An agent's image is tried once, and nothing of its trial is left",
+        "agent-refused" => "An agent that fails its trial serves nobody until it is fixed",
+        "agent-calls-agent" => "An agent calls another, and is refused once it is dropped",
         "agent-sessions" => "A session keeps its files while it sleeps, and ends when it should",
         "agent-fault-worker" => "A session outlives the worker it ran on",
         "agent-version" => "A new version takes over, and open sessions keep their files",
@@ -183,7 +194,11 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         "upgrade" => upgrade::run(cluster).await,
         "rebuild-from-record" => rebuild_from_record::run_scenario(cluster).await,
         "engine-eval" => engine_eval::run(cluster).await,
+        "engine-allocation" => engine_eval::run_allocation(cluster).await,
         "agent-first" => agent_first::run(cluster).await,
+        "agent-tried-once" => agent_first::tried_once::run(cluster).await,
+        "agent-refused" => agent_first::refused::run(cluster).await,
+        "agent-calls-agent" => agent_first::calling::run(cluster).await,
         "agent-sessions" => agent_first::sessions::run(cluster).await,
         "agent-fault-worker" => agent_first::fault_worker::run(cluster).await,
         "agent-version" => agent_first::version::run(cluster).await,
@@ -208,15 +223,9 @@ mod tests {
 
     #[test]
     fn the_agent_scenarios_alone_need_two_nodes() {
-        assert_eq!(nodes_needed("agent-first"), 2);
-        assert_eq!(nodes_needed("agent-sessions"), 2);
-        assert_eq!(nodes_needed("agent-fault-worker"), 2);
-        assert_eq!(nodes_needed("agent-version"), 2);
-        assert_eq!(nodes_needed("agent-remove-tenir"), 2);
-        assert_eq!(nodes_needed("agent-upgrade"), 2);
-        assert_eq!(nodes_needed("agent-called-by-task"), 2);
-        for name in ALL.iter().filter(|n| !n.starts_with("agent-")) {
-            assert_eq!(nodes_needed(name), 1, "{name}");
+        for name in ALL {
+            let nodes = if name.starts_with("agent-") { 2 } else { 1 };
+            assert_eq!(nodes_needed(name), nodes, "{name}");
         }
         assert_eq!(nodes_needed("console"), 1);
     }
@@ -228,10 +237,13 @@ mod tests {
             left,
             [
                 "agent-first",
-                "agent-sessions",
-                "agent-fault-worker",
-                "agent-version",
                 "agent-remove-tenir",
+                "agent-tried-once",
+                "agent-fault-worker",
+                "agent-refused",
+                "agent-calls-agent",
+                "agent-sessions",
+                "agent-version",
                 "agent-upgrade",
                 "agent-called-by-task"
             ]

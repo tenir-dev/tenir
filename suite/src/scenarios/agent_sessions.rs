@@ -4,23 +4,23 @@
 //! A session's life on a real Agent Substrate, when nothing goes wrong:
 //! idle suspends, a resume with the kept files, the cap
 //! on sessions, an end at the caller's request, and expiry. It runs on the
-//! platform agent-first leaves, in the same job, after it: the notes sample,
-//! placed with short settings (`suspendAfter` 45 s, `sessions.max` 3,
+//! platform agent-calls-agent leaves, in the same job, after it: the notes
+//! sample, placed with short settings (`suspendAfter` 45 s, `sessions.max` 3,
 //! `atOnce` 2, in `fixtures/records/agent-first`, and `expireAfter` 2 m, which
-//! agent-first's last change places), its team's
-//! session driver, and two callers it lists: caller-a and a second one
-//! (stranger, once agent-first has changed notes' callers). Run alone on a
-//! cluster without that platform, it says so and fails.
+//! agent-calls-agent's last change places), its team's
+//! session driver, and two callers it lists: caller-a and a second one,
+//! caller-b. Run alone on a cluster without that platform, it says so and
+//! fails.
 //!
 //! What it shows, from the callers' pods through the door, and from Agent
 //! Substrate's own list:
 //!
-//! 0. It starts from no session of notes. agent-first leaves sessions,
+//! 0. It starts from no session of notes. agent-calls-agent leaves sessions,
 //!    which count towards `sessions.max`: each caller the agent lists ends
-//!    its session of agent-first's name (`DELETE …/_tenir/session`, 204 or
+//!    its session of agent-calls-agent's name (`DELETE …/_tenir/session`, 204 or
 //!    404), and the scenario waits, `expireAfter` and a minute at most,
 //!    until none is left, for a session of a caller the agent no longer
-//!    lists expires. So no step rests on how long agent-first took.
+//!    lists expires. So no step rests on how long agent-calls-agent took.
 //! 1. A note written in a session is read back after the driver suspended
 //!    the session for being idle: the actor reads `SUSPENDED` within
 //!    `suspendAfter` and a margin of the write, and the next request,
@@ -79,7 +79,7 @@
 //!
 //! What it adds to the job: about 4 minutes, mostly waiting: up to
 //! `suspendAfter` and a margin for the idle suspend, and `expireAfter` for
-//! the expiry; up to `expireAfter` more when a session of agent-first's
+//! the expiry; up to `expireAfter` more when a session of agent-calls-agent's
 //! cannot be ended by its caller; the start of the scenario account's pod
 //! and a few seconds for its suspend; a few seconds for the change of
 //! leader, 30 s at most.
@@ -275,7 +275,7 @@ pub(super) async fn wait_for(
 
 async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let began = Instant::now();
-    // The platform agent-first left: the agent's file and the callers.
+    // The platform agent-calls-agent left: the agent's file and the callers.
     let text = cluster
         .kubectl(&[
             "-n",
@@ -286,7 +286,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             "-o",
             "jsonpath={.data.agent\\.yaml}",
         ])
-        .context("agent-sessions runs on the platform agent-first leaves: run agent-first first, in the same run")?;
+        .context("agent-sessions runs on the platform agent-calls-agent leaves: run agent-calls-agent first, in the same run")?;
     let file = AgentFile::read(&text).map_err(|e| anyhow::anyhow!("the agent's file: {e:?}"))?;
     let settings = &file.settings;
     let suspend_after = Duration::from_secs(settings.suspend_after.seconds());
@@ -307,10 +307,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         suspend_after <= Duration::from_secs(120)
             && expire_after <= Duration::from_secs(300)
             && at_once < max,
-        "agent-sessions needs notes' short settings (suspendAfter at most 2 m, expireAfter at most 5 m, atOnce under sessions.max), as fixtures/records/agent-first and agent-first's last change give them"
+        "agent-sessions needs notes' short settings (suspendAfter at most 2 m, expireAfter at most 5 m, atOnce under sessions.max), as fixtures/records/agent-first and agent-calls-agent's last change give them"
     );
-    // The pods the agent lists as callers now: agent-first ends with a
-    // change of them, which drops caller-b and lists stranger.
+    // The pods the agent lists as callers now.
     let listed: Vec<&str> = settings
         .callers
         .iter()
@@ -336,7 +335,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     cluster
         .kubectl(&["-n", CALLERS, "get", "pod", "caller-a", second])
         .context(
-            "agent-sessions runs on the platform agent-first leaves: its callers are not there",
+            "agent-sessions runs on the platform agent-calls-agent leaves: its callers are not there",
         )?;
     trace.say(format!(
         "notes lists the pod callers {listed:?}: caller-a and {second} make this scenario's calls"
@@ -355,11 +354,11 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let mut calls = Calls { trace, n: 0 };
     let base = format!("/{TEAM}/{AGENT}");
 
-    // 0. No session of notes left from agent-first: they count towards
+    // 0. No session of notes left from agent-calls-agent: they count towards
     // sessions.max, and step 2 would find no room under atOnce.
-    let left = sessions(cluster, &api, trace, "left by agent-first").await?;
+    let left = sessions(cluster, &api, trace, "left by agent-calls-agent").await?;
     trace.say(format!(
-        "notes' serving sessions left by agent-first: {:?}",
+        "notes' serving sessions left by agent-calls-agent: {:?}",
         left.iter()
             .map(|s| (&s.name, s.state.as_str_name()))
             .collect::<Vec<_>>()
@@ -374,7 +373,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             let (ended, _) = patiently(
                 &mut calls,
                 SESSION,
-                &format!("{pod} ends its session {SESSION}, left by agent-first"),
+                &format!("{pod} ends its session {SESSION}, left by agent-calls-agent"),
                 &caller,
                 "DELETE",
                 &format!("{base}/_tenir/session"),

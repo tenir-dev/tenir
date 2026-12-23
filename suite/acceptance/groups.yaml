@@ -22,6 +22,11 @@ memoryGiB: 14
 # the whole group has, and `longest` the time any one check has: at least
 # twice what they take when they pass. Two nodes, since a node of these machines
 # offers 4 CPUs and a platform with its workers asks for about 6.
+#
+# The groups run side by side, so the longest of them is how long the
+# acceptance takes. `agent-version` is that one, with one check: a new check
+# goes to a group that stays shorter, or to one of its own. An organisation on
+# GitHub's free plan runs 20 jobs at once.
 groups:
   - name: build
     nodes: 2
@@ -37,36 +42,49 @@ groups:
 
   - name: tasks
     nodes: 2
-    minutes: 90
-    longest: 40
+    minutes: 50
+    longest: 25
     checks:
       - first-task
-      - conflict-allocation
       - conflict-reach
       - reach-widened
+      - remove-tenir
 
-  # The crates' live tests need the platform that the scenarios before them
-  # leave, and the console the runner's Chrome.
+  - name: allocation
+    nodes: 2
+    minutes: 50
+    longest: 45
+    checks:
+      - conflict-allocation
+
+  # The console needs the runner's Chrome.
   - name: faults
     nodes: 2
-    minutes: 110
-    longest: 40
+    minutes: 50
+    longest: 25
     checks:
       - fault-version
       - fault-step
       - fault-worker
+      - console
+
+  # The crates' live tests need the platform that the scenario before them
+  # leaves.
+  - name: live
+    nodes: 2
+    minutes: 60
+    longest: 40
+    checks:
       - killed-driver
       - live-tests
-      - console
 
   - name: upgrades
     nodes: 2
-    minutes: 80
+    minutes: 60
     longest: 40
     checks:
       - substrate-upgrade
       - upgrade
-      - remove-tenir
 
   # It makes a second cluster beside the first.
   - name: rebuild
@@ -78,22 +96,57 @@ groups:
 
   - name: engine
     nodes: 2
-    minutes: 110
-    longest: 105
+    minutes: 50
+    longest: 45
     checks:
       - engine-eval
 
-  # The four after agent-first run on the platform it leaves.
-  - name: agents
+  - name: engine-allocation
     nodes: 2
-    minutes: 110
-    longest: 60
+    minutes: 50
+    longest: 45
+    checks:
+      - engine-allocation
+
+  # agent-first, agent-tried-once and agent-calls-agent each leave their
+  # platform to the check after them.
+  - name: agent-first
+    nodes: 2
+    minutes: 55
+    longest: 40
     checks:
       - agent-first
-      - agent-sessions
-      - agent-fault-worker
-      - agent-version
       - agent-remove-tenir
+
+  - name: agent-tried-once
+    nodes: 2
+    minutes: 50
+    longest: 35
+    checks:
+      - agent-tried-once
+      - agent-fault-worker
+
+  - name: agent-refused
+    nodes: 2
+    minutes: 55
+    longest: 50
+    checks:
+      - agent-refused
+
+  - name: agent-calls-agent
+    nodes: 2
+    minutes: 55
+    longest: 40
+    checks:
+      - agent-calls-agent
+      - agent-sessions
+
+  - name: agent-version
+    nodes: 2
+    minutes: 60
+    longest: 55
+    checks:
+      - agent-version
 
   - name: agent-upgrade
     nodes: 2
