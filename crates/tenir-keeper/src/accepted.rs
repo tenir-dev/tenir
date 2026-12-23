@@ -368,12 +368,16 @@ where
         if let Ok(mut memory) = self.refused.lock() {
             memory.keep(&accepted, &commits);
         }
-        for app in [&self.app, &self.apps, &self.models] {
+        for app in [&self.app, &self.apps, &self.serving_app, &self.models] {
             let at = if app == &self.app {
                 target.revision.clone()
             } else {
                 match self.gitops.target(app).await {
                     Ok(target) => target.revision,
+                    // It comes with the first component under `serving/`, in
+                    // the commit that is pinned now. A step that waits for
+                    // it says so, and nothing else needs it.
+                    Err(tenir_cluster::Error::Missing(_)) if app == &self.serving_app => continue,
                     Err(tenir_cluster::Error::Missing(_))
                         if app == &self.models && !self.has_models(&accepted).await? =>
                     {

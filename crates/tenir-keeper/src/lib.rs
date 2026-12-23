@@ -64,7 +64,7 @@ use crate::ax_sync::{AxSync, Synced};
 
 use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine};
 use tenir_githost::{ChangeStatus, Gate, GitHost, Revision};
-use tenir_packs::model::{Action, Step};
+use tenir_packs::model::{Action, PackTree, Step};
 use tenir_packs::{Index, Pack};
 use tenir_record::changelog::{ChangelogEntry, CheckRecord, CheckResult, Outcome, StepResult};
 use tenir_record::charter::WorkloadType;
@@ -239,6 +239,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// The GitOps engine's application for `models/`, which only a platform
     /// that can serve a model has.
     pub models: AppRef,
+    /// The GitOps engine's application for `serving/`, which only a platform
+    /// with what models run on has.
+    pub serving_app: AppRef,
     /// How long a step's objects have, from the merge of the step's pull
     /// request, to be applied synced and healthy: past it, the step fails
     /// its checks. A step that waited for ops' approval has all of it once
@@ -484,6 +487,10 @@ impl<H, S> Keeper<H, S> {
                 namespace: "argocd".into(),
                 name: "tenir-models".into(),
             },
+            serving_app: AppRef {
+                namespace: "argocd".into(),
+                name: "tenir-serving".into(),
+            },
             apply_within: APPLY_WITHIN,
             router_within: ROUTER_WITHIN,
             router_since: Mutex::new(BTreeMap::new()),
@@ -634,6 +641,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             app: self.app,
             apps: self.apps,
             models: self.models,
+            serving_app: self.serving_app,
             apply_within: self.apply_within,
             router_within: self.router_within,
             router_since: self.router_since,
@@ -2342,7 +2350,10 @@ where
         step: &str,
         failure: &str,
     ) -> Result<(), Error> {
-        let prefix = format!("platform/{}/system/{}/", self.cluster, component.name);
+        let Some(pack) = self.packs.get(component.pack.as_str()) else {
+            return Ok(());
+        };
+        let prefix = pack.folder(&self.cluster, &component.name);
         let files: Vec<(String, String)> = record
             .files
             .range(prefix.clone()..)
@@ -6182,7 +6193,7 @@ where
                 cluster: self.cluster.clone(),
             }
             .to_string(),
-            format!("{prefix}system/{name}/"),
+            pack.folder(&self.cluster, name),
         ];
         let mut others: Vec<&str> = record
             .files
@@ -6294,6 +6305,31 @@ where
             format!("{}-try-{n}", self.step_branch(entry, step))
         } else {
             self.step_branch(entry, step)
+        }
+    }
+
+    /// What the GitOps engine says of the application that applies
+    /// `component`, against the commit `head`. The one for `serving/` comes
+    /// with the first component there, so until the engine has made it,
+    /// nothing is applied yet, and the step's time runs.
+    async fn applied_for(&self, component: &Component, head: &Revision) -> Result<Applied, Error> {
+        let serving = self
+            .packs
+            .get(component.pack.as_str())
+            .is_some_and(|pack| pack.tree == PackTree::Serving);
+        let app = if serving {
+            &self.serving_app
+        } else {
+            &self.app
+        };
+        match self.gitops.applied(app, &head.0).await {
+            Err(tenir_cluster::Error::Missing(what)) if serving => Ok(Applied {
+                revision: None,
+                synced: false,
+                healthy: false,
+                message: Some(what),
+            }),
+            applied => applied.map_err(|e| Error::Engine(e.to_string())),
         }
     }
 
@@ -6518,11 +6554,7 @@ where
         let body = if change.rerun {
             // The Jobs come back only once the engine has deleted them:
             // brought back before, they would stay as they ended.
-            let applied = self
-                .gitops
-                .applied(&self.app, &head.0)
-                .await
-                .map_err(|e| Error::Engine(e.to_string()))?;
+            let applied = self.applied_for(component, head).await?;
             if !applied.synced {
                 return Ok(Some(Status::Applying {
                     revision: head.0.clone(),
@@ -6689,11 +6721,7 @@ where
         {
             return Ok(status);
         }
-        let applied = self
-            .gitops
-            .applied(&self.app, &head.0)
-            .await
-            .map_err(|e| Error::Engine(e.to_string()))?;
+        let applied = self.applied_for(component, head).await?;
         let mut checks = Vec::new();
         if applied.synced && applied.healthy {
             checks.push(CheckRecord {

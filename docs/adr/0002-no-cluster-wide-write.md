@@ -23,7 +23,7 @@ The rights that hold this, all rendered from the `tenir` pack and the renderer:
 | Role `tenir-keeper-runs` in each runs namespace | `create` on Jobs, and nothing else. |
 | Pod Security on `tenir-system` | The `restricted` level is enforced, so a Job the keeper makes cannot mount the node. |
 
-The GitOps engine applies the record in two Argo CD projects: `tenir-system`, which takes `platform/<cluster>/system/` with cluster-wide kinds, and `tenir-apps`, which takes `platform/<cluster>/apps/` and admits only ConfigMaps and CronJobs, only in `tenir-runs-*` namespaces. A platform that has KServe has a third, `tenir-models`, which takes `platform/<cluster>/models/` and admits only the kinds a model is served with, only in the models' namespaces.
+The GitOps engine applies the record in two Argo CD projects: `tenir-system`, which takes `platform/<cluster>/system/` with cluster-wide kinds, and `tenir-apps`, which takes `platform/<cluster>/apps/` and admits only ConfigMaps and CronJobs, only in `tenir-runs-*` namespaces. A platform with what models run on has a third, `tenir-serving`, which takes `platform/<cluster>/serving/` and admits the kinds that cert-manager, KServe, the door in front of models and Prometheus bring, cluster-wide ones included, only in their namespaces. One that has KServe has a fourth, `tenir-models`, which takes `platform/<cluster>/models/` and admits only the kinds a model is served with, only in the models' namespaces.
 
 ## Consequences
 

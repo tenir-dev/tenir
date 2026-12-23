@@ -335,6 +335,46 @@ async fn the_models_application_is_pinned_where_there_is_one() {
     );
 }
 
+/// The application for what models run on is pinned as the others are, before
+/// the models', which need it. One that Argo CD has not made yet holds up
+/// none of them: it comes with the commit that is pinned.
+#[tokio::test]
+async fn the_application_of_what_models_run_on_is_pinned_and_not_waited_for() {
+    let after = |has_it: bool| async move {
+        let setup = over("lab", |first| {
+            let argo = Argo::pinned_to(first);
+            let mut at = argo.at.lock().unwrap();
+            for app in at.values_mut() {
+                *app = "main".into();
+            }
+            if has_it {
+                at.insert("tenir-serving".into(), "main".into());
+            }
+            at.insert("tenir-models".into(), "main".into());
+            drop(at);
+            argo
+        });
+        let status = setup.keeper.tick().await;
+        assert!(!matches!(status, Status::Failed { .. }), "{status:?}");
+        let pins = setup.argo.pins();
+        assert!(pins.iter().all(|(_, at)| *at == setup.first), "{pins:?}");
+        pins.into_iter().map(|(app, _)| app).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        after(true).await,
+        [
+            "tenir-system",
+            "tenir-apps",
+            "tenir-serving",
+            "tenir-models"
+        ]
+    );
+    assert_eq!(
+        after(false).await,
+        ["tenir-system", "tenir-apps", "tenir-models"]
+    );
+}
+
 /// Once the record holds a model, an application that is gone is an error,
 /// as it is for the other two: nothing would apply the model.
 #[tokio::test]

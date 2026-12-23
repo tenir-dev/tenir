@@ -33,6 +33,8 @@ Packs ship inside the Tenir release: the `tenir` binary carries them, and one re
 
 Only models need `cert-manager`, `kserve`, `model-door` and `prometheus`, and no charter can allow a model yet, so nothing installs them. Preflight does not judge a cluster against what they ask, and `tenir copy-images` does not copy their images.
 
+Their files are in a tree of their own, `platform/<cluster>/serving/`, which Argo CD applies through an application of its own, `tenir-serving`. One of the four that is unhealthy, or that Argo CD cannot apply, then holds up nothing else on the platform. The application's project, of the same name, admits the kinds and the namespaces of the four and no other. Both come with the first of the four. They go once a removal has ended and none of the four is left.
+
 The keeper installs none of `cert-manager`, `kserve` and `prometheus` over what the cluster has:
 
 - **cert-manager.** Before the pack's first step it looks for cert-manager's kinds. When one is there, it installs nothing and says so. Using a cert-manager that the cluster has comes with the release that allows models.
@@ -40,6 +42,8 @@ The keeper installs none of `cert-manager`, `kserve` and `prometheus` over what 
 - **Prometheus.** It installs none yet. Where the charter names the cluster's own in `mustReuse.prometheus`, the pack is no part of the platform, and [that one scrapes the models](#the-numbers-a-model-is-judged-by).
 
 When it cannot read what is there, it installs nothing and says so.
+
+The step that removes one of the four takes its files out of the record, and Argo CD then deletes what they brought. The removal ends once all of that is gone, and only then does the application go, if it was the last. An install that is undone takes its files out in the same way, but nothing waits for Argo CD: when it was the only one of the four, the application stays, with nothing to apply, until a later removal has ended.
 
 A removal leaves the kinds of `cert-manager` and `kserve`, since Argo CD tracks no custom resource definition and so never deletes one. Other users' certificates and issuers stay, and so does the namespace `cert-manager`, which holds the keys of every `ClusterIssuer`; nothing renews them any more. The namespace `kserve` goes with everything in it, and so does `tenir-prometheus`, with its 15 days of numbers. Every `LLMInferenceService` on the cluster goes before KServe does: one that is left keeps a finalizer that only KServe's controller takes off. To install a pack again after its removal, or after an install that was undone, ops first delete the objects of its kinds, then the kinds.
 
@@ -192,6 +196,7 @@ Each file of a pack that is not upstream's starts with the project's licence hea
 | --- | --- | --- |
 | `kind` | Yes | Always `Pack`. |
 | `name` | Yes | The pack's name, the same as its directory's. |
+| `tree` | No | The generated tree that holds the component's files: `system`, the default, or `serving` for what only models need. |
 | `pin` | Yes | The version the pack installs, and the packs it needs. See [`pin`](#pin). |
 | `rollsWith` | No | The pack whose upgrade rolls this pack's pods. See [`rollsWith`](#rollswith). |
 | `after` | No | Packs whose objects apply before this pack's when the platform has them, though this pack does not need them. See [`after`](#after). |
@@ -541,7 +546,7 @@ Which steps' files exist depends on where the component's change stands in `plat
 | installed, with no change under way | every install step's files |
 | being installed | the install steps' files up to the step under way |
 | being upgraded | every install step's files at the target version, and the upgrade steps' files up to the step under way. A file that a later upgrade step renders stays as it was committed until that step. A file no upgrade step names moves at the first step. |
-| being removed | every install step's files, and the removal steps' files up to the step under way, so that a removal Job still has its account |
+| being removed | every install step's files, and the removal steps' files up to the step under way, so that a removal Job still has its account. In `serving/`, the removal steps' files alone |
 
 Once an upgrade ends, the upgrade steps' own files go, and the component renders its install files at the new version. A file that two steps render is written once.
 
@@ -668,7 +673,8 @@ A template sees these values:
 | `component.version` | The version the pack pins, such as `v1.0.1`. A release renders no other, and keeps the files of a component that is still at another. |
 | `images.<name>` | Each of the pack's images, as the cluster pulls it: the pinned reference, or its copy in the charter's mirror. |
 | `params.<name>` | Each parameter's value. |
-| `installed` | The packs of the platform's components whose install is done, by pack name. A component that an upgrade or a removal moves stays in it until it leaves the platform. The `tenir` pack uses it, so that the keeper mounts the certificate that Agent Substrate issues once `"agent-substrate" in installed`. Once `"kserve" in installed`, the `argo-cd` pack renders the models' project and application, and the `tenir` pack lets the keeper read the models' kinds. A pack's checks see it empty. |
+| `installed` | The packs of the platform's components whose install is done, by pack name. A component that an upgrade or a removal moves stays in it until it leaves the platform, or in `serving/` until its removal starts. The `tenir` pack uses it, so that the keeper mounts the certificate that Agent Substrate issues once `"agent-substrate" in installed`. Once `"kserve" in installed`, the `argo-cd` pack renders the models' project and application, and the `tenir` pack lets the keeper read the models' kinds. A pack's checks see it empty. |
+| `serving` | True where Argo CD applies `serving/`: from the first component there until a removal has ended with none left. Only the `argo-cd` pack uses it, for the project and the application `tenir-serving` and the keeper's right to pin it. A pack's checks see it false. |
 | `building` | True while the cluster is empty or its first build is under way: `platform.yaml` holds nothing but Argo CD and Tenir as `tenir install` applied them, or has `build`. Only the `argo-cd` pack uses it, to give `tenir-system` `retry: { limit: 0 }` then, so that a wave that fails stops the build's sync instead of being retried past. A pack's checks see it false. |
 | `keeperNamespace` | Where the keeper runs: the `namespace` of the platform's Tenir. Only the `prometheus` pack uses it, to let the keeper alone in. A pack's checks see it empty. |
 | `models.namespaces`, `models.served` | The platform's models: the namespaces of their teams, each once and sorted, and for every model its `namespace`, its `name` and its `servedName`, the name that callers send. Only the `prometheus` pack uses them, for what it scrapes and reaches. A pack's checks see both empty. |
@@ -715,7 +721,7 @@ spec:
 
 Each rendered template must be one or more YAML documents, and each document a Kubernetes object with `apiVersion`, `kind` and `metadata.name`. Empty documents are skipped. The renderer then:
 
-- writes the objects to `platform/<cluster>/system/<component>/<file>`, where `<file>` is the template's name, or the upstream file's name without `upstream/`;
+- writes the objects to `platform/<cluster>/<tree>/<component>/<file>`, where `<tree>` is `system` unless the pack names another, and `<file>` is the template's name, or the upstream file's name without `upstream/`;
 - starts the file with a line that names the pack and version and says to change `platform.yaml`, or add a patch, instead of the file;
 - writes the YAML in one stable form, so that the same record and packs always give the same bytes;
 - gives every object Argo CD's `argocd.argoproj.io/sync-wave`: 100 for each level of `needs` below the pack, counting a pack it comes [`after`](#after) when the platform has it, plus the step's position in the build, so that a sync on an empty cluster applies the steps in order;

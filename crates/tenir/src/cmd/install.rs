@@ -174,8 +174,8 @@ pub fn uninstall(args: &Install) -> anyhow::Result<String> {
          \n\
          # 1. Argo CD stops applying the record. Its applications carry no finalizer,\n\
          #    so the objects they applied stay as they are.\n\
-         kubectl -n {argo} delete application tenir-system tenir-apps tenir-models --ignore-not-found\n\
-         kubectl -n {argo} delete appproject tenir-system tenir-apps tenir-models --ignore-not-found\n\
+         kubectl -n {argo} delete application tenir-system tenir-apps tenir-serving tenir-models --ignore-not-found\n\
+         kubectl -n {argo} delete appproject tenir-system tenir-apps tenir-serving tenir-models --ignore-not-found\n\
          kubectl -n {argo} delete rolebinding,role tenir-keeper-pin --ignore-not-found\n\
          \n\
          # 2. The keeper, its settings, its Secrets and its accounts.\n\

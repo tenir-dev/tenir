@@ -206,7 +206,7 @@ pub async fn remove(
     ));
     let argo_cd = "argoproj.io/v1alpha1";
     let rbac = "rbac.authorization.k8s.io/v1";
-    let objects: [(&str, &str, &str, Option<&str>, &str); 9] = [
+    let objects: [(&str, &str, &str, Option<&str>, &str); 11] = [
         (
             argo_cd,
             "Application",
@@ -220,6 +220,13 @@ pub async fn remove(
             "applications",
             Some(&argo),
             "tenir-apps",
+        ),
+        (
+            argo_cd,
+            "Application",
+            "applications",
+            Some(&argo),
+            "tenir-serving",
         ),
         (
             argo_cd,
@@ -241,6 +248,13 @@ pub async fn remove(
             "appprojects",
             Some(&argo),
             "tenir-apps",
+        ),
+        (
+            argo_cd,
+            "AppProject",
+            "appprojects",
+            Some(&argo),
+            "tenir-serving",
         ),
         (
             argo_cd,
