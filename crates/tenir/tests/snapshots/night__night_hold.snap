@@ -1,0 +1,6 @@
+---
+source: crates/tenir/tests/night.rs
+expression: said
+---
+Tenir is not held on lab yet. To hold it, merge #2: https://github.com/acme/record/pull/2
+Until then Tenir can still change lab. Merge #2 yourself once the gate has passed.
