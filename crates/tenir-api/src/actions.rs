@@ -418,7 +418,7 @@ pub fn is_agent(record: &Snapshot, workload: &WorkloadRef) -> bool {
         .get(workload)
         .is_some_and(|dir| match dir.workload.workload_type {
             WorkloadType::Agent => true,
-            WorkloadType::Task => false,
+            WorkloadType::Task | WorkloadType::Model => false,
         })
         || record
             .platforms

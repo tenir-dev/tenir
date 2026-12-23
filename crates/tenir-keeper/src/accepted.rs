@@ -119,6 +119,8 @@ pub(crate) struct Memory {
     asked_since: BTreeMap<String, Instant>,
     /// What the log says already.
     said: BTreeSet<String>,
+    /// The last commit whose record was read and holds no model.
+    without_models: Option<String>,
 }
 
 impl Memory {
@@ -366,11 +368,19 @@ where
         if let Ok(mut memory) = self.refused.lock() {
             memory.keep(&accepted, &commits);
         }
-        for app in [&self.app, &self.apps] {
+        for app in [&self.app, &self.apps, &self.models] {
             let at = if app == &self.app {
                 target.revision.clone()
             } else {
-                self.gitops.target(app).await.map_err(engine)?.revision
+                match self.gitops.target(app).await {
+                    Ok(target) => target.revision,
+                    Err(tenir_cluster::Error::Missing(_))
+                        if app == &self.models && !self.has_models(&accepted).await? =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(engine(e)),
+                }
             };
             if at != accepted {
                 self.gitops.pin(app, &accepted).await.map_err(engine)?;
@@ -397,6 +407,27 @@ where
                 self.refuse(head, &accepted, &commit, &why).await.map(Some)
             }
         }
+    }
+
+    /// Whether the record at `commit` holds what serves a model on this
+    /// cluster. Until it does, the application for `models/` may be missing:
+    /// it comes with KServe, which a platform without models does not have.
+    /// A commit is read once, not on every tick.
+    async fn has_models(&self, commit: &str) -> Result<bool, Error> {
+        let known = self
+            .refused
+            .lock()
+            .is_ok_and(|m| m.without_models.as_deref() == Some(commit));
+        if known {
+            return Ok(false);
+        }
+        let (record, _) = self.source.record(&Revision(commit.to_owned())).await?;
+        let models = format!("platform/{}/models/", self.cluster);
+        let has = record.files.keys().any(|path| path.starts_with(&models));
+        if !has && let Ok(mut memory) = self.refused.lock() {
+            memory.without_models = Some(commit.to_owned());
+        }
+        Ok(has)
     }
 
     /// Says `line` in the log, unless the keeper said it already.

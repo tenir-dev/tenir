@@ -12,7 +12,7 @@
 //! changelog/<cluster>/<entry>.yaml
 //! platform/<cluster>/platform.yaml
 //! platform/<cluster>/patches/<path>
-//! platform/<cluster>/{system,apps,ax}/<path>
+//! platform/<cluster>/{system,apps,ax,models}/<path>
 //! platform/<cluster>/REBUILD.md
 //! .github/workflows/tenir-verify.yml
 //! CODEOWNERS
@@ -56,7 +56,7 @@ pub enum RecordPath {
     Platform { cluster: Name },
     /// `platform/<cluster>/patches/<path>`: a local patch that ops approved.
     Patch { cluster: Name, file: RelPath },
-    /// `platform/<cluster>/{system,apps,ax}/<path>`, rendered by Tenir.
+    /// `platform/<cluster>/{system,apps,ax,models}/<path>`, rendered by Tenir.
     Generated {
         cluster: Name,
         tree: Tree,
@@ -72,7 +72,7 @@ pub enum RecordPath {
     Readme,
 }
 
-/// The three generated trees of a cluster's platform.
+/// The four generated trees of a cluster's platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Tree {
     /// Shared components, applied by the GitOps engine with cluster-wide rights.
@@ -81,6 +81,9 @@ pub enum Tree {
     Apps,
     /// AX objects, applied by the keeper through AX's API.
     Ax,
+    /// What serves the models, namespaced only, applied by the GitOps engine
+    /// apart from `apps`, so that a model slow to start holds up no task.
+    Models,
 }
 
 impl Tree {
@@ -89,6 +92,7 @@ impl Tree {
             Tree::System => "system",
             Tree::Apps => "apps",
             Tree::Ax => "ax",
+            Tree::Models => "models",
         }
     }
 }
@@ -220,9 +224,10 @@ impl RecordPath {
                     "system" => Tree::System,
                     "apps" => Tree::Apps,
                     "ax" => Tree::Ax,
+                    "models" => Tree::Models,
                     other => {
                         return Err(invalid(format!(
-                            "{other:?} is not a platform directory; expected system, apps, ax or patches"
+                            "{other:?} is not a platform directory; expected system, apps, ax, models or patches"
                         )));
                     }
                 };
@@ -411,6 +416,14 @@ mod tests {
                 },
             ),
             (
+                "platform/lab/models/support/assistant/version.yaml",
+                RecordPath::Generated {
+                    cluster: n("lab"),
+                    tree: Tree::Models,
+                    file: r("support/assistant/version.yaml"),
+                },
+            ),
+            (
                 "platform/lab/REBUILD.md",
                 RecordPath::Rebuild { cluster: n("lab") },
             ),
@@ -462,6 +475,7 @@ mod tests {
             "changelog/lab/entry.json",
             "platform/lab/other/x.yaml",
             "platform/lab/system",
+            "platform/lab/models",
             "platform/lab_1/platform.yaml",
             "/charter/lab.yaml",
             "charter//lab.yaml",
@@ -480,9 +494,11 @@ mod tests {
 
     #[test]
     fn helpers_name_cluster_team_and_generated() {
-        let generated = RecordPath::parse("platform/lab/system/a.yaml").unwrap();
-        assert_eq!(generated.cluster(), Some(&n("lab")));
-        assert!(generated.is_generated());
+        for tree in ["system", "apps", "ax", "models"] {
+            let generated = RecordPath::parse(&format!("platform/lab/{tree}/a.yaml")).unwrap();
+            assert_eq!(generated.cluster(), Some(&n("lab")));
+            assert!(generated.is_generated(), "{tree}");
+        }
         assert!(
             RecordPath::parse("platform/lab/REBUILD.md")
                 .unwrap()

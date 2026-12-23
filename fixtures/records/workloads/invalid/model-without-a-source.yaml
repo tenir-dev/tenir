@@ -1,0 +1,6 @@
+# expect: model.source | write source: hf://Qwen/Qwen3-8B
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: { name: helpdesk }

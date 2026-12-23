@@ -236,6 +236,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// The GitOps engine's application for `apps/`, where the placed
     /// workloads' objects render.
     pub apps: AppRef,
+    /// The GitOps engine's application for `models/`, which only a platform
+    /// that can serve a model has.
+    pub models: AppRef,
     /// How long a step's objects have, from the merge of the step's pull
     /// request, to be applied synced and healthy: past it, the step fails
     /// its checks. A step that waited for ops' approval has all of it once
@@ -477,6 +480,10 @@ impl<H, S> Keeper<H, S> {
                 namespace: "argocd".into(),
                 name: "tenir-apps".into(),
             },
+            models: AppRef {
+                namespace: "argocd".into(),
+                name: "tenir-models".into(),
+            },
             apply_within: APPLY_WITHIN,
             router_within: ROUTER_WITHIN,
             router_since: Mutex::new(BTreeMap::new()),
@@ -626,6 +633,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             gitops,
             app: self.app,
             apps: self.apps,
+            models: self.models,
             apply_within: self.apply_within,
             router_within: self.router_within,
             router_since: self.router_since,
@@ -1113,6 +1121,9 @@ where
             if dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared {
                 continue;
             }
+            if !declare::drafts(dir.workload.workload_type) {
+                continue;
+            }
             // A head whose trial refused the image is not tried again: the
             // refusal on its pull request says so, after a restart too.
             if trying::refused_on(&comments, charter, &status.head) {
@@ -1152,12 +1163,16 @@ where
             if waits {
                 continue;
             }
+            // Only a model names no image, and Tenir drafts none.
+            let Some(image) = dir.workload.image.as_ref().map(ToString::to_string) else {
+                continue;
+            };
             let declaration = declare::Declaration {
                 change: status.change.clone(),
                 workload: workload.clone(),
                 author: status.author.clone(),
                 head: status.head.clone(),
-                image: dir.workload.image.to_string(),
+                image,
                 declared: dir.workload.clone(),
             };
             // The author must still be on the team, by the charter on main,
@@ -1184,7 +1199,7 @@ where
             // and tries again, as for a task.
             let is_agent = match dir.workload.workload_type {
                 WorkloadType::Agent => true,
-                WorkloadType::Task => false,
+                WorkloadType::Task | WorkloadType::Model => false,
             };
             if is_agent {
                 // What the keeper takes of the image stays within an
@@ -1323,13 +1338,10 @@ where
             // A draft without its image read would name no digest, which the
             // gate refuses: Tenir says what is missing, keeps the
             // declaration open and tries again.
-            let unread = found.unread.clone().or_else(|| {
-                completed
-                    .image
-                    .digest()
-                    .is_none()
-                    .then(|| found.notes.join(" "))
-            });
+            let unread = found
+                .unread
+                .clone()
+                .or_else(|| draft::unpinned(&completed).then(|| found.notes.join(" ")));
             if let Some(why) = unread {
                 self.hold_draft(&status, &workload, &comments, charter, why)
                     .await?;
@@ -1427,10 +1439,12 @@ where
             .map(|(_, d)| &d.workload)
             .collect();
         let agent = draft::complete_agent(&dir.workload, found, charter, &others);
-        if agent.completed.image.digest().is_none() {
+        if let Some(image) = &agent.completed.image
+            && image.digest().is_none()
+        {
             return Err(format!(
                 "Tenir read the image, but the draft would name {} with no digest, which the gate refuses.",
-                agent.completed.image
+                image
             ));
         }
         Ok(agent)
@@ -1594,7 +1608,7 @@ where
     ) -> bool {
         let now = head
             .workload(workload.team.as_str(), workload.name.as_str())
-            .map(|d| d.workload.image.clone());
+            .and_then(|d| d.workload.image.clone());
         let key = (
             number,
             format!("image {}", draft.on.0),
@@ -1608,7 +1622,7 @@ where
         };
         let was = then
             .workload(workload.team.as_str(), workload.name.as_str())
-            .map(|d| d.workload.image.clone());
+            .and_then(|d| d.workload.image.clone());
         let changed = now.is_some() && was.is_some() && now != was;
         if let Ok(mut trying) = self.trying.lock() {
             trying.saw_moved(key, changed);
@@ -3246,6 +3260,7 @@ where
                 components: Vec::new(),
                 workloads: Vec::new(),
                 agents: Vec::new(),
+                models: Vec::new(),
             });
         // A first build under way is one change: its steps are checked in
         // order, and it ends, done or undone whole, in one pull request.

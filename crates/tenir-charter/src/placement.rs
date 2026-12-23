@@ -69,7 +69,7 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
                 continue;
             }
             let mut differs = Vec::new();
-            if placed.original != accepted.image {
+            if Some(&placed.original) != accepted.image.as_ref() {
                 differs.push("image");
             }
             if placed.schedule != accepted.run.schedule {
@@ -506,7 +506,7 @@ fn trial_faults(
                             entry.image,
                             registry.wraps()
                         ));
-                    } else if let Some(declared) = declared {
+                    } else if let Some(declared) = declared.and_then(|d| d.image.as_ref()) {
                         // The stage copies the declared image, for the
                         // nodes' architecture, to the registry under the
                         // last part of its name, by that image's digest.
@@ -514,12 +514,12 @@ fn trial_faults(
                         // declaration pins a single image: a tag, or an
                         // index's digest, gives the gate, which reads no
                         // registry, nothing to compare it with.
-                        let last = declared.image.name().rsplit('/').next().unwrap_or_default();
+                        let last = declared.name().rsplit('/').next().unwrap_or_default();
                         let staged = format!("{under}{last}");
                         if entry.image.name() != staged {
                             faults.push(format!(
                                 "places a trial of {w} with the image {}, which is not its declared image {} as Tenir stages it, at {staged}: a trial runs the declared agent's own image",
-                                entry.image, declared.image
+                                entry.image, declared
                             ));
                         }
                     }
@@ -902,7 +902,7 @@ mod tests {
         for (edit, fields) in [
             (
                 &(|f: &mut Workload| {
-                    f.image = ImageRef::parse(&HELPER.replace("4be1", "5be1")).unwrap();
+                    f.image = Some(ImageRef::parse(&HELPER.replace("4be1", "5be1")).unwrap());
                     f.reach.hosts.clear();
                 }) as &dyn Fn(&mut Workload),
                 "image",
@@ -956,7 +956,7 @@ mod tests {
         let other = ImageRef::parse(&HELPER.replace("4be1", "5be1")).unwrap();
         let mut record = record(&[], &same);
         let w = WorkloadRef::parse("growth/release-helper").unwrap();
-        record.workloads.get_mut(&w).unwrap().workload.image = other;
+        record.workloads.get_mut(&w).unwrap().workload.image = Some(other);
         let entries = agents
             .iter()
             .map(|name| {
@@ -1527,7 +1527,7 @@ mod tests {
             "docker.io/acme/tools/release-helper@sha256:0000000000000000000000000000000000000000000000000000000000000000",
         ] {
             let image = |f: &mut tenir_record::workload::Workload| {
-                f.image = ImageRef::parse(declared).unwrap();
+                f.image = Some(ImageRef::parse(declared).unwrap());
             };
             assert_eq!(
                 faults(
@@ -1540,7 +1540,7 @@ mod tests {
         }
         // Another declared image: refused.
         let other = |f: &mut tenir_record::workload::Workload| {
-            f.image = ImageRef::parse("ghcr.io/acme/notes:1.0").unwrap();
+            f.image = Some(ImageRef::parse("ghcr.io/acme/notes:1.0").unwrap());
         };
         assert_eq!(
             faults(

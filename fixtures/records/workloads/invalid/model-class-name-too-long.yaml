@@ -1,0 +1,8 @@
+# expect: traffic.questions-about-invoices | the name is 24 characters: the name of a class has at most 23
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: { source: hf://Qwen/Qwen3-8B }
+traffic:
+  questions-about-invoices: { shape: { prompt: 2000, output: 300 }, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }

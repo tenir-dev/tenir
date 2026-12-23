@@ -314,11 +314,13 @@ fn a_workload_tenir_places_names_its_placement() {
         .get_mut(&w("fresh"))
         .unwrap()
         .workload
-        .image = ImageRef::parse(&format!(
-        "docker.io/library/python@sha256:{}",
-        "d".repeat(64)
-    ))
-    .unwrap();
+        .image = Some(
+        ImageRef::parse(&format!(
+            "docker.io/library/python@sha256:{}",
+            "d".repeat(64)
+        ))
+        .unwrap(),
+    );
     let why = |placements: &[Placement]| -> Vec<(String, String)> {
         let mut views = workload_views(&record, &lab, &[], &[]);
         name_placements(&mut views, &record, &lab, placements);

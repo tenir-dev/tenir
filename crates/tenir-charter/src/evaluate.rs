@@ -19,7 +19,7 @@ use tenir_record::agent::{
 use tenir_record::charter::{Authority, Charter, Sandbox, WorkloadType};
 use tenir_record::decision::Crew;
 use tenir_record::snapshot::{RecordError, Snapshot};
-use tenir_record::values::{Login, WorkloadRef};
+use tenir_record::values::{ImageRef, Login, WorkloadRef};
 use tenir_record::workload::{Completeness, Workload};
 use tenir_record::{ChangeClass, Id, Name, UndoKind};
 
@@ -78,7 +78,13 @@ pub fn verdict(
     // What the head's markers are, which needs the packs: a marker at its
     // component's version is the keeper's settings change's alone.
     let markers = crate::settings::settings_markers(head.snapshot, packs);
-    let head_errors: Vec<RecordError> = head.errors.iter().cloned().chain(markers).collect();
+    let head_errors: Vec<RecordError> = head
+        .errors
+        .iter()
+        .cloned()
+        .chain(markers)
+        .chain(crate::models::refusals(head.snapshot))
+        .collect();
     let errors: Vec<RevisionError> = [("base", base.errors), ("head", head_errors.as_slice())]
         .into_iter()
         .flat_map(|(revision, errors)| {
@@ -332,10 +338,15 @@ impl Judge<'_> {
         };
         let workload = &dir.workload;
         let kind = workload.workload_type;
-        if !charter.allows(kind, Sandbox::Gvisor) {
+        let sandbox = kind.sandbox();
+        if !charter.allows(kind, sandbox) {
             return refused(format!(
-                "the charter of {} does not allow {kind}s in gVisor sandboxes",
-                charter.cluster
+                "the charter of {} does not allow {kind}s{}",
+                charter.cluster,
+                match sandbox {
+                    Sandbox::Gvisor => " in gVisor sandboxes",
+                    Sandbox::None => "",
+                }
             ));
         }
         // Before what it still needs: a name that no draft mends.
@@ -405,7 +416,7 @@ impl Judge<'_> {
         );
         let outside = match kind {
             WorkloadType::Agent if brings_image => image_outside_registry(workload, charter),
-            WorkloadType::Agent | WorkloadType::Task => None,
+            WorkloadType::Agent | WorkloadType::Task | WorkloadType::Model => None,
         };
         if let Some(why) = outside {
             return refused(why);
@@ -571,7 +582,7 @@ impl Judge<'_> {
                     w.name.as_str().len()
                 ));
             }
-            WorkloadType::Agent | WorkloadType::Task => {}
+            WorkloadType::Agent | WorkloadType::Task | WorkloadType::Model => {}
         }
         if let Some(why) = self.agent_reach(w, workload, resize) {
             return Some(why);
@@ -1066,6 +1077,7 @@ fn beyond_charter(
                 let unit = match workload.workload_type {
                     WorkloadType::Task => "runs",
                     WorkloadType::Agent => "sessions",
+                    WorkloadType::Model => "copies",
                 };
                 let runs = u128::from(a.at_once);
                 if a.cpu.millis() * runs > share.cpu.millis()
@@ -1227,10 +1239,11 @@ fn agent_charter_faults(
 fn image_outside_registry(workload: &Workload, charter: &Charter) -> Option<String> {
     let registry = charter.registry()?;
     let under = format!("{}/", registry.wraps().as_str().trim_end_matches('/'));
-    (!workload.image.as_str().starts_with(&under)).then(|| {
+    let image = workload.image.as_ref()?;
+    (!image.as_str().starts_with(&under)).then(|| {
         format!(
             "the agent's image {} is not in the charter's registry, {}: declare the image instead, with tenir declare --agent, and Tenir copies it there by its digest and drafts the agent's file",
-            workload.image,
+            image,
             registry.wraps()
         )
     })
@@ -1283,8 +1296,9 @@ fn agent_render_faults(
             team.len()
         )));
     }
-    let image = workload.image.as_str();
-    if image.len() > IMAGE_CHARS_MAX {
+    if let Some(image) = workload.image.as_ref().map(ImageRef::as_str)
+        && image.len() > IMAGE_CHARS_MAX
+    {
         faults.push(("image", format!(
             "the image reference has {} characters, and Agent Substrate's API accepts at most {IMAGE_CHARS_MAX}",
             image.len()
@@ -1426,11 +1440,13 @@ mod tests {
             tenir_record::parse::from_yaml(DIGEST_BOT).expect("the workload reads");
         let mut with = charter("{ host: api.openai.com, env: OPENAI_API_KEY }");
         assert_eq!(image_outside_registry(&workload, &with), None);
-        workload.image = tenir_record::values::ImageRef::parse(&format!(
-            "docker.io/acme/digest-bot@sha256:{}",
-            "61".repeat(32)
-        ))
-        .unwrap();
+        workload.image = Some(
+            tenir_record::values::ImageRef::parse(&format!(
+                "docker.io/acme/digest-bot@sha256:{}",
+                "61".repeat(32)
+            ))
+            .unwrap(),
+        );
         let why = image_outside_registry(&workload, &with).expect("refused");
         assert!(why.contains("declare the image instead"), "{why}");
         with.registry = None;

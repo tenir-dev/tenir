@@ -4,6 +4,11 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ## [Unreleased]
 
+### Added
+
+- The record can say what serving a model needs, before Tenir serves one: a charter lets a team serve models (`mayRun: [{ type: model, sandbox: none }]`), describes the cluster's GPUs under `gpus`, gives a team some of them and a week's limit for proofs, and names where the models' files are and the cluster's own Prometheus. Until models are ready, the gate refuses one and says so. A charter you have stays valid as it is.
+- A model is a workload: `workloads/<team>/<name>/workload.yaml` of `type: model` says where the model is (`model.source`), the name its callers send, who may call it, the classes of its calls in the order that matters, each with what it is promised, and the GPUs it may hold. Its scenarios send it messages, or name a task of the team that puts the questions. The gate still refuses one until models are ready.
+
 ### Fixed
 
 - `tenir preflight --charter` judges only the packs that the workload types in the charter's `mayRun` need: a charter that allows agents and no tasks is no longer refused for AX's volume or for its nodes' architecture, and AX's room is not counted. The registry is still judged for every type, since Tenir copies each one's images there.

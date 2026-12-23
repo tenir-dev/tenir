@@ -1,0 +1,8 @@
+# expect: traffic.chat.shape.prompt | a range goes from the shortest to the longest
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: { source: hf://Qwen/Qwen3-8B }
+traffic:
+  chat: { shape: { prompt: 100000-30000, output: 300 }, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }

@@ -1,0 +1,7 @@
+# A question to a model, and what its answer must hold.
+kind: Scenario
+version: v1alpha1
+messages:
+  - { role: system, content: "You are the internal support assistant." }
+  - { role: user, content: "How do I reset my VPN token?" }
+check: { output: "(?i)token" }

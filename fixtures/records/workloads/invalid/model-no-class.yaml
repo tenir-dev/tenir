@@ -1,0 +1,7 @@
+# expect: traffic | must have at least one class of calls
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: { source: hf://Qwen/Qwen3-8B }
+traffic: {}

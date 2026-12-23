@@ -388,6 +388,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
         });
         keeper.app.namespace = args.argocd_namespace.clone();
         keeper.apps.namespace = args.argocd_namespace.clone();
+        keeper.models.namespace = args.argocd_namespace.clone();
         keeper.releases = Some(std::sync::Arc::new(releases(
             args,
             &keeper.inputs.keeper_image,
