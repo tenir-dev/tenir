@@ -17,8 +17,12 @@
 //! **A proof that no budget pays for asks ops.** The charter's
 //! `allocations.<team>.proofs` is that budget.
 //!
-//! **A version moves one way.** It comes as `proving`, and answers nobody. The
-//! first one of a model becomes `serving` in the change that records its
+//! **A version moves one way.** Where the charter names a class for the
+//! volumes of the models' files, it comes as `fetching`, and goes to `proving`
+//! in a change that does nothing else. Elsewhere it comes as `proving`. It
+//! holds no GPU while it is fetched, and is held to all that a version on
+//! trial is, so nothing is fetched that could not be placed. Either way it
+//! answers nobody. The first one of a model becomes `serving` in the change that records its
 //! passed proof, and that change does nothing else. A version that is proven
 //! beside the one that serves comes and goes. Whatever would move callers
 //! from one version to another is refused: nothing judges it yet.
@@ -29,6 +33,10 @@
 //!
 //! **What a team promises is proven before it counts.** The classes of a model
 //! that answers its callers stay as they are.
+//!
+//! **A volume of files stays as it is.** Its class never changes and it never
+//! gets smaller, so a charter that says otherwise waits until the model is
+//! off.
 //!
 //! **A model leaves the platform** once the record no longer accepts it, and
 //! not before.
@@ -240,8 +248,12 @@ pub(crate) fn broken_by_charter(
             let fits = |c: &Charter| c.gpus.get(gpu).is_none_or(|g| count <= g.per_node);
             let allowed = file.and_then(|m| m.gpus.get(gpu)).copied();
             if gone(gpu) && allowed.is_none() {
+                let runs_on = match version.phase {
+                    ModelPhase::Fetching => "is to run on",
+                    ModelPhase::Proving | ModelPhase::Serving | ModelPhase::Leaving => "runs on",
+                };
                 runs.push(format!(
-                    "gpus no longer describes {gpu}, which its version {id} runs on"
+                    "gpus no longer describes {gpu}, which its version {id} {runs_on}"
                 ));
             } else if fits(was) && !fits(now) {
                 // A file that allows fewer than one copy has asks for
@@ -310,7 +322,7 @@ pub(crate) fn broken_by_charter(
         "Ops can keep what the charter says there, or the team changes or retires the model first"
             .to_owned()
     });
-    const RUNS: &str = "what runs, and no file asks for it";
+    const RUNS: &str = "what is placed, and no file asks for it";
     say(RUNS, &trying, &|them| {
         format!(
             "Tenir has to move {them} to another version first: make this change again after that"
@@ -413,6 +425,162 @@ pub(crate) fn callers_kept(base: &Snapshot, head: &Snapshot, cluster: &Name) -> 
     told
 }
 
+/// Why a change of the charter of `cluster` is refused for the volumes that
+/// hold the files of the placed models. The cluster changes no volume's class
+/// and makes none smaller, and a volume that comes under a model that runs
+/// holds nothing that its copies could start with.
+pub(crate) fn volumes_broken(base: &Snapshot, head: &Snapshot, cluster: &Name) -> Option<String> {
+    let (was, now) = (base.charters.get(cluster)?, head.charters.get(cluster)?);
+    let models = with_files(placed_models(head, cluster));
+    if models.is_empty() {
+        return None;
+    }
+    let one = models.len() == 1;
+    let names = models.join(", ");
+    let retire = if one {
+        "make this change once its team has retired the model and Tenir has taken it off"
+    } else {
+        "make this change once their teams have retired these models and Tenir has taken them off"
+    };
+    // What stands still when the cluster refuses one file of the models.
+    const STUCK: &str =
+        "the cluster would refuse the change, and Argo CD would apply no team's models any more";
+    let volumes = if one { "The volume" } else { "The volumes" };
+    let have = if one { "has" } else { "have" };
+    match (was.checkpoint_class(), now.checkpoint_class()) {
+        (None, None) => None,
+        (Some(old), Some(new)) if old != new => Some(format!(
+            "checkpoints.storageClass would become {new}. {volumes} with the files of {names} {have} the class {old}, and a volume keeps the class it came with: {STUCK}. Ops can keep {old} there, or {retire}"
+        )),
+        (Some(old), None) => Some(format!(
+            "checkpoints.storageClass would go. {volumes} with the files of {names} {have} the class {old}, and without a class Tenir keeps no volume: every copy would start again and download its own files. Ops can keep {old} there, or {retire}"
+        )),
+        (None, Some(new)) => Some(format!(
+            "checkpoints.storageClass would come, as {new}. The copies of {names} downloaded their own files, and with a class each would start again and wait for a volume that nothing filled. Ops can leave the class out, or {retire}"
+        )),
+        (Some(_), Some(_)) => {
+            let (before, after) = (was.checkpoints_mi(), now.checkpoints_mi());
+            (after < before).then(|| {
+                format!(
+                    "gpus would make the volume of a model's files {} instead of {}: it holds two of the largest model that one node's GPUs hold (memory times perNode). {volumes} with the files of {names} {have} {}, and a volume never gets smaller: {STUCK}. Ops can keep the GPU that the size comes from, or {retire}",
+                    amount(after),
+                    amount(before),
+                    amount(before)
+                )
+            })
+        }
+    }
+}
+
+/// What a change of the charter of `cluster` does to the placed models that
+/// ops read before they approve it: which start again, which answer nobody
+/// meanwhile, and what a larger volume asks of its class.
+pub(crate) fn moved_by_charter(base: &Snapshot, head: &Snapshot, cluster: &Name) -> Vec<String> {
+    let (Some(was), Some(now)) = (base.charters.get(cluster), head.charters.get(cluster)) else {
+        return Vec::new();
+    };
+    let placed = placed_models(head, cluster);
+    let mut told = Vec::new();
+    for (gpu, new) in &now.gpus {
+        let Some(old) = was.gpus.get(gpu) else {
+            continue;
+        };
+        // What the pods of a copy are given or where they may run.
+        let changed: Vec<String> = [
+            ("cpuPerGpu", old.cpu_per_gpu != new.cpu_per_gpu),
+            ("memoryPerGpu", old.memory_per_gpu != new.memory_per_gpu),
+            ("nodes", old.nodes != new.nodes),
+        ]
+        .into_iter()
+        .filter_map(|(field, changed)| changed.then(|| format!("gpus.{gpu}.{field}")))
+        .collect();
+        if changed.is_empty() {
+            continue;
+        }
+        // The ones whose files are fetched have no copy yet.
+        let runs = |v: &&ModelVersion| match v.phase {
+            ModelPhase::Fetching => false,
+            ModelPhase::Proving | ModelPhase::Serving | ModelPhase::Leaving => {
+                v.gpu.kind == *gpu && v.replicas > 0
+            }
+        };
+        let restart: Vec<&PlacedModel> = placed
+            .iter()
+            .filter(|m| m.versions.iter().any(|v| runs(&v)))
+            .collect();
+        if restart.is_empty() {
+            continue;
+        }
+        let names = |models: &[&PlacedModel]| {
+            let names: Vec<String> = models.iter().map(|m| m.workload().to_string()).collect();
+            names.join(", ")
+        };
+        let mut said = format!(
+            "{} changes, so every copy of {} on {gpu} starts again, one at a time for each version",
+            changed.join(" and "),
+            names(&restart)
+        );
+        // The only copy that answers is one of those.
+        let alone: Vec<&PlacedModel> = restart
+            .into_iter()
+            .filter(|m| {
+                let answering: Vec<&ModelVersion> = m
+                    .versions
+                    .iter()
+                    .filter(|v| v.weight > 0 && v.replicas > 0)
+                    .collect();
+                matches!(answering.as_slice(), [v] if v.replicas == 1 && runs(v))
+            })
+            .collect();
+        if !alone.is_empty() {
+            let has = match alone.len() {
+                1 => "has a single copy, and answers",
+                _ => "have a single copy each, and answer",
+            };
+            said.push_str(&format!(
+                ": {} {has} nobody until it runs again",
+                names(&alone)
+            ));
+        }
+        told.push(said);
+    }
+    let kept = was.checkpoint_class().zip(now.checkpoint_class());
+    let (before, after) = (was.checkpoints_mi(), now.checkpoints_mi());
+    let models = with_files(placed);
+    if let Some((_, class)) = kept.filter(|(old, new)| old == new)
+        && before < after
+        && !models.is_empty()
+    {
+        told.push(format!(
+            "the volume with the files of each model grows from {} to {} ({}): the StorageClass {class} has to allow it, with allowVolumeExpansion: true, or the cluster refuses the change and Argo CD applies no team's models any more",
+            amount(before),
+            amount(after),
+            models.join(", ")
+        ));
+    }
+    told
+}
+
+/// The placed models whose files Tenir keeps in a volume, where the charter
+/// names a class for it: those with a version whose files come from
+/// elsewhere.
+fn with_files(models: &[PlacedModel]) -> Vec<String> {
+    models
+        .iter()
+        .filter(|m| m.versions.iter().any(|v| !v.source.is_a_volume()))
+        .map(|m| m.workload().to_string())
+        .collect()
+}
+
+/// An amount of memory or of a volume, from MiB, as people write it.
+fn amount(mi: u64) -> String {
+    if mi.is_multiple_of(1_024) {
+        format!("{}Gi", mi / 1_024)
+    } else {
+        format!("{mi}Mi")
+    }
+}
+
 /// Whether a version answers the model's callers.
 fn serves(model: &PlacedModel) -> bool {
     model
@@ -425,7 +593,8 @@ fn serves(model: &PlacedModel) -> bool {
 /// and the base's charter gives the model's team no budget for its proofs.
 /// New is a version that comes, more copies of one on trial, and other
 /// classes while one is on trial. The gate does not see each try, so another
-/// one of the same asks nobody.
+/// one of the same asks nobody. Nor does the move from `fetching` to
+/// `proving`: the version was approved when it came.
 pub(crate) fn proof_without_budget(
     charter: &Charter,
     base: &Snapshot,
@@ -456,7 +625,7 @@ pub(crate) fn proof_without_budget(
             // One that comes is one to prove: any other is refused.
             return Some(format!("version {}", v.id));
         };
-        if v.phase != ModelPhase::Proving {
+        if !v.phase.on_trial() {
             return None;
         }
         if v.replicas > old.replicas {
@@ -481,8 +650,9 @@ pub(crate) fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
             if was == Some(entry) {
                 continue;
             }
-            let mut faults =
-                entry_faults(entry, was, head, |id| proof(base, head, cluster, entry, id));
+            let mut faults = entry_faults(entry, was, charter, head, |id| {
+                proof(base, head, cluster, entry, id)
+            });
             faults.extend(charter.map_or_else(Vec::new, |c| node_faults(entry, was, c)));
             faults.extend(team_faults(entry, was, charter, head, cluster));
             errors.extend(faults.into_iter().map(|message| RecordError {
@@ -519,6 +689,23 @@ pub(crate) fn opened(was: &PlacedModel, entry: &PlacedModel) -> Option<String> {
         return None;
     };
     (version.phase == ModelPhase::Proving && opening(was) == *entry).then(|| version.id.clone())
+}
+
+/// The version whose move from `fetching` to `proving` is the whole change
+/// from `was` to `entry`: its files are in the volume, and its proof begins.
+pub(crate) fn fetched(was: &PlacedModel, entry: &PlacedModel) -> Option<String> {
+    let fetching = |v: &&ModelVersion| v.phase == ModelPhase::Fetching;
+    let id = &was.versions.iter().find(fetching)?.id;
+    (beginning(was, id) == *entry).then(|| id.clone())
+}
+
+/// `was` with version `id` no longer fetched but proven.
+fn beginning(was: &PlacedModel, id: &str) -> PlacedModel {
+    let mut begun = was.clone();
+    for version in begun.versions.iter_mut().filter(|v| v.id == id) {
+        version.phase = ModelPhase::Proving;
+    }
+    begun
 }
 
 /// `was` with its one version answering every call.
@@ -587,6 +774,7 @@ fn share_of(charter: &Charter, team: &Name, gpu: &Name) -> u64 {
 fn entry_faults(
     entry: &PlacedModel,
     was: Option<&PlacedModel>,
+    charter: Option<&Charter>,
     head: &Snapshot,
     proof: impl Fn(&str) -> Proof,
 ) -> Vec<String> {
@@ -610,12 +798,12 @@ fn entry_faults(
         )];
     };
     let mut faults = match was {
-        None => first_faults(entry),
+        None => first_faults(entry, charter),
         // The version on trial goes alone: nothing that stays changes, so
         // there is nothing to hold to the accepted file, which may still
         // ask for the version that failed.
         Some(was) if without_proving(was).as_ref() == Some(entry) => return Vec::new(),
-        Some(was) => move_faults(entry, was, proof),
+        Some(was) => move_faults(entry, was, charter, proof),
     };
     // The versions stay as they are, so what the file asks of a version is
     // not this change's to meet: the file may ask for one that failed its
@@ -703,24 +891,21 @@ fn takes_no_more(was: &PlacedModel, entry: &PlacedModel) -> bool {
 
 /// Whether a version answers callers, or did until another took over.
 fn answers(model: &PlacedModel) -> bool {
-    model
-        .versions
-        .iter()
-        .any(|v| v.phase != ModelPhase::Proving)
+    model.versions.iter().any(|v| !v.phase.on_trial())
 }
 
 /// `was` without the version on trial beside the one that serves, if it has
 /// both.
 fn without_proving(was: &PlacedModel) -> Option<PlacedModel> {
     let mut rest = was.clone();
-    rest.versions.retain(|v| v.phase != ModelPhase::Proving);
+    rest.versions.retain(|v| !v.phase.on_trial());
     (!rest.versions.is_empty() && rest.versions.len() < was.versions.len()).then_some(rest)
 }
 
 /// A model comes with one version, which answers nobody until it is proven.
-fn first_faults(entry: &PlacedModel) -> Vec<String> {
+fn first_faults(entry: &PlacedModel, charter: Option<&Charter>) -> Vec<String> {
     let w = entry.workload();
-    let mut faults = comes_faults(&w, &entry.versions);
+    let mut faults = comes_faults(&w, charter, &entry.versions);
     faults.extend(later_settings(&w, &entry.versions));
     if entry.versions.len() > 1 {
         faults.push(format!(
@@ -731,20 +916,36 @@ fn first_faults(entry: &PlacedModel) -> Vec<String> {
     faults
 }
 
-/// A version that comes is proven first.
+/// A version that comes is proven first, and its files are fetched before
+/// that where the charter keeps them in a volume.
 fn comes_faults<'a>(
     w: &WorkloadRef,
+    charter: Option<&Charter>,
     versions: impl IntoIterator<Item = &'a ModelVersion>,
 ) -> Vec<String> {
     versions
         .into_iter()
-        .filter(|v| v.phase != ModelPhase::Proving)
-        .map(|v| {
-            format!(
-                "brings version {} of {w} as {}: a version comes as proving, with a weight of 0, and answers no caller until its proof passes",
-                v.id,
-                word(v.phase)
-            )
+        .filter_map(|v| {
+            let brings = format!("brings version {} of {w} as {}", v.id, v.phase.as_str());
+            let fetches = charter.is_some_and(|c| c.fetches(&v.source));
+            match (v.phase, fetches) {
+                (ModelPhase::Fetching, true) | (ModelPhase::Proving, false) => None,
+                (ModelPhase::Proving | ModelPhase::Serving | ModelPhase::Leaving, true) => {
+                    Some(format!(
+                        "{brings}: the charter keeps the models' files in a volume (checkpoints.storageClass), so a version comes as fetching, with a weight of 0, and is proven in a second change, once its files are there"
+                    ))
+                }
+                (ModelPhase::Fetching, false) if v.source.is_a_volume() => Some(format!(
+                    "{brings}, and its files are in a volume already, {}, so nothing would be fetched: it comes as proving, with a weight of 0",
+                    v.source
+                )),
+                (ModelPhase::Fetching, false) => Some(format!(
+                    "{brings}, and the charter names no class for a volume of files (checkpoints.storageClass), so nothing would be fetched: a version comes as proving there, with a weight of 0, and each copy fetches its own files"
+                )),
+                (ModelPhase::Serving | ModelPhase::Leaving, false) => Some(format!(
+                    "{brings}: a version comes as proving, with a weight of 0, and answers no caller until its proof passes"
+                )),
+            }
         })
         .collect()
 }
@@ -786,6 +987,7 @@ fn later_settings<'a>(
 fn move_faults(
     entry: &PlacedModel,
     was: &PlacedModel,
+    charter: Option<&Charter>,
     proof: impl Fn(&str) -> Proof,
 ) -> Vec<String> {
     let w = entry.workload();
@@ -812,10 +1014,10 @@ fn move_faults(
         return swapped;
     }
     let come = || entry.versions.iter().filter(|v| before(v).is_none());
-    let mut faults = comes_faults(&w, come());
+    let mut faults = comes_faults(&w, charter, come());
     // What nothing judges yet: the end of every sentence about it.
     const NOT_YET: &str = "this build of Tenir does not move callers from one version of a model to another, so the versions that answer them keep their phase and their weight";
-    let first = was.versions.iter().all(|v| v.phase == ModelPhase::Proving);
+    let first = !answers(was);
     if first {
         faults.extend(later_settings(&w, come()));
     }
@@ -826,8 +1028,31 @@ fn move_faults(
     }
     for (version, old) in entry.versions.iter().filter_map(|v| Some((v, before(v)?))) {
         let id = &version.id;
+        if old.phase == version.phase && old.weight == version.weight {
+            continue;
+        }
+        let (from, to) = (old.phase.as_str(), version.phase.as_str());
         match (old.phase, version.phase) {
-            (from, to) if from == to && old.weight == version.weight => {}
+            (ModelPhase::Fetching, ModelPhase::Proving) => {
+                let more = changed_beside(&beginning(was, id), entry);
+                if !more.is_empty() {
+                    faults.push(format!(
+                        "makes version {id} of {w} proving, now that its files are fetched, and changes its {} too: that change moves the version from fetching to proving, and does nothing else",
+                        more.join(", ")
+                    ));
+                }
+            }
+            (ModelPhase::Fetching, ModelPhase::Serving | ModelPhase::Leaving) => {
+                faults.push(format!(
+                    "makes version {id} of {w} {to}, and it is fetching: a version is proven once its files are there, and answers no caller until its proof passes"
+                ));
+            }
+            (
+                ModelPhase::Proving | ModelPhase::Serving | ModelPhase::Leaving,
+                ModelPhase::Fetching,
+            ) => faults.push(format!(
+                "makes version {id} of {w} fetching, and it is {from}: the files of a version are fetched once, before it is proven, and no phase leads back to that"
+            )),
             (ModelPhase::Proving, ModelPhase::Serving) if first => {
                 match proof(id) {
                     Proof::Passed => {}
@@ -836,7 +1061,7 @@ fn move_faults(
                         proof_stem(&w, id)
                     )),
                 }
-                let more = changed_beside_opening(entry, was);
+                let more = changed_beside(&opening(was), entry);
                 if !more.is_empty() {
                     faults.push(format!(
                         "lets the callers of {w} in and changes its {} too: that change makes the version serve, with a weight of 100, and does nothing else",
@@ -847,33 +1072,36 @@ fn move_faults(
             (ModelPhase::Leaving, ModelPhase::Proving) => faults.push(format!(
                 "makes version {id} of {w} proving again, and it is leaving: a version that served its callers is not put on trial again"
             )),
-            (from, to) => faults.push(format!(
-                "moves version {id} of {w} from {}, with a weight of {}, to {}, with a weight of {}: {NOT_YET}",
-                word(from),
-                old.weight,
-                word(to),
-                version.weight
-            )),
+            (ModelPhase::Fetching, ModelPhase::Fetching)
+            | (
+                ModelPhase::Proving,
+                ModelPhase::Proving | ModelPhase::Serving | ModelPhase::Leaving,
+            )
+            | (
+                ModelPhase::Serving,
+                ModelPhase::Proving | ModelPhase::Serving | ModelPhase::Leaving,
+            )
+            | (ModelPhase::Leaving, ModelPhase::Serving | ModelPhase::Leaving) => {
+                faults.push(format!(
+                    "moves version {id} of {w} from {from}, with a weight of {}, to {to}, with a weight of {}: {NOT_YET}",
+                    old.weight, version.weight
+                ));
+            }
         }
     }
     for gone in was
         .versions
         .iter()
-        .filter(|v| v.phase != ModelPhase::Proving)
+        .filter(|v| !v.phase.on_trial())
         .filter(|v| entry.versions.iter().all(|e| !same_version(e, v)))
     {
         faults.push(format!(
             "removes version {} of {w}, which is {}: {NOT_YET}. To take the whole model off, its team retires it, by removing workloads/{w}/",
             gone.id,
-            word(gone.phase)
+            gone.phase.as_str()
         ));
     }
-    if entry.versions.len() > 1
-        && entry
-            .versions
-            .iter()
-            .all(|v| v.phase == ModelPhase::Proving)
-    {
+    if entry.versions.len() > 1 && !answers(entry) {
         faults.push(format!(
             "proves {} versions of {w} at once, and none serves: the new one takes the place of the one before it",
             entry.versions.len()
@@ -882,20 +1110,20 @@ fn move_faults(
     faults
 }
 
-/// What the change that lets the callers in changes besides, by the names
-/// in the entry.
-fn changed_beside_opening(entry: &PlacedModel, was: &PlacedModel) -> Vec<String> {
-    let open = opening(was);
-    if open == *entry {
+/// What a change that moves one version and does nothing else changes
+/// besides, by the names in the entry. `moved` is the entry as that change
+/// alone makes it.
+fn changed_beside(moved: &PlacedModel, entry: &PlacedModel) -> Vec<String> {
+    if moved == entry {
         return Vec::new();
     }
-    let mut more: Vec<String> = changed_fields(&open, entry, &[])
+    let mut more: Vec<String> = changed_fields(moved, entry, &[])
         .into_iter()
         .filter(|f| f != "versions")
         .collect();
-    if open.versions != entry.versions {
-        let same = open.versions.len() == entry.versions.len();
-        let inside = open.versions.iter().zip(&entry.versions);
+    if moved.versions != entry.versions {
+        let same = moved.versions.len() == entry.versions.len();
+        let inside = moved.versions.iter().zip(&entry.versions);
         let mut fields: Vec<String> = inside
             .flat_map(|(a, b)| changed_fields(a, b, &[]))
             .filter(|_| same)
@@ -1024,9 +1252,16 @@ fn team_faults(
             .iter()
             .filter_map(|m| {
                 let (other, holds) = (m.workload(), of(m));
+                // One whose files are fetched has no copy yet.
+                let mut on = running_on(&m.versions, gpu);
+                let runs = if on.all(|v| v.phase == ModelPhase::Fetching) {
+                    "is to run"
+                } else {
+                    "still runs"
+                };
                 let Some(allowed) = allowed_to(&other, gpu) else {
                     return (holds > 0).then(|| format!(
-                        "{other} still runs on {holds}, and the record no longer accepts it: Tenir takes it off first"
+                        "{other} {runs} on {holds}, and the record no longer accepts it: Tenir takes it off first"
                     ));
                 };
                 let least = least_of(&m.versions, gpu);
@@ -1036,7 +1271,7 @@ fn team_faults(
                     } else {
                         format!("it has to come down to {allowed} first, and one copy of each of its versions takes {least}")
                     };
-                    format!("{other} still runs on {holds}, and its accepted file allows {allowed}: {how}")
+                    format!("{other} {runs} on {holds}, and its accepted file allows {allowed}: {how}")
                 })
             })
             .collect();
@@ -1076,7 +1311,9 @@ fn held_by_entry(entry: &PlacedModel) -> BTreeMap<&Name, u128> {
     held
 }
 
-/// The GPUs that a version holds, with all its copies.
+/// The GPUs that a version holds, with all its copies. One whose files are
+/// fetched holds none yet, and counts for what it will: nothing is fetched
+/// that could not be placed.
 fn held_by(version: &ModelVersion) -> (&Name, u128) {
     // Each field is named, so that one that is added later does not build
     // before someone says here whether it holds GPUs.
@@ -1118,13 +1355,13 @@ fn length_faults(entry: &PlacedModel, model: &ModelWorkload) -> Vec<String> {
             "a call of its class {class} takes up to {longest} tokens, the prompt and the answer together"
         )
     };
-    let asked = |phase| entry.versions.iter().filter(move |v| v.phase == phase);
-    let proving = asked(ModelPhase::Proving).next().is_some();
-    asked(if proving {
-        ModelPhase::Proving
-    } else {
-        ModelPhase::Serving
-    })
+    let on_trial = entry.versions.iter().any(|v| v.phase.on_trial());
+    let asked = |v: &&ModelVersion| match v.phase {
+        ModelPhase::Fetching | ModelPhase::Proving => true,
+        ModelPhase::Serving => !on_trial,
+        ModelPhase::Leaving => false,
+    };
+    entry.versions.iter().filter(asked)
     .filter(|v| u128::from(v.max_model_len) < longest)
     .map(|v| {
         format!(
@@ -1206,14 +1443,6 @@ fn last_results(
     entry: &changelog::ChangelogEntry,
 ) -> BTreeMap<&Name, Option<changelog::StepResult>> {
     entry.steps.iter().map(|s| (&s.id, s.result)).collect()
-}
-
-fn word(phase: ModelPhase) -> &'static str {
-    match phase {
-        ModelPhase::Proving => "proving",
-        ModelPhase::Serving => "serving",
-        ModelPhase::Leaving => "leaving",
-    }
 }
 
 #[cfg(test)]
@@ -1640,10 +1869,188 @@ mod tests {
             assert_eq!(said.len(), 1, "{said:#?}");
             let start = format!(
                 "brings version 34942485 of growth/answers as {}: a version comes as proving",
-                word(phase)
+                phase.as_str()
             );
             assert!(said[0].starts_with(&start), "{said:#?}");
         }
+    }
+
+    /// The record of `name` with volumes for the models' files.
+    fn on_volumes(name: &str) -> Snapshot {
+        let mut record = tree(name);
+        let charter = record.charters.get_mut(&lab()).unwrap();
+        charter.checkpoints = tree("models-with-volumes").charters[&lab()]
+            .checkpoints
+            .clone();
+        record
+    }
+
+    /// Only `fetching` leads to `proving`, no phase leads back to it, and it
+    /// leads nowhere else.
+    #[test]
+    fn the_files_of_a_version_are_fetched_once_and_first() {
+        use ModelPhase::{Fetching, Leaving, Proving, Serving};
+        let moves = |from: ModelPhase, to: ModelPhase| {
+            let mut base = on_volumes("models-beside");
+            entry(&mut base).versions[1].phase = from;
+            let mut head = base.clone();
+            entry(&mut head).versions[1].phase = to;
+            faults(&base, &head)
+        };
+        assert_eq!(moves(Fetching, Fetching), Vec::<String>::new());
+        assert_eq!(moves(Fetching, Proving), Vec::<String>::new());
+        for from in [Proving, Serving, Leaving] {
+            assert_eq!(
+                moves(from, Fetching),
+                [format!(
+                    "makes version 34942485 of growth/answers fetching, and it is {}: the files of a version are fetched once, before it is proven, and no phase leads back to that",
+                    from.as_str()
+                )]
+            );
+        }
+        for to in [Serving, Leaving] {
+            assert_eq!(
+                moves(Fetching, to),
+                [format!(
+                    "makes version 34942485 of growth/answers {}, and it is fetching: a version is proven once its files are there, and answers no caller until its proof passes",
+                    to.as_str()
+                )]
+            );
+        }
+    }
+
+    /// The change that begins a proof does nothing else, and one that does no
+    /// more is Tenir's own note.
+    #[test]
+    fn a_proof_begins_in_a_change_of_its_own() {
+        let base = tree("models-fetching");
+        let begun = |edit: &dyn Fn(&mut PlacedModel)| {
+            let mut head = base.clone();
+            entry(&mut head).versions[0].phase = ModelPhase::Proving;
+            edit(entry(&mut head));
+            let change = changes(&base, &head).pop().unwrap().to_string();
+            (faults(&base, &head), change)
+        };
+        let (said, change) = begun(&|_| {});
+        assert_eq!(said, Vec::<String>::new());
+        assert_eq!(
+            change,
+            "model growth/answers has the files of its version 5e4673b0 on lab, and proves it"
+        );
+        let (said, change) = begun(&|m| {
+            m.callers.pop();
+        });
+        assert_eq!(
+            said[0],
+            "makes version 5e4673b0 of growth/answers proving, now that its files are fetched, and changes its callers too: that change moves the version from fetching to proving, and does nothing else"
+        );
+        assert_eq!(
+            change,
+            "workload growth/answers replaced on lab: callers, versions"
+        );
+        let (said, _) = begun(&|m| m.versions[0].replicas = 2);
+        assert!(
+            said[0].contains("and changes its replicas too"),
+            "{said:#?}"
+        );
+    }
+
+    /// A version whose files are fetched goes, and gives its place to
+    /// another, as one that is proven does.
+    #[test]
+    fn a_version_that_is_fetched_is_replaced_or_dropped() {
+        let base = tree("models-fetching");
+        let mut head = base.clone();
+        let version = &mut entry(&mut head).versions[0];
+        version.max_model_len += 1;
+        version.id = version.computed_id();
+        assert_eq!(faults(&base, &head), Vec::<String>::new());
+        // Not beside it, while none serves.
+        let other = entry(&mut head).versions[0].clone();
+        let mut two = base.clone();
+        entry(&mut two).versions.push(other);
+        assert_eq!(
+            faults(&base, &two),
+            [
+                "proves 2 versions of growth/answers at once, and none serves: the new one takes the place of the one before it"
+            ]
+        );
+        // Beside one that serves.
+        let mut beside = on_volumes("models-beside");
+        entry(&mut beside).versions[1].phase = ModelPhase::Fetching;
+        let alone = on_volumes("models-serving");
+        assert_eq!(faults(&alone, &beside), Vec::<String>::new());
+        assert_eq!(faults(&beside, &alone), Vec::<String>::new());
+    }
+
+    /// What will hold a GPU is held to all that a version on trial is, before
+    /// its files are fetched.
+    #[test]
+    fn nothing_is_fetched_that_could_not_be_placed() {
+        let base = tree("models-with-volumes");
+        let comes = |edit: &dyn Fn(&mut ModelVersion)| {
+            let mut head = tree("models-fetching");
+            let version = &mut entry(&mut head).versions[0];
+            edit(version);
+            version.id = version.computed_id();
+            faults(&base, &head).join("\n")
+        };
+        assert_eq!(comes(&|_| {}), "");
+        // The file, a node, the shape of its longest call, and the settings
+        // of a model that nothing serves yet.
+        assert!(comes(&|v| v.replicas = 3).contains("and its accepted file allows 2"));
+        assert!(comes(&|v| v.gpu.count = 2).contains("and a node of lab has 1"));
+        assert!(comes(&|v| v.max_model_len = 10).contains("whose maxModelLen is 10"));
+        assert!(comes(&|v| v.router = Router::CacheAware).contains("with router cacheAware"));
+        // And the team's share, with its other models.
+        let mut base = on_volumes("models-serving");
+        entry(&mut base).versions[0].replicas = 2;
+        accepted(&mut base).gpus.insert(gpu("nvidia-h100-80gb"), 1);
+        let notes = WorkloadRef::parse("growth/notes").unwrap();
+        let file = base.workloads.get_mut(&notes).unwrap();
+        let model = file.workload.model.as_mut().unwrap();
+        model.gpus = BTreeMap::from([(gpu("nvidia-h100-80gb"), 1)]);
+        let version = tree("models-fetching").platforms[&lab()].models[0].versions[0].clone();
+        let placed = PlacedModel::of(&notes, &base.workloads[&notes].workload, vec![version]);
+        let mut head = base.clone();
+        let models = &mut head.platforms.get_mut(&lab()).unwrap().models;
+        models.push(placed.unwrap());
+        let said = faults(&base, &head).join("\n");
+        assert!(
+            said.contains(
+                "which makes 3 for all of growth's models on lab: the charter gives them 2"
+            ),
+            "{said}"
+        );
+        assert!(said.contains("growth/answers still runs on 2,"), "{said}");
+        entry(&mut base).versions[0].phase = ModelPhase::Fetching;
+        entry(&mut head).versions[0].phase = ModelPhase::Fetching;
+        let said = faults(&base, &head).join("\n");
+        assert!(said.contains("growth/answers is to run on 2,"), "{said}");
+    }
+
+    /// Files that are in a volume of the team's own already are not fetched,
+    /// whatever the charter names.
+    #[test]
+    fn files_in_a_volume_are_not_fetched() {
+        let volume = ModelSource::parse("pvc://acme-models/qwen3-8b").unwrap();
+        let comes = |phase| {
+            let mut base = tree("models-with-volumes");
+            accepted(&mut base).source = volume.clone();
+            let mut head = tree("models-fetching");
+            accepted(&mut head).source = volume.clone();
+            let version = &mut entry(&mut head).versions[0];
+            (version.source, version.phase) = (volume.clone(), phase);
+            version.id = version.computed_id();
+            faults(&base, &head)
+        };
+        assert_eq!(comes(ModelPhase::Proving), Vec::<String>::new());
+        let said = comes(ModelPhase::Fetching);
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(
+            said[0].ends_with("of growth/answers as fetching, and its files are in a volume already, pvc://acme-models/qwen3-8b, so nothing would be fetched: it comes as proving, with a weight of 0"),
+            "{said:#?}"
+        );
     }
 
     /// The version that takes the place of the only one on trial starts
@@ -1826,6 +2233,177 @@ mod tests {
         assert_eq!(broken_by_charter(&base, &head, &lab()), None);
     }
 
+    /// A version whose files are fetched does not run yet, and its place is
+    /// kept all the same.
+    #[test]
+    fn a_charter_keeps_the_place_of_a_version_that_is_fetched() {
+        let mut record = tree("models-fetching");
+        accepted(&mut record).gpus = BTreeMap::from([(gpu("nvidia-l4"), 1)]);
+        let no_gpu = |charter: &mut Charter| {
+            charter.gpus.remove(&gpu("nvidia-h100-80gb"));
+        };
+        let (base, head) = charters(|_| {}, no_gpu, &record);
+        let said = broken_by_charter(&base, &head, &lab()).unwrap();
+        assert!(
+            said.starts_with("the change would break what is placed, and no file asks for it: model growth/answers: gpus no longer describes nvidia-h100-80gb, which its version 5e4673b0 is to run on."),
+            "{said}"
+        );
+    }
+
+    /// The volume of a placed model's files stays as it is until the model is
+    /// off, and one whose files are in a volume of its team's has none.
+    #[test]
+    fn a_charter_leaves_the_volumes_of_placed_models_alone() {
+        let class = |name: Option<&'static str>| {
+            move |charter: &mut Charter| {
+                charter.checkpoints = name.map(|n| tenir_record::charter::Checkpoints {
+                    storage_class: Some(tenir_record::values::StorageClassName::parse(n).unwrap()),
+                    read_secret: None,
+                });
+            }
+        };
+        let judged = |from, to, record: &Snapshot| {
+            let (base, head) = charters(class(from), class(to), record);
+            volumes_broken(&base, &head, &lab())
+        };
+        let serving = tree("models-serving");
+        assert_eq!(judged(Some("a"), Some("a"), &serving), None);
+        assert_eq!(judged(None, None, &serving), None);
+        assert_eq!(
+            judged(Some("a"), Some("b"), &serving).unwrap(),
+            "checkpoints.storageClass would become b. The volume with the files of growth/answers has the class a, and a volume keeps the class it came with: the cluster would refuse the change, and Argo CD would apply no team's models any more. Ops can keep a there, or make this change once its team has retired the model and Tenir has taken it off"
+        );
+        assert_eq!(
+            judged(Some("a"), None, &serving).unwrap(),
+            "checkpoints.storageClass would go. The volume with the files of growth/answers has the class a, and without a class Tenir keeps no volume: every copy would start again and download its own files. Ops can keep a there, or make this change once its team has retired the model and Tenir has taken it off"
+        );
+        assert_eq!(
+            judged(None, Some("b"), &serving).unwrap(),
+            "checkpoints.storageClass would come, as b. The copies of growth/answers downloaded their own files, and with a class each would start again and wait for a volume that nothing filled. Ops can leave the class out, or make this change once its team has retired the model and Tenir has taken it off"
+        );
+        // A model whose files are in its team's own volume, and none at all.
+        let mut volume = serving.clone();
+        entry(&mut volume).versions[0].source = ModelSource::parse("pvc://acme/qwen").unwrap();
+        let mut none = serving.clone();
+        none.platforms.get_mut(&lab()).unwrap().models.clear();
+        for record in [&volume, &none] {
+            assert_eq!(judged(Some("a"), Some("b"), record), None);
+            assert_eq!(judged(Some("a"), None, record), None);
+        }
+        // Two models are told together.
+        let mut two = serving.clone();
+        let mut other = entry(&mut two).clone();
+        other.name = Name::new("notes").unwrap();
+        let models = &mut two.platforms.get_mut(&lab()).unwrap().models;
+        models.push(other);
+        let said = judged(Some("a"), Some("b"), &two).unwrap();
+        assert!(
+            said.contains(
+                "The volumes with the files of growth/answers, growth/notes have the class a"
+            ) && said.contains("or make this change once their teams have retired these models and Tenir has taken them off"),
+            "{said}"
+        );
+    }
+
+    /// The size of a volume follows the largest of the charter's GPUs, so it
+    /// is the size that is judged, and not which GPU changed.
+    #[test]
+    fn a_volume_never_gets_smaller() {
+        let memory = |name: &'static str, amount: &'static str| {
+            move |charter: &mut Charter| {
+                charter.gpus.get_mut(&gpu(name)).unwrap().memory = quantity(amount);
+            }
+        };
+        let record = tree("models-serving-from-volumes");
+        let judged = |to: &dyn Fn(&mut Charter), record: &Snapshot| {
+            let (base, head) = charters(|_| {}, to, record);
+            (
+                volumes_broken(&base, &head, &lab()),
+                moved_by_charter(&base, &head, &lab()),
+            )
+        };
+        let nothing = (None, Vec::new());
+        assert_eq!(
+            judged(&memory("nvidia-h100-80gb", "79Gi"), &record)
+                .0
+                .unwrap(),
+            "gpus would make the volume of a model's files 158Gi instead of 160Gi: it holds two of the largest model that one node's GPUs hold (memory times perNode). The volume with the files of growth/answers has 160Gi, and a volume never gets smaller: the cluster would refuse the change, and Argo CD would apply no team's models any more. Ops can keep the GPU that the size comes from, or make this change once its team has retired the model and Tenir has taken it off"
+        );
+        // One that the size does not come from.
+        assert_eq!(judged(&memory("nvidia-l4", "20Gi"), &record), nothing);
+        let (broken, told) = judged(&memory("nvidia-h100-80gb", "96Gi"), &record);
+        assert_eq!(broken, None);
+        assert_eq!(
+            told,
+            [
+                "the volume with the files of each model grows from 160Gi to 192Gi (growth/answers): the StorageClass standard-rwx has to allow it, with allowVolumeExpansion: true, or the cluster refuses the change and Argo CD applies no team's models any more"
+            ]
+        );
+        // Without a class, or without a model, there is no volume.
+        for to in ["79Gi", "96Gi"] {
+            let to = memory("nvidia-h100-80gb", to);
+            assert_eq!(judged(&to, &tree("models-serving")), nothing);
+            let mut none = record.clone();
+            none.platforms.get_mut(&lab()).unwrap().models.clear();
+            assert_eq!(judged(&to, &none), nothing);
+        }
+    }
+
+    /// Ops read which models start again when what goes with a GPU changes,
+    /// and which of them answer nobody meanwhile.
+    #[test]
+    fn a_charter_tells_which_models_start_again() {
+        let h100 = |edit: &'static dyn Fn(&mut tenir_record::charter::GpuType)| {
+            move |charter: &mut Charter| {
+                edit(charter.gpus.get_mut(&gpu("nvidia-h100-80gb")).unwrap());
+            }
+        };
+        let told = |to: &dyn Fn(&mut Charter), record: &Snapshot| {
+            let (base, head) = charters(|_| {}, to, record);
+            assert_eq!(broken_by_charter(&base, &head, &lab()), None);
+            assert_eq!(volumes_broken(&base, &head, &lab()), None);
+            moved_by_charter(&base, &head, &lab())
+        };
+        let record = tree("models-serving");
+        let more = h100(&|g| g.memory_per_gpu = quantity("220Gi"));
+        assert_eq!(
+            told(&more, &record),
+            [
+                "gpus.nvidia-h100-80gb.memoryPerGpu changes, so every copy of growth/answers on nvidia-h100-80gb starts again, one at a time for each version: growth/answers has a single copy, and answers nobody until it runs again"
+            ]
+        );
+        let both = h100(&|g| {
+            g.cpu_per_gpu = quantity("24");
+            g.nodes.insert("pool".into(), "models".into());
+        });
+        assert!(told(&both, &record)[0].starts_with(
+            "gpus.nvidia-h100-80gb.cpuPerGpu and gpus.nvidia-h100-80gb.nodes changes"
+        ));
+        // The same amount in other words, and a type that no model is on.
+        let same = h100(&|g| g.memory_per_gpu = quantity("204800Mi"));
+        assert_eq!(told(&same, &record), Vec::<String>::new());
+        let other = |charter: &mut Charter| {
+            charter.gpus.get_mut(&gpu("nvidia-l4")).unwrap().cpu_per_gpu = quantity("6");
+        };
+        assert_eq!(told(&other, &record), Vec::<String>::new());
+        // With a second copy, one answers while the other starts.
+        let mut two = record.clone();
+        entry(&mut two).versions[0].replicas = 2;
+        let said = told(&more, &two);
+        assert!(
+            said[0].ends_with("one at a time for each version"),
+            "{said:#?}"
+        );
+        // One that is proven answers nobody anyway, and one whose files are
+        // fetched has no copy.
+        let said = told(&more, &tree("models-proving"));
+        assert!(
+            said[0].ends_with("one at a time for each version"),
+            "{said:#?}"
+        );
+        assert_eq!(told(&more, &tree("models-fetching")), Vec::<String>::new());
+    }
+
     /// A node with fewer GPUs than one copy has takes the model's place away,
     /// as a type that goes does.
     #[test]
@@ -1941,7 +2519,7 @@ mod tests {
         let (base, head) = charters(|_| {}, no_h100, &record);
         assert_eq!(
             broken_by_charter(&base, &head, &lab()).unwrap(),
-            "the change would break what runs, and no file asks for it: model growth/answers: gpus no longer describes nvidia-h100-80gb, which its version 5e4673b0 runs on. Tenir has to move it to another version first: make this change again after that. Both versions run while the callers move, so its file has to allow the GPUs of both until then, or its team retires it"
+            "the change would break what is placed, and no file asks for it: model growth/answers: gpus no longer describes nvidia-h100-80gb, which its version 5e4673b0 runs on. Tenir has to move it to another version first: make this change again after that. Both versions run while the callers move, so its file has to allow the GPUs of both until then, or its team retires it"
         );
         // So it is for a copy that is larger than what the file allows.
         let mut record = tree("models-serving");
@@ -1955,7 +2533,7 @@ mod tests {
         let (base, head) = charters(per_node(2), per_node(1), &record);
         assert_eq!(
             broken_by_charter(&base, &head, &lab()).unwrap(),
-            "the change would break what runs, and no file asks for it: model growth/answers: gpus.nvidia-h100-80gb.perNode is less than the 2 that one copy of its version 5e4673b0 has. Tenir has to move it to another version first: make this change again after that. Both versions run while the callers move, so its file has to allow the GPUs of both until then, or its team retires it"
+            "the change would break what is placed, and no file asks for it: model growth/answers: gpus.nvidia-h100-80gb.perNode is less than the 2 that one copy of its version 5e4673b0 has. Tenir has to move it to another version first: make this change again after that. Both versions run while the callers move, so its file has to allow the GPUs of both until then, or its team retires it"
         );
     }
 

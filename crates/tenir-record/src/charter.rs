@@ -65,9 +65,9 @@ use crate::agent::Caller;
 use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate};
 use crate::values::{
-    BucketName, ConsoleAddress, Date, Duration, Host, Login, NodePath, PrometheusAddress, Quantity,
-    RegistryPath, SlackChannel, StorageClassName, StorageEndpoint, StorageRegion, is_label_key,
-    is_label_value,
+    BucketName, ConsoleAddress, Date, Duration, Host, Login, ModelSource, NodePath,
+    PrometheusAddress, Quantity, RegistryPath, SlackChannel, StorageClassName, StorageEndpoint,
+    StorageRegion, is_label_key, is_label_value,
 };
 
 /// The key under `allocations` that holds the allocation for draft
@@ -505,7 +505,10 @@ pub struct Registry {
     /// With agents, the user makes this Secret in `tenir-door` and in each
     /// team's `tenir-runs-<team>` too, since the door's key relay and each
     /// team's session driver run Tenir's image there; Tenir writes none and
-    /// copies none, and says where a pod cannot pull Tenir's image.
+    /// copies none, and says where a pod cannot pull Tenir's image. With
+    /// models whose files are fetched into volumes
+    /// (`checkpoints.storageClass`), in each `tenir-models-<team>` too, where
+    /// the fetch runs Tenir's image.
     /// A failed step's evidence can hold the kubelet's message about such a
     /// pull, with the image and the registry's answer, scrubbed of
     /// credentials, and that evidence is written into the record.
@@ -1039,6 +1042,37 @@ impl Charter {
             (None, Some(path)) => Some(RegistryUse::Older(path)),
             (None, None) => None,
         }
+    }
+
+    /// The class of the volumes that hold the models' files, when the
+    /// charter names one.
+    pub fn checkpoint_class(&self) -> Option<&StorageClassName> {
+        self.checkpoints.as_ref()?.storage_class.as_ref()
+    }
+
+    /// Whether Tenir fetches the files of `source` once, before a version of
+    /// it holds a GPU: the charter names a class for the volume they go to,
+    /// and they are not in a volume already.
+    pub fn fetches(&self, source: &ModelSource) -> bool {
+        self.checkpoint_class().is_some() && !source.is_a_volume()
+    }
+
+    /// The size of a model's volume of files, in whole MiB: two of the
+    /// largest that one node's GPUs hold, the one that serves and the one
+    /// that takes over. A volume never gets smaller, so its size follows the
+    /// charter's GPUs and not the versions that run.
+    pub fn checkpoints_mi(&self) -> u64 {
+        let largest = self
+            .gpus
+            .values()
+            .map(|gpu| {
+                gpu.memory
+                    .whole_mi()
+                    .saturating_mul(u64::from(gpu.per_node))
+            })
+            .max()
+            .unwrap_or_default();
+        largest.saturating_mul(2)
     }
 
     pub fn is_ops(&self, login: &str) -> bool {

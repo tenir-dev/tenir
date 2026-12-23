@@ -310,17 +310,24 @@ impl Judge<'_> {
             }
             // They hold GPUs by what the charter says, so ops do not take
             // that away under them by mistake.
-            if self.base.charters.len() == 1
-                && let Some(why) = crate::model::broken_by_charter(self.base, self.head, cluster)
-            {
-                return refused(why);
+            let broken = (self.base.charters.len() == 1)
+                .then(|| crate::model::broken_by_charter(self.base, self.head, cluster))
+                .flatten();
+            // Nor does the cluster change the volumes of the models' files.
+            let volumes = crate::model::volumes_broken(self.base, self.head, cluster);
+            let why: Vec<String> = broken.into_iter().chain(volumes).collect();
+            if !why.is_empty() {
+                return refused(why.join(". "));
             }
         }
         let Some(charter) = self.base.charters.get(cluster) else {
             return no_charter(cluster);
         };
         // What ops read, whether one of them approves the change or made it.
-        let kept = crate::model::callers_kept(self.base, self.head, cluster);
+        let mut kept = crate::model::callers_kept(self.base, self.head, cluster);
+        kept.extend(crate::model::moved_by_charter(
+            self.base, self.head, cluster,
+        ));
         let with_kept = |why: String| [&[why], kept.as_slice()].concat().join("; ");
         let why = with_kept("only ops change the charter".to_owned());
         match self.decide(vec![self.need(Crew::Ops, charter, &why)], "") {

@@ -24,7 +24,7 @@
 //!         mtp: 1                     # left out when it is off
 //!         replicas: 2
 //!         weight: 100                # out of 100 calls, how many it answers
-//!         phase: serving             # proving, serving or leaving
+//!         phase: serving             # fetching, proving, serving or leaving
 //! ```
 //!
 //! One way of running the model is one version. Its `id` is computed from
@@ -217,12 +217,36 @@ impl KvCache {
 )]
 #[serde(rename_all = "lowercase")]
 pub enum ModelPhase {
+    /// Its files are fetched into the volume of its model. It holds no GPU
+    /// yet, and answers no caller.
+    Fetching,
     /// It runs to be measured, and answers no caller.
     Proving,
     /// It answers the model's callers.
     Serving,
     /// Another version took over: it ends the answers it began.
     Leaving,
+}
+
+impl ModelPhase {
+    /// Whether the version is still to show that it can take over: its files
+    /// are fetched, or it is measured. It answers no caller either way.
+    pub fn on_trial(self) -> bool {
+        match self {
+            ModelPhase::Fetching | ModelPhase::Proving => true,
+            ModelPhase::Serving | ModelPhase::Leaving => false,
+        }
+    }
+
+    /// The word that the file holds.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelPhase::Fetching => "fetching",
+            ModelPhase::Proving => "proving",
+            ModelPhase::Serving => "serving",
+            ModelPhase::Leaving => "leaving",
+        }
+    }
 }
 
 impl PlacedModel {
@@ -256,9 +280,9 @@ impl PlacedModel {
     /// in their order, which is their priority.
     ///
     /// The source is held when a version that stays has it, and no version
-    /// that is being proven has another: while a new one is proven, the one
-    /// that serves still has the old source. So a file that is put back while
-    /// its change is proven differs until that version is gone.
+    /// that is fetched or proven has another: while a new one is on trial, the
+    /// one that serves still has the old source. So a file that is put back
+    /// while its change is on trial differs until that version is gone.
     ///
     /// An empty answer is not yet "equal". The GPUs that the file allows and
     /// the lengths of its shapes are in no entry: whoever judges a placement
@@ -276,7 +300,7 @@ impl PlacedModel {
             && self
                 .versions
                 .iter()
-                .all(|v| v.phase != ModelPhase::Proving || accepted_source(v));
+                .all(|v| !v.phase.on_trial() || accepted_source(v));
         [
             ("model.source", !held),
             ("model.name", Some(&self.served_name) != model.name.as_ref()),
@@ -357,7 +381,7 @@ impl PlacedModel {
             && self
                 .versions
                 .iter()
-                .any(|v| v.phase != ModelPhase::Proving && v.weight > 0)
+                .any(|v| !v.phase.on_trial() && v.weight > 0)
         {
             errors.push(
                 format!("{field}.versions"),
@@ -448,19 +472,29 @@ impl ModelVersion {
             );
         }
         match self.phase {
-            ModelPhase::Proving if self.weight > 0 => errors.push(
+            ModelPhase::Fetching | ModelPhase::Proving if self.weight > 0 => errors.push(
                 format!("{field}.weight"),
-                "must be 0 while the version is proving: it answers no caller yet",
+                format!(
+                    "must be 0 while the version is {}: it answers no caller yet",
+                    self.phase.as_str()
+                ),
             ),
-            ModelPhase::Proving | ModelPhase::Serving if self.replicas == 0 => errors.push(
-                format!("{field}.replicas"),
-                "must be at least 1: only a version that is leaving has none",
-            ),
+            ModelPhase::Fetching | ModelPhase::Proving | ModelPhase::Serving
+                if self.replicas == 0 =>
+            {
+                errors.push(
+                    format!("{field}.replicas"),
+                    "must be at least 1: only a version that is leaving has none",
+                )
+            }
             ModelPhase::Leaving if self.replicas == 0 && self.weight > 0 => errors.push(
                 format!("{field}.weight"),
                 "must be 0 once no copy of the version runs",
             ),
-            _ => {}
+            ModelPhase::Fetching
+            | ModelPhase::Proving
+            | ModelPhase::Serving
+            | ModelPhase::Leaving => {}
         }
     }
 }
@@ -526,10 +560,11 @@ mod tests {
             change(&mut other);
             assert!(ids.insert(other.computed_id()), "{other:?}");
         }
-        let kept: [fn(&mut ModelVersion); 3] = [
+        let kept: [fn(&mut ModelVersion); 4] = [
             |v| v.replicas = 4,
             |v| v.weight = 100,
             |v| v.phase = ModelPhase::Serving,
+            |v| v.phase = ModelPhase::Fetching,
         ];
         for change in kept {
             let mut same = first.clone();
@@ -569,6 +604,14 @@ mod tests {
     fn the_words_of_a_setting_are_the_ones_the_file_holds() {
         for router in [Router::Blind, Router::CacheAware, Router::Precise] {
             assert_eq!(serde_json::to_value(router).unwrap(), router.as_str());
+        }
+        for phase in [
+            ModelPhase::Fetching,
+            ModelPhase::Proving,
+            ModelPhase::Serving,
+            ModelPhase::Leaving,
+        ] {
+            assert_eq!(serde_json::to_value(phase).unwrap(), phase.as_str());
         }
         assert_eq!(
             serde_json::to_value(KvCache::Fp8).unwrap(),

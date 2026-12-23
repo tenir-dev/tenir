@@ -1,0 +1,8 @@
+# A volume never gets smaller.
+base: models-serving-from-volumes
+modelsServed: true
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: gpus", outcome: refused, why: "gpus would make the volume of a model's files 80Gi instead of 160Gi" }

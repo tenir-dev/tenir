@@ -1031,7 +1031,7 @@ The GPUs of one copy of a model.
 
 Where a version of a model is in its life.
 
-One of: `proving` or `serving` or `leaving`.
+One of: `fetching` or `proving` or `serving` or `leaving`.
 
 ### `ModelSource`
 

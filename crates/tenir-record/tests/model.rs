@@ -155,13 +155,15 @@ fn an_entry_tells_what_its_file_changed() {
         version.phase = phase;
         version
     };
-    use ModelPhase::{Leaving, Proving, Serving};
+    use ModelPhase::{Fetching, Leaving, Proving, Serving};
     for (versions, differs) in [
+        (vec![old(Serving), new(Fetching)], false),
         (vec![old(Serving), new(Proving)], false),
         (vec![old(Leaving), new(Serving)], false),
         (vec![new(Serving)], false),
         // The team put its file back, and the change it left is still there.
         (vec![new(Serving), old(Proving)], true),
+        (vec![new(Serving), old(Fetching)], true),
         // What answers is not what the team accepted.
         (vec![new(Leaving), old(Serving)], true),
         (vec![old(Serving)], true),

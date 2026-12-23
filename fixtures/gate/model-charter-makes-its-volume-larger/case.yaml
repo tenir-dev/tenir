@@ -1,0 +1,8 @@
+# A larger volume is ops' to allow in its StorageClass, and they read it before they approve.
+base: models-serving-from-volumes
+modelsServed: true
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: gpus", outcome: allowed, why: "the StorageClass standard-rwx has to allow it, with allowVolumeExpansion: true" }

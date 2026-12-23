@@ -371,6 +371,11 @@
       "description": "Where a version of a model is in its life.",
       "oneOf": [
         {
+          "description": "Its files are fetched into the volume of its model. It holds no GPU\nyet, and answers no caller.",
+          "type": "string",
+          "const": "fetching"
+        },
+        {
           "description": "It runs to be measured, and answers no caller.",
           "type": "string",
           "const": "proving"

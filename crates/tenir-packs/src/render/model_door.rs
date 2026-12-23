@@ -270,7 +270,12 @@ pub fn routes_version(platform: &Platform, packs: &Index) -> String {
 /// The door's files for these models, with `issuer` the API server's issuer
 /// of service account tokens.
 pub fn config(models: &[PlacedModel], issuer: &str) -> Config {
-    let mut models: Vec<&PlacedModel> = models.iter().collect();
+    // A model that has no version but one whose files are fetched has no
+    // address yet.
+    let mut models: Vec<&PlacedModel> = models
+        .iter()
+        .filter(|model| model.versions.iter().any(runs))
+        .collect();
     models.sort_by(|a, b| (&a.team, &a.name).cmp(&(&b.team, &b.name)));
     let render = |version: &str| {
         [
@@ -412,6 +417,15 @@ pub fn models_namespace(team: &Name) -> String {
 /// Whether the version is being proven, and so has the proof's path alone.
 fn proving(version: &ModelVersion) -> bool {
     version.phase == ModelPhase::Proving
+}
+
+/// Whether the version has pods that may be called. One whose files are
+/// being fetched has none, and the door knows nothing of it.
+fn runs(version: &ModelVersion) -> bool {
+    match version.phase {
+        ModelPhase::Fetching => false,
+        ModelPhase::Proving | ModelPhase::Serving | ModelPhase::Leaving => true,
+    }
 }
 
 /// What a version's objects are called: `<model>-<id>`.
@@ -1174,11 +1188,11 @@ fn router_host(model: &PlacedModel, version: &ModelVersion) -> String {
 
 /// The clusters: each version's pods and its router, for as long as the
 /// record holds the version, since a version that takes no new request may
-/// still be answering old ones.
+/// still be answering old ones. One whose files are fetched has neither yet.
 fn clusters(models: &[&PlacedModel], version: &str) -> Value {
     let mut resources = vec![door::marked_cluster(version)];
     for model in models {
-        for version in &model.versions {
+        for version in model.versions.iter().filter(|v| runs(v)) {
             resources.push(pods_cluster(model, version));
             resources.push(router_cluster(model, version));
         }
