@@ -6,4 +6,4 @@ author: alice
 approvals: []
 passes: false
 expect:
-  - { change: "charter lab changed: callers", outcome: needs, from: [ops], why: "only ops change the charter; callers.growth no longer lets support/triage call model growth/answers, and that caller keeps its access until growth takes it out of serve.callers in workloads/growth/answers/workload.yaml" }
+  - { change: "charter lab changed: callers", outcome: needs, from: [ops], why: "only ops change the charter; callers.growth no longer lets support/triage call model growth/answers, and workloads/growth/answers/workload.yaml still names it: Tenir lets it in when the model opens, unless growth takes it out of serve.callers, which ops can ask for" }
