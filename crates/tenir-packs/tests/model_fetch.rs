@@ -345,7 +345,7 @@ fn the_name_of_a_job_is_its_files() {
     assert_eq!(name(0, 0), name(0, 1));
     assert_ne!(name(0, 0), name(1, 0));
     let mut longest = models[0].clone();
-    longest.name = Name::new(&"m".repeat(tenir_record::model::NAME_MAX)).unwrap();
+    longest.name = Name::new("m".repeat(tenir_record::model::NAME_MAX)).unwrap();
     let name = model_fetch::fetch_name(&longest, &longest.versions[0]).unwrap();
     // A pod's name is the Job's with six characters more, and no longer than
     // a label's value.

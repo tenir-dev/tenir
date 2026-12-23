@@ -492,7 +492,8 @@ pub(crate) fn moved_by_charter(base: &Snapshot, head: &Snapshot, cluster: &Name)
             ("nodes", old.nodes != new.nodes),
         ]
         .into_iter()
-        .filter_map(|(field, changed)| changed.then(|| format!("gpus.{gpu}.{field}")))
+        .filter(|(_, changed)| *changed)
+        .map(|(field, _)| format!("gpus.{gpu}.{field}"))
         .collect();
         if changed.is_empty() {
             continue;
