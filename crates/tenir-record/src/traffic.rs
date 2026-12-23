@@ -735,10 +735,9 @@ mod tests {
 
     #[test]
     fn the_last_call_of_a_conversation_carries_what_was_said_before() {
-        let longest = |text: &str| {
-            crate::parse::from_yaml::<TrafficClass>(&format!("shape: {text}\nsheddable: true\n"))
+        let longest = |shape: &str| {
+            serde_saphyr::from_str::<Shape>(shape)
                 .unwrap()
-                .shape
                 .longest_call()
         };
         // A call that stands alone, whatever its calls share.
