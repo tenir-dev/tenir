@@ -82,7 +82,8 @@ pub const CHOICE_KEY: &str = "x-gateway-destination-endpoint";
 /// answer. A list of what it may see, and not of what it may not: the router
 /// acts on many headers of its own and of its plugins, such as `prefer`, by
 /// which a caller could learn whether a pod holds a prompt already, and a
-/// later router may act on more.
+/// later router may act on more. A caller's `traceparent` is not among them, so
+/// a router that traces starts a trace of its own.
 pub const ROUTER_HEADERS: &[&str] = &[
     ":method",
     ":path",
@@ -115,6 +116,8 @@ pub const STEERING_HEADERS: &[&str] = &[
     "x-original-path",
     "x-forwarded-path",
     "x-session-token",
+    // The model's server then answers with its load.
+    "endpoint-load-metrics-format",
 ];
 
 /// The port of a version's router that answers which pod, over TLS with a
@@ -166,9 +169,11 @@ pub const CONNECTION_WINDOW_BYTES: u32 = 1024 * 1024;
 /// How much of a request's body the door keeps, to send it to another pod
 /// when the first one takes no connection. A longer body is answered as well,
 /// and has one try. Without this the door keeps no more than a stream's
-/// window, and a prompt of 100,000 tokens has one try. Long prompts alone take
-/// the memory, until their answer begins.
-pub const KEPT_BODY_BYTES: u32 = 4 * 1024 * 1024;
+/// window on HTTP/2, less than a prompt of 100,000 tokens, which is about half
+/// a megabyte. Envoy holds what it keeps until the answer ends, so this also
+/// bounds what one caller can make a door pod hold: with 4 MiB, 300 long
+/// prompts at once took more than the pod has.
+pub const KEPT_BODY_BYTES: u32 = 1024 * 1024;
 /// How long a connection to a pod stays open with no request on it. The
 /// model's server closes one after five seconds, and a request sent at that
 /// moment would be lost.

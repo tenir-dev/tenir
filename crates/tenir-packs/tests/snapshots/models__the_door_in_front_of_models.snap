@@ -374,6 +374,7 @@ data:
                   - remove: x-original-path
                   - remove: x-forwarded-path
                   - remove: x-session-token
+                  - remove: endpoint-load-metrics-format
                   - remove: x-forwarded-for
                   - remove: forwarded
                   - remove: x-real-ip
@@ -854,7 +855,7 @@ spec:
   template:
     metadata:
       annotations:
-        tenir.dev/config: 0f560a6cd405c60e685973280206964c0a641eaa110094c56ef4b1d524477a80
+        tenir.dev/config: 45b51494027339597df3abf55902ee377871a067a34636d765d6d8a8caf89ad3
       labels:
         app.kubernetes.io/name: door
     spec:
@@ -1138,7 +1139,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       connect_timeout: 2s
       load_assignment:
-        cluster_name: routes-e7469b8b082bed07a1f6f5fad27dc69267ef887cca2d82e2b7edd165809bf520
+        cluster_name: routes-e024eb5b887e6472a9c2e66f092c85b4d6f493dacb4a324c875998c573167453
         endpoints:
         - lb_endpoints:
           - endpoint:
@@ -1146,7 +1147,7 @@ data:
                 socket_address:
                   address: "127.0.0.1"
                   port_value: 8081
-      name: routes-e7469b8b082bed07a1f6f5fad27dc69267ef887cca2d82e2b7edd165809bf520
+      name: routes-e024eb5b887e6472a9c2e66f092c85b4d6f493dacb4a324c875998c573167453
       type: STATIC
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       circuit_breakers:
@@ -1532,9 +1533,9 @@ data:
           keepalive_interval: 2
           keepalive_probes: 3
           keepalive_time: 5
-    version_info: e7469b8b082bed07a1f6f5fad27dc69267ef887cca2d82e2b7edd165809bf520
+    version_info: e024eb5b887e6472a9c2e66f092c85b4d6f493dacb4a324c875998c573167453
   routes-version: |
-    e7469b8b082bed07a1f6f5fad27dc69267ef887cca2d82e2b7edd165809bf520
+    e024eb5b887e6472a9c2e66f092c85b4d6f493dacb4a324c875998c573167453
   routes.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
@@ -1547,7 +1548,7 @@ data:
       - domains:
         - "*"
         name: models
-        request_body_buffer_limit: 4194304
+        request_body_buffer_limit: 1048576
         routes:
         - match:
             headers:
@@ -1555,13 +1556,13 @@ data:
               present_match: true
             - name: ":path"
               string_match:
-                exact: /routes/e7469b8b082bed07a1f6f5fad27dc69267ef887cca2d82e2b7edd165809bf520
+                exact: /routes/e024eb5b887e6472a9c2e66f092c85b4d6f493dacb4a324c875998c573167453
             - name: ":method"
               string_match:
                 exact: GET
-            path: /routes/e7469b8b082bed07a1f6f5fad27dc69267ef887cca2d82e2b7edd165809bf520
+            path: /routes/e024eb5b887e6472a9c2e66f092c85b4d6f493dacb4a324c875998c573167453
           route:
-            cluster: routes-e7469b8b082bed07a1f6f5fad27dc69267ef887cca2d82e2b7edd165809bf520
+            cluster: routes-e024eb5b887e6472a9c2e66f092c85b4d6f493dacb4a324c875998c573167453
             prefix_rewrite: /ready
             timeout: 5s
         - match:
@@ -2260,7 +2261,7 @@ data:
                       - any: true
                       principals:
                       - any: true
-    version_info: e7469b8b082bed07a1f6f5fad27dc69267ef887cca2d82e2b7edd165809bf520
+    version_info: e024eb5b887e6472a9c2e66f092c85b4d6f493dacb4a324c875998c573167453
 kind: ConfigMap
 metadata:
   annotations:

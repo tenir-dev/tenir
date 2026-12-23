@@ -314,7 +314,7 @@ func (w *world) asRendered(e *envoy, f *files) {
 			"x-llm-d-inference-objective": "forged", "x-gateway-inference-objective": "forged",
 			"x-gateway-destination-endpoint": "127.0.0.1:1", "x-prefiller-host-port": "127.0.0.1:1",
 			"x-slo-ttft-ms": "1", "x-session-token": "forged", "x-data-parallel-host-port": "127.0.0.1:1",
-			"prefer": "if-available", "epp-profile": "decode", "x-session-id": "forged", "x-of-a-later-router": "forged",
+			"prefer": "if-available", "epp-profile": "decode", "endpoint-load-metrics-format": "json", "x-session-id": "forged", "x-of-a-later-router": "forged",
 		}})
 		h := a.reached.Headers
 		v := w.versionOf(a)
@@ -327,7 +327,7 @@ func (w *world) asRendered(e *envoy, f *files) {
 			"the pod and the router of version %s read the objective %s: %q, %q", v.id, objective, h["x-llm-d-inference-objective"], v.router.last().headers["x-llm-d-inference-objective"])
 		check(h["x-gateway-destination-endpoint"] == v.router.pick, "the router's choice stands, not the caller's: %s", h["x-gateway-destination-endpoint"])
 		dropped := true
-		for _, name := range []string{"authorization", "cookie", "x-envoy-retry-on", "x-gateway-inference-objective", "x-prefiller-host-port", "x-slo-ttft-ms", "x-session-token", "x-data-parallel-host-port"} {
+		for _, name := range []string{"authorization", "cookie", "x-envoy-retry-on", "x-gateway-inference-objective", "x-prefiller-host-port", "x-slo-ttft-ms", "x-session-token", "x-data-parallel-host-port", "endpoint-load-metrics-format"} {
 			_, there := h[name]
 			_, asked := v.router.last().headers[name]
 			if there || asked {
@@ -638,7 +638,7 @@ func (w *world) routerFreezes(chat call) {
 	// The door notices by the health check, at most two seconds later.
 	time.Sleep(2500 * time.Millisecond)
 	slowest := time.Duration(0)
-	answers := w.many(60, chat)
+	answers := w.many(200, chat)
 	for _, a := range answers {
 		slowest = max(slowest, a.took)
 	}
@@ -654,7 +654,7 @@ func (w *world) routerStops(chat call) {
 	w.stopRouters(true)
 	time.Sleep(2500 * time.Millisecond)
 	before := w.versions[0].router.count() + w.versions[1].router.count()
-	pods := tally(w.many(40, chat), byPod)
+	pods := tally(w.many(200, chat), byPod)
 	asked := w.versions[0].router.count() + w.versions[1].router.count() - before
 	check(asked == 0 && len(pods) == 4, "a router that says it stops is asked nothing: %d questions, %v", asked, pods)
 	w.stopRouters(false)
@@ -840,7 +840,7 @@ func (w *world) variants() []variant {
 			change: func(f *files) { remove(f.filter("ask_router"), "metadata_options") },
 			holds: func(name string) {
 				settle()
-				pods := tally(w.many(60, chat), byPod)
+				pods := tally(w.many(200, chat), byPod)
 				check(len(pods) == 4, "%s, its choice is dropped: %v", name, pods)
 			},
 		},
