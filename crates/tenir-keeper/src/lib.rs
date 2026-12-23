@@ -75,7 +75,7 @@ use tenir_record::{Id, Name, RecordError, RecordPath, Snapshot, Version};
 
 use crate::adopt::Found;
 use crate::execute::{Checker, Transition};
-use crate::plan::{Inputs, Planned, PlannedStep};
+use crate::plan::{Inputs, Part, Planned, PlannedStep};
 pub use state::{Report, Shared, Status};
 
 /// Where the keeper reads the record at a revision.
@@ -395,6 +395,8 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     pub for_models: Option<Arc<dyn for_models::ReadForModels>>,
     /// What those reads found.
     for_models_kept: Mutex<for_models::Kept>,
+    /// When this keeper last had no eyes for the change of a models' pack.
+    models_turn: Mutex<for_models::Turn>,
     /// What the reads of the issuer found: the last issuer read, kept while
     /// a later read fails.
     issuer_kept: Mutex<issuer::Kept>,
@@ -553,6 +555,7 @@ impl<H, S> Keeper<H, S> {
             issuers: None,
             for_models: None,
             for_models_kept: Mutex::new(for_models::Kept::default()),
+            models_turn: Mutex::new(for_models::Turn::default()),
             issuer_kept: Mutex::new(issuer::Kept::default()),
             issuer_within: ISSUER_WAIT,
             asked: Mutex::new(BTreeMap::new()),
@@ -694,6 +697,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             issuers: self.issuers,
             for_models: self.for_models,
             for_models_kept: self.for_models_kept,
+            models_turn: self.models_turn,
             issuer_kept: self.issuer_kept,
             issuer_within: self.issuer_within,
             asked: self.asked,
@@ -3261,7 +3265,12 @@ where
                 kept.push(change);
             }
         }
-        let open = kept;
+        // The change of a models' pack is asked for its answer after
+        // everything else of the platform, and never holds it up.
+        let (for_models, open): (Vec<_>, Vec<_>) = kept
+            .into_iter()
+            .partition(|c| self.of_models(&c.change.branch));
+        let for_models = for_models.into_iter().next();
         if let Some(change) = open.first() {
             // A step that restarts the pool's workers merges only while
             // every team's session driver leads. Its pull request stays
@@ -3332,7 +3341,12 @@ where
         // While a decision holds a change back, no pull request of Tenir's
         // is open on the platform: the keeper still checks runs, proves and
         // tells, and changes no platform file.
-        if let Some(component) = platform.components.iter().find(|c| c.change.is_some()) {
+        if let Some(component) = platform
+            .components
+            .iter()
+            .filter(|c| !plan::is_for_models(c.pack.as_str()))
+            .find(|c| c.change.is_some())
+        {
             if !execute::held_back(&record, &self.cluster, component.name.as_str()) {
                 return self
                     .continue_change(&record, &head, &platform, component)
@@ -3362,11 +3376,11 @@ where
         }
         // The settings that the workloads changed come before the changes of
         // components that are built on them.
-        if let Some(status) = self.reconfigure(&record, &platform).await? {
+        if let Some(status) = self.reconfigure(Part::Platform, &record, &platform).await? {
             return self.ways_out(&record, &platform, status).await;
         }
         self.say_recorded_declines(&record).await;
-        let (next, held_by) = self.next_planned(&record);
+        let (next, held_by) = self.next_planned(Part::Platform, &record);
         match next {
             None => {
                 // The record leads to no change of a component now. One that
@@ -3389,6 +3403,16 @@ where
                     return Ok(status);
                 }
                 self.close_stale(instead).await?;
+                // What only models need moves here. A tick that changed the
+                // record for it ends, as after any change. What waits, for
+                // the gate, for ops or for the cluster, holds nothing else
+                // up: the tick goes on, and says it at its end.
+                let models = self
+                    .models_part(&record, &head, &platform, for_models)
+                    .await;
+                if let Some(status) = models.as_ref().filter(|s| for_models::acted(s)) {
+                    return Ok(status.clone());
+                }
                 // A declared agent's draft version is placed for its trial,
                 // or taken off once it is done, before anything is placed.
                 if self.trials.is_some()
@@ -3571,11 +3595,11 @@ where
                 }
                 Ok(placing
                     .or(agent_going)
+                    .or(models)
                     .unwrap_or(Status::Idle { revision: head.0 }))
             }
             Some(planned) => {
-                let copies =
-                    plan::plan(&record, &self.cluster, &self.packs, &self.inputs_now()).copies;
+                let copies = self.part(Part::Platform, &record).copies;
                 let status = self.start(&record, &platform, &planned, &copies).await?;
                 self.ways_out(&record, &platform, status).await
             }
@@ -3598,10 +3622,11 @@ where
     /// whose base main moved is built again on main's head.
     async fn reconfigure(
         &self,
+        part: Part,
         record: &Snapshot,
         platform: &Platform,
     ) -> Result<Option<Status>, Error> {
-        let plan = plan::plan(record, &self.cluster, &self.packs, &self.inputs_now());
+        let plan = self.part(part, record);
         let Some(settings) = plan.settings.first() else {
             return Ok(None);
         };
@@ -3671,7 +3696,7 @@ where
             files,
         };
         match self.closed.branch(&self.host, &branch).await? {
-            Branch::Open(found) if found.gate == Gate::Passed && self.own(record, &found) => {
+            Branch::Open(found) if self.may_merge(record, &found) => {
                 let revision = self.host.merge(&found.change).await?;
                 return Ok(Some(Status::Merged {
                     change: found.change.number,
@@ -3838,12 +3863,20 @@ where
         })
     }
 
-    /// The plan's next change of a component, and when there is none, the
-    /// component that holds one back. A component is built on what it
+    /// The changes of `part` that the plan holds now.
+    fn part(&self, part: Part, record: &Snapshot) -> plan::Plan {
+        plan::part(part, record, &self.cluster, &self.packs, &self.inputs_now())
+    }
+
+    /// The plan's next change of a component of `part`, and when there is
+    /// none, the component that holds one back. A component is built on what it
     /// needs, which the plan puts first: one still to install that waits
     /// for ops holds back what needs it.
-    fn next_planned(&self, record: &Snapshot) -> (Option<Planned>, Option<String>) {
-        let plan = plan::plan(record, &self.cluster, &self.packs, &self.inputs_now());
+    ///
+    /// What only models need waits for the rest of the platform, which is
+    /// what it is built on. The rest never waits for it.
+    fn next_planned(&self, part: Part, record: &Snapshot) -> (Option<Planned>, Option<String>) {
+        let plan = self.part(part, record);
         // A settings change that ops declined, and that the plan still asks,
         // holds every other change of the plan: the components are built on
         // those settings, and a removal waits for the grant it would leave
@@ -4249,7 +4282,7 @@ where
         // person closed without a merge stays closed.
         match self.closed.branch(&self.host, &change.branch).await? {
             Branch::Open(found) => {
-                if found.gate == Gate::Passed && self.own(record, &found) {
+                if self.may_merge(record, &found) {
                     let revision = self.host.merge(&found.change).await?;
                     return Ok(Status::Merged {
                         change: found.change.number,
@@ -4413,7 +4446,7 @@ where
         let under_way: Vec<&Component> = platform
             .components
             .iter()
-            .filter(|c| c.change.is_some())
+            .filter(|c| c.change.is_some() && !plan::is_for_models(c.pack.as_str()))
             .collect();
         for component in &under_way {
             let change = component.change.as_ref().expect("a change under way");
@@ -4485,7 +4518,7 @@ where
         if !under_way.is_empty() {
             return None;
         }
-        let plan = plan::plan(record, &self.cluster, &self.packs, &self.inputs_now());
+        let plan = self.part(Part::Platform, record);
         if let Some(settings) = plan.settings.first()
             && settings.restarts
         {
@@ -4508,7 +4541,7 @@ where
                 });
             }
         }
-        if let (Some(planned), _) = self.next_planned(record)
+        if let (Some(planned), _) = self.next_planned(Part::Platform, record)
             && self.planned_restarts(&planned)
             && let Some(first) = planned.steps.first()
         {
@@ -5428,6 +5461,10 @@ where
             body.push_str("\n\n");
             body.push_str(&words);
         }
+        if let Some(words) = plan::removal_words(planned) {
+            body.push_str("\n\n");
+            body.push_str(&words);
+        }
         // Values that ops declined in a settings change before, which this
         // change brings: it says so.
         if let Some(words) = plan::plan(record, &self.cluster, &self.packs, &self.inputs_now())
@@ -5482,7 +5519,17 @@ where
         after
             .changelog
             .insert((self.cluster.clone(), done.0.clone()), done.1.clone());
-        let (Some(planned), _) = self.next_planned(&after) else {
+        // After a models' pack, the rest of the platform comes first: the
+        // next tick opens what it has to change.
+        let part = if self.of_models(&end) {
+            if self.next_planned(Part::Platform, &after).0.is_some() {
+                return Ok(None);
+            }
+            Part::Models
+        } else {
+            Part::Platform
+        };
+        let (Some(planned), _) = self.next_planned(part, &after) else {
             return Ok(None);
         };
         let Some(first) = planned.steps.first() else {
@@ -5508,7 +5555,7 @@ where
         }
         // The end goes alone while the next change waits for its images,
         // and the next tick says which.
-        let copies = plan::plan(&after, &self.cluster, &self.packs, &self.inputs_now()).copies;
+        let copies = self.part(part, &after).copies;
         if self
             .awaiting_images(&after, &planned, &copies)
             .await
@@ -6402,7 +6449,9 @@ where
             return Ok(None);
         };
         let checked = now();
-        if !past(started, self.apply_within, checked) {
+        if !past(started, self.apply_within, checked)
+            || self.models_waited(change.entry.as_str(), checked)
+        {
             return Ok(None);
         }
         let branch = self.try_branch(&change.entry, step, tries);
@@ -6659,7 +6708,7 @@ where
             execute::try_suffix(tries)
         );
         match self.closed.branch(&self.host, &undo).await? {
-            Branch::Open(found) if found.gate == Gate::Passed && self.own(record, &found) => {
+            Branch::Open(found) if self.may_merge(record, &found) => {
                 let revision = self.host.merge(&found.change).await?;
                 return Ok(Status::Merged {
                     change: found.change.number,

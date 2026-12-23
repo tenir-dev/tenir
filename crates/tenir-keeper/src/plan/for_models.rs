@@ -12,13 +12,17 @@
 //!
 //! They leave when no workload needs them. KServe is what deletes a model's
 //! objects, so it stays until the last one is gone, and cert-manager stays
-//! until nothing is left that takes its certificates from it.
+//! until Tenir's KServe and Tenir's door in front of models are gone. Tenir
+//! does not look for certificates that others have from it: the removal says
+//! that nothing renews them any more ([`super::removal_words`]).
 
 use std::collections::BTreeMap;
 
 use tenir_cluster::for_models::{Seen, Served, There};
 use tenir_packs::Index;
-use tenir_packs::needs::{self, ARGO_CD, CERT_MANAGER, KSERVE, MODEL_DOOR, Needs, TENIR};
+use tenir_packs::needs::{
+    self, ARGO_CD, CERT_MANAGER, KSERVE, MODEL_DOOR, Needs, PROMETHEUS, TENIR,
+};
 use tenir_record::charter::{Charter, WorkloadType};
 use tenir_record::platform::{Parameter, Platform};
 use tenir_record::{Name, Snapshot};
@@ -29,9 +33,21 @@ use super::{DoorIssuer, Inputs, door_parameters, pin_of};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForModels {
     Read(Box<Seen>),
+    /// What was read before, and why the reads fail, for so long now that ops
+    /// should know.
+    Old(Box<Seen>, String),
     /// Why it could not be read: the keeper has not read it once since it
     /// started.
     Unread(String),
+}
+
+impl ForModels {
+    fn seen(&self) -> Option<&Seen> {
+        match self {
+            Self::Read(seen) | Self::Old(seen, _) => Some(seen),
+            Self::Unread(_) => None,
+        }
+    }
 }
 
 /// Argo CD's application that applies what a model is served with.
@@ -56,6 +72,30 @@ pub(crate) fn is_for_models(pack: &str) -> bool {
     needs::as_if_models_were_served(WorkloadType::Model).contains(&pack)
 }
 
+/// Whether `entry`, a changelog entry's id or a branch named after one, is of
+/// a change of one of those packs.
+pub(crate) fn of_models(entry: &str) -> bool {
+    ["install-", "upgrade-", "remove-", super::SETTINGS]
+        .iter()
+        .filter_map(|verb| entry.strip_prefix(verb))
+        .any(|of| {
+            needs::as_if_models_were_served(WorkloadType::Model)
+                .iter()
+                .filter(|pack| is_for_models(pack))
+                .any(|pack| of.strip_prefix(pack).is_some_and(|r| r.starts_with('-')))
+        })
+}
+
+/// What `pack` is called in a sentence.
+fn called(pack: &str) -> &str {
+    match pack {
+        KSERVE => "KServe",
+        MODEL_DOOR => "the door in front of models",
+        PROMETHEUS => "Tenir's Prometheus",
+        other => other,
+    }
+}
+
 /// Whether the plan of `cluster` may want what models run on, or take it
 /// away: the record has a model, accepted, declared or placed, or the
 /// platform has one of those packs. The keeper reads what the cluster has of
@@ -67,6 +107,61 @@ pub fn may_want_models(record: &Snapshot, cluster: &Name) -> bool {
         .workloads
         .values()
         .any(|dir| dir.workload.workload_type == WorkloadType::Model)
+}
+
+/// Why `pack`, which Tenir installs or has installed, does not come to the
+/// version of this release, the only one that it serves models with: the
+/// charter pins another, or ops said no. Nothing for one at that version.
+fn refused(
+    pack: &str,
+    record: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    charter: &Charter,
+    inputs: &Inputs,
+) -> Option<String> {
+    let version = packs.get(pack)?.pin.version();
+    let found = record
+        .platforms
+        .get(cluster)
+        .and_then(|p| p.components.iter().find(|c| c.pack.as_str() == pack));
+    if found.is_some_and(|c| c.version == version || c.change.is_some()) {
+        return None;
+    }
+    let what = called(pack);
+    if let Some(pin) = pin_of(charter, pack, inputs).filter(|pin| pin.version != version) {
+        let until = pin
+            .until
+            .as_ref()
+            .map(|until| format!(" until {}", until.as_str()))
+            .unwrap_or_default();
+        let because = pin
+            .reason
+            .as_ref()
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default();
+        return Some(format!(
+            "the charter pins {what} at {}{until}{because}, and this release of Tenir serves models with {version} alone. Models start once the pin is gone, or names {version}",
+            pin.version
+        ));
+    }
+    let verb = if found.is_some() {
+        "upgrade"
+    } else {
+        "install"
+    };
+    // As `execute::stem` names it: these packs' components have their names.
+    let stem = format!("{verb}-{pack}-{}", version.to_lowercase().replace('.', "-"));
+    if let Some(id) = crate::execute::declined_as(record, cluster, &stem) {
+        return Some(format!(
+            "ops declined the {verb} of {what} {version}, as changelog/{cluster}/{id}.yaml holds. Models start once that is taken back, as the list of closed changes says"
+        ));
+    }
+    crate::execute::left(record, cluster, pack, version).then(|| {
+        format!(
+            "the {verb} of {what} {version} failed, and ops answered leave, so Tenir does not try that version again. Models start with a release of Tenir that brings another one"
+        )
+    })
 }
 
 /// What the cluster has of `pack`, for the plan.
@@ -115,25 +210,33 @@ pub(super) fn planned(
         return planned;
     }
     let application = no_application(record, cluster, packs, charter, inputs);
-    planned.no_model = application.clone();
     let mut why: Vec<String> = Vec::new();
-    for reason in found
-        .iter()
-        .filter_map(|(_, pack)| match pack {
+    // What ops declined stays in the plan, which is where the status finds
+    // how to take the decline back.
+    let mut asked: Vec<&str> = Vec::new();
+    for (pack, found) in &found {
+        let reason = match found {
             Pack::Held(why) => Some(why.clone()),
-            Pack::Wanted(_) | Pack::Theirs => None,
-        })
-        .chain(application)
-    {
-        if !why.contains(&reason) {
-            why.push(reason);
+            Pack::Theirs => None,
+            Pack::Wanted(_) => refused(pack, record, cluster, packs, charter, inputs),
+        };
+        if let Some(reason) = reason {
+            if matches!(found, Pack::Wanted(_)) && pin_free(pack, packs, charter, inputs) {
+                asked.push(pack);
+            }
+            if !why.contains(&reason) {
+                why.push(reason);
+            }
         }
     }
+    why.extend(application);
     let holds = !why.is_empty();
-    let why = why.join(". ");
+    let why = sentences(&why);
     for (pack, found) in found {
         match found {
-            Pack::Wanted(component) if has(pack) || !holds => planned.wanted.push(component),
+            Pack::Wanted(component) if has(pack) || !holds || asked.contains(&pack) => {
+                planned.wanted.push(component);
+            }
             Pack::Theirs => {}
             Pack::Wanted(_) | Pack::Held(_) => {
                 planned.held.insert(pack.to_owned(), why.clone());
@@ -142,11 +245,37 @@ pub(super) fn planned(
     }
     if holds {
         planned.blocked.push(format!(
-            "No model is placed, and nothing more is installed for one: {why}"
+            "No new model is placed, and nothing more is installed for one. {why}."
         ));
         planned.no_model = Some(why);
     }
+    if let Some(ForModels::Old(_, failed)) = facts {
+        planned.blocked.push(format!(
+            "The keeper cannot read any more what the cluster has of what models run on ({failed}). It goes by its last answer, and removes nothing of it, until it can."
+        ));
+    }
     planned
+}
+
+/// Whether no pin holds `pack` at another version than this release's.
+fn pin_free(pack: &str, packs: &Index, charter: &Charter, inputs: &Inputs) -> bool {
+    let version = packs.get(pack).map(|p| p.pin.version());
+    pin_of(charter, pack, inputs).is_none_or(|pin| Some(pin.version.as_str()) == version)
+}
+
+/// `reasons` as sentences, each with a capital, without the last full stop.
+fn sentences(reasons: &[String]) -> String {
+    reasons
+        .iter()
+        .map(|reason| {
+            let mut letters = reason.chars();
+            letters
+                .next()
+                .map(|first| first.to_uppercase().chain(letters).collect::<String>())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(". ")
 }
 
 fn one(
@@ -196,7 +325,7 @@ fn one(
         ))
     };
     let seen = match facts {
-        Some(ForModels::Read(seen)) => seen,
+        Some(ForModels::Read(seen) | ForModels::Old(seen, _)) => seen,
         Some(ForModels::Unread(why)) => return unread(why),
         None => return unread("it has not read it yet"),
     };
@@ -248,10 +377,23 @@ fn no_application(
         .and_then(|p| p.components.iter().find(|c| c.pack.as_str() == ARGO_CD));
     let Some(own) = own else {
         let reused = inputs.gitops_present || charter.must_reuse.gitops.is_some();
-        let lacks = matches!(&inputs.for_models, Some(ForModels::Read(seen)) if !seen.application);
+        let placed = record
+            .platforms
+            .get(cluster)
+            .is_some_and(|p| !p.models.is_empty());
+        let placed = if placed {
+            ". Until then, no change of the models that are placed reaches the cluster"
+        } else {
+            ""
+        };
+        let lacks = inputs
+            .for_models
+            .as_ref()
+            .and_then(ForModels::seen)
+            .is_some_and(|seen| !seen.application);
         return (reused && lacks).then(|| {
             format!(
-                "the cluster's own Argo CD has no application {APPLICATION}, which applies what a model is served with, and Tenir does not change that Argo CD. Apply what `tenir install --cluster {cluster} --repository {} --gitops argo-cd --charter charter/{cluster}.yaml` prints for it: the project and the application {APPLICATION}, and the Role tenir-keeper-pin",
+                "the cluster's own Argo CD has no application {APPLICATION}, which applies what a model is served with, and Tenir does not change that Argo CD. Apply what `tenir install --cluster {cluster} --repository {} --gitops argo-cd --charter charter/{cluster}.yaml` prints for it: the project and the application {APPLICATION}, and the Role tenir-keeper-pin{placed}",
                 inputs.record_repository
             )
         });
@@ -304,7 +446,7 @@ pub(super) fn stays(pack: &str, platform: &Platform, inputs: &Inputs) -> Option<
         )))
     };
     let models = match &inputs.for_models {
-        Some(ForModels::Read(seen)) => match &seen.served {
+        Some(ForModels::Read(seen) | ForModels::Old(seen, _)) => match &seen.served {
             Served::Read(models) => models,
             Served::Unread(why) => return unread(why),
         },

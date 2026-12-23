@@ -37,8 +37,6 @@ authority:
   reach: ask
   allocation: ask
   team: ask
-  model-climb: alone
-  model-expose: ask
 pins: []
 notify: {}
 # Tenir's console, at the address people open: HTTPS through your own

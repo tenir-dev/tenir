@@ -14,7 +14,8 @@
 //! proposes to remove AX, and one whose last agent retires, the door; Agent
 //! Substrate and the worker pool go when no workload needs them. Components
 //! install in the order of their packs' needs and each pack's steps in its
-//! own order. What models run on is in [`for_models`].
+//! own order. What models run on is in `for_models`, and a caller that asks
+//! for a [`Part`] of the plan gets it without the other.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,7 +35,7 @@ mod for_models;
 pub use for_models::{
     APPLICATION as MODELS_APPLICATION, ForModels, NO_STORAGE_CLASS, may_want_models,
 };
-pub(crate) use for_models::{brings_application, is_for_models};
+pub(crate) use for_models::{brings_application, is_for_models, of_models};
 
 /// The pack parameter that has a failed install Job tried again.
 const TRY_AGAIN: &str = "tryAgain";
@@ -293,20 +294,55 @@ impl Plan {
     }
 }
 
+/// Which changes a plan holds. What holds a pack that only models need holds
+/// models alone, so the keeper carries the two parts apart: tasks, agents
+/// and Tenir itself never wait for a change of a models' pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    All,
+    /// Everything but what only models need.
+    Platform,
+    /// What only models need.
+    Models,
+}
+
+impl Part {
+    /// The part that a change of `pack` belongs to.
+    pub fn of(pack: &str) -> Self {
+        if is_for_models(pack) {
+            Self::Models
+        } else {
+            Self::Platform
+        }
+    }
+
+    fn holds(self, pack: &str) -> bool {
+        self == Self::All || self == Self::of(pack)
+    }
+}
+
 /// The plan for `cluster`.
 pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -> Plan {
+    part(Part::All, record, cluster, packs, inputs)
+}
+
+/// The plan for `cluster`, with the changes of `part` alone, and their
+/// images and their words for ops. What the plan holds back, and why, is
+/// that of the whole.
+pub fn part(part: Part, record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -> Plan {
     let table = match inputs.for_models {
         // Only a keeper that reads what models run on, as in a build that
         // serves them, plans it.
         Some(_) => needs::as_if_models_were_served,
         None => needs::of,
     };
-    plan_by(table, record, cluster, packs, inputs)
+    plan_by(table, part, record, cluster, packs, inputs)
 }
 
 /// The plan, with what each workload type needs read from `table`.
 fn plan_by(
     table: fn(WorkloadType) -> &'static [&'static str],
+    part: Part,
     record: &Snapshot,
     cluster: &Name,
     packs: &Index,
@@ -743,6 +779,11 @@ fn plan_by(
         if let Some(pin) = pin
             && pin.version != version
         {
+            // A pin of what models run on holds all of it, and the plan has
+            // said so in one sentence.
+            if is_for_models(pack_name) {
+                continue;
+            }
             let until = pin
                 .until
                 .as_ref()
@@ -793,6 +834,8 @@ fn plan_by(
     order(&mut components, packs);
     // What no workload needs any more comes out, after what is installed.
     components.extend(leaving);
+    components.retain(|c| part.holds(c.component.pack.as_str()));
+    settings.retain(|s: &Settings| part.holds(s.component.pack.as_str()));
     let copies = charter
         .registry()
         .and_then(|registry| registry.mirror())
@@ -1931,6 +1974,16 @@ fn summary(
     lines
 }
 
+/// What the removal `planned` takes from others than Tenir, in words for
+/// ops, when it takes anything.
+pub fn removal_words(planned: &Planned) -> Option<String> {
+    (planned.phase == Phase::Remove && planned.component.pack.as_str() == needs::CERT_MANAGER)
+        .then(|| {
+            "Nothing renews a certificate on this cluster once cert-manager is gone, whoever asked for it: a Certificate that someone else made keeps its Secret, and that Secret runs out. Tenir does not look for them. `kubectl get certificates --all-namespaces` lists them."
+                .to_owned()
+        })
+}
+
 /// The rights a pack's component brings, in words for ops.
 pub(crate) fn privileges(pack: &Pack, component: &Component) -> Vec<String> {
     match pack.name.as_str() {
@@ -2061,7 +2114,14 @@ mod tests {
         let mut record = record(&[WorkloadType::Agent]);
         record.workloads.clear();
         let planned = |record: &Snapshot| {
-            let plan = plan_by(agents_need_nothing, record, &lab(), &packs, &inputs());
+            let plan = plan_by(
+                agents_need_nothing,
+                Part::All,
+                record,
+                &lab(),
+                &packs,
+                &inputs(),
+            );
             plan.components
                 .iter()
                 .map(|p| p.component.name.to_string())
@@ -2081,6 +2141,7 @@ mod tests {
         let packs = Index::builtin().unwrap();
         let plan = plan_by(
             agents_need_nothing,
+            Part::All,
             &record(&[WorkloadType::Agent]),
             &lab(),
             &packs,
@@ -2108,7 +2169,14 @@ mod tests {
             .iter()
             .map(|p| p.component.clone())
             .collect();
-        let after = plan_by(agents_need_nothing, &record, &lab(), &packs, &inputs());
+        let after = plan_by(
+            agents_need_nothing,
+            Part::All,
+            &record,
+            &lab(),
+            &packs,
+            &inputs(),
+        );
         assert_eq!(
             phases(&after),
             [
@@ -2145,7 +2213,14 @@ mod tests {
         };
         let both = record(&[WorkloadType::Task, WorkloadType::Agent]);
         let tasks = plan(&record(&[WorkloadType::Task]), &lab(), &packs, &inputs());
-        let beside = plan_by(agents_need_nothing, &both, &lab(), &packs, &inputs());
+        let beside = plan_by(
+            agents_need_nothing,
+            Part::All,
+            &both,
+            &lab(),
+            &packs,
+            &inputs(),
+        );
         assert_eq!(size(&beside), size(&tasks));
         assert_ne!(size(&plan(&both, &lab(), &packs, &inputs())), size(&tasks));
         assert!(phases(&beside).iter().all(|(name, _)| *name != "door"));

@@ -53,6 +53,30 @@ async fn cluster(
     classes: Vec<Value>,
 ) -> MockServer {
     let server = MockServer::start().await;
+    // The keeper reads the versions of a router's kinds, one by one.
+    for name in kinds {
+        let version = if *name == "inferenceobjectives.llm-d.ai" {
+            "v1alpha2"
+        } else {
+            "v1"
+        };
+        serve(
+            &server,
+            &format!("{CRDS}/{name}"),
+            json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": { "name": name },
+                "spec": {
+                    "group": "example.com",
+                    "names": { "kind": "Example", "plural": "examples" },
+                    "scope": "Namespaced",
+                    "versions": [{ "name": version, "served": true, "storage": true }],
+                },
+            }),
+        )
+        .await;
+    }
     let crds = kinds
         .iter()
         .map(|name| json!({ "metadata": { "name": name } }))
@@ -158,8 +182,24 @@ fn deployment(name: &str, namespace: &str, image: &str) -> Value {
     })
 }
 
-#[tokio::test]
-async fn someone_else_s_cert_manager_and_kserve_are_found_where_their_webhooks_run() {
+async fn fail(server: &MockServer, at: &str, code: u16) {
+    Mock::given(method("GET"))
+        .and(path(at))
+        .respond_with(ResponseTemplate::new(code).set_body_json(json!({
+            "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+            "reason": "Refused", "code": code, "message": format!("{at} is not given"),
+        })))
+        .mount(server)
+        .await;
+}
+
+const PRESET: &str = "/apis/serving.kserve.io/v1alpha2/namespaces/serving/llminferenceserviceconfigs/kserve-config-llm-template";
+const SETTINGS: &str = "/api/v1/namespaces/serving/configmaps/inferenceservice-config";
+
+/// A cluster with someone else's cert-manager and KServe, and what it
+/// answers instead for the KServe's preset and for its settings, if
+/// anything.
+async fn with_theirs(preset: Option<u16>, settings: Option<u16>) -> MockServer {
     let server = cluster(
         &[
             "certificates.cert-manager.io",
@@ -234,18 +274,32 @@ async fn someone_else_s_cert_manager_and_kserve_are_found_where_their_webhooks_r
     )
     .await;
     let kserve = "/apis/serving.kserve.io/v1alpha2";
-    serve(
-        &server,
-        &format!(
-            "{kserve}/namespaces/serving/llminferenceserviceconfigs/kserve-config-llm-template"
+    for (at, refused, there) in [
+        (
+            PRESET,
+            preset,
+            json!({
+                "apiVersion": "serving.kserve.io/v1alpha2",
+                "kind": "LLMInferenceServiceConfig",
+                "metadata": { "name": "kserve-config-llm-template", "namespace": "serving" },
+            }),
         ),
-        json!({
-            "apiVersion": "serving.kserve.io/v1alpha2",
-            "kind": "LLMInferenceServiceConfig",
-            "metadata": { "name": "kserve-config-llm-template", "namespace": "serving" },
-        }),
-    )
-    .await;
+        (
+            SETTINGS,
+            settings,
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": { "name": "inferenceservice-config", "namespace": "serving" },
+                "data": { "ingress": "{}" },
+            }),
+        ),
+    ] {
+        match refused {
+            Some(code) => fail(&server, at, code).await,
+            None => serve(&server, at, there).await,
+        }
+    }
     serve(
         &server,
         &format!("{kserve}/llminferenceservices"),
@@ -271,6 +325,12 @@ async fn someone_else_s_cert_manager_and_kserve_are_found_where_their_webhooks_r
     )
     .await;
 
+    server
+}
+
+#[tokio::test]
+async fn someone_else_s_cert_manager_and_kserve_are_found_where_their_webhooks_run() {
+    let server = with_theirs(None, None).await;
     let (reader, _dir) = reader(&server).await;
     assert_eq!(
         read(&reader, &asked()).await,
@@ -295,6 +355,32 @@ async fn someone_else_s_cert_manager_and_kserve_are_found_where_their_webhooks_r
     // It only reads.
     for request in server.received_requests().await.expect("the requests") {
         assert_eq!(request.method.as_str(), "GET", "{}", request.url);
+    }
+}
+
+/// The keeper may not read the preset before its platform serves models. What
+/// else it cannot read of a KServe's settings, it never passes over.
+#[tokio::test]
+async fn only_a_preset_that_is_forbidden_is_passed_over() {
+    for (preset, settings, fails) in [
+        (None, None, false),
+        (Some(403), None, false),
+        (Some(500), None, true),
+        (None, Some(403), true),
+        (None, Some(500), true),
+    ] {
+        let server = with_theirs(preset, settings).await;
+        let (reader, _dir) = reader(&server).await;
+        match read(&reader, &asked()).await {
+            Ok(seen) => {
+                assert!(!fails, "{preset:?} {settings:?}");
+                assert!(matches!(seen.kserve, There::Usable { .. }), "{seen:?}");
+            }
+            Err(why) => {
+                assert!(fails, "{preset:?} {settings:?}: {why}");
+                assert!(why.starts_with("KServe's settings: "), "{why}");
+            }
+        }
     }
 }
 

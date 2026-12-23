@@ -26,7 +26,7 @@ use tenir_cluster::for_models::{Seen as SeenForModels, There};
 use tenir_cluster::{Ask, Collector, Reader};
 use tenir_oci::registry::{Access, CredentialSource, Probe, ProbeReport};
 use tenir_packs::index::WORKER_POOL;
-use tenir_packs::needs::{CERT_MANAGER, KSERVE, Needs, PROMETHEUS, only_for_models};
+use tenir_packs::needs::{CERT_MANAGER, KSERVE, MODEL_DOOR, Needs, PROMETHEUS, only_for_models};
 use tenir_packs::requirements::{
     Capacity, HeldBack, NamedObject, Node, RegistryAccess, ServerVersion, SnapshotStorageSeen,
     StorageClass,
@@ -300,6 +300,7 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
         volume: volume.as_ref(),
         pool: pool.as_ref(),
         needs: needs.as_ref(),
+        charter: charter.as_ref(),
     };
     let observed = match &args.observations {
         Some(file) => {
@@ -422,6 +423,8 @@ pub(crate) struct Judging<'a> {
     pub volume: Option<&'a DatabaseVolume>,
     pub pool: Option<&'a PoolSize>,
     pub needs: Option<&'a Needs>,
+    /// The charter itself, for what it says of the packs that models run on.
+    pub charter: Option<&'a Charter>,
 }
 
 impl Judging<'_> {
@@ -715,11 +718,12 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
     // nothing to meet. A charter that allows no model needs none of it.
     let models = judging
         .models()
-        .then(|| for_models_judged(index, observed.for_models.as_ref(), judging));
+        .then(|| for_models_judged(index, &observed, judging));
     let left_out = match &models {
         Some(models) => models.theirs.clone(),
         None => only_for_models(index),
     };
+    let whole = index;
     let index = &index.without(&left_out);
     let observations = observations(&observed);
     let parameters = parameters(judging.volume);
@@ -775,9 +779,9 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
             finding.reason = tenir_keeper::plan::NO_STORAGE_CLASS.to_owned();
         }
     }
-    let models = models.map(|models| {
-        findings.extend(models.findings);
-        models.line
+    let models = models.map(|mut models| {
+        findings.append(&mut models.findings);
+        models_line(whole, &models, &findings, judging)
     });
     // What is on the cluster already requests its room there already.
     let there: Vec<&str> = platform.iter().map(|c| c.name).collect();
@@ -817,21 +821,30 @@ struct ForModelsJudged {
     theirs: Vec<&'static str>,
     /// One for each that can neither be used nor installed.
     findings: Vec<Finding>,
-    /// What models bring to the cluster.
-    line: String,
+    /// What of it the cluster has already.
+    there: Vec<String>,
+    /// Why Tenir installs nothing of it here, beyond the findings.
+    also: Vec<String>,
 }
 
-fn for_models_judged(
-    index: &Index,
-    read: Option<&Reading<SeenForModels>>,
-    judging: Judging<'_>,
-) -> ForModelsJudged {
+/// The packs that models run on, each with the namespace of Tenir's own. A
+/// cert-manager and a KServe are looked for on the whole cluster instead.
+const OWN_NAMESPACES: [(&str, &str, &str); 2] = [
+    (
+        MODEL_DOOR,
+        "tenir-models",
+        "Tenir's door in front of models",
+    ),
+    (PROMETHEUS, "tenir-prometheus", "Tenir's Prometheus"),
+];
+
+fn for_models_judged(index: &Index, observed: &Observed, judging: Judging<'_>) -> ForModelsJudged {
     let mut judged = ForModelsJudged {
         theirs: Vec::new(),
         findings: Vec::new(),
-        line: String::new(),
+        there: Vec::new(),
+        also: Vec::new(),
     };
-    let mut used = Vec::new();
     let mut finding = |pack: &'static str, status: Status, reason: String| {
         judged.findings.push(Finding {
             pack: Name::new(pack).expect("a pack's name"),
@@ -841,7 +854,7 @@ fn for_models_judged(
             reason,
         });
     };
-    match read {
+    match &observed.for_models {
         Some(Reading::Value(seen)) => {
             for (pack, what, there) in [
                 (CERT_MANAGER, "cert-manager", &seen.cert_manager),
@@ -851,11 +864,13 @@ fn for_models_judged(
                     There::Nothing => {}
                     There::Tenirs => {
                         judged.theirs.push(pack);
-                        used.push(format!("{what}, Tenir's own"));
+                        judged.there.push(format!("Tenir's own {what}"));
                     }
                     There::Usable { version, namespace } => {
                         judged.theirs.push(pack);
-                        used.push(format!("{what} {version}, in namespace {namespace}"));
+                        judged
+                            .there
+                            .push(format!("{what} {version}, in namespace {namespace}"));
                         finding(
                             pack,
                             Status::Met,
@@ -870,6 +885,16 @@ fn for_models_judged(
                     }
                 }
             }
+            if !seen.application
+                && judging
+                    .charter
+                    .is_some_and(|charter| charter.must_reuse.gitops.is_some())
+            {
+                judged.also.push(format!(
+                    "the cluster's own Argo CD has no application {}, which `tenir install` prints for you to apply",
+                    tenir_keeper::plan::MODELS_APPLICATION
+                ));
+            }
         }
         Some(Reading::Unread(why)) => finding(
             KSERVE,
@@ -882,7 +907,52 @@ fn for_models_judged(
             "whether the cluster has a cert-manager or a KServe was not read".to_owned(),
         ),
     }
-    let brought: Vec<String> = only_for_models(index)
+    let namespaces = observed.collection.namespaces.value();
+    for (pack, namespace, what) in OWN_NAMESPACES {
+        if namespaces.is_some_and(|all| all.iter().any(|n| n.name == namespace)) {
+            judged.theirs.push(pack);
+            judged.there.push(what.to_owned());
+        }
+    }
+    // A pin counts for what Tenir would install, not for what is used.
+    for pin in judging.charter.iter().flat_map(|charter| &charter.pins) {
+        let pack = only_for_models(index)
+            .into_iter()
+            .filter(|pack| *pack == pin.component.as_str() && !judged.theirs.contains(pack))
+            .find_map(|pack| index.get(pack));
+        if let Some(pack) = pack.filter(|pack| pack.pin.version() != pin.version) {
+            judged.also.push(format!(
+                "the charter pins {} at {}, and this release serves models with {} alone",
+                pack.name,
+                pin.version,
+                pack.pin.version()
+            ));
+        }
+    }
+    judged
+}
+
+/// What models bring to this cluster, in one line: what Tenir installs, and
+/// what it finds there. Where one of the packs can neither be used nor
+/// installed, `findings` or the judgement say why, and Tenir installs none.
+fn models_line(
+    index: &Index,
+    judged: &ForModelsJudged,
+    findings: &[Finding],
+    judging: Judging<'_>,
+) -> String {
+    let packs = only_for_models(index);
+    let held: Vec<String> = findings
+        .iter()
+        .filter(|f| f.status != Status::Met && packs.contains(&f.pack.as_str()))
+        .filter(|f| {
+            // Any other requirement of these packs does not keep the plan
+            // from installing them.
+            f.id.as_str() == "one-there" || f.id.as_str() == "default-storage-class"
+        })
+        .map(|f| format!("{}/{}", f.pack, f.id))
+        .collect();
+    let brought: Vec<String> = packs
         .into_iter()
         .filter(|pack| !judged.theirs.contains(pack))
         .filter_map(|name| index.get(name))
@@ -907,12 +977,32 @@ fn for_models_judged(
             format!("{what} {} ({brings})", pack.pin.version())
         })
         .collect();
-    let mut line = format!("Tenir installs {}", and(&brought));
-    if !used.is_empty() {
-        let _ = write!(line, ", and uses what the cluster has: {}", and(&used));
+    let there = (!judged.there.is_empty()).then(|| and(&judged.there));
+    if !held.is_empty() || !judged.also.is_empty() {
+        let mut why = judged.also.clone();
+        if !held.is_empty() {
+            why.push(format!("the reasons are above, at {}", and(&held)));
+        }
+        let mut line = format!(
+            "Tenir installs nothing on this cluster as it is: {}",
+            why.join("; ")
+        );
+        if let Some(there) = there {
+            let _ = write!(line, ". There already: {there}");
+        }
+        return line;
     }
-    judged.line = line;
-    judged
+    match (brought.is_empty(), there) {
+        (false, Some(there)) => format!(
+            "Tenir installs {}, and uses what is there already: {there}",
+            and(&brought)
+        ),
+        (false, None) => format!("Tenir installs {}", and(&brought)),
+        (true, Some(there)) => {
+            format!("Tenir installs nothing: what they run on is there already, {there}")
+        }
+        (true, None) => "Tenir installs nothing".to_owned(),
+    }
 }
 
 /// `a, b and c`.
@@ -1462,15 +1552,19 @@ mod tests {
         }
     }
 
-    /// The report on the recorded cluster, for a charter that allows models
-    /// alone, in a build that serves them.
-    fn for_a_model(charter: &Charter, seen: Option<Reading<SeenForModels>>) -> Report {
+    fn recorded() -> Observed {
         let text = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/preflight/ax-e2e.json"),
         )
         .expect("the observations");
-        let mut observed: Observed = serde_json::from_str(&text).expect("observed");
+        serde_json::from_str(&text).expect("observed")
+    }
+
+    /// The report on the recorded cluster, for a charter that allows models
+    /// alone, in a build that serves them.
+    fn for_a_model(charter: &Charter, seen: Option<Reading<SeenForModels>>) -> Report {
+        let mut observed = recorded();
         observed.collection.installed.clear();
         observed.for_models = seen;
         let needs = needs_of(charter, |kinds| {
@@ -1478,6 +1572,7 @@ mod tests {
         });
         let judging = Judging {
             needs: Some(&needs),
+            charter: Some(charter),
             ..Judging::default()
         };
         report(&super::super::packs().unwrap(), observed, judging)
@@ -1551,11 +1646,102 @@ mod tests {
         assert_eq!(
             report.models.as_deref(),
             Some(
-                "Tenir installs a door in front of models, Envoy v1.38.1 (the one address of every \
-                 model), and uses what the cluster has: cert-manager v1.16.2, in namespace \
-                 cert-manager"
+                "Tenir installs nothing on this cluster as it is: the reasons are above, at \
+                 kserve/one-there. There already: cert-manager v1.16.2, in namespace cert-manager"
             )
         );
+    }
+
+    /// The line says what the plan does on this cluster, and never that
+    /// Tenir installs what it does not.
+    #[test]
+    fn the_line_on_models_says_what_tenir_installs_on_this_cluster() {
+        let usable = |version: &str, namespace: &str| There::Usable {
+            version: version.into(),
+            namespace: namespace.into(),
+        };
+        let line = |charter: &Charter, change: fn(&mut SeenForModels)| {
+            let mut seen = nothing_for_models();
+            change(&mut seen);
+            for_a_model(charter, Some(Reading::Value(seen)))
+                .models
+                .expect("a line")
+        };
+        let mut charter = a_model_s_charter();
+        let used = line(&charter, |seen| {
+            seen.cert_manager = There::Tenirs;
+        });
+        assert!(
+            used.starts_with("Tenir installs KServe v0.21.0")
+                && used.ends_with("and uses what is there already: Tenir's own cert-manager"),
+            "{used}"
+        );
+        // Everything runs: Tenir's own door and Prometheus are told by their
+        // namespaces.
+        let mut seen = nothing_for_models();
+        seen.cert_manager = usable("v1.16.2", "certs");
+        seen.kserve = There::Tenirs;
+        let all = with_namespaces(&charter, seen, &["tenir-models", "tenir-prometheus"]);
+        assert_eq!(
+            all,
+            "Tenir installs nothing: what they run on is there already, cert-manager v1.16.2, in \
+             namespace certs, Tenir's own KServe, Tenir's door in front of models and Tenir's \
+             Prometheus"
+        );
+        // A pin of one holds all of them, and so does an Argo CD that lacks
+        // the application.
+        charter.pins = vec![
+            serde_json::from_value(serde_json::json!({
+                "component": "kserve", "version": "v0.20.0",
+            }))
+            .expect("a pin"),
+        ];
+        assert_eq!(
+            line(&charter, |_| {}),
+            "Tenir installs nothing on this cluster as it is: the charter pins kserve at v0.20.0, \
+             and this release serves models with v0.21.0 alone"
+        );
+        charter.pins.clear();
+        charter.must_reuse.gitops =
+            Some(serde_json::from_value(serde_json::json!("argo-cd")).expect("an engine"));
+        let reused = line(&charter, |_| {});
+        assert!(
+            reused.starts_with(
+                "Tenir installs nothing on this cluster as it is: the cluster's own Argo CD has no \
+                 application tenir-models"
+            ),
+            "{reused}"
+        );
+        let applied = line(&charter, |seen| seen.application = true);
+        assert!(
+            applied.starts_with("Tenir installs cert-manager"),
+            "{applied}"
+        );
+    }
+
+    fn with_namespaces(charter: &Charter, seen: SeenForModels, names: &[&str]) -> String {
+        let needs = needs_of(charter, |kinds| {
+            Needs::by(tenir_packs::needs::as_if_models_were_served, kinds)
+        });
+        let mut observed = recorded();
+        observed.for_models = Some(Reading::Value(seen));
+        observed.collection.namespaces.reading = Reading::Value(
+            names
+                .iter()
+                .map(|name| tenir_cluster::collect::NamespaceInfo {
+                    name: name.to_string(),
+                    pod_security: BTreeMap::new(),
+                })
+                .collect(),
+        );
+        let judging = Judging {
+            needs: Some(&needs),
+            charter: Some(charter),
+            ..Judging::default()
+        };
+        report(&super::super::packs().unwrap(), observed, judging)
+            .models
+            .expect("a line")
     }
 
     #[test]
@@ -1569,12 +1755,7 @@ mod tests {
 
     #[test]
     fn without_a_default_storage_class_the_charter_can_name_a_prometheus() {
-        let text = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/preflight/ax-e2e.json"),
-        )
-        .expect("the observations");
-        let observed: Observed = serde_json::from_str(&text).expect("observed");
+        let observed = recorded();
         assert!(observed.for_models.is_none(), "read only for models");
         let needs = Needs::by(
             tenir_packs::needs::as_if_models_were_served,
@@ -1591,6 +1772,13 @@ mod tests {
         let finding = of(&report, "prometheus", "default-storage-class").expect("a finding");
         assert_eq!(finding.status, Status::NotMet);
         assert_eq!(finding.reason, tenir_keeper::plan::NO_STORAGE_CLASS);
+        assert_eq!(
+            report.models.as_deref(),
+            Some(
+                "Tenir installs nothing on this cluster as it is: the reasons are above, at \
+                 prometheus/default-storage-class"
+            )
+        );
     }
 
     /// A charter that allows no model, or no charter, is judged and told

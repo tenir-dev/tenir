@@ -17,7 +17,7 @@ use k8s_openapi::api::admissionregistration::v1::{
     MutatingWebhookConfiguration, ValidatingWebhookConfiguration, WebhookClientConfig,
 };
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::ConfigMap;
+use k8s_openapi::api::core::v1::{ConfigMap, Service};
 use k8s_openapi::api::storage::v1::StorageClass;
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -78,6 +78,12 @@ pub enum Served {
     Unread(String),
 }
 
+impl Default for Served {
+    fn default() -> Self {
+        Self::Read(Vec::new())
+    }
+}
+
 const CERT_MANAGER_KINDS: [&str; 6] = [
     "certificaterequests.cert-manager.io",
     "certificates.cert-manager.io",
@@ -93,27 +99,58 @@ const KSERVE_KINDS: [&str; 4] = [
     "llminferenceservices.serving.kserve.io",
 ];
 const MODELS_KIND: &str = "llminferenceservices.serving.kserve.io";
+const SERVICES_KIND: &str = "inferenceservices.serving.kserve.io";
 const PRESETS_KIND: &str = "llminferenceserviceconfigs.serving.kserve.io";
 /// The kinds of a model's router, which a cluster may bring without KServe,
 /// as GKE does, each with the version that Tenir writes.
-const ROUTER_KINDS: [(&str, &str, &str); 2] = [
-    ("inferenceobjectives.llm-d.ai", "llm-d.ai", "v1alpha2"),
-    (
-        "inferencepools.inference.networking.k8s.io",
-        "inference.networking.k8s.io",
-        "v1",
-    ),
+const ROUTER_KINDS: [(&str, &str); 2] = [
+    ("inferenceobjectives.llm-d.ai", "v1alpha2"),
+    ("inferencepools.inference.networking.k8s.io", "v1"),
 ];
+/// What says on the kinds of a router that Tenir's own KServe pack brought
+/// them. Argo CD marks no custom resource definition as one it applied, so
+/// the pack writes a label of Tenir's own.
+const OWN_KIND: (&str, &str) = ("app.kubernetes.io/managed-by", "tenir");
 /// The preset that a model without a router of KServe's starts from.
 const PRESET: &str = "kserve-config-llm-template";
 /// Tenir's application in Argo CD, which applies the platform's own objects.
 const TENIR_SYSTEM: &str = "tenir-system";
 
-/// An object's name, and what says who applied it.
+/// An object's name, and whether Argo CD applied it for Tenir's platform.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Named {
     name: String,
     tenirs: bool,
+}
+
+/// A kind of a model's router.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RouterKind {
+    name: String,
+    /// Whether Tenir's KServe pack brought it ([`OWN_KIND`]).
+    tenirs: bool,
+    /// The versions it is served in.
+    serves: Vec<String>,
+}
+
+fn router_kind(crd: &CustomResourceDefinition) -> RouterKind {
+    let (key, value) = OWN_KIND;
+    RouterKind {
+        name: crd.metadata.name.clone().unwrap_or_default(),
+        tenirs: crd
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get(key))
+            .is_some_and(|v| v == value),
+        serves: crd
+            .spec
+            .versions
+            .iter()
+            .filter(|v| v.served)
+            .map(|v| v.name.clone())
+            .collect(),
+    }
 }
 
 /// Whether Argo CD applied the object for Tenir's platform. It marks what
@@ -139,30 +176,42 @@ fn named(meta: &ObjectMeta) -> Named {
     }
 }
 
-/// A webhook configuration: the names of its webhooks and the namespaces of
-/// the services they call.
+/// A Service, by its namespace and its name.
+type At = (String, String);
+
+/// A webhook configuration: each webhook's name, and the Service it calls.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Webhooks {
     object: Named,
-    webhooks: Vec<String>,
-    namespaces: BTreeSet<String>,
+    webhooks: Vec<(String, Option<At>)>,
+}
+
+impl Webhooks {
+    /// The Services that its webhooks whose name holds `part` call.
+    fn calls(&self, part: &str) -> impl Iterator<Item = &At> {
+        self.webhooks
+            .iter()
+            .filter(move |(name, _)| name.contains(part))
+            .filter_map(|(_, service)| service.as_ref())
+    }
 }
 
 fn webhooks<'a>(
     meta: &ObjectMeta,
     each: impl Iterator<Item = (&'a String, &'a WebhookClientConfig)>,
 ) -> Webhooks {
-    let mut found = Webhooks {
+    Webhooks {
         object: named(meta),
-        ..Webhooks::default()
-    };
-    for (name, config) in each {
-        found.webhooks.push(name.clone());
-        found
-            .namespaces
-            .extend(config.service.as_ref().map(|s| s.namespace.clone()));
+        webhooks: each
+            .map(|(name, config)| {
+                let service = config.service.as_ref();
+                (
+                    name.clone(),
+                    service.map(|s| (s.namespace.clone(), s.name.clone())),
+                )
+            })
+            .collect(),
     }
-    found
 }
 
 /// A Deployment, as far as it says what it runs.
@@ -171,8 +220,9 @@ struct Runs {
     object: Named,
     namespace: String,
     images: Vec<String>,
-    /// What its label says of the version.
-    version: Option<String>,
+    labels: BTreeMap<String, String>,
+    /// The labels of its pods, which a Service selects them by.
+    pods: BTreeMap<String, String>,
     ready: i32,
     wanted: i32,
 }
@@ -191,12 +241,11 @@ fn runs(deployment: &Deployment) -> Runs {
                     .collect()
             })
             .unwrap_or_default(),
-        version: deployment
-            .metadata
-            .labels
-            .as_ref()
-            .and_then(|l| l.get("app.kubernetes.io/version"))
-            .cloned(),
+        labels: deployment.metadata.labels.clone().unwrap_or_default(),
+        pods: spec
+            .and_then(|s| s.template.metadata.as_ref())
+            .and_then(|m| m.labels.clone())
+            .unwrap_or_default(),
         ready: deployment
             .status
             .as_ref()
@@ -206,26 +255,55 @@ fn runs(deployment: &Deployment) -> Runs {
     }
 }
 
+/// A part of a cert-manager or a KServe, and what tells its Deployment: its
+/// image, whatever the registry, its name, or the labels of its chart, which
+/// stay where a chart renames it or takes a mirror's image.
+struct Part {
+    image: &'static str,
+    name: &'static str,
+    labels: &'static [(&'static str, &'static str)],
+}
+
 impl Runs {
-    /// Whether one of its images has one of these names, whatever the
-    /// registry, or it has one of these names itself.
-    fn is(&self, images: &[&str], names: &[&str]) -> bool {
-        names.contains(&self.object.name.as_str())
-            || self.images.iter().any(|i| images.contains(&base(i)))
+    fn is(&self, part: &Part) -> bool {
+        self.object.name == part.name
+            || self.images.iter().any(|i| base(i) == part.image)
+            || holds(&self.labels, part.labels.iter().copied())
     }
 
-    /// The version: its image's tag, or else what its label says.
-    fn version(&self, images: &[&str]) -> Option<String> {
+    /// The version: the tag of the part's image, or else what its label
+    /// says, or else the tag of the only image it runs.
+    fn version(&self, part: &Part) -> Option<String> {
+        let tag = |image: &String| image::version(image).filter(|v| !v.starts_with("sha256:"));
         self.images
             .iter()
-            .filter(|i| images.is_empty() || images.contains(&base(i)))
-            .find_map(|i| image::version(i).filter(|v| !v.starts_with("sha256:")))
-            .or_else(|| self.version.clone())
+            .filter(|i| base(i) == part.image)
+            .find_map(tag)
+            .or_else(|| self.labels.get("app.kubernetes.io/version").cloned())
+            .or_else(|| match self.images.as_slice() {
+                [only] => tag(only),
+                _ => None,
+            })
     }
 
     fn at(&self) -> String {
         format!("{}/{}", self.namespace, self.object.name)
     }
+}
+
+/// Whether `labels` holds each of `wanted`, and `wanted` is not empty.
+fn holds<'a>(
+    labels: &BTreeMap<String, String>,
+    wanted: impl Iterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    let mut any = false;
+    for (key, value) in wanted {
+        any = true;
+        if labels.get(key).map(String::as_str) != Some(value) {
+            return false;
+        }
+    }
+    any
 }
 
 /// An image's last name, without its registry, tag and digest.
@@ -235,43 +313,66 @@ fn base(image: &str) -> &str {
     last.split(':').next().unwrap_or(last)
 }
 
-const CERT_MANAGER_IMAGES: [&str; 3] = [
-    "cert-manager-cainjector",
-    "cert-manager-controller",
-    "cert-manager-webhook",
-];
-const CERT_MANAGER_NAMES: [&str; 3] = [
-    "cert-manager",
-    "cert-manager-cainjector",
-    "cert-manager-webhook",
-];
+const CHART_NAME: &str = "app.kubernetes.io/name";
+const CHART_COMPONENT: &str = "app.kubernetes.io/component";
+
+const CERT_MANAGER_CONTROLLER: Part = Part {
+    image: "cert-manager-controller",
+    name: "cert-manager",
+    labels: &[
+        (CHART_NAME, "cert-manager"),
+        (CHART_COMPONENT, "controller"),
+    ],
+};
+const CERT_MANAGER_ANSWERS: Part = Part {
+    image: "cert-manager-webhook",
+    name: "cert-manager-webhook",
+    labels: &[],
+};
+const CERT_MANAGER_INJECTOR: Part = Part {
+    image: "cert-manager-cainjector",
+    name: "cert-manager-cainjector",
+    labels: &[(CHART_NAME, "cainjector"), (CHART_COMPONENT, "cainjector")],
+};
 /// KServe's controller for language models, and the one for its other kinds.
-const LANGUAGE_IMAGE: &str = "llmisvc-controller";
-const LANGUAGE_NAME: &str = "llmisvc-controller-manager";
-const KSERVE_IMAGE: &str = "kserve-controller";
-const KSERVE_NAME: &str = "kserve-controller-manager";
+/// Each serves its own webhooks.
+const LANGUAGE: Part = Part {
+    image: "llmisvc-controller",
+    name: "llmisvc-controller-manager",
+    labels: &[("control-plane", "llmisvc-controller-manager")],
+};
+const SERVICES: Part = Part {
+    image: "kserve-controller",
+    name: "kserve-controller-manager",
+    labels: &[("control-plane", "kserve-controller-manager")],
+};
 
 /// Everything read, before it is judged.
 #[derive(Debug, Clone, Default)]
 struct Read {
-    kinds: Vec<Named>,
+    /// The names of the kinds that are there.
+    kinds: BTreeSet<String>,
+    /// Those of [`ROUTER_KINDS`] that are there.
+    router: Vec<RouterKind>,
     /// The versions that each API group serves.
     groups: BTreeMap<String, Vec<String>>,
     webhooks: Vec<Webhooks>,
+    /// What each Service that a webhook calls selects its pods by.
+    services: BTreeMap<At, BTreeMap<String, String>>,
     deployments: Vec<Runs>,
     /// Whether KServe's preset is there, by namespace, where it could be
     /// read.
     preset: BTreeMap<String, bool>,
     /// Whether KServe is set to have its models serve TLS, by namespace.
     tls: BTreeSet<String>,
+    /// The language models and the other services that KServe serves.
+    models: Served,
+    others: Served,
 }
 
 impl Read {
-    fn there(&self, names: &[&str]) -> Vec<&Named> {
-        self.kinds
-            .iter()
-            .filter(|k| names.contains(&k.name.as_str()))
-            .collect()
+    fn there(&self, name: &str) -> bool {
+        self.kinds.contains(name)
     }
 
     fn serves(&self, group: &str, version: &str) -> bool {
@@ -284,42 +385,78 @@ impl Read {
     fn configured(&self, part: &str) -> Vec<&Webhooks> {
         self.webhooks
             .iter()
-            .filter(|w| w.webhooks.iter().any(|name| name.contains(part)))
+            .filter(|w| w.webhooks.iter().any(|(name, _)| name.contains(part)))
             .collect()
     }
 
-    fn running(&self, images: &[&str], names: &[&str]) -> Vec<&Runs> {
+    /// The Services that the webhooks whose name holds `part` call.
+    fn called(&self, part: &str) -> BTreeSet<&At> {
+        self.webhooks.iter().flat_map(|w| w.calls(part)).collect()
+    }
+
+    /// Whether `deployment` is behind one of `services`, whatever its name,
+    /// its image and its labels.
+    fn answers(&self, deployment: &Runs, services: &BTreeSet<&At>) -> bool {
+        services.iter().any(|at| {
+            at.0 == deployment.namespace
+                && self.services.get(at).is_some_and(|selector| {
+                    holds(
+                        &deployment.pods,
+                        selector.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                    )
+                })
+        })
+    }
+
+    /// The Deployments that are `part`, or that answer the webhooks whose
+    /// name holds `webhook`.
+    fn running(&self, part: &Part, webhook: Option<&str>) -> Vec<&Runs> {
+        let called = webhook.map(|w| self.called(w)).unwrap_or_default();
         self.deployments
             .iter()
-            .filter(|d| d.is(images, names))
+            .filter(|d| d.is(part) || self.answers(d, &called))
             .collect()
     }
 
-    fn cert_manager(&self) -> There {
-        let kinds = self.there(&CERT_MANAGER_KINDS);
+    fn manager(&self) -> There {
         let configured = self.configured(CERT_MANAGER_WEBHOOK);
-        let running = self.running(&CERT_MANAGER_IMAGES, &CERT_MANAGER_NAMES);
+        let controllers = self.running(&CERT_MANAGER_CONTROLLER, None);
+        let answering = self.running(&CERT_MANAGER_ANSWERS, Some(CERT_MANAGER_WEBHOOK));
+        let mut running = controllers.clone();
+        running.extend(&answering);
+        running.extend(self.running(&CERT_MANAGER_INJECTOR, None));
+        let mut seen = BTreeSet::new();
+        running.retain(|d| seen.insert(d.at()));
         if configured.is_empty() && running.is_empty() {
             return There::Nothing;
         }
         if any_tenirs(&configured, &running) {
             return There::Tenirs;
         }
-        let Some(first) = running
-            .iter()
-            .find(|d| d.is(&CERT_MANAGER_IMAGES[1..2], &CERT_MANAGER_NAMES[..1]))
-            .or(running.first())
-        else {
-            return left(&configured, "cert-manager");
+        if !configured.is_empty() && answering.is_empty() {
+            return self.cannot_tell(&configured, CERT_MANAGER_WEBHOOK, "cert-manager");
+        }
+        let Some(first) = controllers.first().or(running.first()) else {
+            return There::Nothing;
         };
-        let version = first.version(&[]).unwrap_or_else(|| "?".to_owned());
+        let version = [&CERT_MANAGER_CONTROLLER, &CERT_MANAGER_ANSWERS]
+            .into_iter()
+            .chain([&CERT_MANAGER_INJECTOR])
+            .find_map(|part| first.version(part))
+            .unwrap_or_else(|| "of a version that its Deployment does not say".to_owned());
         let which = format!("cert-manager {version}, in namespace {}", first.namespace);
-        let whole = ["certificates.cert-manager.io", "issuers.cert-manager.io"]
-            .iter()
-            .all(|kind| kinds.iter().any(|k| k.name == *kind));
-        if !whole || !self.serves("cert-manager.io", "v1") {
+        let whole = self.there("certificates.cert-manager.io")
+            && self.there("issuers.cert-manager.io")
+            && self.serves("cert-manager.io", "v1");
+        if !whole {
             return There::Unusable(format!(
                 "the cluster has {which}, and it does not serve Certificate and Issuer in cert-manager.io/v1, which models need. Upgrade it to a release that does, v1.0 or later. Tenir then uses it"
+            ));
+        }
+        if controllers.is_empty() {
+            return There::Unusable(format!(
+                "the cluster has {which}, and Tenir finds no Deployment of its controller there, without which nothing issues a certificate. Tenir knows one by its image {}, or by its chart's labels {CHART_NAME}: cert-manager and {CHART_COMPONENT}: controller. Tenir goes on once one runs",
+                CERT_MANAGER_CONTROLLER.image
             ));
         }
         if let Some(why) = down(&running) {
@@ -333,37 +470,79 @@ impl Read {
         }
     }
 
+    /// What says that a webhook of a `what` is there, and that Tenir does not
+    /// see what answers it. The API server may still get its answers from
+    /// there, so this never says to take anything away.
+    fn cannot_tell(&self, configured: &[&Webhooks], part: &str, what: &str) -> There {
+        let names: BTreeSet<&str> = configured.iter().map(|w| w.object.name.as_str()).collect();
+        let called: Vec<String> = self
+            .called(part)
+            .into_iter()
+            .map(|(namespace, name)| format!("{namespace}/{name}"))
+            .collect();
+        let behind = if called.is_empty() {
+            "it calls no Service of the cluster".to_owned()
+        } else {
+            format!(
+                "it calls the Service {}, and Tenir finds no Deployment behind that",
+                called.join(", ")
+            )
+        };
+        There::Unusable(format!(
+            "the cluster has the webhook configuration {} of a {what}, and Tenir cannot tell what serves it: {behind}. Tenir installs no {what} beside one that may be there. It uses that {what} once its Deployment runs behind the Service",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        ))
+    }
+
     fn kserve(&self, wanted: &str) -> There {
         let configured = self.configured(KSERVE_WEBHOOK);
-        let running = self.running(
-            &[LANGUAGE_IMAGE, KSERVE_IMAGE],
-            &[LANGUAGE_NAME, KSERVE_NAME],
+        let languages = self.running(&LANGUAGE, Some(LANGUAGE_WEBHOOK));
+        let mut running = languages.clone();
+        running.extend(
+            self.running(&SERVICES, Some(KSERVE_WEBHOOK))
+                .into_iter()
+                .filter(|d| !languages.contains(d)),
         );
         if configured.is_empty() && running.is_empty() {
-            return There::Nothing;
+            return self.kinds_in_the_way(wanted);
         }
         if any_tenirs(&configured, &running) {
             return There::Tenirs;
         }
         let Some(first) = running.first() else {
-            return left(&configured, "KServe");
+            return self.cannot_tell(&configured, KSERVE_WEBHOOK, "KServe");
         };
-        let ways = format!(
-            "Tenir never changes a KServe that is not its own. Bring it to {wanted} with its controller for language models, and Tenir uses it. Or remove it, and Tenir installs its own"
-        );
-        let Some(language) = running
-            .iter()
-            .find(|d| d.is(&[LANGUAGE_IMAGE], &[LANGUAGE_NAME]))
-        else {
+        let ways = |found: Option<&str>| match found {
+            Some(found) if newer(found, wanted) => format!(
+                "Tenir never changes a KServe that is not its own. Leave it at {found}: models start with a release of Tenir that works with it"
+            ),
+            _ => format!(
+                "Tenir never changes a KServe that is not its own. Bring it to {wanted} with its controller for language models, and Tenir uses it. Or remove it, and Tenir installs its own{}",
+                self.taken_away()
+            ),
+        };
+        let Some(language) = languages.first() else {
+            if !self.configured(LANGUAGE_WEBHOOK).is_empty() {
+                return self.cannot_tell(
+                    &self.configured(LANGUAGE_WEBHOOK),
+                    LANGUAGE_WEBHOOK,
+                    "KServe",
+                );
+            }
+            let version = first.version(&SERVICES);
             return There::Unusable(format!(
-                "the cluster has KServe {}, in namespace {}, without its controller for language models, and Tenir needs KServe {wanted} with it. {ways}",
-                first.version(&[KSERVE_IMAGE]).as_deref().unwrap_or("?"),
-                first.namespace
+                "the cluster has KServe {}, in namespace {}, without its controller for language models, and Tenir needs KServe {wanted} with it. {}",
+                version
+                    .as_deref()
+                    .unwrap_or("of a version that it does not say"),
+                first.namespace,
+                ways(version.as_deref())
             ));
         };
         let namespace = &language.namespace;
-        let version = language.version(&[LANGUAGE_IMAGE]);
+        let version = language.version(&LANGUAGE);
         if version.as_deref() != Some(wanted) {
+            let ways = ways(version.as_deref());
             return There::Unusable(match version {
                 Some(version) => format!(
                     "the cluster has KServe {version}, in namespace {namespace}, and Tenir needs KServe {wanted}. {ways}"
@@ -377,11 +556,15 @@ impl Read {
         let which = format!("the cluster has KServe {wanted}, in namespace {namespace}");
         let mut lacks: Vec<String> = [MODELS_KIND, PRESETS_KIND]
             .iter()
-            .filter(|kind| self.there(&[**kind]).is_empty())
+            .filter(|kind| !self.there(kind))
             .map(ToString::to_string)
             .collect();
-        for (kind, group, version) in ROUTER_KINDS {
-            if self.there(&[kind]).is_empty() || !self.serves(group, version) {
+        for (kind, version) in ROUTER_KINDS {
+            if !self
+                .router
+                .iter()
+                .any(|k| k.name == kind && k.serves.iter().any(|v| v == version))
+            {
                 lacks.push(format!("{kind} in {version}"));
             }
         }
@@ -412,14 +595,79 @@ impl Read {
         }
     }
 
+    /// Nothing of KServe runs. A kind of a model's router that someone else
+    /// brought stays as it is, so one that is not served in the version that
+    /// Tenir writes is in the way of a KServe.
+    fn kinds_in_the_way(&self, wanted: &str) -> There {
+        let other: Vec<String> = ROUTER_KINDS
+            .iter()
+            .filter_map(|(name, version)| {
+                let kind = self.router.iter().find(|k| k.name == *name && !k.tenirs)?;
+                (!kind.serves.iter().any(|v| v == version)).then(|| {
+                    format!(
+                        "{name}, served in {} and not in {version}",
+                        if kind.serves.is_empty() {
+                            "no version".to_owned()
+                        } else {
+                            kind.serves.join(", ")
+                        }
+                    )
+                })
+            })
+            .collect();
+        if other.is_empty() {
+            return There::Nothing;
+        }
+        There::Unusable(format!(
+            "the cluster has {}. KServe {wanted} needs that version, and Tenir does not change a kind that someone else brought. Bring it to a release that serves it. Tenir then installs KServe",
+            other.join(", and ")
+        ))
+    }
+
     /// The kinds of a model's router that are not Tenir's.
     fn router_kinds(&self) -> Vec<String> {
         ROUTER_KINDS
             .iter()
-            .filter_map(|(kind, _, _)| self.kinds.iter().find(|k| k.name == *kind))
+            .filter_map(|(name, _)| self.router.iter().find(|k| k.name == *name))
             .filter(|kind| !kind.tenirs)
             .map(|kind| kind.name.clone())
             .collect()
+    }
+
+    /// What goes with a KServe that someone removes: a sentence of its own,
+    /// or nothing where it serves nothing.
+    fn taken_away(&self) -> String {
+        let mut names = Vec::new();
+        for served in [&self.models, &self.others] {
+            match served {
+                Served::Read(found) => names.extend(found.iter().map(String::as_str)),
+                Served::Unread(_) => {
+                    return ". That takes away every model and service that it serves, and Tenir could not read which these are".to_owned();
+                }
+            }
+        }
+        const MOST: usize = 5;
+        match names.len() {
+            0 => String::new(),
+            1..=MOST => format!(". That takes away what it serves: {}", names.join(", ")),
+            all => format!(
+                ". That takes away what it serves: {}, and {} more",
+                names[..MOST].join(", "),
+                all - MOST
+            ),
+        }
+    }
+}
+
+/// Whether release `found`, such as `v0.22.0`, comes after `wanted`.
+fn newer(found: &str, wanted: &str) -> bool {
+    let parts = |version: &str| -> Option<Vec<u64>> {
+        let core = version.trim_start_matches('v').split(['-', '+']).next()?;
+        core.split('.').map(|n| n.parse().ok()).collect()
+    };
+    match (parts(found), parts(wanted)) {
+        (Some(found), Some(wanted)) => found > wanted,
+        _ => false,
     }
 }
 
@@ -427,21 +675,13 @@ impl Read {
 /// configuration that holds one is called.
 const CERT_MANAGER_WEBHOOK: &str = "webhook.cert-manager.io";
 const KSERVE_WEBHOOK: &str = "kserve-webhook-server";
+/// The webhooks of KServe's controller for language models.
+const LANGUAGE_WEBHOOK: &str = "llminferenceservice.kserve-webhook-server";
 /// KServe's settings, in its namespace.
 const SETTINGS: &str = "inferenceservice-config";
 
 fn any_tenirs(configured: &[&Webhooks], running: &[&Runs]) -> bool {
     configured.iter().any(|w| w.object.tenirs) || running.iter().any(|d| d.object.tenirs)
-}
-
-/// A webhook's configuration without a Deployment: the API server calls a
-/// webhook that nobody answers.
-fn left(configured: &[&Webhooks], what: &str) -> There {
-    let names: BTreeSet<&str> = configured.iter().map(|w| w.object.name.as_str()).collect();
-    There::Unusable(format!(
-        "the cluster has the webhook configuration {} of a {what}, and no Deployment that runs one. If a removed {what} left it, delete it, and Tenir installs its own. Else repair that {what}, and Tenir uses it",
-        names.into_iter().collect::<Vec<_>>().join(", ")
-    ))
 }
 
 /// Which of these Deployments does not run.
@@ -469,14 +709,25 @@ pub async fn read(reader: &Reader, asked: &Asked) -> Result<Seen, String> {
         let what = what.to_owned();
         move |e: Error| format!("{what}: {}", crate::collect::unread(&e))
     };
-    let kinds = reader
+    let kinds: BTreeSet<String> = reader
         .list_metadata::<CustomResourceDefinition>(&all)
         .await
         .map_err(failed("its kinds"))?
         .items
         .iter()
-        .map(|crd| named(&crd.metadata))
+        .filter_map(|crd| crd.metadata.name.clone())
         .collect();
+    let mut router = Vec::new();
+    for (kind, _) in ROUTER_KINDS {
+        if kinds.contains(kind)
+            && let Some(crd) = reader
+                .get::<CustomResourceDefinition>(kind)
+                .await
+                .map_err(failed("its kinds"))?
+        {
+            router.push(router_kind(&crd));
+        }
+    }
     let groups: BTreeMap<String, Vec<String>> = reader
         .api_groups()
         .await
@@ -487,6 +738,7 @@ pub async fn read(reader: &Reader, asked: &Asked) -> Result<Seen, String> {
         .collect();
     let mut found = Read {
         kinds,
+        router,
         groups,
         ..Read::default()
     };
@@ -512,10 +764,27 @@ pub async fn read(reader: &Reader, asked: &Asked) -> Result<Seen, String> {
             each.map(|w| (&w.name, &w.client_config)),
         ));
     }
+    let called: BTreeSet<At> = [CERT_MANAGER_WEBHOOK, KSERVE_WEBHOOK]
+        .iter()
+        .flat_map(|part| found.called(part))
+        .cloned()
+        .collect();
+    for at in called {
+        let selector = reader
+            .get_in::<Service>(&at.0, &at.1)
+            .await
+            .map_err(failed("the Services that its webhooks call"))?
+            .and_then(|service| service.spec?.selector);
+        if let Some(selector) = selector {
+            found.services.insert(at, selector);
+        }
+    }
     found.deployments = deployments(reader, &found)
         .await
         .map_err(failed("its Deployments"))?;
-    of_kserve(reader, &mut found).await;
+    of_kserve(reader, &mut found)
+        .await
+        .map_err(failed("KServe's settings"))?;
     let default_storage_class = reader
         .list::<StorageClass>(&all)
         .await
@@ -545,18 +814,20 @@ pub async fn read(reader: &Reader, asked: &Asked) -> Result<Seen, String> {
         .await
         .map_err(failed("Argo CD's applications"))?
         .is_some();
-    let served = if found.there(&[MODELS_KIND]).is_empty() {
-        Served::Read(Vec::new())
-    } else {
-        served(reader, &found).await
-    };
+    if found.there(MODELS_KIND) {
+        let version = kserve_version(&found);
+        found.models = served(reader, &version, "LLMInferenceService").await;
+    }
+    if found.there(SERVICES_KIND) {
+        found.others = served(reader, "v1beta1", "InferenceService").await;
+    }
     Ok(Seen {
-        cert_manager: found.cert_manager(),
+        cert_manager: found.manager(),
         kserve: found.kserve(&asked.kserve),
         router_kinds: found.router_kinds(),
         default_storage_class,
         application,
-        served,
+        served: found.models,
     })
 }
 
@@ -574,9 +845,9 @@ async fn deployments(reader: &Reader, found: &Read) -> Result<Vec<Runs>, Error> 
         let at: BTreeSet<String> = found
             .configured(webhook)
             .iter()
-            .flat_map(|w| w.namespaces.iter().cloned())
+            .flat_map(|w| w.calls(webhook).map(|(namespace, _)| namespace.clone()))
             .collect();
-        everywhere |= at.is_empty() && !found.there(kinds).is_empty();
+        everywhere |= at.is_empty() && kinds.iter().any(|kind| found.there(kind));
         namespaces.extend(at);
     }
     let mut listed = Vec::new();
@@ -590,11 +861,13 @@ async fn deployments(reader: &Reader, found: &Read) -> Result<Vec<Runs>, Error> 
     Ok(listed.iter().map(runs).collect())
 }
 
-/// What a KServe is set to. The keeper may read the preset only once the
-/// platform serves models, so what cannot be read here is left out.
-async fn of_kserve(reader: &Reader, found: &mut Read) {
+/// What a KServe is set to. The keeper gets the right to read the preset
+/// only with a platform that serves models, so a preset that it may not read
+/// yet is left out. Every other read that fails is an error: a KServe is
+/// never judged on settings that nobody saw.
+async fn of_kserve(reader: &Reader, found: &mut Read) -> Result<(), Error> {
     let namespaces: BTreeSet<String> = found
-        .running(&[LANGUAGE_IMAGE], &[LANGUAGE_NAME])
+        .running(&LANGUAGE, Some(LANGUAGE_WEBHOOK))
         .iter()
         .map(|d| d.namespace.clone())
         .collect();
@@ -605,15 +878,20 @@ async fn of_kserve(reader: &Reader, found: &mut Read) {
         "LLMInferenceServiceConfig",
     ));
     for namespace in namespaces {
-        if let Ok(preset) = reader.get_dynamic(&presets, Some(&namespace), PRESET).await {
-            found.preset.insert(namespace.clone(), preset.is_some());
+        match reader.get_dynamic(&presets, Some(&namespace), PRESET).await {
+            Ok(preset) => {
+                found.preset.insert(namespace.clone(), preset.is_some());
+            }
+            Err(Error::Kube(kube::Error::Api(status))) if status.code == 403 => {}
+            Err(e) => return Err(e),
         }
-        if let Ok(Some(settings)) = reader.get_in::<ConfigMap>(&namespace, SETTINGS).await
+        if let Some(settings) = reader.get_in::<ConfigMap>(&namespace, SETTINGS).await?
             && serves_tls(&settings)
         {
             found.tls.insert(namespace);
         }
     }
+    Ok(())
 }
 
 fn serves_tls(settings: &ConfigMap) -> bool {
@@ -635,12 +913,9 @@ fn kserve_version(found: &Read) -> String {
         .to_owned()
 }
 
-async fn served(reader: &Reader, found: &Read) -> Served {
-    let models = ApiResource::from_gvk(&GroupVersionKind::gvk(
-        "serving.kserve.io",
-        &kserve_version(found),
-        "LLMInferenceService",
-    ));
+/// The objects of KServe's `kind` on the whole cluster.
+async fn served(reader: &Reader, version: &str, kind: &str) -> Served {
+    let models = ApiResource::from_gvk(&GroupVersionKind::gvk("serving.kserve.io", version, kind));
     match reader
         .list_dynamic(&models, None, &ListParams::default())
         .await
@@ -672,13 +947,6 @@ mod tests {
 
     const KSERVE: &str = "v0.21.0";
 
-    fn kind(name: &str) -> Named {
-        Named {
-            name: name.to_owned(),
-            tenirs: false,
-        }
-    }
-
     fn deployment(namespace: &str, name: &str, image: &str, ready: i32) -> Runs {
         runs(
             &serde_json::from_value(json!({
@@ -694,20 +962,42 @@ mod tests {
         )
     }
 
-    fn webhook(name: &str, webhook: &str, namespace: &str) -> Webhooks {
+    fn webhook(name: &str, webhook: &str, service: (&str, &str)) -> Webhooks {
         Webhooks {
-            object: kind(name),
-            webhooks: vec![webhook.to_owned()],
-            namespaces: BTreeSet::from([namespace.to_owned()]),
+            object: Named {
+                name: name.to_owned(),
+                tenirs: false,
+            },
+            webhooks: vec![(
+                webhook.to_owned(),
+                Some((service.0.to_owned(), service.1.to_owned())),
+            )],
         }
+    }
+
+    /// The router's kinds as someone else brings them, each in the version
+    /// that Tenir writes.
+    fn router() -> Vec<RouterKind> {
+        ROUTER_KINDS
+            .iter()
+            .map(|(name, version)| RouterKind {
+                name: name.to_string(),
+                tenirs: false,
+                serves: vec![version.to_string()],
+            })
+            .collect()
     }
 
     /// cert-manager at `version` in `certs`, with its kinds.
     fn cert_manager(version: &str) -> Read {
         Read {
-            kinds: CERT_MANAGER_KINDS.map(kind).to_vec(),
+            kinds: CERT_MANAGER_KINDS.map(str::to_owned).into(),
             groups: BTreeMap::from([("cert-manager.io".to_owned(), vec!["v1".to_owned()])]),
-            webhooks: vec![webhook("acme-webhook", "webhook.cert-manager.io", "certs")],
+            webhooks: vec![webhook(
+                "acme-webhook",
+                "webhook.cert-manager.io",
+                ("certs", "acme-webhook"),
+            )],
             deployments: ["controller", "webhook", "cainjector"]
                 .iter()
                 .map(|part| {
@@ -726,17 +1016,14 @@ mod tests {
             kinds: KSERVE_KINDS
                 .iter()
                 .copied()
-                .chain(ROUTER_KINDS.iter().map(|(name, _, _)| *name))
-                .map(kind)
+                .chain(ROUTER_KINDS.iter().map(|(name, _)| *name))
+                .map(str::to_owned)
                 .collect(),
-            groups: ROUTER_KINDS
-                .iter()
-                .map(|(_, group, version)| (group.to_string(), vec![version.to_string()]))
-                .collect(),
+            router: router(),
             webhooks: vec![webhook(
                 "llminferenceservice.serving.kserve.io",
                 "llminferenceservice.kserve-webhook-server.v1alpha2.validator",
-                "kserve",
+                ("kserve", "llmisvc-webhook-server-service"),
             )],
             deployments: vec![deployment(
                 "kserve",
@@ -749,6 +1036,13 @@ mod tests {
         }
     }
 
+    fn labelled(labels: &[(&str, &str)]) -> BTreeMap<String, String> {
+        labels
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
     fn unusable(there: There) -> String {
         match there {
             There::Unusable(why) => why,
@@ -758,14 +1052,14 @@ mod tests {
 
     #[test]
     fn kinds_that_nothing_runs_are_what_a_removed_one_left() {
-        assert_eq!(Read::default().cert_manager(), There::Nothing);
+        assert_eq!(Read::default().manager(), There::Nothing);
         assert_eq!(Read::default().kserve(KSERVE), There::Nothing);
         let left = |mut read: Read| {
             read.webhooks.clear();
             read.deployments.clear();
             read
         };
-        assert_eq!(left(cert_manager("v1.21.4")).cert_manager(), There::Nothing);
+        assert_eq!(left(cert_manager("v1.21.4")).manager(), There::Nothing);
         assert_eq!(left(kserve(KSERVE)).kserve(KSERVE), There::Nothing);
         // A Deployment of something else is none of them.
         let mut other = left(cert_manager("v1.21.4"));
@@ -775,13 +1069,13 @@ mod tests {
             "quay.io/jetstack/cert-manager-approver-policy:v0.1.0",
             1,
         )];
-        assert_eq!(other.cert_manager(), There::Nothing);
+        assert_eq!(other.manager(), There::Nothing);
     }
 
     #[test]
     fn a_cert_manager_of_any_version_is_used_while_it_serves_v1_and_runs() {
         assert_eq!(
-            cert_manager("v1.12.0").cert_manager(),
+            cert_manager("v1.12.0").manager(),
             There::Usable {
                 version: "v1.12.0".into(),
                 namespace: "certs".into()
@@ -790,25 +1084,117 @@ mod tests {
         let mut old = cert_manager("v0.16.1");
         old.groups
             .insert("cert-manager.io".into(), vec!["v1alpha2".into()]);
-        let why = unusable(old.cert_manager());
+        let why = unusable(old.manager());
         assert!(
             why.contains("cert-manager v0.16.1, in namespace certs") && why.contains("Upgrade it"),
             "{why}"
         );
         let mut down = cert_manager("v1.12.0");
         down.deployments[1].ready = 0;
-        let why = unusable(down.cert_manager());
+        let why = unusable(down.manager());
         assert!(
             why.contains("Deployment certs/acme-webhook has 0 of 1 pods ready"),
             "{why}"
         );
-        let mut gone = cert_manager("v1.12.0");
-        gone.deployments.clear();
-        let why = unusable(gone.cert_manager());
+    }
+
+    #[test]
+    fn a_cert_manager_without_its_controller_is_broken() {
+        let mut read = cert_manager("v1.12.0");
+        read.deployments.remove(0);
+        let why = unusable(read.manager());
         assert!(
-            why.contains("the webhook configuration acme-webhook"),
+            why.contains("cert-manager v1.12.0, in namespace certs")
+                && why.contains("no Deployment of its controller"),
             "{why}"
         );
+    }
+
+    /// A chart may rename its Deployments, and a mirror its images. What
+    /// stays is the Service that the webhook calls, and the chart's labels.
+    #[test]
+    fn a_renamed_cert_manager_from_a_mirror_is_found_by_its_service_and_its_labels() {
+        let mut read = cert_manager("v1.12.0");
+        let image = "registry.acme.example/mirror/0a1b:v1.12.0";
+        let mut controller = deployment("certs", "tls-a", image, 1);
+        controller.labels = labelled(&[
+            ("app.kubernetes.io/name", "cert-manager"),
+            ("app.kubernetes.io/component", "controller"),
+        ]);
+        let mut answers = deployment("certs", "tls-b", image, 1);
+        answers.pods = labelled(&[("app", "tls-b"), ("tier", "edge")]);
+        read.deployments = vec![controller, answers];
+        // Without its Service, nothing says what answers the webhook.
+        assert!(matches!(read.manager(), There::Unusable(_)));
+        read.services = BTreeMap::from([(
+            ("certs".to_owned(), "acme-webhook".to_owned()),
+            labelled(&[("app", "tls-b")]),
+        )]);
+        assert_eq!(
+            read.manager(),
+            There::Usable {
+                version: "v1.12.0".into(),
+                namespace: "certs".into()
+            }
+        );
+        // Its chart's labels are what tells the controller.
+        read.deployments[0].labels.clear();
+        let why = unusable(read.manager());
+        assert!(why.contains("no Deployment of its controller"), "{why}");
+    }
+
+    #[test]
+    fn a_renamed_kserve_from_a_mirror_is_found_by_its_service_and_its_labels() {
+        let mut read = kserve(KSERVE);
+        let image = "registry.acme.example/mirror/2c3d:v0.21.0";
+        read.deployments = vec![deployment("kserve", "models", image, 1)];
+        assert!(matches!(read.kserve(KSERVE), There::Unusable(_)));
+        let usable = There::Usable {
+            version: KSERVE.into(),
+            namespace: "kserve".into(),
+        };
+        let mut by_label = read.clone();
+        by_label.deployments[0].labels =
+            labelled(&[("control-plane", "llmisvc-controller-manager")]);
+        assert_eq!(by_label.kserve(KSERVE), usable);
+        read.deployments[0].pods = labelled(&[("app", "models")]);
+        read.services = BTreeMap::from([(
+            (
+                "kserve".to_owned(),
+                "llmisvc-webhook-server-service".to_owned(),
+            ),
+            labelled(&[("app", "models")]),
+        )]);
+        assert_eq!(read.kserve(KSERVE), usable);
+    }
+
+    #[test]
+    fn a_webhook_whose_deployment_is_not_found_is_never_to_be_deleted() {
+        let mut certs = cert_manager("v1.12.0");
+        certs.deployments.clear();
+        let mut alone = cert_manager("v1.12.0");
+        alone.deployments.remove(1);
+        let mut models = kserve(KSERVE);
+        models.deployments.clear();
+        for (there, says) in [
+            (
+                certs.manager(),
+                "the webhook configuration acme-webhook of a cert-manager",
+            ),
+            (
+                alone.manager(),
+                "it calls the Service certs/acme-webhook, and Tenir finds no Deployment behind that",
+            ),
+            (
+                models.kserve(KSERVE),
+                "the webhook configuration llminferenceservice.serving.kserve.io of a KServe",
+            ),
+        ] {
+            let why = unusable(there);
+            assert!(why.contains(says), "{why}");
+            assert!(why.contains("Tenir cannot tell what serves it"), "{why}");
+            assert!(!why.contains("delete") && !why.contains("emove"), "{why}");
+        }
     }
 
     #[test]
@@ -822,7 +1208,6 @@ mod tests {
         );
         for (read, says) in [
             (kserve("v0.20.0"), "has KServe v0.20.0, in namespace kserve"),
-            (kserve("v0.22.0"), "has KServe v0.22.0, in namespace kserve"),
             (
                 {
                     let mut read = kserve(KSERVE);
@@ -834,6 +1219,11 @@ mod tests {
             (
                 {
                     let mut read = kserve(KSERVE);
+                    read.webhooks = vec![webhook(
+                        "inferenceservice.serving.kserve.io",
+                        "inferenceservice.kserve-webhook-server.validator",
+                        ("kserve", "kserve-webhook-server-service"),
+                    )];
                     read.deployments = vec![deployment(
                         "kserve",
                         "kserve-controller-manager",
@@ -856,6 +1246,54 @@ mod tests {
     }
 
     #[test]
+    fn a_kserve_newer_than_tenir_s_waits_for_a_release_of_tenir() {
+        for (found, newer) in [
+            ("v0.22.0", true),
+            ("v1.0.0", true),
+            ("v0.21.1", true),
+            ("v0.20.9", false),
+            ("v0.9.0", false),
+        ] {
+            let why = unusable(kserve(found).kserve(KSERVE));
+            assert_eq!(
+                why.contains(&format!(
+                    "Leave it at {found}: models start with a release of Tenir that works with it"
+                )),
+                newer,
+                "{why}"
+            );
+            assert_eq!(
+                why.contains("Bring it to v0.21.0") && why.contains("remove it"),
+                !newer,
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn removing_a_kserve_names_what_goes_with_it() {
+        let mut read = kserve("v0.20.0");
+        let why = unusable(read.kserve(KSERVE));
+        assert!(why.ends_with("and Tenir installs its own"), "{why}");
+        read.models = Served::Read(vec!["research/chat".into()]);
+        read.others = Served::Read(vec!["vision/ocr".into()]);
+        let why = unusable(read.kserve(KSERVE));
+        assert!(
+            why.ends_with("That takes away what it serves: research/chat, vision/ocr"),
+            "{why}"
+        );
+        read.others = Served::Read((0..6).map(|n| format!("vision/{n}")).collect());
+        let why = unusable(read.kserve(KSERVE));
+        assert!(why.ends_with("vision/3, and 2 more"), "{why}");
+        read.others = Served::Unread("403 Forbidden".into());
+        let why = unusable(read.kserve(KSERVE));
+        assert!(
+            why.contains("takes away every model and service that it serves"),
+            "{why}"
+        );
+    }
+
+    #[test]
     fn a_kserve_that_cannot_serve_tenir_s_models_says_what_it_lacks() {
         let with = |change: fn(&mut Read)| {
             let mut read = kserve(KSERVE);
@@ -863,7 +1301,8 @@ mod tests {
             unusable(read.kserve(KSERVE))
         };
         let why = with(|r| {
-            r.kinds.retain(|k| k.name != "inferenceobjectives.llm-d.ai");
+            r.router
+                .retain(|k| k.name != "inferenceobjectives.llm-d.ai");
         });
         assert!(
             why.contains("lacks the kinds inferenceobjectives.llm-d.ai in v1alpha2"),
@@ -892,7 +1331,7 @@ mod tests {
     fn what_argo_cd_applied_for_tenir_is_tenir_s_own() {
         let mut read = cert_manager("v1.21.4");
         read.deployments[0].object.tenirs = true;
-        assert_eq!(read.cert_manager(), There::Tenirs);
+        assert_eq!(read.manager(), There::Tenirs);
         let mut read = kserve(KSERVE);
         read.webhooks[0].object.tenirs = true;
         assert_eq!(read.kserve(KSERVE), There::Tenirs);
@@ -923,12 +1362,33 @@ mod tests {
         }
     }
 
+    /// The kinds as Tenir's own pack renders them, read back as the cluster
+    /// gives them. Argo CD applies them and marks neither of them.
     #[test]
-    fn the_router_s_kinds_are_named_unless_tenir_applied_them() {
+    fn the_router_s_kinds_are_named_unless_tenir_brought_them() {
+        let bare = |name: &str, labels: serde_json::Value| -> CustomResourceDefinition {
+            serde_json::from_value(json!({
+                "metadata": { "name": name, "labels": labels },
+                "spec": {
+                    "group": "example.com",
+                    "names": { "kind": "Example", "plural": "examples" },
+                    "scope": "Namespaced",
+                    "versions": [
+                        { "name": "v1", "served": true, "storage": true },
+                        { "name": "v1beta1", "served": false, "storage": false },
+                    ],
+                },
+            }))
+            .unwrap()
+        };
         let mut read = Read {
-            kinds: ROUTER_KINDS.iter().map(|(name, _, _)| kind(name)).collect(),
+            router: ROUTER_KINDS
+                .iter()
+                .map(|(name, _)| router_kind(&bare(name, json!({}))))
+                .collect(),
             ..Read::default()
         };
+        assert_eq!(read.router[0].serves, ["v1"]);
         assert_eq!(
             read.router_kinds(),
             [
@@ -936,11 +1396,40 @@ mod tests {
                 "inferencepools.inference.networking.k8s.io"
             ]
         );
-        read.kinds[0].tenirs = true;
-        assert_eq!(
-            read.router_kinds(),
-            ["inferencepools.inference.networking.k8s.io"]
+        let pack = include_str!("../../../packs/kserve/templates/inference-kinds.yaml");
+        for (at, (name, _)) in ROUTER_KINDS.iter().enumerate() {
+            let object = pack
+                .split("\n---\n")
+                .find(|object| object.contains(&format!("\n  name: {name}\nspec:")))
+                .unwrap();
+            let (key, value) = OWN_KIND;
+            assert!(
+                object.contains(&format!("\n  labels:\n    {key}: {value}\n")),
+                "{name} carries Tenir's label"
+            );
+            read.router[at] = router_kind(&bare(name, json!({ key: value })));
+        }
+        assert_eq!(read.router_kinds(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_router_s_kind_in_another_version_is_in_the_way_of_a_kserve() {
+        let mut read = Read {
+            router: router(),
+            ..Read::default()
+        };
+        assert_eq!(read.kserve(KSERVE), There::Nothing);
+        read.router[1].serves = vec!["v1alpha2".into()];
+        let why = unusable(read.kserve(KSERVE));
+        assert!(
+            why.contains(
+                "inferencepools.inference.networking.k8s.io, served in v1alpha2 and not in v1"
+            ),
+            "{why}"
         );
+        // Its own, Tenir brings up to date with the pack.
+        read.router[1].tenirs = true;
+        assert_eq!(read.kserve(KSERVE), There::Nothing);
     }
 
     #[test]

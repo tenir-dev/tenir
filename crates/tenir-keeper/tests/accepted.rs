@@ -335,18 +335,26 @@ async fn the_models_application_is_pinned_where_there_is_one() {
     );
 }
 
-/// Once the record holds a model, an application that is gone is an error,
-/// as it is for the other two: nothing would apply the model.
+/// An application that is gone holds models alone, also once the record
+/// holds one: the other two are pinned, and the keeper goes on with its plan.
 #[tokio::test]
-async fn a_missing_models_application_is_an_error_once_the_record_holds_a_model() {
+async fn a_models_application_that_is_gone_holds_up_nothing_else() {
     let mut files = tree(&fixtures().join("records/trees/lab"));
     let model = "platform/lab/models/support/assistant/version.yaml";
     files.insert(model.into(), Some(b"kind: LLMInferenceService\n".to_vec()));
-    let setup = of_files(&files, Argo::pinned_to, Box::new(|_| Gate::Passed));
+    let setup = of_files(
+        &files,
+        |_| Argo::pinned_to("main"),
+        Box::new(|_| Gate::Passed),
+    );
     let status = setup.keeper.tick().await;
-    assert!(
-        matches!(&status, Status::Failed { error, .. } if error.contains("argocd/tenir-models")),
-        "{status:?}"
+    assert!(matches!(status, Status::Opened { .. }), "{status:?}");
+    assert_eq!(
+        setup.argo.pins(),
+        [
+            ("tenir-system".to_owned(), setup.first.clone()),
+            ("tenir-apps".to_owned(), setup.first.clone()),
+        ]
     );
 }
 

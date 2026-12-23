@@ -10,13 +10,25 @@
 //! closes a pull request nor opens one. What is still being served is the
 //! exception: nothing is removed on an old answer.
 
+//!
+//! Here too is the part of a tick that carries what only models need. It
+//! comes after everything else of the platform, and what holds it holds
+//! models alone.
+
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 use tenir_cluster::for_models::{Asked, Seen, Served, read};
-use tenir_cluster::gitops::AppRef;
+use tenir_cluster::gitops::{AppRef, GitOpsEngine};
+use tenir_githost::{ChangeStatus, Gate, GitHost, Revision};
+use tenir_record::Snapshot;
+use tenir_record::platform::{InChange, Phase, Platform};
+use tenir_record::values::Timestamp;
 
-use crate::plan::ForModels;
+use crate::execute::{self, Checker};
+use crate::plan::{self, ForModels, Issuer, Part};
+use crate::{Error, Keeper, RecordSource, Status, now, past};
 
 /// Where the keeper reads it.
 pub trait ReadForModels: Send + Sync {
@@ -53,7 +65,13 @@ pub fn asked(packs: &tenir_packs::Index, application: AppRef) -> Asked {
 pub struct Kept {
     seen: Option<Seen>,
     failed: Option<String>,
+    /// How many reads have failed since the last that worked.
+    times: u32,
 }
+
+/// How many reads in a row may fail before ops hear of it: one or two are a
+/// moment when the API server did not answer.
+const A_FEW: u32 = 3;
 
 impl Kept {
     /// Takes in a read.
@@ -62,8 +80,12 @@ impl Kept {
             Ok(seen) => {
                 self.seen = Some(seen);
                 self.failed = None;
+                self.times = 0;
             }
-            Err(why) => self.failed = Some(why),
+            Err(why) => {
+                self.failed = Some(why);
+                self.times = self.times.saturating_add(1);
+            }
         }
     }
 
@@ -71,10 +93,17 @@ impl Kept {
     pub fn facts(&self) -> ForModels {
         match (&self.seen, &self.failed) {
             (Some(seen), None) => ForModels::Read(Box::new(seen.clone())),
-            (Some(seen), Some(why)) => ForModels::Read(Box::new(Seen {
-                served: Served::Unread(why.clone()),
-                ..seen.clone()
-            })),
+            (Some(seen), Some(why)) => {
+                let seen = Box::new(Seen {
+                    served: Served::Unread(why.clone()),
+                    ..seen.clone()
+                });
+                if self.times < A_FEW {
+                    ForModels::Read(seen)
+                } else {
+                    ForModels::Old(seen, why.clone())
+                }
+            }
             (None, Some(why)) => ForModels::Unread(why.clone()),
             (None, None) => ForModels::Unread("it has not read it yet".to_owned()),
         }
@@ -86,10 +115,327 @@ impl Kept {
     }
 }
 
+/// Whether a tick that did this changed the record or a pull request. Any
+/// other status waits for someone or something.
+pub(crate) fn acted(status: &Status) -> bool {
+    matches!(
+        status,
+        Status::Opened { .. } | Status::Rebuilt { .. } | Status::Merged { .. }
+    )
+}
+
+/// When the keeper's ticks reached the models' part. While the rest of the
+/// platform is under change they do not, and that time is none of what a
+/// step for models has to be applied in.
+#[derive(Debug, Default)]
+pub(crate) struct Turn {
+    last: Option<Timestamp>,
+    /// When it was reached again after a gap, or for the first time since
+    /// this keeper started.
+    again: Option<Timestamp>,
+}
+
+/// How long the models' part may go without a look before that is a gap: a
+/// few ticks end early whenever something else of the record moves.
+const GAP: Duration = Duration::from_secs(5 * 60);
+
+impl Turn {
+    fn reached(&mut self, at: Timestamp) {
+        if self.last.is_none_or(|last| past(last, GAP, at)) {
+            self.again = Some(at);
+        }
+        self.last = Some(at);
+    }
+}
+
+/// Whether an open pull request for models is still what the record leads
+/// to.
+enum Leads {
+    Still,
+    /// No more, and what it leads to now.
+    Elsewhere(String),
+    /// It cannot be told now, and why.
+    Unknown(String),
+}
+
+impl<H, S, G, C> Keeper<H, S, G, C>
+where
+    H: GitHost + Sync,
+    S: RecordSource + Sync,
+    G: GitOpsEngine + Sync,
+    C: Checker + Sync,
+{
+    /// Whether `branch` is of a change of a pack that only models need.
+    pub(crate) fn of_models(&self, branch: &str) -> bool {
+        branch
+            .strip_prefix(&self.branch_prefix)
+            .is_some_and(plan::of_models)
+    }
+
+    /// Whether `found`, an open pull request on a branch of Tenir's, merges
+    /// now: Tenir's own, once its gate passed. One for models that main moved
+    /// past is built again first: Tenir goes on with the rest of the platform
+    /// beside it, so what it was judged against may be gone.
+    pub(crate) fn may_merge(&self, record: &Snapshot, found: &ChangeStatus) -> bool {
+        found.gate == Gate::Passed
+            && self.own(record, found)
+            && !(self.rebuilds(found) && self.of_models(&found.change.branch))
+    }
+
+    /// Whether the time that a step of `entry` has to be applied in runs
+    /// again, since the keeper has looked at it for less than that.
+    pub(crate) fn models_waited(&self, entry: &str, at: Timestamp) -> bool {
+        plan::of_models(entry)
+            && self.models_turn.lock().is_ok_and(|turn| {
+                turn.again
+                    .is_some_and(|again| !past(again, self.apply_within, at))
+            })
+    }
+
+    /// The models' part of a tick: `open`, its pull request that waits, then
+    /// the change under way, then the plan's next. Nothing when there is
+    /// nothing to do. A failure is a status here, so that a tick goes on past
+    /// it with the rest.
+    pub(crate) async fn models_part(
+        &self,
+        record: &Snapshot,
+        head: &Revision,
+        platform: &Platform,
+        open: Option<ChangeStatus>,
+    ) -> Option<Status> {
+        if let Ok(mut turn) = self.models_turn.lock() {
+            turn.reached(now());
+        }
+        let done = self.carry_models(record, head, platform, open).await;
+        // What this part would build again is no business of the rest.
+        self.catch_up(None);
+        match done {
+            Ok(status) => status,
+            Err(e) => {
+                let error = format!("what models run on: {e}");
+                self.say_once(error.clone());
+                Some(Status::Failed { error })
+            }
+        }
+    }
+
+    async fn carry_models(
+        &self,
+        record: &Snapshot,
+        head: &Revision,
+        platform: &Platform,
+        open: Option<ChangeStatus>,
+    ) -> Result<Option<Status>, Error> {
+        if let Some(change) = open {
+            let passed = change.gate == Gate::Passed;
+            let behind = self.host.behind(&change.head).await?;
+            // What the cluster has may have changed since the pull request
+            // opened, so the keeper looks once more before a merge.
+            if passed && !behind {
+                self.read_for_models().await;
+            }
+            match self.still_leads(record, &change, passed && !behind).await? {
+                Leads::Elsewhere(now) => {
+                    self.catch_up(Some(change));
+                    self.close_stale(&now).await?;
+                }
+                Leads::Unknown(why) if passed && !behind => {
+                    return Ok(Some(Status::Checking {
+                        component: "models".into(),
+                        step: change.title,
+                        why: format!(
+                            "#{} does not merge before the keeper has looked once more: {why}",
+                            change.change.number
+                        ),
+                    }));
+                }
+                Leads::Still if passed && !behind => {
+                    let revision = self.host.merge(&change.change).await?;
+                    return Ok(Some(Status::Merged {
+                        change: change.change.number,
+                        revision: revision.0,
+                    }));
+                }
+                Leads::Unknown(_) => return Ok(Some(self.waiting(change).await)),
+                Leads::Still if !behind => return Ok(Some(self.waiting(change).await)),
+                Leads::Still => self.catch_up(Some(change)),
+            }
+        }
+        if let Some(component) = platform
+            .components
+            .iter()
+            .filter(|c| plan::is_for_models(c.pack.as_str()))
+            .find(|c| c.change.is_some())
+        {
+            if execute::held_back(record, &self.cluster, component.name.as_str()) {
+                if let Some(stale) = self.catching_up() {
+                    return Ok(Some(self.waiting(stale).await));
+                }
+                return Ok(Some(Status::HeldBack {
+                    component: component.name.to_string(),
+                }));
+            }
+            return self
+                .continue_change(record, head, platform, component)
+                .await
+                .map(Some);
+        }
+        if let Some(status) = self.reconfigure(Part::Models, record, platform).await? {
+            return Ok(Some(status));
+        }
+        match self.next_planned(Part::Models, record) {
+            (Some(planned), _) => {
+                let copies = self.part(Part::Models, record).copies;
+                self.start(record, platform, &planned, &copies)
+                    .await
+                    .map(Some)
+            }
+            (None, held_by) => {
+                self.close_stale("It leads to no change for models now.")
+                    .await?;
+                Ok(held_by.map(|component| Status::HeldBack { component }))
+            }
+        }
+    }
+
+    /// Whether `change` is still what the record and the cluster lead to. A
+    /// step, an end or an undo of the change under way always is. The first
+    /// pull request of a change is while the plan still has that change;
+    /// `whole` asks, too, whether it still has the parameters that the pull
+    /// request brings.
+    async fn still_leads(
+        &self,
+        record: &Snapshot,
+        change: &ChangeStatus,
+        whole: bool,
+    ) -> Result<Leads, Error> {
+        let branch = change.change.branch.as_str();
+        let under_way = record
+            .platforms
+            .get(&self.cluster)
+            .into_iter()
+            .flat_map(|p| &p.components)
+            .find(|c| c.change.is_some() && plan::is_for_models(c.pack.as_str()));
+        let of = |marker: &InChange| {
+            branch.starts_with(&format!("{}{}-", self.branch_prefix, marker.entry))
+        };
+        if under_way
+            .and_then(|c| c.change.as_ref())
+            .is_some_and(|marker| of(marker))
+            || branch.ends_with("-declined")
+        {
+            return Ok(Leads::Still);
+        }
+        // Nothing is closed, and nothing merges, on what was not read: for a
+        // removal, whether a model is still there, and for the rest, the
+        // issuer that the door in front of models would trust.
+        let inputs = self.inputs_now();
+        let removes = branch.starts_with(&format!("{}remove-", self.branch_prefix));
+        let failing = self
+            .for_models_kept
+            .lock()
+            .ok()
+            .and_then(|kept| kept.failing().map(str::to_owned));
+        let unread = match (&inputs.for_models, &inputs.issuer) {
+            _ if failing.is_some() => failing,
+            (Some(ForModels::Unread(why) | ForModels::Old(_, why)), _) => Some(why.clone()),
+            (Some(ForModels::Read(seen)), _) if removes => match &seen.served {
+                Served::Unread(why) => Some(why.clone()),
+                Served::Read(_) => None,
+            },
+            (_, Issuer::Unread(why)) if !removes => Some(why.clone()),
+            _ => None,
+        };
+        if let Some(why) = unread {
+            return Ok(Leads::Unknown(why));
+        }
+        // A change may open in the pull request that ends the one before it,
+        // which main does not hold yet.
+        let mut after = record.clone();
+        if let (Some(platform), Some(ending)) = (after.platforms.get_mut(&self.cluster), under_way)
+        {
+            platform.components.retain_mut(|c| {
+                if c.name != ending.name {
+                    return true;
+                }
+                let marker = c.change.take();
+                if let Some(target) = marker.as_ref().and_then(|m| m.target.clone()) {
+                    c.version = target;
+                }
+                marker.is_none_or(|m| m.phase != Phase::Remove)
+            });
+        }
+        let plan = self.part(Part::Models, &after);
+        for settings in &plan.settings {
+            let id = execute::entry_id(record, &self.cluster, &settings.stem());
+            if branch == format!("{}{id}", self.branch_prefix) {
+                return Ok(Leads::Still);
+            }
+        }
+        for planned in &plan.components {
+            let id = execute::entry_id(record, &self.cluster, &execute::stem(planned));
+            let Some(first) = planned.steps.first() else {
+                continue;
+            };
+            if branch != self.step_branch(&id, &first.id) {
+                continue;
+            }
+            if !whole || planned.phase == Phase::Remove {
+                return Ok(Leads::Still);
+            }
+            let (brings, _) = self.source.record(&change.head).await?;
+            let brings = brings
+                .platforms
+                .get(&self.cluster)
+                .and_then(|p| p.component(planned.component.name.as_str()))
+                .map(|c| &c.parameters);
+            return Ok(if brings == Some(&planned.component.parameters) {
+                Leads::Still
+            } else {
+                Leads::Elsewhere(format!(
+                    "The cluster changed since: the {} of {} takes other settings now, and Tenir opens it again with them.",
+                    if planned.phase == Phase::Install {
+                        "install"
+                    } else {
+                        "upgrade"
+                    },
+                    planned.component.name
+                ))
+            });
+        }
+        Ok(Leads::Elsewhere(match plan.no_model {
+            Some(why) => {
+                format!("No new model is placed, and nothing more is installed for one. {why}.")
+            }
+            None => plan.blocked.first().cloned().unwrap_or_else(|| {
+                "The cluster or the record changed since, and the plan does without it.".into()
+            }),
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tenir_cluster::for_models::There;
+
+    #[test]
+    fn the_changes_of_what_only_models_need_are_known_by_their_names() {
+        for (entry, models) in [
+            ("install-cert-manager-v1-21-4-install", true),
+            ("upgrade-kserve-v0-21-0-2-undo-upgrade", true),
+            ("remove-model-door-v1-38-1", true),
+            ("settings-model-door-0a1b2c3d4e5f", true),
+            ("install-prometheus-v3-17-0-done", true),
+            ("install-door-v1-38-1-install", false),
+            ("upgrade-tenir-v0-9-0", false),
+            ("settings-door-0a1b2c3d4e5f", false),
+            ("build-lab-0-9-0", false),
+            ("place/kserve-chat", false),
+        ] {
+            assert_eq!(plan::of_models(entry), models, "{entry}");
+        }
+    }
 
     #[test]
     fn a_read_that_fails_keeps_what_is_there_and_removes_nothing_on_it() {
@@ -107,13 +453,19 @@ mod tests {
         assert_eq!(kept.facts(), ForModels::Unread("503".into()));
         kept.take(Ok(seen.clone()));
         assert_eq!(kept.facts(), ForModels::Read(Box::new(seen.clone())));
+        let old = Box::new(Seen {
+            served: Served::Unread("503".into()),
+            ..seen.clone()
+        });
+        for _ in 1..A_FEW {
+            kept.take(Err("503".into()));
+            assert_eq!(kept.facts(), ForModels::Read(old.clone()));
+        }
+        // Past a few, ops hear of it, until a read works again.
         kept.take(Err("503".into()));
-        assert_eq!(
-            kept.facts(),
-            ForModels::Read(Box::new(Seen {
-                served: Served::Unread("503".into()),
-                ..seen
-            }))
-        );
+        assert_eq!(kept.facts(), ForModels::Old(old.clone(), "503".into()));
+        kept.take(Ok(seen.clone()));
+        kept.take(Err("503".into()));
+        assert_eq!(kept.facts(), ForModels::Read(old));
     }
 }

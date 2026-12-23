@@ -374,9 +374,16 @@ where
             } else {
                 match self.gitops.target(app).await {
                     Ok(target) => target.revision,
-                    Err(tenir_cluster::Error::Missing(_))
-                        if app == &self.models && self.models_may_be_missing(&accepted).await? =>
-                    {
+                    // Without the models' application, nothing of a model
+                    // reaches the cluster, and tasks and agents go on. The
+                    // plan tells ops what to do about it.
+                    Err(tenir_cluster::Error::Missing(what)) if app == &self.models => {
+                        if !self.models_may_be_missing(&accepted).await? {
+                            self.say_once(format!(
+                                "{what} is not on the cluster, so nothing applies the models that are placed; \
+                                 the keeper goes on with the rest of the platform"
+                            ));
+                        }
                         continue;
                     }
                     Err(e) => return Err(engine(e)),
@@ -413,8 +420,8 @@ where
     /// at `commit` is applied: where that record holds nothing that serves a
     /// model, as on a platform without models, and where it brings the
     /// application itself, so that Argo CD makes it once it applies the
-    /// commit. Else someone else has to apply it, and its absence is an
-    /// error. A commit without models is read once, not on every tick.
+    /// commit. Else someone else has to apply it, and the log says that it is
+    /// gone. A commit without models is read once, not on every tick.
     async fn models_may_be_missing(&self, commit: &str) -> Result<bool, Error> {
         let known = self
             .refused

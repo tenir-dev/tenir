@@ -71,7 +71,7 @@ rules:
     resources: [inferenceobjectives]
     verbs: [get, list, watch]
   - apiGroups: [serving.kserve.io]
-    resources: [llminferenceserviceconfigs, llminferenceservices]
+    resources: [inferenceservices, llminferenceserviceconfigs, llminferenceservices]
     verbs: [get, list, watch]
 {%- endif %}
   - nonResourceURLs: [/version, /api, /api/*, /apis, /apis/*]
