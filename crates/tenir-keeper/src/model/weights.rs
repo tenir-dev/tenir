@@ -3,10 +3,11 @@
 
 //! How large a checkpoint's weights are, from its files.
 //!
-//! Each file is read as it comes, and only the numbers that Tenir needs are
-//! kept: a file made to grow in memory does not.
+//! Only the numbers and names that Tenir needs are taken from a file as it is
+//! parsed: one made to grow in memory does not.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::Deserialize;
@@ -18,18 +19,46 @@ pub(super) const HEADER_BYTES_MAX: u64 = 4 << 20;
 
 /// The most files that an index may name. The most of 240 repositories was
 /// 413.
-const FILES_MAX: usize = 2_000;
+const WEIGHT_FILES_MAX: usize = 2_000;
 
 /// The bytes before a safetensors header, which hold its length.
 pub(super) const LENGTH_BYTES: u64 = 8;
+
+/// What the names of tensors say of the layers they are in.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Named {
+    /// One is for multi-token prediction.
+    mtp: bool,
+    /// The highest number of a layer.
+    layer: u32,
+}
+
+impl Named {
+    fn add(&mut self, tensor: &str) {
+        let parts = || tensor.split('.');
+        self.mtp |= parts().any(|part| part.starts_with("mtp"));
+        for (part, next) in parts().zip(parts().skip(1)) {
+            if let ("layers", Ok(n)) = (part, next.parse()) {
+                self.layer = self.layer.max(n);
+            }
+        }
+    }
+
+    /// Whether a server may leave one of them out. It does so with the layers
+    /// for multi-token prediction, which some models number after their
+    /// `layers`: a model without such layers has `None` there.
+    pub fn spare(self, layers: Option<u32>) -> bool {
+        self.mtp || layers.is_some_and(|n| self.layer >= n)
+    }
+}
 
 /// What `model.safetensors.index.json` says.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Index {
     /// The size of every tensor together, when the index says it.
     pub total: Option<u64>,
-    /// The files that hold them.
-    pub files: BTreeSet<String>,
+    /// The files that hold them, and what is in each.
+    pub files: BTreeMap<String, Named>,
 }
 
 /// A size, or nothing when it is not written as a number.
@@ -67,7 +96,7 @@ impl<'de> Deserialize<'de> for Size {
 }
 
 /// The files that a `weight_map` names, each once.
-struct Files(BTreeSet<String>);
+struct Files(BTreeMap<String, Named>);
 
 impl<'de> Deserialize<'de> for Files {
     fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
@@ -78,11 +107,11 @@ impl<'de> Deserialize<'de> for Files {
                 f.write_str("the file of each tensor")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Files, A::Error> {
-                let mut files = BTreeSet::new();
-                while let Some((_, file)) = map.next_entry::<IgnoredAny, String>()? {
+                let mut files = BTreeMap::<String, Named>::new();
+                while let Some((tensor, file)) = map.next_entry::<Cow<'_, str>, String>()? {
                     // One more than may be there, so that it is refused.
-                    if files.len() <= FILES_MAX {
-                        files.insert(file);
+                    if files.len() <= WEIGHT_FILES_MAX || files.contains_key(&file) {
+                        files.entry(file).or_default().add(&tensor);
                     }
                 }
                 Ok(Files(files))
@@ -109,10 +138,10 @@ pub(super) fn index(json: &[u8]) -> Result<Index, String> {
     if files.is_empty() {
         return Err("it names no weights".into());
     }
-    if files.len() > FILES_MAX {
+    if files.len() > WEIGHT_FILES_MAX {
         return Err("it names more files than any real model has".into());
     }
-    if files.iter().any(|f| f.contains('/')) {
+    if files.keys().any(|f| f.contains('/')) {
         return Err(
             "it names weights in a folder, and a model server looks for them only beside it".into(),
         );
@@ -140,24 +169,30 @@ pub(super) fn header_len(first: &[u8], size: u64) -> Result<u64, String> {
 }
 
 /// The size of the tensors of one safetensors file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Tensors {
     pub stored: u64,
     /// What they take on a GPU: a server loads numbers of 32 and 64 bits at
-    /// 16.
+    /// 16, unless the weights are quantized.
     pub loaded: u64,
+    /// How much of that a server may leave out.
+    pub spare: u64,
 }
 
-impl<'de> Deserialize<'de> for Tensors {
-    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(field_identifier)]
-        enum Name {
-            #[serde(rename = "__metadata__")]
-            Metadata,
-            #[serde(other)]
-            Tensor,
-        }
+/// What the reading of a header depends on.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Reading {
+    pub quantized: bool,
+    /// See [`Named::spare`].
+    pub layers: Option<u32>,
+}
+
+impl<'de> Visitor<'de> for Reading {
+    type Value = Tensors;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the tensors of a file")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Tensors, A::Error> {
         #[derive(Deserialize)]
         #[serde(field_identifier)]
         enum Type {
@@ -171,48 +206,51 @@ impl<'de> Deserialize<'de> for Tensors {
             dtype: Type,
             data_offsets: (u64, u64),
         }
-        struct Each;
-        impl<'de> Visitor<'de> for Each {
-            type Value = Tensors;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("the tensors of a file")
+        let mut read = Tensors::default();
+        let mut last = 0;
+        while let Some(name) = map.next_key::<Cow<'_, str>>()? {
+            if name == "__metadata__" {
+                map.next_value::<IgnoredAny>()?;
+                continue;
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Tensors, A::Error> {
-                let (mut stored, mut saved) = (0u64, 0u64);
-                while let Some(name) = map.next_key()? {
-                    if let Name::Metadata = name {
-                        map.next_value::<IgnoredAny>()?;
-                        continue;
-                    }
-                    let Tensor {
-                        dtype,
-                        data_offsets: (start, end),
-                    } = map.next_value()?;
-                    let size = end
-                        .checked_sub(start)
-                        .ok_or_else(|| de::Error::custom("a tensor ends before it starts"))?;
-                    stored = stored.max(end);
-                    saved = saved.saturating_add(match dtype {
-                        Type::F64 => size - size / 4,
-                        Type::F32 => size / 2,
-                        Type::Other => 0,
-                    });
-                }
-                Ok(Tensors {
-                    stored,
-                    loaded: stored.saturating_sub(saved),
-                })
+            let Tensor {
+                dtype,
+                data_offsets: (start, end),
+            } = map.next_value()?;
+            let size = end
+                .checked_sub(start)
+                .ok_or_else(|| de::Error::custom("a tensor ends before it starts"))?;
+            let loaded = match dtype {
+                Type::F64 if !self.quantized => size / 4,
+                Type::F32 if !self.quantized => size / 2,
+                _ => size,
+            };
+            last = last.max(end);
+            read.stored = read.stored.saturating_add(size);
+            read.loaded = read.loaded.saturating_add(loaded);
+            let mut named = Named::default();
+            named.add(&name);
+            if named.spare(self.layers) {
+                read.spare = read.spare.saturating_add(loaded);
             }
         }
-        from.deserialize_map(Each)
+        // They lie one after another, with nothing between them.
+        if read.stored == last {
+            Ok(read)
+        } else {
+            Err(de::Error::custom("the tensors leave a gap, or overlap"))
+        }
     }
 }
 
 /// The size of the tensors in a safetensors file of `size` bytes, from its
 /// whole header. The header has to account for the rest of the file, neither
 /// more nor less.
-pub(super) fn tensors(header: &[u8], size: u64) -> Result<Tensors, String> {
-    let read: Tensors = serde_json::from_slice(header)
+pub(super) fn tensors(header: &[u8], size: u64, reading: Reading) -> Result<Tensors, String> {
+    let mut json = serde_json::Deserializer::from_slice(header);
+    let read = json
+        .deserialize_map(reading)
+        .and_then(|read| json.end().map(|()| read))
         .map_err(|_| "its header is not one of a safetensors file".to_owned())?;
     let rest = size
         .saturating_sub(LENGTH_BYTES)
@@ -237,7 +275,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read.total, Some(7));
-        assert_eq!(read.files, BTreeSet::from(["1.safetensors".to_owned()]));
+        assert_eq!(
+            read.files,
+            BTreeMap::from([("1.safetensors".to_owned(), Named::default())])
+        );
         for (metadata, total) in [
             ("null", None),
             ("{}", None),
@@ -263,8 +304,9 @@ mod tests {
             let map: Vec<_> = (0..files).map(|n| format!(r#""{n}":"{n}""#)).collect();
             index(format!(r#"{{"weight_map":{{{}}}}}"#, map.join(",")).as_bytes())
         };
-        assert_eq!(named(FILES_MAX).unwrap().files.len(), FILES_MAX);
-        for files in [FILES_MAX + 1, FILES_MAX + 9] {
+        let most = WEIGHT_FILES_MAX;
+        assert_eq!(named(most).unwrap().files.len(), most);
+        for files in [most + 1, most + 9] {
             assert_eq!(
                 named(files).unwrap_err(),
                 "it names more files than any real model has"
@@ -291,35 +333,77 @@ mod tests {
         assert!(header_len(b"short", 100).is_err());
     }
 
+    const PLAIN: Reading = Reading {
+        quantized: false,
+        layers: None,
+    };
+
+    /// Reads a header whose file holds `bytes` after it.
+    fn of(header: &str, bytes: u64, reading: Reading) -> Result<Tensors, String> {
+        let size = LENGTH_BYTES + header.len() as u64 + bytes;
+        tensors(header.as_bytes(), size, reading)
+    }
+
     #[test]
     fn a_header_has_to_match_its_file() {
-        let header = br#"{"__metadata__":{"format":"pt"},"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}}"#;
-        let size = LENGTH_BYTES + header.len() as u64 + 4;
+        let header = r#"{"__metadata__":{"format":"pt"},"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}}"#;
         let four = Tensors {
             stored: 4,
             loaded: 4,
+            spare: 0,
         };
-        assert_eq!(tensors(header, size), Ok(four));
-        for wrong in [size - 1, size + 1, 0] {
-            assert!(
-                tensors(header, wrong)
-                    .unwrap_err()
-                    .contains("does not match")
+        assert_eq!(of(header, 4, PLAIN), Ok(four));
+        for wrong in [0, 3, 5] {
+            let e = of(header, wrong, PLAIN).unwrap_err();
+            assert!(e.contains("does not match"), "{e}");
+        }
+        for broken in [
+            // Cut short, as a length that is too small would leave it.
+            &header[..20],
+            r#"{"w":{"dtype":"F16","data_offsets":[4,0]}}"#,
+            // A gap, and two tensors in one place.
+            r#"{"w":{"dtype":"F16","data_offsets":[2,4]}}"#,
+            r#"{"v":{"dtype":"F16","data_offsets":[0,4]},"w":{"dtype":"F16","data_offsets":[0,4]}}"#,
+        ] {
+            assert_eq!(
+                of(broken, 4, PLAIN).unwrap_err(),
+                "its header is not one of a safetensors file"
             );
         }
-        // Cut short, as a length that is too small would leave it.
-        assert_eq!(
-            tensors(&header[..20], size).unwrap_err(),
-            "its header is not one of a safetensors file"
-        );
-        assert!(tensors(br#"{"w":{"dtype":"F16","data_offsets":[4,0]}}"#, size).is_err());
-        assert_eq!(tensors(b"{}", 10).unwrap_err(), "it holds no weights");
+        assert_eq!(of("{}", 0, PLAIN).unwrap_err(), "it holds no weights");
+    }
+
+    /// The layers for multi-token prediction have a name of their own, or
+    /// come after the model's layers.
+    #[test]
+    fn what_a_server_may_leave_out_is_told_by_its_name() {
+        let spare = |tensor: &str, layers| {
+            let mut named = Named::default();
+            named.add(tensor);
+            named.spare(layers)
+        };
+        assert!(spare("mtp.fc.weight", None));
+        assert!(spare("model.mtp_layers.0.w", None));
+        assert!(spare("model.layers.61.mlp.w", Some(61)));
+        assert!(!spare("model.layers.61.mlp.w", None));
+        assert!(!spare("model.layers.60.mlp.w", Some(61)));
+        assert!(!spare("lm_head.weight", Some(61)));
+
+        let header = r#"{"model.layers.0.w":{"dtype":"F32","data_offsets":[0,8]},"mtp.w":{"dtype":"F32","data_offsets":[8,12]}}"#;
+        let read = |quantized| {
+            let reading = Reading { quantized, ..PLAIN };
+            let read = of(header, 12, reading).unwrap();
+            (read.stored, read.loaded, read.spare)
+        };
+        assert_eq!(read(false), (12, 6, 2));
+        // Quantized weights are loaded as they are.
+        assert_eq!(read(true), (12, 12, 4));
     }
 
     #[test]
     fn wide_numbers_are_loaded_at_16_bits() {
-        let header = br#"{"a":{"dtype":"F32","data_offsets":[0,8]},"b":{"dtype":"F64","data_offsets":[8,16]},"c":{"dtype":"I32","data_offsets":[16,20]}}"#;
-        let read = tensors(header, LENGTH_BYTES + header.len() as u64 + 20).unwrap();
+        let header = r#"{"a":{"dtype":"F32","data_offsets":[0,8]},"b":{"dtype":"F64","data_offsets":[8,16]},"c":{"dtype":"I32","data_offsets":[16,20]}}"#;
+        let read = of(header, 20, PLAIN).unwrap();
         assert_eq!((read.stored, read.loaded), (20, 4 + 2 + 4));
     }
 }

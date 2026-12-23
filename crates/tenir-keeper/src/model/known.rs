@@ -6,6 +6,22 @@
 //!
 //! From the sources of vLLM v0.26.0 and of Transformers v5.13.1, which that
 //! version is tested with. Every list is in byte order.
+//!
+//! To make the lists again for the next version of the server, take both
+//! sources at their new tags (`auto/` is Transformers' `models/auto/`):
+//!
+//! - `ARCHITECTURES`: the keys of `_TEXT_GENERATION_MODELS`,
+//!   `_MULTIMODAL_MODELS` and `_TRANSFORMERS_SUPPORTED_MODELS` in vLLM's
+//!   `model_executor/models/registry.py`. Then the models of the causal and
+//!   image-text mappings in `auto/modeling_auto.py` that decode text and
+//!   whose class `is_backend_compatible`.
+//! - `MODEL_TYPES`: the keys of `_CONFIG_REGISTRY` in vLLM's
+//!   `transformers_utils/config.py`, and the types of those architectures in
+//!   `auto/auto_mappings.py`.
+//! - `MODEL_TYPES_WITH_TOKENIZER`: those of `MODEL_TYPES` that are also in
+//!   `TOKENIZER_MAPPING_NAMES` or `MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS`
+//!   in `auto/tokenization_auto.py`, or in vLLM's `tokenizers/registry.py`.
+//! - `TOKENIZERS`: the classes that such a mapping names for language models.
 
 /// The architectures: those of vLLM's registry of text and multimodal
 /// models, and those of Transformers that vLLM can run through it. Their

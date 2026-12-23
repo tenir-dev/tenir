@@ -10,7 +10,7 @@ use super::source::FILES_MAX;
 use crate::draft::shown;
 
 /// Why Tenir cannot go on with a checkpoint of the Hugging Face hub. Its text
-/// is one sentence: what was found, and what to do next. What comes from the
+/// says in a sentence or two what was found and what to do next. What comes from the
 /// checkpoint or from the declaration is in a code span, so nothing in it
 /// renders.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,11 +29,13 @@ pub enum Refusal {
     NotSafetensors { model: String, found: Vec<String> },
     /// Loading it would run Python files of the checkpoint.
     NeedsItsCode { model: String, code: Code },
-    /// Nothing is wrong with it: Tenir cannot count the memory of a model
-    /// that is described this way.
-    Unclear { model: String },
+    /// Nothing is wrong with it: Tenir cannot work this out for a model that
+    /// is described this way.
+    Unclear { model: String, missing: Missing },
     /// The repository has more files than Tenir lists.
     TooManyFiles { model: String },
+    /// The node has no GPU at all.
+    NoGpu { model: String },
     /// It does not fit one node.
     DoesNotFit(Box<Short>),
     /// The longest prompt and its answer are more than the model reads.
@@ -55,6 +57,15 @@ pub enum Refusal {
     },
 }
 
+/// What Tenir cannot work out from a checkpoint's files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missing {
+    /// How much memory the model needs.
+    Memory,
+    /// How long a text it reads.
+    Length,
+}
+
 /// What the repository's own code is needed for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Code {
@@ -67,13 +78,15 @@ pub enum Code {
 }
 
 /// The numbers of a model that does not fit, for the most GPUs of one node
-/// that it can be spread over.
+/// that it can be spread over. Its text has the few that matter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Short {
     pub model: String,
-    /// The weights as they are loaded, and as the files hold them.
+    /// The weights as they are loaded, without those that a server may leave
+    /// out.
     pub weights_bytes: u64,
-    pub stored_bytes: u64,
+    /// What it takes to work in: an estimate, and so is every sum with it. A
+    /// model is never refused for this part alone.
     pub working_bytes: u64,
     /// The longest request, in tokens, and what its cache takes.
     pub tokens: u64,
@@ -122,56 +135,28 @@ fn there(bytes: u64) -> String {
 
 impl fmt::Display for Short {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let before = self.weights_bytes.saturating_add(self.working_bytes);
-        let all = before.saturating_add(self.cache_bytes);
+        let all = self
+            .weights_bytes
+            .saturating_add(self.working_bytes)
+            .saturating_add(self.cache_bytes);
         let has = self.node.usable(self.gpus);
-        let at_least = if self.at_least { "at least " } else { "" };
-        // A few numbers at 32 bits are in many files, and change nothing.
-        let halved = self.weights_bytes < self.stored_bytes - self.stored_bytes / 100;
         write!(
             f,
-            "{} needs {at_least}{} of GPU memory on one node: {} for its weights{}, {} to work in and {at_least}{} to hold one request of {} tokens; ",
+            "{} needs about {} of GPU memory{}, an estimate, to serve requests of {} tokens, and the GPUs that it can use on one node give it {}. ",
             shown(&self.model),
             needed(all),
-            needed(self.weights_bytes),
-            if halved {
-                " (loaded at 16 bits for each number, fewer than its files have)"
-            } else {
-                ""
-            },
-            needed(self.working_bytes),
-            needed(self.cache_bytes),
+            if self.at_least { " or more" } else { "" },
             grouped(self.tokens),
+            there(has),
         )?;
-        let gpu = there(self.node.gpu_bytes);
-        let fill = there(has);
-        match (self.gpus, self.node.gpus) {
-            (0, _) | (_, 0) => write!(f, "a node that Tenir may use here has no GPU")?,
-            (1, 1) => write!(
-                f,
-                "a node that Tenir may use here has one GPU of {gpu}, of which a model can fill {fill}"
-            )?,
-            (1, node) => write!(
-                f,
-                "it can use only one of a node's {node} GPUs, which has {gpu}, of which a model can fill {fill}"
-            )?,
-            (gpus, node) if gpus == node => write!(
-                f,
-                "a node that Tenir may use here has {gpus} GPUs of {gpu}, of which a model can fill {fill} in all"
-            )?,
-            (gpus, node) => write!(
-                f,
-                "it can use only {gpus} of a node's {node} GPUs of {gpu}, of which a model can fill {fill} in all"
-            )?,
-        }
-        let shorter = if before < has {
+        let shorter = if self.weights_bytes < has {
             "declare a shorter prompt or answer, "
         } else {
             ""
         };
         write!(
             f,
-            "; choose a smaller or more compressed version of the model, {shorter}or ask ops for GPUs with more memory"
+            "Choose a smaller or more compressed version of the model, {shorter}or ask ops for GPUs with more memory."
         )
     }
 }
@@ -188,7 +173,7 @@ impl fmt::Display for Refusal {
                 } else {
                     (
                         "and Tenir has no token to see it with",
-                        "a token that can read it",
+                        "a token that can read it, in the Secret that the charter names as `checkpoints.readSecret`",
                     )
                 };
                 write!(
@@ -208,7 +193,7 @@ impl fmt::Display for Refusal {
                 has_token: false,
             } => write!(
                 f,
-                "{} is open only to accounts that were given access, and Tenir has no Hugging Face token; ask for access on the model's page, then ask ops to give Tenir a token of that account",
+                "{} is open only to accounts that were given access, and Tenir has no Hugging Face token; ask for access on the model's page, then ask ops to put a token of that account in a Secret and name it in the charter as `checkpoints.readSecret`",
                 shown(model)
             ),
             Self::Gated {
@@ -259,9 +244,20 @@ impl fmt::Display for Refusal {
                     shown(model)
                 )
             }
-            Self::Unclear { model } => write!(
+            Self::Unclear {
+                model,
+                missing: Missing::Memory,
+            } => write!(
                 f,
                 "Tenir cannot work out how much memory {} needs yet; choose another model",
+                shown(model)
+            ),
+            Self::Unclear {
+                model,
+                missing: Missing::Length,
+            } => write!(
+                f,
+                "the files of {} do not say how long a text it can read, and Tenir does not serve a model without knowing it; choose another model",
                 shown(model)
             ),
             Self::TooManyFiles { model } => write!(
@@ -269,6 +265,11 @@ impl fmt::Display for Refusal {
                 "{} has more than {} files, which is more than Tenir reads of a model; choose a version of the model with fewer files",
                 shown(model),
                 grouped(FILES_MAX as u64)
+            ),
+            Self::NoGpu { model } => write!(
+                f,
+                "{} needs a GPU, and the node that Tenir may use here has none; ask ops for a node with GPUs",
+                shown(model)
             ),
             Self::DoesNotFit(short) => short.fmt(f),
             Self::PromptTooLong {

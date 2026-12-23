@@ -10,7 +10,9 @@
 use std::fmt;
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT_ENCODING, AUTHORIZATION, CONTENT_RANGE, HeaderValue, LINK, RANGE};
+use reqwest::header::{
+    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_RANGE, HeaderValue, LINK, LOCATION, RANGE,
+};
 use reqwest::{Response, StatusCode, Url};
 use serde::Deserialize;
 
@@ -188,16 +190,7 @@ impl Hub {
             let answer = ask.send().await.map_err(lost)?;
             let status = answer.status();
             if status.is_redirection() {
-                let to = answer
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|to| to.to_str().ok())
-                    .and_then(|to| url.join(to).ok())
-                    .ok_or_else(|| no_answer("a redirect to nowhere"))?;
-                if to.scheme() != "https" && self.hub.scheme() == "https" {
-                    return Err(no_answer("a redirect to an address without TLS"));
-                }
-                url = to;
+                url = self.redirected(&url, answer.headers().get(LOCATION))?;
                 continue;
             }
             if !status.is_success() {
@@ -222,6 +215,18 @@ impl Hub {
             return Answer::of(answer, at_most).await;
         }
         Err(no_answer("too many redirects"))
+    }
+
+    /// Where an answer from `from` sends Tenir on to.
+    fn redirected(&self, from: &Url, to: Option<&HeaderValue>) -> Result<Url, SourceError> {
+        let to = to
+            .and_then(|to| to.to_str().ok())
+            .and_then(|to| from.join(to).ok())
+            .ok_or_else(|| no_answer("a redirect to nowhere"))?;
+        if to.scheme() != "https" && self.hub.scheme() == "https" {
+            return Err(no_answer("a redirect to an address without TLS"));
+        }
+        Ok(to)
     }
 
     async fn json<T: serde::de::DeserializeOwned>(
@@ -525,6 +530,38 @@ mod tests {
         let files = at(&server, None).files(COMMIT).await;
         assert_eq!(files, Err(SourceError::TooManyFiles));
         assert_eq!(tokens(&server).await.len(), PAGES_MAX);
+    }
+
+    #[tokio::test]
+    async fn a_list_that_goes_on_elsewhere_is_not_followed() {
+        let (server, elsewhere) = (MockServer::start().await, MockServer::start().await);
+        let tree = format!("/api/models/{NAME}/tree/{COMMIT}");
+        let next = format!(r#"<{}{tree}>; rel="next""#, elsewhere.uri());
+        let page = ResponseTemplate::new(200)
+            .insert_header("link", next.as_str())
+            .set_body_string("[]");
+        serves(&server, &tree, page).await;
+        let files = at(&server, Some(TOKEN)).files(COMMIT).await;
+        let e = no_answer("the list's next page is on another host");
+        assert_eq!(files, Err(e));
+        assert!(tokens(&elsewhere).await.is_empty());
+    }
+
+    #[test]
+    fn a_redirect_never_leaves_tls() {
+        let hub = Hub::new(NAME, None).unwrap();
+        let to = |to: &str| {
+            let to = HeaderValue::from_str(to).unwrap();
+            hub.redirected(&hub.hub, Some(&to)).map(String::from)
+        };
+        assert_eq!(to("/moved").unwrap(), format!("{HUB}/moved"));
+        assert_eq!(to("https://cdn.test/w").unwrap(), "https://cdn.test/w");
+        let bare = no_answer("a redirect to an address without TLS");
+        for without in ["http://cdn.test/w", "http://huggingface.co/w", "ftp://x/w"] {
+            assert_eq!(to(without), Err(bare.clone()), "{without}");
+        }
+        let nowhere = hub.redirected(&hub.hub, None);
+        assert_eq!(nowhere, Err(no_answer("a redirect to nowhere")));
     }
 
     /// The hub redirects a large file to another host. The token goes to

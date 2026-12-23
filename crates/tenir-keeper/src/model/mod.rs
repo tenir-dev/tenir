@@ -7,11 +7,13 @@
 //! weights' index or header, each up to a largest size.
 //!
 //! A checkpoint that cannot be served ends in a [`Refusal`], whose text is
-//! one sentence for the team that declared the model.
+//! for the team that declared the model.
 
 mod cache;
 mod config;
 pub mod hub;
+#[cfg(test)]
+mod in_memory;
 pub mod inspect;
 mod known;
 pub mod refusal;
@@ -21,8 +23,8 @@ mod tests;
 mod tokenizer;
 mod weights;
 
-pub use cache::{Kept, KvCache};
+pub use cache::{CacheType, Kept, KvCache};
 pub use hub::Hub;
 pub use inspect::{Checkpoint, Fit, Node, Traffic, fit, read};
-pub use refusal::{Code, Refusal};
-pub use source::{File, InMemory, Source, SourceError};
+pub use refusal::{Code, Missing, Refusal};
+pub use source::{File, Source, SourceError};

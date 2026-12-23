@@ -7,12 +7,14 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use super::cache::KvCache;
-use super::config::{ConfigFile, Unusable};
+use super::config::{Config, ConfigFile, Unusable};
 use super::refusal::{Code, Refusal, Short};
 use super::source::{File, Source, SourceError};
 use super::{tokenizer, weights};
 
 const CONFIG: &str = "config.json";
+/// Where older quantized checkpoints say how they are quantized.
+const QUANTIZATION: &str = "hf_quant_config.json";
 const TOKENIZER: &str = "tokenizer_config.json";
 const INDEX: &str = "model.safetensors.index.json";
 
@@ -20,16 +22,21 @@ const INDEX: &str = "model.safetensors.index.json";
 /// matter of seconds when the hub answers.
 const READ_WITHIN: Duration = Duration::from_secs(120);
 
-/// The most of a `config.json` that Tenir reads. A quantized model's lists
-/// the parts that were left alone, and takes some tens of kilobytes.
+/// The most of a `config.json` that Tenir reads, and of the file beside it
+/// about quantization. A quantized model's lists the parts that were left
+/// alone, and takes some tens of kilobytes.
 const CONFIG_BYTES_MAX: u64 = 1 << 20;
 /// The most of a `tokenizer_config.json` that Tenir reads. Some list every
 /// special token, in a little over 1 MB.
 const TOKENIZER_BYTES_MAX: u64 = 4 << 20;
 /// The most of an index that Tenir reads. It names each tensor and its file,
 /// and the longest of some 240 real ones is 32.2 MB: a model of 290,000
-/// tensors.
-const INDEX_BYTES_MAX: u64 = 32 << 20;
+/// tensors. It is held once, as it came, and its names are not kept.
+const INDEX_BYTES_MAX: u64 = 64 << 20;
+
+/// The most files whose header is read for the weights that a server may
+/// leave out. A file past them counts as one that it leaves out whole.
+const HEADERS_MAX: usize = 8;
 
 /// How much of a GPU's memory the model server fills, out of 100: the rest is
 /// left to the driver. It is vLLM's own default, and Tenir starts the server
@@ -49,6 +56,10 @@ pub const WORKING_BYTES: u64 = 4 << 30;
 const LENGTH_STEP: u64 = 1024;
 
 /// What a checkpoint's files say about it.
+///
+/// `files` with their paths, `weight_files`, `architecture`, `layer_types`
+/// and `quantization` are the checkpoint's own text, which can be anything:
+/// each goes through [`crate::draft::shown`] before a person reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checkpoint {
     pub model: String,
@@ -64,6 +75,9 @@ pub struct Checkpoint {
     /// What the weights take when they are loaded, where numbers of 32 bits
     /// become numbers of 16.
     pub weights_bytes: u64,
+    /// The same without the layers for multi-token prediction, which a server
+    /// leaves out when it does not use them.
+    pub least_weights_bytes: u64,
     /// What they take in their files.
     pub stored_bytes: u64,
     pub architecture: String,
@@ -114,15 +128,18 @@ pub struct Fit {
     pub gpus: u32,
     /// The longest request to serve, a prompt and its answer together.
     pub max_model_len: u64,
-    /// What is left for the cache, on all those GPUs together.
+    /// About what is left for the cache, on all those GPUs together, after
+    /// the weights and [`WORKING_BYTES`]. It is none when it fits only if
+    /// less than that is enough to work in.
     pub cache_bytes: u64,
     /// The tokens that fit in it, in requests of the longest length, counted
     /// with the most that they can take. Nothing when the model keeps no
     /// cache that grows, or when `known` is false.
     pub cache_tokens: Option<u64>,
-    /// One request of the longest length is known to fit. When it is false,
-    /// it fits if it takes the least that it can, and not if it takes the
-    /// most: only a run on the GPU can tell.
+    /// One request of the longest length fits by the most that it can take,
+    /// with [`WORKING_BYTES`] to work in. When it is false, it fits only if
+    /// the server needs less than that, or what the files leave open is
+    /// small: only a run on the GPU can tell.
     pub known: bool,
 }
 
@@ -226,7 +243,15 @@ async fn read_all(source: &impl Source, revision: &str) -> Result<Checkpoint, Re
         .read(&commit, CONFIG, CONFIG_BYTES_MAX)
         .await
         .map_err(|e| refusal(source, CONFIG, e))?;
-    let file = ConfigFile::parse(&json).map_err(|why| unreadable(source, CONFIG, why))?;
+    let mut file = ConfigFile::parse(&json).map_err(|why| unreadable(source, CONFIG, why))?;
+    if file.lacks_quantization() && by_path.contains_key(QUANTIZATION) {
+        let json = source
+            .read(&commit, QUANTIZATION, CONFIG_BYTES_MAX)
+            .await
+            .map_err(|e| refusal(source, QUANTIZATION, e))?;
+        file.add_quantization(&json)
+            .map_err(|why| unreadable(source, QUANTIZATION, why))?;
+    }
     let has_tokenizer = by_path.contains_key(TOKENIZER);
     if let Some(code) = its_code(source, &commit, &file, has_tokenizer).await? {
         return Err(Refusal::NeedsItsCode {
@@ -236,26 +261,13 @@ async fn read_all(source: &impl Source, revision: &str) -> Result<Checkpoint, Re
     }
     let config = file.read().map_err(|e| match e {
         Unusable::Broken(why) => unreadable(source, CONFIG, why),
-        Unusable::Unclear => Refusal::Unclear { model: model() },
+        Unusable::Unclear(missing) => Refusal::Unclear {
+            model: model(),
+            missing,
+        },
     })?;
 
-    let weights = if by_path.contains_key(INDEX) {
-        let quantized = config.quantization.is_some();
-        indexed(source, &commit, &by_path, quantized).await?
-    } else {
-        let tensors = match whole.as_slice() {
-            [one] => header(source, &commit, one).await?,
-            several => {
-                let stored = several.iter().fold(0, |sum, f| f.size.saturating_add(sum));
-                weights::Tensors {
-                    stored,
-                    loaded: stored,
-                }
-            }
-        };
-        let files = whole.iter().map(|f| f.path.clone()).collect();
-        Weights { files, tensors }
-    };
+    let weights = weigh(source, &commit, &by_path, &whole, &config).await?;
 
     Ok(Checkpoint {
         model: model(),
@@ -263,6 +275,7 @@ async fn read_all(source: &impl Source, revision: &str) -> Result<Checkpoint, Re
         weight_files: weights.files,
         only_safetensors: others.is_empty(),
         weights_bytes: weights.tensors.loaded,
+        least_weights_bytes: weights.tensors.loaded.saturating_sub(weights.tensors.spare),
         stored_bytes: weights.tensors.stored,
         architecture: file.architecture().to_owned(),
         layer_types: config.layer_types,
@@ -309,61 +322,78 @@ struct Weights {
     tensors: weights::Tensors,
 }
 
-/// The weights that the index names.
-async fn indexed(
+/// The weights that the index names, or those of the files `whole` when there
+/// is no index.
+async fn weigh(
     source: &impl Source,
     commit: &str,
     by_path: &HashMap<&str, &File>,
-    quantized: bool,
+    whole: &[&File],
+    config: &Config,
 ) -> Result<Weights, Refusal> {
-    let json = source
-        .read(commit, INDEX, INDEX_BYTES_MAX)
-        .await
-        .map_err(|e| refusal(source, INDEX, e))?;
-    let index = weights::index(&json).map_err(|why| unreadable(source, INDEX, why))?;
-    let pickled: Vec<String> = index
-        .files
-        .iter()
-        .filter(|f| !f.ends_with(".safetensors"))
-        .cloned()
-        .collect();
-    if !pickled.is_empty() {
-        return Err(Refusal::NotSafetensors {
-            model: source.name().to_owned(),
-            found: pickled,
-        });
-    }
-    let mut held = 0u64;
-    let mut largest: Option<&File> = None;
-    for named in &index.files {
-        let file = *by_path
-            .get(named.as_str())
-            .ok_or_else(|| unreadable(source, named, "the weights need it and it is not there"))?;
-        held = held.saturating_add(file.size);
-        if largest.is_none_or(|l| l.size < file.size) {
-            largest = Some(file);
-        }
-    }
-    // The files hold the tensors and little else. An index that says much
-    // less, or more, was not written for them.
-    let stored = index
-        .total
-        .filter(|total| *total <= held && held - total <= held / 100)
-        .unwrap_or(held);
-    // The configuration does not always say how the numbers are stored. The
-    // largest file does, for all of them. Weights that are quantized are
-    // loaded as they are.
-    let loaded = match largest {
-        Some(file) if !quantized => {
-            let one = header(source, commit, file).await?;
-            let loaded = u128::from(stored) * u128::from(one.loaded) / u128::from(one.stored);
-            u64::try_from(loaded).unwrap_or(stored)
-        }
-        _ => stored,
+    let reading = weights::Reading {
+        quantized: config.quantization.is_some(),
+        layers: (config.mtp_layers > 0).then_some(config.kv.of_layers),
     };
+    // Each file, and whether it may hold weights that a server leaves out.
+    let mut files: Vec<(&File, bool)> = Vec::new();
+    let mut total = None;
+    if by_path.contains_key(INDEX) {
+        let json = source
+            .read(commit, INDEX, INDEX_BYTES_MAX)
+            .await
+            .map_err(|e| refusal(source, INDEX, e))?;
+        let index = weights::index(&json).map_err(|why| unreadable(source, INDEX, why))?;
+        let pickled = |f: &&String| !f.ends_with(".safetensors");
+        let pickled: Vec<String> = index.files.keys().filter(pickled).cloned().collect();
+        if !pickled.is_empty() {
+            return Err(Refusal::NotSafetensors {
+                model: source.name().to_owned(),
+                found: pickled,
+            });
+        }
+        for (path, named) in &index.files {
+            let file = by_path.get(path.as_str()).ok_or_else(|| {
+                unreadable(source, path, "the weights need it and it is not there")
+            })?;
+            files.push((file, named.spare(reading.layers)));
+        }
+        total = index.total;
+    } else {
+        files.extend(whole.iter().map(|f| (*f, reading.layers.is_some())));
+    }
+
+    // The configuration does not always say how the numbers are stored. The
+    // largest file does, for all of them.
+    let Some((largest, _)) = files.iter().max_by_key(|(f, _)| f.size) else {
+        return Err(unreadable(source, INDEX, "it names no weights"));
+    };
+    let one = header(source, commit, largest, reading).await?;
+    let mut tensors = one;
+    if files.len() > 1 {
+        // The files hold the tensors and little else. An index that says much
+        // less, or more, was not written for them.
+        let held = files
+            .iter()
+            .fold(0u64, |sum, (f, _)| sum.saturating_add(f.size));
+        tensors.stored = total
+            .filter(|total| *total <= held && held - total <= held / 100)
+            .unwrap_or(held);
+        let loaded = u128::from(tensors.stored) * u128::from(one.loaded) / u128::from(one.stored);
+        tensors.loaded = u64::try_from(loaded).unwrap_or(tensors.stored);
+        tensors.spare = 0;
+        for (n, (file, _)) in files.iter().filter(|(_, spare)| *spare).enumerate() {
+            let spare = if n < HEADERS_MAX {
+                header(source, commit, file, reading).await?.spare
+            } else {
+                file.size
+            };
+            tensors.spare = tensors.spare.saturating_add(spare);
+        }
+    }
     Ok(Weights {
-        files: index.files.into_iter().collect(),
-        tensors: weights::Tensors { stored, loaded },
+        files: files.iter().map(|(f, _)| f.path.clone()).collect(),
+        tensors,
     })
 }
 
@@ -387,6 +417,7 @@ async fn header(
     source: &impl Source,
     commit: &str,
     file: &File,
+    reading: weights::Reading,
 ) -> Result<weights::Tensors, Refusal> {
     let path = &file.path;
     let broken = |why: String| unreadable(source, path, why);
@@ -403,7 +434,7 @@ async fn header(
         .range(commit, path, weights::LENGTH_BYTES, len)
         .await
         .map_err(lost)?;
-    weights::tensors(&header, file.size).map_err(broken)
+    weights::tensors(&header, file.size, reading).map_err(broken)
 }
 
 /// The fewest GPUs of one node that hold the checkpoint and the cache of
@@ -414,11 +445,18 @@ async fn header(
 /// GPUs, which then keep the same ones. Each GPU needs its own working
 /// memory.
 ///
-/// When the files leave open how much the cache takes, a number of GPUs that
-/// holds the most it can take is chosen first. When there is none, the
-/// answer is the most GPUs that the model can use, if they hold the least it
-/// can take.
+/// The fewest GPUs that hold the most it can take come first. The state that
+/// some layers keep is not in it, so such a model is never known to fit. When
+/// no number of GPUs does, the answer is the most of them that the model can
+/// use, if they hold the least it can take: the weights that no server leaves
+/// out and the least of the cache, with nothing to work in, since that part is
+/// an estimate.
 pub fn fit(checkpoint: &Checkpoint, node: Node, traffic: Traffic) -> Result<Fit, Refusal> {
+    if node.gpus == 0 {
+        return Err(Refusal::NoGpu {
+            model: checkpoint.model.clone(),
+        });
+    }
     let longest = traffic.prompt_tokens.saturating_add(traffic.answer_tokens);
     if longest > checkpoint.longest_context {
         return Err(Refusal::PromptTooLong {
@@ -433,20 +471,18 @@ pub fn fit(checkpoint: &Checkpoint, node: Node, traffic: Traffic) -> Result<Fit,
         .next_multiple_of(LENGTH_STEP)
         .min(checkpoint.longest_context);
 
-    let mut gpus_used = 0;
+    let kv = &checkpoint.kv;
+    let mut gpus_used = 1;
     let mut perhaps = None;
     for gpus in (0..u32::BITS).map(|n| 1u32 << n) {
-        if gpus > node.gpus || !checkpoint.heads.is_multiple_of(gpus) || !checkpoint.kv.splits(gpus)
-        {
+        if gpus > node.gpus || !checkpoint.heads.is_multiple_of(gpus) || !kv.splits(gpus) {
             break;
         }
         gpus_used = gpus;
         // On each GPU.
-        let left = node
-            .usable(1)
-            .saturating_sub(checkpoint.weights_bytes.div_ceil(gpus.into()))
-            .saturating_sub(WORKING_BYTES);
-        let most = checkpoint.kv.most_bytes(max_model_len, gpus);
+        let beside = |weights: u64| node.usable(1).saturating_sub(weights.div_ceil(gpus.into()));
+        let left = beside(checkpoint.weights_bytes).saturating_sub(WORKING_BYTES);
+        let most = kv.most_bytes(max_model_len, gpus);
         let fit = Fit {
             gpus,
             max_model_len,
@@ -455,6 +491,9 @@ pub fn fit(checkpoint: &Checkpoint, node: Node, traffic: Traffic) -> Result<Fit,
             known: false,
         };
         if left > 0 && left >= most {
+            if kv.state {
+                return Ok(fit);
+            }
             let tokens = u128::from(left) * u128::from(max_model_len);
             return Ok(Fit {
                 cache_tokens: tokens
@@ -464,24 +503,23 @@ pub fn fit(checkpoint: &Checkpoint, node: Node, traffic: Traffic) -> Result<Fit,
                 ..fit
             });
         }
-        if left > 0 && left >= checkpoint.kv.least_bytes(max_model_len, gpus) {
+        let room = beside(checkpoint.least_weights_bytes);
+        if room > 0 && room >= kv.least_bytes(max_model_len, gpus) {
             perhaps = Some(fit);
         }
     }
     perhaps.ok_or_else(|| {
-        let gpus = gpus_used.max(1);
+        let gpus = gpus_used;
         Refusal::DoesNotFit(Box::new(Short {
             model: checkpoint.model.clone(),
-            weights_bytes: checkpoint.weights_bytes,
-            stored_bytes: checkpoint.stored_bytes,
+            weights_bytes: checkpoint.least_weights_bytes,
             working_bytes: WORKING_BYTES * u64::from(gpus),
             tokens: max_model_len,
-            cache_bytes: checkpoint
-                .kv
+            cache_bytes: kv
                 .least_bytes(max_model_len, gpus)
                 .saturating_mul(gpus.into()),
-            at_least: checkpoint.kv.unsure.is_some(),
-            gpus: gpus_used,
+            at_least: kv.unsure.is_some(),
+            gpus,
             node,
         }))
     })

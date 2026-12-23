@@ -3,10 +3,12 @@
 
 //! What a checkpoint's `config.json` says of the model.
 
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use super::cache::{Kept, KvCache, VALUE_BYTES};
+use super::cache::{CacheType, Kept, KvCache};
 use super::known;
+use super::refusal::Missing;
 use crate::draft::shown;
 
 /// The most layers that Tenir takes a model to have. The most seen in a real
@@ -35,9 +37,9 @@ pub(super) struct Config {
 pub(super) enum Unusable {
     /// What is wrong with the file, as the end of a sentence that names it.
     Broken(String),
-    /// Nothing is wrong with it: it describes its model in a way that Tenir
-    /// does not count.
-    Unclear,
+    /// Nothing is wrong with it: it does not say this, or not in a way that
+    /// Tenir reads.
+    Unclear(Missing),
 }
 
 /// What a layer keeps of a request in the KV cache.
@@ -46,17 +48,20 @@ enum Keeps {
     EveryToken,
     LastTokens,
     /// A state of one size, whatever the request's length.
-    NoToken,
+    State,
+    EveryTokenAndState,
+    Nothing,
 }
 
 /// The layer types that Transformers defines, as far as their names say
 /// what they keep.
 fn keeps(layer_type: &str) -> Option<Keeps> {
     match layer_type {
-        // A hybrid layer has a state and attention side by side.
-        "full_attention" | "attention" | "hybrid" => Some(Keeps::EveryToken),
+        "full_attention" | "attention" => Some(Keeps::EveryToken),
         "sliding_attention" => Some(Keeps::LastTokens),
-        "linear_attention" | "mamba" | "conv" | "moe" => Some(Keeps::NoToken),
+        "linear_attention" | "mamba" | "conv" => Some(Keeps::State),
+        "hybrid" => Some(Keeps::EveryTokenAndState),
+        "moe" => Some(Keeps::Nothing),
         _ => None,
     }
 }
@@ -96,6 +101,18 @@ const COMPRESSED: &[&str] = &[
     "pangu_ultra_moe",
 ];
 
+/// The names under which vLLM looks for the longest length. It takes the
+/// least of them.
+const LENGTHS: &[&str] = &[
+    "max_position_embeddings",
+    "n_positions",
+    "max_seq_len",
+    "seq_length",
+    "max_sequence_length",
+    "max_seq_length",
+    "seq_len",
+];
+
 /// The names under which a multimodal model keeps its text part.
 const TEXT_PARTS: &[&str] = &["text_config", "llm_config", "language_config"];
 
@@ -118,7 +135,7 @@ impl<'a> Settings<'a> {
         };
         if value.is_array() || value.is_object() {
             // One number for each layer, as some models have.
-            return Err(Unusable::Unclear);
+            return Err(Unusable::Unclear(Missing::Memory));
         }
         value
             .as_u64()
@@ -131,7 +148,7 @@ impl<'a> Settings<'a> {
     fn needed(&self, names: &[&str]) -> Result<u32, Unusable> {
         self.number(names)?
             .filter(|n| *n > 0)
-            .ok_or(Unusable::Unclear)
+            .ok_or(Unusable::Unclear(Missing::Memory))
     }
 
     fn is(&self, name: &str) -> bool {
@@ -147,6 +164,13 @@ impl<'a> Settings<'a> {
     fn text_part(&self) -> &'a Map<String, Value> {
         self.text.unwrap_or(self.all)
     }
+}
+
+/// A checkpoint's file, also when it has a number that JSON does not have.
+pub(super) fn parse<T: DeserializeOwned>(json: &[u8]) -> Option<T> {
+    serde_json::from_slice(json)
+        .or_else(|_| serde_json::from_slice(&without_infinity(json)))
+        .ok()
 }
 
 /// The file without the numbers that JSON does not have. Python writes them
@@ -176,6 +200,77 @@ fn without_infinity(json: &[u8]) -> Vec<u8> {
     plain
 }
 
+/// How a checkpoint says that it is quantized.
+#[derive(Clone, Copy)]
+struct Quantization<'a> {
+    /// A part of its own in the files that ModelOpt writes.
+    part: &'a Map<String, Value>,
+    all: &'a Map<String, Value>,
+}
+
+impl<'a> Quantization<'a> {
+    fn get(self, name: &str) -> Option<&'a Value> {
+        let says = |v: &&Value| match v {
+            Value::Null => false,
+            Value::String(s) => !s.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            _ => true,
+        };
+        let get = |of: &'a Map<String, Value>| of.get(name).filter(says);
+        get(self.part).or_else(|| get(self.all))
+    }
+
+    fn method(self) -> Option<&'a str> {
+        self.get("quant_method")
+            .or_else(|| self.get("quant_algo"))
+            .and_then(Value::as_str)
+    }
+
+    fn is_modelopt(self) -> bool {
+        let producer = self.get("producer").and_then(|p| p.get("name"));
+        let older = producer.is_some_and(|name| name == "modelopt")
+            || self.part.contains_key("modelopt_quant_config");
+        let method = self.method().unwrap_or_default().to_lowercase();
+        // It says nothing of the cache alone.
+        method.starts_with("modelopt") || (older && self.get("quant_algo").is_some())
+    }
+
+    /// The type that the checkpoint declares for the numbers of its cache,
+    /// where vLLM reads it, or nothing when Tenir does not know that type.
+    fn cache_type(self) -> Option<CacheType> {
+        let scheme = self.get("kv_cache_scheme");
+        let bits = |of: &Value| {
+            let float = of.get("type").is_some_and(|t| t == "float");
+            of.get("num_bits").and_then(Value::as_u64).filter(|_| float)
+        };
+        if self.is_modelopt() {
+            return match scheme.or_else(|| self.get("kv_cache_quant_algo")) {
+                None => Some(CacheType::Bits16),
+                Some(Value::String(name)) if name.eq_ignore_ascii_case("fp8") => {
+                    Some(CacheType::Fp8)
+                }
+                Some(Value::String(name)) if name.eq_ignore_ascii_case("nvfp4") => {
+                    Some(CacheType::Nvfp4)
+                }
+                Some(of) => match bits(of) {
+                    Some(8) if of.get("dynamic") == Some(&Value::Bool(false)) => {
+                        Some(CacheType::Fp8)
+                    }
+                    Some(4) => Some(CacheType::Nvfp4),
+                    _ => None,
+                },
+            };
+        }
+        // vLLM reads it in one other kind of checkpoint.
+        match (self.method(), scheme) {
+            (Some("compressed-tensors" | "compressed_tensors"), Some(of)) => {
+                (bits(of) == Some(8)).then_some(CacheType::Fp8)
+            }
+            _ => Some(CacheType::Bits16),
+        }
+    }
+}
+
 /// A `config.json`, read as far as every model's is alike.
 pub(super) struct ConfigFile {
     all: Map<String, Value>,
@@ -187,9 +282,8 @@ impl ConfigFile {
     /// The error says what is wrong with the file, as the end of a sentence
     /// that names it.
     pub fn parse(json: &[u8]) -> Result<Self, String> {
-        let all: Map<String, Value> = serde_json::from_slice(json)
-            .or_else(|_| serde_json::from_slice(&without_infinity(json)))
-            .map_err(|_| "it is not a JSON object, as a model's configuration is".to_owned())?;
+        let all: Map<String, Value> = parse(json)
+            .ok_or_else(|| "it is not a JSON object, as a model's configuration is".to_owned())?;
         let architectures: Vec<String> = all
             .get("architectures")
             .and_then(Value::as_array)
@@ -237,6 +331,39 @@ impl ConfigFile {
         self.brings("AutoModel") && !self.architectures.iter().any(|a| known::architecture(a))
     }
 
+    /// Whether the file leaves out how the weights are quantized. An older
+    /// checkpoint can say it in a file of its own.
+    pub fn lacks_quantization(&self) -> bool {
+        self.all
+            .get("quantization_config")
+            .is_none_or(Value::is_null)
+    }
+
+    /// Takes in that other file, as vLLM does.
+    pub fn add_quantization(&mut self, json: &[u8]) -> Result<(), String> {
+        let read: Map<String, Value> =
+            parse(json).ok_or_else(|| "it is not a JSON object".to_owned())?;
+        self.all.insert("quantization_config".into(), read.into());
+        Ok(())
+    }
+
+    /// The first that vLLM finds.
+    fn quantization(&self) -> Option<Quantization<'_>> {
+        let text = self.all.get("text_config");
+        let all = [
+            self.all.get("quantization_config"),
+            text.and_then(|t| t.get("quantization_config")),
+            self.all.get("compression_config"),
+        ]
+        .into_iter()
+        .find_map(|found| found?.as_object())?;
+        let part = all.get("quantization").and_then(Value::as_object);
+        Some(Quantization {
+            part: part.unwrap_or(all),
+            all,
+        })
+    }
+
     fn settings(&self) -> Settings<'_> {
         Settings {
             text: TEXT_PARTS
@@ -250,7 +377,7 @@ impl ConfigFile {
         let settings = self.settings();
         if settings.is("is_encoder_decoder") {
             // Its decoder keeps a second cache, of what the encoder read.
-            return Err(Unusable::Unclear);
+            return Err(Unusable::Unclear(Missing::Memory));
         }
         let layers =
             settings.needed(&["num_hidden_layers", "n_layer", "n_layers", "num_layers"])?;
@@ -269,28 +396,21 @@ impl ConfigFile {
             None => settings.needed(&["hidden_size", "n_embd", "d_model", "n_embed"])? / heads,
         };
         if head_dim == 0 {
-            return Err(Unusable::Unclear);
+            return Err(Unusable::Unclear(Missing::Memory));
         }
-        let longest_context: u64 = settings
-            .needed(&[
-                "max_position_embeddings",
-                "n_positions",
-                "max_seq_len",
-                "seq_length",
-                "max_sequence_length",
-                "model_max_length",
-            ])?
-            .into();
+        let longest_context = longest_context(&settings)?;
         let mtp_layers = settings
             .number(&["mtp_num_hidden_layers", "num_nextn_predict_layers"])?
             .unwrap_or(0);
         let layer_types = layer_types(&settings, layers).map_err(Unusable::Broken)?;
+        let quantization = self.quantization();
         let kv = kv_cache(
             &settings,
             &layer_types,
             layers,
             longest_context,
             (kv_heads, head_dim),
+            quantization.map_or(Some(CacheType::Bits16), Quantization::cache_type),
         )?;
 
         Ok(Config {
@@ -300,14 +420,35 @@ impl ConfigFile {
             head_dim,
             longest_context,
             mtp_layers,
-            quantization: settings
-                .get("quantization_config")
-                .and_then(|q| q.get("quant_method"))
-                .and_then(Value::as_str)
+            quantization: quantization
+                .and_then(Quantization::method)
                 .map(str::to_owned),
             kv,
         })
     }
+}
+
+/// The most tokens that the model reads.
+fn longest_context(settings: &Settings<'_>) -> Result<u64, Unusable> {
+    // Cohere's models have this one beside a smaller one, and it goes first.
+    // vLLM reads it only where the text part's settings are.
+    let text = Settings {
+        text: None,
+        all: settings.text_part(),
+    };
+    let first = text.number(&["model_max_length"])?.filter(|n| *n > 0);
+    let mut lengths = Vec::from_iter(first);
+    if first.is_none() {
+        for name in LENGTHS {
+            lengths.extend(settings.number(&[name])?);
+        }
+    }
+    lengths
+        .into_iter()
+        .min()
+        .filter(|n| *n > 0)
+        .map(u64::from)
+        .ok_or(Unusable::Unclear(Missing::Length))
 }
 
 /// The number of KV heads, under each name that vLLM reads it from, in its
@@ -336,7 +477,7 @@ fn kv_heads(settings: &Settings<'_>, heads: u32) -> Result<u32, Unusable> {
     };
     match found {
         None => Ok(heads),
-        Some(0) => Err(Unusable::Unclear),
+        Some(0) => Err(Unusable::Unclear(Missing::Memory)),
         Some(n) => Ok(n),
     }
 }
@@ -374,7 +515,12 @@ struct Layers {
     perhaps: u32,
     /// They keep every token, or the last ones: the files do not say.
     either: u32,
+    /// Some keep a state, or may keep one.
+    state: bool,
 }
+
+const STATE: &str =
+    "some of its layers keep a state for each request, and only the running server says how large";
 
 /// Counts the layers by what they keep. The second value says why it is not
 /// sure, when it is not.
@@ -395,25 +541,33 @@ fn count(
         let mut unknown: Vec<&str> = Vec::new();
         for name in layer_types.iter().take(own as usize) {
             match keeps(name) {
-                Some(Keeps::NoToken) => {}
+                Some(Keeps::Nothing) => {}
+                Some(Keeps::State) => of.state = true,
                 Some(Keeps::EveryToken) => of.every += 1,
+                Some(Keeps::EveryTokenAndState) => {
+                    of.every += 1;
+                    of.state = true;
+                }
                 Some(Keeps::LastTokens) if short => of.last += 1,
                 Some(Keeps::LastTokens) if window.is_some() => of.every += 1,
                 _ => {
                     of.perhaps += 1;
+                    of.state = true;
                     if unknown.len() < NAMED_MAX && !unknown.contains(&name.as_str()) {
                         unknown.push(name);
                     }
                 }
             }
         }
-        let unsure = (!unknown.is_empty()).then(|| {
+        let unsure = if unknown.is_empty() {
+            of.state.then(|| STATE.to_owned())
+        } else {
             let names: Vec<_> = unknown.iter().map(|n| shown(n)).collect();
-            format!(
+            Some(format!(
                 "Tenir does not know how much its layers of type {} keep",
                 names.join(", ")
-            )
-        });
+            ))
+        };
         return Ok((of, unsure));
     }
 
@@ -423,7 +577,9 @@ fn count(
         .filter(|n| *n > 0)
     {
         of.every = own / interval;
-        return Ok((of, None));
+        of.state = interval > 1;
+        let unsure = of.state.then(|| STATE.to_owned());
+        return Ok((of, unsure));
     }
     // One layer in so many keeps every token, and the others the last ones.
     let pattern = settings
@@ -447,6 +603,7 @@ fn count(
         .any(|(name, value)| !value.is_null() && MIXED.iter().any(|m| name.starts_with(m)));
     if mixed {
         of.perhaps = own;
+        of.state = true;
     } else if short {
         of.either = own;
     } else {
@@ -466,26 +623,47 @@ struct Unit {
 
 impl Unit {
     /// A key and a value for each head.
-    fn plain(heads: u32, head_dim: u32) -> Self {
+    fn plain(heads: u32, head_dim: u32, of_type: CacheType) -> Self {
         Self {
             heads,
-            head_bytes: 2 * VALUE_BYTES * u64::from(head_dim),
+            head_bytes: 2 * of_type.bytes(head_dim.into()),
         }
     }
 }
 
+/// `declared` is the type that the checkpoint declares for the cache's
+/// numbers, or nothing when Tenir does not know it.
 fn kv_cache(
     settings: &Settings<'_>,
     layer_types: &[String],
     layers: u32,
     longest_context: u64,
     (kv_heads, head_dim): (u32, u32),
+    declared: Option<CacheType>,
 ) -> Result<KvCache, Unusable> {
     let window = match settings.get("use_sliding_window") {
         Some(Value::Bool(false)) => None,
         _ => settings.number(&["sliding_window"])?.filter(|n| *n > 0),
     };
     let (of, mut unsure) = count(settings, layer_types, layers, window, longest_context)?;
+
+    let rank = settings.number(&["kv_lora_rank"])?.filter(|n| *n > 0);
+    // vLLM keeps the compressed cache of a sparse model at 8 or 16 bits, by
+    // the GPU. What it does with another type for one is not known here.
+    let sparse = rank.is_some() && settings.get("index_topk").is_some();
+    let of_type = declared.filter(|t| rank.is_none() || (*t == CacheType::Bits16 && !sparse));
+    let (large, small) = match (of_type, rank) {
+        (Some(of_type), _) => (of_type, of_type),
+        (None, None) => (CacheType::Bits16, CacheType::Nvfp4),
+        (None, Some(_)) => (CacheType::Bits16, CacheType::Fp8),
+    };
+    if of_type.is_none() {
+        unsure = Some(if sparse {
+            "how it keeps its cache depends on the GPU".into()
+        } else {
+            "it declares a type for its cache that Tenir does not know".into()
+        });
+    }
 
     // The layers that keep every token have heads of their own in Gemma 4.
     let full_heads = match settings.number(&["num_global_key_value_heads"])? {
@@ -496,12 +674,10 @@ fn kv_cache(
         .number(&["global_head_dim"])?
         .filter(|n| *n > 0)
         .unwrap_or(head_dim);
-    let last = Unit::plain(kv_heads, head_dim);
-    let (mut full_most, mut full_least) = {
-        let full = Unit::plain(full_heads, full_dim);
-        (full, full)
-    };
-    if let Some(rank) = settings.number(&["kv_lora_rank"])?.filter(|n| *n > 0) {
+    let last = |of_type| Unit::plain(kv_heads, head_dim, of_type);
+    let mut full_most = Unit::plain(full_heads, full_dim, large);
+    let mut full_least = Unit::plain(full_heads, full_dim, small);
+    if let Some(rank) = rank {
         // One value, which every GPU keeps whole.
         let rope = settings.number(&["qk_rope_head_dim"])?.unwrap_or(0);
         let values = u64::from(rank) + u64::from(rope);
@@ -509,18 +685,17 @@ fn kv_cache(
             heads: 1,
             head_bytes,
         };
-        full_least = one(values * VALUE_BYTES);
+        full_least = one(small.bytes(values));
         if !COMPRESSED.contains(&settings.model_type()) {
             unsure = Some("it may compress its cache, in a way Tenir does not count".into());
-        } else if settings.get("index_topk").is_some() {
-            // vLLM keeps these at 8 or 16 bits, by the GPU, and beside them
-            // an index at 8 bits, with 4 bytes for each 128.
-            let index = u64::from(settings.number(&["index_head_dim"])?.unwrap_or(0));
-            full_least = one(values);
-            full_most = one(values * VALUE_BYTES + index + index / 32);
-            unsure = Some("how it keeps its cache depends on the GPU".into());
         } else {
-            full_most = full_least;
+            // A sparse model has an index beside it, at 8 bits, with 4 bytes
+            // for each 128.
+            let index = match settings.number(&["index_head_dim"])? {
+                Some(n) if sparse => u64::from(n),
+                _ => 0,
+            };
+            full_most = one(large.bytes(values) + index + index / 32);
         }
     }
 
@@ -533,14 +708,16 @@ fn kv_cache(
     let there = |all: [Kept; 2]| all.into_iter().filter(|k| k.layers > 0).collect();
     Ok(KvCache {
         of_layers: layers,
+        of_type,
         most: there([
             kept(of.every + of.perhaps + of.either, full_most, None),
-            kept(of.last, last, window),
+            kept(of.last, last(large), window),
         ]),
         least: there([
             kept(of.every, full_least, None),
-            kept(of.last + of.either, last, window),
+            kept(of.last + of.either, last(small), window),
         ]),
+        state: of.state,
         unsure,
     })
 }
@@ -593,10 +770,20 @@ mod tests {
         }
     }
 
+    /// The same model with layers that keep a state: only its other layers
+    /// are counted.
+    fn with_state(more: Value) -> Vec<Kept> {
+        let kv = read(small(more.clone())).unwrap().kv;
+        assert_eq!((&kv.most, kv.state), (&kv.least, true), "{more}");
+        assert_eq!(kv.unsure.unwrap(), STATE, "{more}");
+        kv.most
+    }
+
     /// The layers that keep tokens, for a model that says all of it.
     fn sure(more: Value) -> Vec<Kept> {
         let kv = read(small(more.clone())).unwrap().kv;
         assert_eq!((&kv.most, &kv.unsure), (&kv.least, &None), "{more}");
+        assert!(!kv.state && kv.of_type.is_some(), "{more}");
         kv.most
     }
 
@@ -604,6 +791,26 @@ mod tests {
     fn a_plain_model_keeps_a_cache_in_every_layer() {
         assert_eq!(sure(json!({})), [all(4)]);
         assert_eq!(all(4).bytes_per_token(1), 4 * 2 * HEAD);
+    }
+
+    #[test]
+    fn a_state_is_not_counted_and_said_so() {
+        for (kind, layers) in [
+            ("linear_attention", 1),
+            ("mamba", 1),
+            ("conv", 1),
+            ("hybrid", 4),
+        ] {
+            let types = [kind, kind, kind, "full_attention"];
+            assert_eq!(with_state(json!({ "layer_types": types })), [all(layers)]);
+        }
+        assert_eq!(
+            with_state(json!({ "full_attention_interval": 4 })),
+            [all(1)]
+        );
+        // A layer of experts alone keeps nothing at all.
+        let types = ["moe", "full_attention", "moe", "full_attention"];
+        assert_eq!(sure(json!({ "layer_types": types })), [all(2)]);
     }
 
     #[test]
@@ -616,6 +823,7 @@ mod tests {
         ];
         let kv = read(small(json!({ "layer_types": types }))).unwrap().kv;
         assert_eq!((kv.most, kv.least), (vec![all(3)], vec![all(1)]));
+        assert!(kv.state);
         assert_eq!(
             kv.unsure.unwrap(),
             "Tenir does not know how much its layers of type `wave'mixing` keep"
@@ -647,7 +855,7 @@ mod tests {
 
     #[test]
     fn a_pattern_stands_for_a_list_of_layers() {
-        assert_eq!(sure(json!({ "full_attention_interval": 4 })), [all(1)]);
+        assert_eq!(sure(json!({ "full_attention_interval": 1 })), [all(4)]);
         assert_eq!(
             sure(json!({ "sliding_window_pattern": 2, "sliding_window": 128 })),
             [all(2), last(2, 128)]
@@ -675,11 +883,12 @@ mod tests {
         ] {
             let kv = read(small(more.clone())).unwrap().kv;
             assert_eq!((kv.most, kv.least), (vec![all(4)], vec![]), "{more}");
-            assert!(kv.unsure.is_some(), "{more}");
+            assert!(kv.unsure.is_some() && kv.state, "{more}");
         }
         let window = json!({ "sliding_window": 1024 });
         let kv = read(small(window)).unwrap().kv;
         assert_eq!((kv.most, kv.least), (vec![all(4)], vec![last(4, 1024)]));
+        assert!(!kv.state);
         let off = json!({ "sliding_window": 1024, "use_sliding_window": false });
         assert_eq!(sure(off), [all(4)]);
     }
@@ -704,6 +913,80 @@ mod tests {
         sparse["index_head_dim"] = json!(128);
         let kv = read(small(sparse)).unwrap().kv;
         assert_eq!((kv.most, kv.least), (vec![one(1152 + 132)], vec![one(576)]));
+        assert_eq!(kv.of_type, None);
+        // A type that it declares may not be kept.
+        let mut declared = rank("deepseek_v3");
+        declared["quantization_config"] =
+            json!({ "quant_method": "modelopt", "kv_cache_quant_algo": "FP8" });
+        let kv = read(small(declared)).unwrap().kv;
+        assert_eq!((kv.most, kv.least), (vec![one(1152)], vec![one(576)]));
+        assert_eq!(kv.of_type, None);
+    }
+
+    #[test]
+    fn the_cache_is_of_the_type_that_the_checkpoint_declares() {
+        let float =
+            |bits, dynamic| json!({ "type": "float", "num_bits": bits, "dynamic": dynamic });
+        let modelopt =
+            |name: &str, value: Value| json!({ "quant_method": "modelopt", name: value });
+        let older = |algo: &str| {
+            json!({ "producer": { "name": "modelopt" },
+                "quantization": { "quant_algo": "FP8", "kv_cache_quant_algo": algo } })
+        };
+        let tensors = |scheme: Value| json!({ "quant_method": "compressed-tensors", "kv_cache_scheme": scheme });
+        let (whole, fp8, nvfp4) = (
+            Some(CacheType::Bits16),
+            Some(CacheType::Fp8),
+            Some(CacheType::Nvfp4),
+        );
+        for (declares, of_type) in [
+            (older("FP8"), fp8),
+            (older("nvfp4"), nvfp4),
+            (older("INT8"), None),
+            (older(""), whole),
+            (modelopt("kv_cache_scheme", float(8, false)), fp8),
+            (modelopt("kv_cache_scheme", float(4, true)), nvfp4),
+            (modelopt("kv_cache_scheme", float(8, true)), None),
+            (modelopt("kv_cache_scheme", Value::Null), whole),
+            (tensors(float(8, false)), fp8),
+            (tensors(float(4, false)), None),
+            (tensors(Value::Null), whole),
+            // vLLM reads it for no other kind.
+            (
+                json!({ "quant_method": "gptq", "kv_cache_scheme": float(8, false) }),
+                whole,
+            ),
+        ] {
+            let kv = read(small(json!({ "quantization_config": declares.clone() })))
+                .unwrap()
+                .kv;
+            assert_eq!(kv.of_type, of_type, "{declares}");
+            let bytes = |of: &[Kept]| of[0].head_bytes;
+            let (least, most) = match of_type {
+                Some(CacheType::Bits16) => (HEAD, HEAD),
+                Some(CacheType::Fp8) => (HEAD / 2, HEAD / 2),
+                Some(CacheType::Nvfp4) => (72, 72),
+                None => (72, HEAD),
+            };
+            assert_eq!(
+                (bytes(&kv.least), bytes(&kv.most)),
+                (least, most),
+                "{declares}"
+            );
+            assert_eq!(kv.unsure.is_some(), of_type.is_none(), "{declares}");
+        }
+    }
+
+    #[test]
+    fn the_longest_length_is_the_one_that_vllm_takes() {
+        let longest = |more: Value| read(small(more)).unwrap().longest_context;
+        // Command R+ has both, and reads the longer one.
+        assert_eq!(longest(json!({ "model_max_length": 131_072 })), 131_072);
+        assert_eq!(longest(json!({ "model_max_length": 0 })), 65_536);
+        // Beside a text part, it says nothing of it.
+        let apart = json!({ "model_max_length": 131_072, "text_config": { "hidden_size": 512 } });
+        assert_eq!(longest(apart), 65_536);
+        assert_eq!(longest(json!({ "seq_length": 2_048 })), 2_048);
     }
 
     #[test]
@@ -760,6 +1043,15 @@ mod tests {
         assert_eq!(needs(ocr), (false, false));
     }
 
+    /// Some files list their MTP layers too, at the end.
+    #[test]
+    fn a_layer_type_past_the_last_layer_is_left_out() {
+        let types = ["full_attention"; 5];
+        assert_eq!(sure(json!({ "layer_types": types })), [all(4)]);
+        let read = read(small(json!({ "layer_types": types }))).unwrap();
+        assert_eq!(read.layer_types.len(), 4);
+    }
+
     #[test]
     fn a_file_that_cannot_be_used_says_what_is_wrong() {
         for (json, why) in [
@@ -803,14 +1095,15 @@ mod tests {
 
     #[test]
     fn a_model_described_in_another_way_is_no_fault_of_the_file() {
-        for more in [
-            json!({ "num_hidden_layers": null }),
-            json!({ "num_attention_heads": 0 }),
-            json!({ "num_key_value_heads": [2, 4] }),
-            json!({ "max_position_embeddings": null }),
-            json!({ "is_encoder_decoder": true }),
+        for (more, missing) in [
+            (json!({ "num_hidden_layers": null }), Missing::Memory),
+            (json!({ "num_attention_heads": 0 }), Missing::Memory),
+            (json!({ "num_key_value_heads": [2, 4] }), Missing::Memory),
+            (json!({ "is_encoder_decoder": true }), Missing::Memory),
+            (json!({ "max_position_embeddings": null }), Missing::Length),
         ] {
-            assert_eq!(read(small(more.clone())), Err(Unusable::Unclear), "{more}");
+            let read = read(small(more.clone()));
+            assert_eq!(read, Err(Unusable::Unclear(missing)), "{more}");
         }
     }
 }

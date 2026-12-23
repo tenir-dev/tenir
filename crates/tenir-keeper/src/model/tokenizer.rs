@@ -9,7 +9,7 @@ use std::fmt;
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
-use super::known;
+use super::{config, known};
 
 /// Whether the repository brings a tokenizer of its own.
 #[derive(Default)]
@@ -60,8 +60,9 @@ pub(super) fn needs_code(json: &[u8], model_type: Option<&str>) -> Result<bool, 
         auto_map: Brings,
         tokenizer_class: Option<String>,
     }
-    let raw: Raw = serde_json::from_slice(json)
-        .map_err(|_| "it does not say how the model reads text, as such a file does".to_owned())?;
+    let raw: Raw = config::parse(json).ok_or_else(|| {
+        "it does not say how the model reads text, as such a file does".to_owned()
+    })?;
     Ok(raw.auto_map.0 && !known::tokenizer(model_type, raw.tokenizer_class.as_deref()))
 }
 
@@ -84,6 +85,7 @@ mod tests {
         for none in [
             "{}",
             r#"{"auto_map":null}"#,
+            r#"{"model_max_length":Infinity}"#,
             r#"{"auto_map":{"AutoProcessor":"a.B","AutoTokenizer":null}}"#,
         ] {
             assert_eq!(needs(none, "x"), Ok(false), "{none}");
