@@ -4,24 +4,24 @@ expression: all
 ---
 ## an object store
 
-Tenir can read a model only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`.
+A model can come only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`.
 
 Change the file in this pull request, and Tenir looks again.
 
 <!-- tenir:model cannot -->
 
-status: Tenir cannot serve it as #1 declares it: Tenir can read a model only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`
+status: Tenir cannot serve it as #1 declares it: a model can come only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`
 
 
 ## a volume
 
-Tenir can read a model only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`.
+A model can come only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`.
 
 Change the file in this pull request, and Tenir looks again.
 
 <!-- tenir:model cannot -->
 
-status: Tenir cannot serve it as #1 declares it: Tenir can read a model only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`
+status: Tenir cannot serve it as #1 declares it: a model can come only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`
 
 
 ## too few GPUs

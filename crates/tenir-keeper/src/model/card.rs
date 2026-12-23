@@ -427,9 +427,7 @@ impl Card<'_> {
         let of = match room {
             Room::Left(_) => format!("up to {hold} {gpu} of {team}'s {share}"),
             Room::Taken => {
-                format!(
-                    "up to {hold} {gpu}, more than {team}'s other models leave of its {share}"
-                )
+                format!("up to {hold} {gpu}, more than {team}'s other models leave of its {share}")
             }
             Room::NoShare => format!("up to {hold} {gpu}, and the charter gives {team} none"),
         };

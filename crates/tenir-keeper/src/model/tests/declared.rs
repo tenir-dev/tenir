@@ -255,15 +255,12 @@ fn gate(input: &tenir_githost::local::GateInput<'_>) -> Gate {
 
 impl Desk {
     fn new(charter: &str, fake: Arc<Fake>) -> Self {
+        Self::on(&files(charter), fake)
+    }
+
+    fn on(record: &Files, fake: Arc<Fake>) -> Self {
         let dir = TempDir::new().unwrap();
-        LocalHost::create(
-            dir.path(),
-            &files(charter),
-            "tenir[bot]",
-            identity(),
-            Box::new(gate),
-        )
-        .unwrap();
+        LocalHost::create(dir.path(), record, "tenir[bot]", identity(), Box::new(gate)).unwrap();
         let keeper = Self::start(&dir, &fake);
         Self { dir, keeper, fake }
     }
@@ -932,6 +929,24 @@ async fn someone_who_is_not_on_the_team_is_told_once_and_nothing_is_read() {
     let said = desk.only(&change).await;
     assert!(said.starts_with("mallory is not a member of support in the charter"));
     assert_eq!(desk.fake.reads(), 0);
+}
+
+/// The keeper's own tick reaches the declared models, among all that it does.
+#[tokio::test]
+async fn a_whole_tick_posts_the_card() {
+    // Without a platform there is nothing rendered that a tick would mend
+    // first.
+    let mut record = files(CHARTER);
+    record.retain(|path, _| path.starts_with("charter/"));
+    let desk = Desk::on(&record, Fake::qwen());
+    let change = desk.assistant();
+    let status = desk.keeper.tick().await;
+    let failed = matches!(status, crate::Status::Failed { .. });
+    assert!(!failed, "{status:?}");
+    let said = desk.only(&change).await;
+    assert!(said.starts_with("```text\nsupport-assistant · proposed\n"));
+    desk.keeper.tick().await;
+    assert_eq!(desk.only(&change).await, said);
 }
 
 /// Hugging Face that never answers takes a moment of each tick, and no more.

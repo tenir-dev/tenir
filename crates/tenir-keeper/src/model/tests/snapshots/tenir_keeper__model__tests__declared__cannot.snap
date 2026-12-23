@@ -125,13 +125,13 @@ status: Tenir cannot serve it as #1 declares it: the longest prompt of 399,000 t
 
 ## no answer from Hugging Face
 
-Hugging Face gave no answer about `Qwen/Qwen3.6-27B-FP8` that Tenir can use; nothing is wrong with what you declared, and it is worth asking again in a few minutes.
+Hugging Face gave no answer about `Qwen/Qwen3.6-27B-FP8` that Tenir can use.
 
-Tenir asks again by itself: there is nothing for you to do.
+Nothing is wrong with what you declared. Tenir asks again by itself: there is nothing for you to do.
 
 <!-- tenir:model waits -->
 
-status: Tenir has not read it yet in #1: Hugging Face gave no answer about `Qwen/Qwen3.6-27B-FP8` that Tenir can use; nothing is wrong with what you declared, and it is worth asking again in a few minutes
+status: Tenir has not read it yet in #1: Hugging Face gave no answer about `Qwen/Qwen3.6-27B-FP8` that Tenir can use
 
 
 ## no GPU in the charter

@@ -14,7 +14,7 @@ Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99%
                  documents: the first token within 5 s, then one every 80 ms, for 95% of calls
                  batch: answered when there is room, refused first when there is not
 Longest call:    100,352 tokens, prompt and answer together, for documents; a longer one is refused
-May use:         up to 1 nvidia-h100-80gb, and support's other models leave too few of its 1: 1 to serve
+May use:         up to 1 nvidia-h100-80gb, more than support's other models leave of its 1: 1 to serve
 Read:            28.8 GiB of weights, as the model's files say
 Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
 Still to prove:  every promise above, on 1 GPU, before a caller is let in
@@ -190,13 +190,13 @@ Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99%
                  documents: the first token within 5 s, then one every 80 ms, for 95% of calls
                  batch: answered when there is room, refused first when there is not
 Longest call:    100,352 tokens, prompt and answer together, for documents; a longer one is refused
-May use:         up to 1 nvidia-h100-80gb, and support's other models leave too few of its 1: 1 to serve
+May use:         up to 1 nvidia-h100-80gb, more than support's other models leave of its 1: 1 to serve
 Read:            28.8 GiB of weights, as the model's files say
 Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
 Still to prove:  every promise above, on 1 GPU, before a caller is let in
                  within support's 12 GPU-hours a week for proofs
 In the way:      with support's other models it may hold 2 nvidia-h100-80gb, and the charter gives support's models 1 for all of them (allocations.support.gpus): none is left for this one, so ask ops to give support more in the charter, and authority.allocation is never
-Ops later:       change `platform-install` in the charter: it lets nobody install what serves models
+Ops later:       change authority.platform-install in the charter: it lets nobody install what serves models
 Asks you first:  before it changes the model, its revision, a promise or who may call it
 Not covered:     whether its answers are good: add scenarios to have that checked
                  calls without the header: they are answered, and promised nothing
@@ -205,7 +205,7 @@ Runs on:         KServe · llm-d router · vLLM · Tenir's door · no sandbox
 
 Tenir filled in the commit, the name its callers send and the GPUs it may hold. The rest is as you wrote it.
 
-It cannot be accepted while something is in the way. Or change the file in this pull request, and Tenir posts a new card.
+It cannot be accepted while something is in the way. Once that is settled, or the file changes in this pull request, Tenir posts a new card.
 
 
 ## a copy on two smaller GPUs, too close to tell
@@ -222,7 +222,7 @@ Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99%
 Longest call:    100,352 tokens, prompt and answer together, for documents; a longer one is refused
 May use:         up to 4 nvidia-h100-80gb of support's 6: 2 to serve, 2 to try a new version beside it
 Read:            28.8 GiB of weights, as the model's files say
-Estimated:       it may be too big: the GPU memory left for its calls is too close to tell, and its first run will
+Estimated:       it may not fit: the model's files leave it too close to tell, and its first run will
 Still to prove:  every promise above, on 2 GPUs, before a caller is let in
                  within support's 12 GPU-hours a week for proofs
 Ops later:       approve the install of what serves models, which the platform does not have yet

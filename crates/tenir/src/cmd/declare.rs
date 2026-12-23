@@ -149,6 +149,11 @@ impl What {
             .map(|c| Caller::parse(c).map_err(|e| anyhow!("--caller: {e}")))
             .collect::<anyhow::Result<Vec<_>>>()?;
         if let Some(source) = &args.model {
+            if !source.contains("://") {
+                bail!(
+                    "--model: {source} does not say where the model is: write it as hf://owner/model"
+                );
+            }
             let source = ModelSource::parse(source).map_err(|e| anyhow!("--model: {e}"))?;
             let name = match name {
                 Some(name) => name,
@@ -372,21 +377,49 @@ mod tests {
             traffic.to_str().unwrap(),
         ])
         .unwrap();
-        insta::assert_snapshot!(file(&what), @"");
+        insta::assert_snapshot!(file(&what), @r#"
+        # Declared with tenir declare. Tenir reads the model's files and posts the rest of this file in its card.
+        kind: Workload
+        version: v1alpha1
+        type: model
+        team: support
+        model:
+          source: hf://Qwen/Qwen3.6-27B-FP8
+        serve:
+          callers: ["growth/triage", "pod:support-apps/assistant"]
+        traffic:
+          # What the assistant sends.
+          chat:
+            shape: { prompt: 2300, output: 250 }
+            slo: { ttft: 1s, tpot: 50ms, goodput: 99% }
+
+          batch:
+            shape: { prompt: 1500, output: 120 }
+            sheddable: true
+        "#);
         let workload: Workload = from_yaml(&file(&what)).unwrap();
         // What is left is Tenir's to fill in.
         assert_eq!(workload.completeness(0), Completeness::Declared);
         let classes = workload.model.unwrap().traffic;
-        assert_eq!(classes.names().collect::<Vec<_>>(), ["chat", "batch"]);
+        let classes: Vec<&str> = classes.names().map(Name::as_str).collect();
+        assert_eq!(classes, ["chat", "batch"]);
     }
 
     #[test]
     fn a_model_is_declared_with_its_source_alone() {
         let what = read(&["--model", "hf://Qwen/Qwen3.6-27B-FP8:main"]).unwrap();
-        insta::assert_snapshot!(file(&what), @"");
+        insta::assert_snapshot!(file(&what), @"
+        # Declared with tenir declare. Tenir reads the model's files and posts the rest of this file in its card.
+        kind: Workload
+        version: v1alpha1
+        type: model
+        team: support
+        model:
+          source: hf://Qwen/Qwen3.6-27B-FP8:main
+        ");
         let change = what.change().unwrap();
         assert_eq!(change.branch, "declare/support/qwen3-6-27b-fp8");
-        insta::assert_snapshot!(change.body, @"");
+        insta::assert_snapshot!(change.body, @"Declared with `tenir declare --model` from `hf://Qwen/Qwen3.6-27B-FP8:main`. Tenir reads the model's files, without a GPU, and posts its card here with the rest of the workload file, which `tenir accept` commits in your name. What only you can say, it asks for here first.");
     }
 
     #[test]
@@ -420,7 +453,15 @@ mod tests {
                     .unwrap_err(),
             );
         }
-        insta::assert_snapshot!(all.join("\n"), @"");
+        insta::assert_snapshot!(all.join("\n"), @"
+        the traffic file holds what comes under `traffic:` in the workload file: leave that line out, and start with a class, such as `chat:`
+        the traffic file has no class of calls: start with one, such as `chat:`
+        the traffic file would not read: traffic.chat.shape: it lacks output, how long an answer is in tokens: write output: 300, or your own number
+        the name a-name-that-is-longer-than-thirty is 33 characters: a model's name has at most 30; give another with --name
+        s3://acme/y: a model can come only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`
+        pvc://acme/y: a model can come only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`
+        --model: Qwen/Qwen3-8B does not say where the model is: write it as hf://owner/model
+        ");
 
         // An image and a model are not declared together, and neither is
         // left out.

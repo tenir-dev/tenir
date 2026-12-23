@@ -2376,10 +2376,11 @@ fn the_verdict_takes_a_new_ax_commit_for_a_platform_upgrade_that_a_restore_undoe
     assert_eq!(classified[0].undo, Some(UndoKind::Restore));
 }
 
-/// The keeper reads the crews' webhook Secrets the charter names, and no
-/// other: its Role names them, and holds no Secret at all without them.
+/// The keeper reads the Secrets the charter names for the crews' webhooks and
+/// for the models' files, and no other: its Role names them, and holds no
+/// Secret at all without them.
 #[test]
-fn the_keeper_reads_only_the_webhook_secrets_the_charter_names() {
+fn the_keeper_reads_only_the_secrets_the_charter_names() {
     let packs = Index::builtin().expect("the packs in packs/ load");
     let tenir = packs.get("tenir").expect("the tenir pack");
     let charter = std::fs::read(

@@ -131,7 +131,7 @@ pub(super) fn needed(bytes: u64) -> String {
 }
 
 /// What there is, rounded down.
-pub(super) fn there(bytes: u64) -> String {
+fn there(bytes: u64) -> String {
     gib(u128::from(bytes) * 10 / (1 << 30))
 }
 
