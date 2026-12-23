@@ -488,9 +488,7 @@ func (w *world) counter(route string) int {
 func (w *world) noPods(e *envoy, f *files) {
 	chat := call{path: chatPath, token: w.pod("support-apps", "assistant")}
 	if w.native == "" {
-		if err := w.name(w.versions[2]); err != nil {
-			check(false, "the names go: %v", err)
-		}
+		w.name(w.versions[2])
 	} else {
 		empty, err := w.files()
 		if err != nil {
@@ -511,7 +509,7 @@ func (w *world) noPods(e *envoy, f *files) {
 	check(gone, "with no ready pod, no request is answered after %s", took.Round(100*time.Millisecond))
 	refused("no pod is ready", a, 503, "no_pod_ready")
 	if w.native == "" {
-		_ = w.name(w.versions...)
+		w.name(w.versions...)
 	} else {
 		_ = e.placeRoutes(f)
 	}

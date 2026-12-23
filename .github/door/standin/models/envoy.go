@@ -331,7 +331,7 @@ func (e *envoy) command(what string, args []string) *exec.Cmd {
 	mount := func(at string) string { return filepath.Join(e.dir, at) + ":/" + at }
 	return exec.Command("docker", append([]string{
 		"run", "--rm", "--name", "models-door-" + what, "--network", "host", "--user", "65532", "--memory", "1g",
-		"-v", e.w.hostsFile + ":/etc/hosts:ro",
+		"-v", e.w.resolvConf + ":/etc/resolv.conf:ro",
 		"-v", mount("etc/door"), "-v", mount("etc/door-routes"), "-v", mount("run/door/serving"), "-v", mount("run/door/admin"),
 		"--entrypoint", e.w.door.command[0], e.w.door.image,
 	}, args...)...)

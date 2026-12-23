@@ -22,7 +22,6 @@ import (
 	"math/big"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -45,17 +44,18 @@ func (v *version) name() string { return v.model + "-" + v.id }
 
 // The world is what the door talks to and the ways to talk to the door.
 type world struct {
-	door      *rendered
-	dir, out  string
-	native    string
-	hostsFile string
-	pki       *pki
-	versions  []*version
-	keys      *http.Server
-	key       *rsa.PrivateKey
-	stranger  *rsa.PrivateKey
-	client    *http.Client
-	client2   *http.Client
+	door       *rendered
+	dir, out   string
+	native     string
+	names      names
+	resolvConf string
+	pki        *pki
+	versions   []*version
+	keys       *http.Server
+	key        *rsa.PrivateKey
+	stranger   *rsa.PrivateKey
+	client     *http.Client
+	client2    *http.Client
 	// The ports of the door, its status and its keys. This machine's own
 	// may be taken when Envoy runs outside a container.
 	https, statusPort, keysPort int
@@ -209,8 +209,9 @@ func newWorld(door *rendered, dir, out, native string) (*world, error) {
 		v.router.pick = v.pods[0].address
 		w.versions = append(w.versions, v)
 	}
-	w.hostsFile = filepath.Join(dir, "hosts")
-	if err := w.name(w.versions...); err != nil {
+	w.name(w.versions...)
+	w.resolvConf = filepath.Join(dir, "resolv.conf")
+	if err := w.names.serve(w.resolvConf); err != nil {
 		return nil, err
 	}
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -222,21 +223,23 @@ func newWorld(door *rendered, dir, out, native string) (*world, error) {
 	return w, nil
 }
 
-// name writes the names that the cluster's DNS would answer: each router's,
-// and each ready pod's of the versions given.
-func (w *world) name(ready ...*version) error {
-	lines := []string{"127.0.0.1 localhost"}
+// name sets what the cluster's DNS answers: each router's name, and each ready
+// pod of the versions given.
+func (w *world) name(ready ...*version) {
+	services := map[string][]string{}
+	add := func(service, at string) {
+		address, _, _ := net.SplitHostPort(at)
+		services[service+".tenir-models-support.svc"] = append(services[service+".tenir-models-support.svc"], address)
+	}
 	for _, v := range w.versions {
-		address, _, _ := net.SplitHostPort(v.router.questions.address)
-		lines = append(lines, fmt.Sprintf("%s %s-router.tenir-models-support.svc", address, v.name()))
+		add(v.name()+"-router", v.router.questions.address)
 	}
 	for _, v := range ready {
 		for _, p := range v.pods {
-			address, _, _ := net.SplitHostPort(p.address)
-			lines = append(lines, fmt.Sprintf("%s %s-pods.tenir-models-support.svc", address, v.name()))
+			add(v.name()+"-pods", p.address)
 		}
 	}
-	return os.WriteFile(w.hostsFile, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
+	w.names.set(services)
 }
 
 // files is the door's files as this run can use them: as rendered in a
