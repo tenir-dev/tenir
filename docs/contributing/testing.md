@@ -58,7 +58,9 @@ With `TENIR_SUITE_ISSUER` set to an `https` address that the cluster's pods reac
 
 Requirements: Docker with at least 6 CPUs and 8 GiB of memory, kind and kubectl. A full run takes about an hour and a half. The `suite` workflow runs chosen scenarios on GitHub's runners on demand, in jobs of their own: the scenarios that need one node in one job, on a cluster of one node, or of two when its input `nodes` is 2 and the run names its scenarios; `agent-first`, `agent-sessions`, `agent-fault-worker`, `agent-version` and `agent-remove-tenir` in one job on two nodes, one after another on the platform `agent-first` builds; and `agent-upgrade` and `agent-called-by-task` each in a job of its own on two nodes. A run that names no scenario on one node leaves the seven agent scenarios out, as the [suite's README](../../suite/README.md) says.
 
-A runner has 4 CPUs, and `rebuild-from-record` fails on every one: it builds a second cluster of one node on the same machine, and a whole platform asks for about 6 CPUs. On 0.9.0's code, with kind clusters of two nodes, the other 25 scenarios passed there; `rebuild-from-record` has no recorded pass on GitHub's runners.
+A runner has 4 CPUs, and a node offers what its machine has. A whole platform with its pool of workers asks for about 6 CPUs, so a scenario that builds one, as `build-from-empty`, `first-task` and `rebuild-from-record` do, needs `nodes=2` there: on one node the workers find no room, and the keeper undoes the build. Every node offers the machine's CPUs again, so two of them have room for it.
+
+A run that names no scenario on one node is no full run. The run that tries everything, on a release candidate, is its acceptance: every scenario, with the clusters each needs, the live tests and the console scenario, each group of them on a machine of its own, and one table at the end. [Releasing](releasing.md) says how to run it and read it, and [`suite/acceptance/groups.yaml`](../../suite/acceptance/groups.yaml) which machine runs what.
 
 `conflict-allocation` and `engine-eval` also need the node's kernel to count memory pressure (PSI), so that a run killed for memory is known as such. Where the kernel does not, the suite reports the two as not run, with the reason, runs the rest, and exits with 3 rather than 0; the [suite's README](../../suite/README.md) says why and what the statuses mean.
 
@@ -124,7 +126,7 @@ A run takes over an hour. It shows what `tenir onboard` prints, then a summary:
 
 Its logs pass through the secret filter. It exits with 0 once the task is kept, with 1 when it is not, and with 2 when it could not start, before it changed anything.
 
-A run renews the seed's sign-in once that sign-in is eight hours old. GitHub takes each refresh token once, so the seed keeps the new one. A registry keeps the images that a run copied, so a second run to the same one takes less time than a first. A release's acceptance run ends with this test, with `TENIR_ONBOARD_SEED` and `TENIR_ONBOARD_RESET` set.
+A run renews the seed's sign-in once that sign-in is eight hours old. GitHub takes each refresh token once, so the seed keeps the new one. A registry keeps the images that a run copied, so a second run to the same one takes less time than a first. A release's acceptance runs this test as its check `onboarding`, and with the sample images its agent part as `onboarding-agent`; [Releasing](releasing.md#what-the-keys-part-needs) says what they need.
 
 ### The agent part
 

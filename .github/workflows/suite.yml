@@ -6,15 +6,9 @@ name: suite
 # Substrate's own script, and the scenarios named, or all of them. It runs
 # only when someone starts it: a few scenarios take an hour, all of them several.
 #
-# With candidate set, it runs the cluster half of a release's acceptance
-# before the tag, `suite/acceptance.sh --candidate <run> --only cluster`:
-# the candidate's Linux CLI and image, from a manual run of the release
-# workflow on this commit with candidate set, then every scenario of a full
-# run, the live tests but the contract test, and the console, in this
-# runner's Chrome. This runner's kernel counts memory pressure, which two
-# scenarios need. Scenarios named with it rehearse those alone, which is no
-# acceptance. The acceptance's logs, through Tenir's secret filter, are kept
-# as the artifact acceptance-logs.
+# With candidate set, it runs that candidate's acceptance instead, the whole
+# of acceptance.yml, and ends with its table. Scenarios named with it are
+# tried alone, which accepts nothing.
 on:
   workflow_dispatch:
     inputs:
@@ -23,7 +17,7 @@ on:
         required: false
         default: ""
       candidate:
-        description: The ID of a manual run of the release workflow on this commit, with candidate set, whose acceptance to run. Empty runs the scenarios on this checkout.
+        description: The ID of a manual run of the release workflow on this commit, with candidate set. Its whole acceptance runs, or the scenarios named alone, and ends with one table. Empty runs the scenarios on this checkout.
         required: false
         default: ""
       nodes:
@@ -47,7 +41,7 @@ permissions:
 # run shares nothing with another: each has its own runner and makes its own
 # kind cluster. So the runs of two branches go side by side. A second run of
 # one branch waits for the first, and a third takes the second's place in
-# the wait. A candidate's acceptance keeps the one group it had.
+# the wait. All candidates share one line.
 concurrency:
   group: ${{ inputs.candidate != '' && 'suite' || format('suite-{0}', github.ref) }}
   cancel-in-progress: false
@@ -56,6 +50,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  acceptance:
+    if: inputs.candidate != ''
+    uses: ./.github/workflows/acceptance.yml
+    with:
+      candidate: ${{ inputs.candidate }}
+      scenarios: ${{ inputs.scenarios }}
+
   # Which clusters the run needs. Every scenario but agent-first runs on one
   # node, in the job "one node". agent-first's platform does not fit one
   # node of this runner (suite/cluster/substrate-nodes.patch), so it runs in
@@ -73,14 +74,14 @@ jobs:
   # others, whenever the list names it or names nothing.
   # agent-called-by-task builds a platform of its own too, with an agent and
   # AX for a task that calls it, so it runs in a fourth job, "two nodes,
-  # agent-called-by-task", on the same terms. A candidate's
-  # acceptance runs on one node, as before. With the input nodes set to 2,
+  # agent-called-by-task", on the same terms. With the input nodes set to 2,
   # the job for the scenarios that need one node only makes a cluster of two
   # instead: on this runner one node counts 4 CPUs, and a platform built with
   # Agent Substrate's database and a pool of four workers asks for more, so
   # its workers stay pending. The workflow is green when every job it
   # started is.
   plan:
+    if: inputs.candidate == ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -89,14 +90,13 @@ jobs:
       - id: plan
         env:
           SCENARIOS: ${{ inputs.scenarios }}
-          CANDIDATE: ${{ inputs.candidate }}
           NODES: ${{ inputs.nodes }}
         run: |
           read -r -a chosen <<< "${SCENARIOS}"
           # The cluster of the scenarios that need one node only: one node,
-          # or two when the run asks for it and is no acceptance.
+          # or two when the run asks for it.
           others_nodes=1
-          if [[ -z "${CANDIDATE}" && "${NODES}" == 2 ]]; then others_nodes=2; fi
+          if [[ "${NODES}" == 2 ]]; then others_nodes=2; fi
           # With no list the suite would run every scenario on those two
           # nodes, the agents' ones too, which have jobs of their own.
           if ((others_nodes == 2 && ${#chosen[@]} == 0)); then
@@ -107,28 +107,26 @@ jobs:
           two=false
           upgrade=false
           task=false
-          if [[ -z "${CANDIDATE}" ]]; then
-            if ((${#chosen[@]} == 0)); then
-              two=true
-              upgrade=true
-              task=true
-            else
-              others=0
-              rest=()
-              for name in "${chosen[@]}"; do
-                if [[ "${name}" == agent-first || "${name}" == agent-sessions || "${name}" == agent-fault-worker || "${name}" == agent-version || "${name}" == agent-remove-tenir ]]; then two=true
-                elif [[ "${name}" == agent-upgrade ]]; then upgrade=true
-                elif [[ "${name}" == agent-called-by-task ]]; then task=true
-                else
-                  others=$((others + 1))
-                  rest+=("${name}")
-                fi
-              done
-              ((others > 0)) || one=false
-              # On two nodes the suite would run the agents' scenarios of the
-              # list too, which have jobs of their own: leave them out.
-              if ((others_nodes == 2)); then SCENARIOS="${rest[*]}"; fi
-            fi
+          if ((${#chosen[@]} == 0)); then
+            two=true
+            upgrade=true
+            task=true
+          else
+            others=0
+            rest=()
+            for name in "${chosen[@]}"; do
+              if [[ "${name}" == agent-first || "${name}" == agent-sessions || "${name}" == agent-fault-worker || "${name}" == agent-version || "${name}" == agent-remove-tenir ]]; then two=true
+              elif [[ "${name}" == agent-upgrade ]]; then upgrade=true
+              elif [[ "${name}" == agent-called-by-task ]]; then task=true
+              else
+                others=$((others + 1))
+                rest+=("${name}")
+              fi
+            done
+            ((others > 0)) || one=false
+            # On two nodes the suite would run the agents' scenarios of the
+            # list too, which have jobs of their own: leave them out.
+            if ((others_nodes == 2)); then SCENARIOS="${rest[*]}"; fi
           fi
           clusters="$(jq -cn --arg scenarios "${SCENARIOS}" --argjson one "${one}" --argjson two "${two}" --argjson upgrade "${upgrade}" --argjson task "${task}" --argjson others "${others_nodes}" '
             [ (if $one then {name: (if $others == 2 then "two nodes, the others" else "one node" end), nodes: $others, scenarios: $scenarios} else empty end),
@@ -146,8 +144,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.clusters) }}
     runs-on: ubuntu-latest
-    # Every scenario of a full run, on this runner's two CPUs, with the live
-    # tests and the console after them, takes hours. GitHub stops a job at six.
+    # Every scenario of a full run takes hours. GitHub stops a job at six.
     timeout-minutes: 330
     steps:
       # Two scenarios need the kernel to count memory pressure (PSI), so the
@@ -188,7 +185,6 @@ jobs:
       # status 3: that alone is no failure here, since the two-node job of
       # this run runs it. Any other scenario not run still fails the job.
       - name: The suite
-        if: inputs.candidate == ''
         env:
           GOTOOLCHAIN: auto
           SCENARIOS: ${{ matrix.scenarios }}
@@ -221,7 +217,7 @@ jobs:
       # which runs on agent-first's platform after it.
       - name: The traces of agent-first, checked for secrets
         id: agent-first-traces
-        if: always() && inputs.candidate == '' && matrix.nodes == 2 && hashFiles('suite/.tmp/agent-first/summary.txt') != ''
+        if: always() && matrix.nodes == 2 && hashFiles('suite/.tmp/agent-first/summary.txt') != ''
         run: |
           target="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)"
           "${target}/suite/tenir-suite" --mask-traces suite/.tmp/agent-first
@@ -243,7 +239,7 @@ jobs:
       # agent-upgrade only when nothing is left.
       - name: The traces of agent-upgrade, checked for secrets
         id: agent-upgrade-traces
-        if: always() && inputs.candidate == '' && matrix.nodes == 2 && hashFiles('suite/.tmp/agent-upgrade/summary.txt') != ''
+        if: always() && matrix.nodes == 2 && hashFiles('suite/.tmp/agent-upgrade/summary.txt') != ''
         run: |
           target="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)"
           "${target}/suite/tenir-suite" --mask-traces suite/.tmp/agent-upgrade
@@ -265,7 +261,7 @@ jobs:
       # the artifact agent-called-by-task only when nothing is left.
       - name: The traces of agent-called-by-task, checked for secrets
         id: agent-called-by-task-traces
-        if: always() && inputs.candidate == '' && matrix.nodes == 2 && hashFiles('suite/.tmp/agent-called-by-task/summary.txt') != ''
+        if: always() && matrix.nodes == 2 && hashFiles('suite/.tmp/agent-called-by-task/summary.txt') != ''
         run: |
           target="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)"
           "${target}/suite/tenir-suite" --mask-traces suite/.tmp/agent-called-by-task
@@ -281,39 +277,19 @@ jobs:
           path: suite/.tmp/agent-called-by-task
           retention-days: 30
           if-no-files-found: error
-      # A rehearsal that passed ends with 3: it is no acceptance, and no
-      # failure either.
-      - name: The candidate's acceptance, its cluster half
-        if: inputs.candidate != '' && matrix.nodes == 1
-        env:
-          GOTOOLCHAIN: auto
-          GH_TOKEN: ${{ github.token }}
-          CANDIDATE: ${{ inputs.candidate }}
-          TENIR_ACCEPTANCE_SCENARIOS: ${{ inputs.scenarios }}
-          TENIR_ACCEPTANCE_LOGS: ${{ runner.temp }}/acceptance-logs
-          TENIR_SUITE_CHROME: /usr/bin/google-chrome
-        run: |
-          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-          code=0
-          suite/acceptance.sh "v${version}" --candidate "${CANDIDATE}" --only cluster || code=$?
-          if [[ "${code}" == 3 ]]; then
-            echo "::notice title=rehearsal::Only the scenarios named ran: no acceptance."
-            exit 0
-          fi
-          exit "${code}"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && inputs.candidate != ''
-        with:
-          name: acceptance-logs
-          path: ${{ runner.temp }}/acceptance-logs
-          retention-days: 30
-          if-no-files-found: warn
+      # A job that reaches its time limit is cancelled, and says no less.
       - name: The cluster, when the suite failed
-        if: failure()
+        if: failure() || cancelled()
         run: |
-          for kubeconfig in suite/.tmp/kubeconfig suite/.tmp-acceptance/kubeconfig; do
-            [[ -f "${kubeconfig}" ]] || continue
-            kubectl --kubeconfig "${kubeconfig}" get pods -A -o wide || true
-            kubectl --kubeconfig "${kubeconfig}" get events -A --sort-by=.lastTimestamp | tail -n 100 || true
-            kubectl --kubeconfig "${kubeconfig}" -n argocd get applications -o yaml || true
-          done
+          export KUBECONFIG=suite/.tmp/kubeconfig
+          if [[ -f "${KUBECONFIG}" ]]; then
+            kubectl get pods -A -o wide || true
+            kubectl get events -A --sort-by=.lastTimestamp | tail -n 100 || true
+            kubectl -n argocd get applications -o yaml || true
+            kubectl get jobs -A -o json \
+              | jq -r '.items[] | select(any(.status.conditions[]?; .type == "Failed")) | "\(.metadata.namespace) \(.metadata.name)"' \
+              | while read -r namespace job; do
+                  echo "the failed Job ${namespace}/${job}:"
+                  kubectl -n "${namespace}" logs "job/${job}" --tail=100 || true
+                done
+          fi

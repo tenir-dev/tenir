@@ -25,7 +25,7 @@ use tenir_keeper::state::{Report, Shared, WorkloadState, WorkloadView};
 use tenir_keeper::trial::{ClusterTrials, TrialSettings};
 use tenir_keeper::{Status, draft};
 
-use super::common;
+use super::{NOT_BUILT, common};
 use crate::cluster::{Cluster, PortForward};
 use crate::keeper::{drive, tick_once};
 
@@ -261,7 +261,8 @@ impl<'c> Setup<'c> {
             common::first_task_files()?,
             true,
             common::ArgoImages::Running,
-        )?;
+        )
+        .context(NOT_BUILT)?;
         // The keeper borrows the reader for as long as the scenario runs.
         // The keeper's code acts as the keeper's own account.
         let reader: &'static Reader = Box::leak(Box::new(cluster.keeper_reader().await?));
@@ -421,7 +422,8 @@ impl<'c> Setup<'c> {
             "avery",
             Duration::from_secs(3600),
         )
-        .await?;
+        .await
+        .context(NOT_BUILT)?;
         wait_standin(self.cluster)?;
         println!("  the stand-in runs at https://{STANDIN_HOST}");
         credential(self.cluster).await?;

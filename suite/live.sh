@@ -86,18 +86,33 @@ else
   docker build --quiet -t "${registry}/tenir/samples/echo:suite" fixtures/agents/echo >/dev/null
   docker push --quiet "${registry}/tenir/samples/echo:suite" >/dev/null
   echo_image="${registry}/tenir/samples/echo@$(crane digest "${registry}/tenir/samples/echo:suite")"
-  crane copy "${python_upstream}" "${registry}/tenir/samples/python:3.12-slim" >/dev/null
+  # The same image, by its digest, from whichever registry gives it: each
+  # limits what one address may read.
+  copied=""
+  for library in docker.io/library public.ecr.aws/docker/library mirror.gcr.io/library; do
+    if crane copy "${library}/${python_upstream#docker.io/library/}" "${registry}/tenir/samples/python:3.12-slim" >/dev/null; then
+      copied=yes
+      break
+    fi
+  done
+  [[ -n "${copied}" ]] || { echo "no registry gives the image ${python_upstream}" >&2; exit 1; }
   python_image="${registry}/tenir/samples/python@${python_upstream#*@}"
   pinned="$(sed -n 's/^  runnerLayer: //p' packs/ax/pack.yaml)"
   tagged="${pinned%@*}"
   runner="${registry}/tenir/ax-runner-layer:${tagged##*:}@${pinned#*@}"
-  [[ "$(crane digest "${runner%@*}")" == "${pinned#*@}" ]] \
+  # The suite copies a pack's image by its digest, and gives it no tag.
+  crane digest "${registry}/tenir/ax-runner-layer@${pinned#*@}" >/dev/null 2>&1 \
     || { echo "the runner layer ${pinned} is not in ${registry}/tenir: run the suite's scenarios first" >&2; exit 1; }
   # The wrapped image, and the original it was made from: the Python image
   # for this machine's architecture, pinned, as the record names it.
   made="$("${tenir}" wrap --runner "${runner}" --to "${registry}/tenir" --json "${python_image}")"
   wrapped="$(jq -r .wrapped <<<"${made}")"
   python_image="$(jq -r .original <<<"${made}")"
+  # A worker of Agent Substrate fetches a run's image from its own pod, where
+  # localhost is the pod: it needs the registry's address on the cluster's
+  # network.
+  inside="$("${suite}/cluster/registry-address.sh" "${cluster}")"
+  wrapped="${inside}/${wrapped#*/}"
   echo "the Tenir image: ${image}"
   echo "the Python image: ${python_image}, wrapped as ${wrapped}"
   echo "the echo image: ${echo_image}"
@@ -115,6 +130,12 @@ else
 
   cluster_env=(TENIR_TEST_KUBECONFIG="${KUBECONFIG}" TENIR_TEST_CONTEXT="${context}")
   wrap_env=(TENIR_TEST_REGISTRY_PATH="${registry}/tenir" TENIR_TEST_WRAP_ENDPOINT="${registry}=http://kind-registry:5000")
+  # A charter whose tasks run names the registry so too. The trial's Jobs
+  # reach it there, and the declared image, named as this machine names it, by
+  # the registry's name in the cluster.
+  charter_env=(TENIR_TEST_REGISTRY_PATH="${inside}/tenir"
+    TENIR_TEST_WRAP_ENDPOINT="${registry}=http://kind-registry:5000,${inside}=http://${inside}"
+    TENIR_TEST_HOST_ENDPOINT="${inside}=http://${registry}")
   placed_env=(TENIR_TEST_AX="${ax}" TENIR_TEST_TENIR_IMAGE="${image}"
     TENIR_TEST_WRAPPED_IMAGE="${wrapped}" TENIR_TEST_WORKLOAD_IMAGE="${python_image}")
 
@@ -136,8 +157,8 @@ else
     "run_room|tenir-keeper|run_room_live|${cluster_env[*]} ${placed_env[*]}"
     "schedule|tenir-keeper|schedule_live|${cluster_env[*]} ${placed_env[*]}"
     "wrap_job|tenir-keeper|wrap_job|${cluster_env[*]} TENIR_TEST_TENIR_IMAGE=${image} TENIR_TEST_WRAP_IMAGE=${python_image} TENIR_TEST_WRAP_RUNNER=${runner} TENIR_TEST_WRAP_TO=${registry}/tenir ${wrap_env[*]}"
-    "accept|tenir-keeper|accept_live|${cluster_env[*]} TENIR_TEST_AX=${ax} TENIR_TEST_TENIR_IMAGE=${image} TENIR_TEST_WORKLOAD_IMAGE=${echo_image} ${wrap_env[*]}"
-    "trial|tenir-keeper|trial_live|${cluster_env[*]} TENIR_TEST_AX=${ax} TENIR_TEST_TENIR_IMAGE=${image} TENIR_TEST_TRIAL_IMAGE=${echo_image} ${wrap_env[*]}"
+    "accept|tenir-keeper|accept_live|${cluster_env[*]} TENIR_TEST_AX=${ax} TENIR_TEST_TENIR_IMAGE=${image} TENIR_TEST_WORKLOAD_IMAGE=${echo_image} ${charter_env[*]}"
+    "trial|tenir-keeper|trial_live|${cluster_env[*]} TENIR_TEST_AX=${ax} TENIR_TEST_TENIR_IMAGE=${image} TENIR_TEST_TRIAL_IMAGE=${echo_image} ${charter_env[*]}"
     "engine|tenir-keeper|engine_live|${cluster_env[*]} TENIR_TEST_TENIR_IMAGE=${image} TENIR_TEST_WORKLOAD_IMAGE=${python_image}"
   )
 fi
@@ -158,6 +179,15 @@ settled() {
   done
   echo "namespaces are still being removed after three minutes" >&2
   return 1
+}
+
+# Why a test failed, in one line: what its panic said, which stands under the
+# line that says where, or its first error, or its last word.
+why() {
+  local said
+  said="$(grep -m1 -A1 'panicked at' "$1" | tail -n1 || true)"
+  [[ -n "${said}" ]] || said="$(grep -m1 error "$1")" || said="$(tail -n1 "$1")"
+  echo "${said}"
 }
 
 contract=(TENIR_CONTRACT_REPOSITORY TENIR_CONTRACT_APP_ID TENIR_CONTRACT_INSTALLATION
@@ -207,7 +237,7 @@ for entry in ${tests[@]+"${tests[@]}"}; do
     > "${logs}/${name}.log" 2>&1; then
     echo "PASS live ${name} (${crate} tests/${file}.rs)"
   else
-    echo "FAIL live ${name} (${crate} tests/${file}.rs): $(grep -m1 -E 'panicked|error' "${logs}/${name}.log" || tail -n1 "${logs}/${name}.log")"
+    echo "FAIL live ${name} (${crate} tests/${file}.rs): $(why "${logs}/${name}.log")"
     status=1
   fi
 done
@@ -219,7 +249,7 @@ elif cargo test --locked -p tenir-githost --test contract -- --ignored --nocaptu
   > "${logs}/contract.log" 2>&1; then
   echo "PASS live contract (tenir-githost tests/contract.rs) on ${TENIR_CONTRACT_REPOSITORY}: $(grep -m1 'closed pull request' "${logs}/contract.log" || true)"
 else
-  echo "FAIL live contract (tenir-githost tests/contract.rs): $(grep -m1 -E 'panicked|error' "${logs}/contract.log" || tail -n1 "${logs}/contract.log")"
+  echo "FAIL live contract (tenir-githost tests/contract.rs): $(why "${logs}/contract.log")"
   status=1
 fi
 echo "the logs: ${logs}"
