@@ -151,11 +151,17 @@ impl Plan {
         let memory = group.memory.unwrap_or(self.memory);
         (machine.cpus < cpus || machine.memory < memory).then(|| {
             format!(
-                "the machine is too small: {} has {} CPUs and {:.1} GiB of memory, and this needs {cpus} and {memory:.0}",
-                machine.name, machine.cpus, machine.memory
+                "the machine is too small: {} has {} and {:.1} GiB of memory, and this needs {cpus} and {memory:.0}",
+                machine.name,
+                some_cpus(machine.cpus),
+                machine.memory
             )
         })
     }
+}
+
+fn some_cpus(count: u32) -> String {
+    format!("{count} CPU{}", if count == 1 { "" } else { "s" })
 }
 
 /// A machine, as `suite/acceptance/machine.sh` describes it.

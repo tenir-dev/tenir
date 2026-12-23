@@ -50,8 +50,13 @@ fn pointless(check: &str, before: &[Check]) -> Option<String> {
             .find(|c| c.name == first && c.outcome != Outcome::Passed)
     {
         return Some(format!(
-            "it goes on from {}, which did not pass",
-            first.name
+            "it goes on from {}, which {}",
+            first.name,
+            if first.outcome == Outcome::Failed {
+                "failed"
+            } else {
+                "was not run"
+            }
         ));
     }
     before
@@ -678,6 +683,20 @@ pub fn short(why: &str) -> String {
     {
         text = format!("{}{}{}", &text[..open], &text[said..end], &text[end + 3..]);
     }
+    // `Rebuilt { change: 1, title: "…" }`: the pull request it speaks of.
+    if let Some(open) = text.find("{ change: ")
+        && let Some(said) = text[open..].find(", title: \"").map(|at| open + at)
+        && let Some(end) = text[said..].find("\" }").map(|at| said + at)
+    {
+        let start = text[..open].trim_end().rfind(' ').map_or(0, |at| at + 1);
+        text = format!(
+            "{}pull request {}, {}{}",
+            &text[..start],
+            &text[open + 10..said],
+            &text[said + 10..end],
+            &text[end + 3..]
+        );
+    }
     let text = short_hashes(&text);
     if text.chars().count() <= MOST {
         return text;
@@ -883,6 +902,12 @@ mod tests {
                 "the platform was not built: unexpected: Foreign { component: \"ax\", difference: \"an AX that Tenir did not build runs in ax-system\" }"
             ),
             "the platform was not built: an AX that Tenir did not build runs in ax-system"
+        );
+        assert_eq!(
+            short(
+                "the keeper went on: Rebuilt { change: 1, title: \"Build the platform on lab\" }"
+            ),
+            "the keeper went on: pull request 1, Build the platform on lab"
         );
         assert_eq!(
             short("merged at\n  0075755345969ebeba762e8154eaa5b45b4b7394, then nothing"),

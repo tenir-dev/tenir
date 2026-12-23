@@ -317,6 +317,9 @@ fn of_what(tried: &Tried) -> String {
     parts.join(", ")
 }
 
+/// What `suite/acceptance.sh` calls a machine that is none of GitHub's.
+const THIS_MACHINE: &str = "this machine";
+
 /// What the run took: GitHub's minutes when it lists the jobs, each counted
 /// up to a whole minute as it bills them.
 fn cost(found: &Found) -> Option<String> {
@@ -333,10 +336,11 @@ fn cost(found: &Found) -> Option<String> {
     let last = spans.iter().map(|(_, to)| *to).max()?;
     let minutes: i64 = spans.iter().map(|(from, to)| (to - from + 59) / 60).sum();
     let mut sizes: BTreeSet<String> = BTreeSet::new();
-    for machine in found.results.iter().filter_map(|r| r.machine.as_ref()) {
+    let machines = found.results.iter().filter_map(|r| r.machine.as_ref());
+    for machine in machines.filter(|m| m.name != THIS_MACHINE) {
         sizes.insert(format!(
-            "{} CPUs and {:.0} GiB",
-            machine.cpus,
+            "{} and {:.0} GiB",
+            super::some_cpus(machine.cpus),
             machine.memory.ceil()
         ));
     }
@@ -352,7 +356,7 @@ fn cost(found: &Found) -> Option<String> {
     );
     if !sizes.is_empty() {
         let sizes: Vec<String> = sizes.into_iter().collect();
-        let _ = write!(said, " of {}", sizes.join(", "));
+        let _ = write!(said, ", the groups' with {}", sizes.join(", or "));
     }
     if peak > 0.0 {
         let _ = write!(said, "; the fullest used {peak:.0} GiB");
