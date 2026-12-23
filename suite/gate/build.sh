@@ -124,7 +124,7 @@ images() {
     echo "copied $name"
     # Not those of the packs that only models need: this platform has none, and a
     # model server's image is 18 GB for its two architectures.
-  done < <(find "$root/packs" -name pack.yaml ! -path '*/cert-manager/*' ! -path '*/kserve/*' ! -path '*/prometheus/*' -exec sed -n '/^images:/,/^[^ #]/s/^  [A-Za-z]*: //p' {} \; | sort -u)
+  done < <(find "$root/packs" -name pack.yaml ! -path '*/cert-manager/*' ! -path '*/kserve/*' ! -path '*/model-door/*' ! -path '*/prometheus/*' -exec sed -n '/^images:/,/^[^ #]/s/^  [A-Za-z]*: //p' {} \; | sort -u)
 }
 
 record() {

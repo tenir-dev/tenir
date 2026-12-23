@@ -38,7 +38,7 @@ A manual run of the release workflow builds everything and publishes nothing, wh
 
 Tenir's images, its own and those its packs build, are public packages on `ghcr.io/tenir-dev`. `tenir onboard` and `tenir copy-images` copy them from there into your registry, with no sign-in.
 
-For a machine that cannot reach `ghcr.io`, the workflow `.github/workflows/release-images.yml`, started by hand, exports them as files. It makes one artifact, `tenir-images-<version>`, that holds Tenir's own image of a release and every image the packs pin at the commit it runs on, but those of the three packs for models, each an OCI layout in a folder of its own with a `REFERENCE` file that names it. The artifact is kept for 90 days. Start the workflow on the release's tag, or on `main` for main's pins, with the version whose image it takes; it defaults to the workspace's version:
+For a machine that cannot reach `ghcr.io`, the workflow `.github/workflows/release-images.yml`, started by hand, exports them as files. It makes one artifact, `tenir-images-<version>`, that holds Tenir's own image of a release and every image the packs pin at the commit it runs on, but those of the packs for models, each an OCI layout in a folder of its own with a `REFERENCE` file that names it. The artifact is kept for 90 days. Start the workflow on the release's tag, or on `main` for main's pins, with the version whose image it takes; it defaults to the workspace's version:
 
 ```bash
 gh workflow run release-images.yml --repo tenir-dev/tenir --ref v0.9.0 -f release=0.9.0

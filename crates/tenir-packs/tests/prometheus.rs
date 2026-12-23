@@ -66,21 +66,7 @@ const MODELS: &str = r#"models:
 
 /// The platform with the pack, `components` beside it and `models`.
 fn rendered(components: &str, models: &str) -> Generated {
-    // The door's own pack is not what is tested here: this one stands for it.
-    let packs = Index::builtin_with([
-        (
-            "model-door/pack.yaml".to_owned(),
-            "kind: Pack\nname: model-door\npin: { release: v0.0.1 }\n\
-             moves:\n  patch: { class: platform-patch, undo: revert }\n  other: { class: platform-upgrade, undo: restore }\n\
-             steps:\n  install:\n    - { id: door, class: platform-install, undo: revert, renders: [namespace.yaml] }\n"
-                .to_owned(),
-        ),
-        (
-            "model-door/templates/namespace.yaml".to_owned(),
-            "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: tenir-models\n".to_owned(),
-        ),
-    ])
-    .expect("the packs load");
+    let packs = Index::builtin().expect("the packs load");
     let version = packs.get("prometheus").expect("the pack").pin.version();
     let release = env!("CARGO_PKG_VERSION");
     let platform = format!(
@@ -97,12 +83,20 @@ fn rendered(components: &str, models: &str) -> Generated {
     render(&record, &lab, &packs, &ArgoCd).unwrap_or_else(|e| panic!("{e:#?}"))
 }
 
-const DOOR: &str =
-    "  - { name: model-door, pack: model-door, version: v0.0.1, reason: Models need it. }\n";
+/// The components of the models' door.
+fn door() -> String {
+    let packs = Index::builtin().expect("the packs load");
+    ["cert-manager", "model-door"]
+        .map(|pack| {
+            let version = packs.get(pack).expect("the pack").pin.version();
+            format!("  - {{ name: {pack}, pack: {pack}, version: {version}, reason: Models need it. }}\n")
+        })
+        .concat()
+}
 
 /// The pack beside two teams' models and their door.
 fn full() -> Generated {
-    rendered(DOOR, MODELS)
+    rendered(&door(), MODELS)
 }
 
 fn objects(tree: &Generated) -> Vec<Value> {
@@ -253,7 +247,7 @@ fn it_looks_for_pods_only_where_models_are() {
     assert_eq!(self::config(&alone)["scrape_configs"], Value::Null);
     let peers = object(&alone, "NetworkPolicy", "prometheus")["spec"]["egress"].to_string();
     assert!(!peers.contains("tenir-models"), "{peers}");
-    let door = rendered(DOOR, "");
+    let door = rendered(&door(), "");
     let jobs = self::config(&door)["scrape_configs"].clone();
     assert_eq!(jobs.as_array().unwrap().len(), 1);
     assert_eq!(jobs[0]["job_name"], "door");
@@ -596,5 +590,40 @@ fn every_object_is_one_kubernetes_takes() {
             claim.remove("kind");
         }
         assert_eq!(read, object);
+    }
+}
+
+/// The door has the label, the port and the names that this pack looks for.
+#[test]
+fn the_door_is_where_it_looks() {
+    let tree = full();
+    let file = |path: &str| {
+        let (_, bytes) = tree
+            .files
+            .iter()
+            .find(|(p, _)| p.to_string() == path)
+            .unwrap_or_else(|| panic!("no {path}"));
+        std::str::from_utf8(bytes).unwrap()
+    };
+    let door =
+        serde_saphyr::from_multiple::<Value>(file("platform/lab/system/model-door/door.yaml"))
+            .unwrap()
+            .into_iter()
+            .find(|o| o["kind"] == "Deployment")
+            .expect("the door's pods");
+    let pod = &door["spec"]["template"];
+    assert_eq!(pod["metadata"]["labels"]["app.kubernetes.io/name"], "door");
+    assert_eq!(door["metadata"]["namespace"], "tenir-models");
+    assert!(
+        pod["spec"]["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|c| c["ports"].as_array().into_iter().flatten())
+            .any(|port| port["containerPort"] == 8090)
+    );
+    let routes = file("platform/lab/models/door/door-routes.yaml");
+    for name in ["support/assistant/named", "support/assistant-5e4673b0/pods"] {
+        assert!(routes.contains(name), "{name}");
     }
 }

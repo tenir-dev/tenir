@@ -19,6 +19,7 @@ use tenir_record::platform::{Component, Parameter, Phase, Platform};
 
 use tenir_record::values::{ImageRef, RegistryPath};
 
+use super::model_door::models_namespace;
 use super::waiting::Waiting;
 use super::{Generated, Marks, RenderError, patch, yaml};
 use crate::model::{Action, Pack, PlatformCheck, Shape, Step};
@@ -52,6 +53,8 @@ pub(super) struct Charted {
     pub console: Option<tenir_record::charter::Console>,
     /// The door's files and callers, from the accepted agents.
     pub door: super::door::Config,
+    /// The files of the door in front of models.
+    pub model_door: super::model_door::Config,
     /// The charter's `registry`, whose Secrets the keeper and its service
     /// accounts name. Without it, the Secrets of `mustReuse.registry`.
     pub registry: Option<tenir_record::charter::Registry>,
@@ -594,11 +597,6 @@ impl<'a> OnPlatform<'a> {
     }
 }
 
-/// The namespace of a team's models.
-fn models_namespace(team: &Name) -> String {
-    format!("tenir-models-{team}")
-}
-
 /// Where Tenir runs: its component's `namespace`, or its pack's own.
 fn keeper_namespace<'a>(platform: &'a Platform, packs: &'a Index) -> &'a str {
     let written = platform
@@ -1098,6 +1096,15 @@ fn context(
             "keeper": charted.door.keeper,
             "stop": super::door::stop_command(),
             "stopGrace": super::door::STOP_GRACE_SECONDS,
+        },
+        "modelDoor": {
+            "files": charted.model_door.files,
+            "digest": charted.model_door.digest,
+            "relay": charted.model_door.relay,
+            "relayImage": charted.model_door.relay_image,
+            "keeper": charted.model_door.keeper,
+            "stop": super::door::stop_command_within(super::model_door::STOP_MOST_SECONDS),
+            "stopGrace": super::model_door::STOP_GRACE_SECONDS,
         },
         "registry": charted.registry(),
     }))
