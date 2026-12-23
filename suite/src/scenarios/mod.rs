@@ -119,6 +119,47 @@ pub fn too_few_nodes(name: &str, has: usize) -> String {
     )
 }
 
+/// What a scenario shows, in the words a release's acceptance reads it out
+/// with.
+pub fn says(name: &str) -> &'static str {
+    match name {
+        "argo-cd-reads-the-record" => {
+            "Argo CD applies the record, and refuses what it may not hold"
+        }
+        "hold" => "Ops hold a build, and nothing moves until they let go",
+        "build-from-empty" => "An empty cluster becomes a platform that runs a task",
+        "remove-keeper" => "The platform runs a task with Tenir gone",
+        "build-fails-midway" => "A build that fails midway is taken back whole",
+        "adopt-existing" => "An Agent Substrate that was there first is taken over",
+        "first-task" => "An image becomes a kept task",
+        "fault-version" => "A version that does worse is refused, and the old one runs on",
+        "fault-step" => "A component that fails its check is taken out again",
+        "fault-worker" => "A run that loses its worker is run again",
+        "killed-driver" => "A killed run leaves no task behind",
+        "conflict-allocation" => "A task that outgrows its team's share asks the team",
+        "conflict-reach" => "A call outside a task's reach fails, and ops are asked",
+        "reach-widened" => "Ops widen the reach, and the question goes away",
+        "substrate-upgrade" => "Agent Substrate is upgraded under a kept task",
+        "upgrade" => "AX is upgraded, and both tasks stay kept",
+        "remove-tenir" => "Tenir is uninstalled, and the next run still succeeds",
+        "rebuild-from-record" => "The record alone brings the platform back on an empty cluster",
+        "engine-eval" => "The faults and conflicts again, with the engine explaining them",
+        "agent-first" => "An agent is declared, kept and called",
+        "agent-sessions" => "A session keeps its files while it sleeps, and ends when it should",
+        "agent-fault-worker" => "A session outlives the worker it ran on",
+        "agent-version" => "A new version takes over, and open sessions keep their files",
+        "agent-remove-tenir" => "Tenir is uninstalled, and the agent still answers",
+        "agent-upgrade" => "Agent Substrate is upgraded under an agent that is being called",
+        "agent-called-by-task" => "A task calls an agent",
+        _ => "",
+    }
+}
+
+/// How the failure of a scenario begins when no platform came to stand for it
+/// to try anything on: an acceptance then knows that the next one would meet
+/// the same.
+pub const NOT_BUILT: &str = "the platform was not built";
+
 pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
     crate::keeper::forget();
     crate::packs::forget_all();

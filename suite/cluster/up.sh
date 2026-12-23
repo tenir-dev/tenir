@@ -115,6 +115,9 @@ if ! docker exec "${registry}" wget -q --spider "http://localhost:5000/v2/tenir-
   exit 1
 fi
 
+# Docker's own images for the nodes, by way of that registry.
+"${here}/library-images.sh" "${cluster}"
+
 "${here}/s3.sh" up "${network}" "${work}"
 
 if [[ ! -f "${work}/git-admin" ]]; then

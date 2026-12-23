@@ -15,15 +15,18 @@ use anyhow::{Context, bail, ensure};
 use tenir_packs::render::checks;
 use tenir_record::changelog::{CheckResult, Outcome, StepResult};
 
+use super::NOT_BUILT;
 use super::common::{self, BUILD, lab};
 use crate::cluster::{Cluster, wait_until};
 use crate::keeper::drive;
 
 pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
-    let (record, inputs) = common::prepare(cluster, true)?;
+    let (record, inputs) = common::prepare(cluster, true).context(NOT_BUILT)?;
     let reader = cluster.keeper_reader().await?;
     let (keeper, bare, _dir) = common::keeper(cluster, &reader, record, inputs)?;
-    let opened = drive(&keeper, cluster, "avery", Duration::from_secs(3600)).await?;
+    let opened = drive(&keeper, cluster, "avery", Duration::from_secs(3600))
+        .await
+        .context(NOT_BUILT)?;
     println!("  {} pull requests", opened.len());
 
     let built = common::head_record(&bare)?;

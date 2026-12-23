@@ -11,6 +11,7 @@
 pub mod answer;
 pub mod listing;
 pub mod matter;
+pub mod open;
 pub mod words;
 
 pub use answer::{Answer, CharterPart, Line, Question, Request, Said};
