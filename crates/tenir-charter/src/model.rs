@@ -517,8 +517,13 @@ pub(crate) fn moved_by_charter(base: &Snapshot, head: &Snapshot, cluster: &Name)
             names.join(", ")
         };
         let mut said = format!(
-            "{} changes, so every copy of {} on {gpu} starts again, one at a time for each version",
+            "{} {}, so every copy of {} on {gpu} starts again, one at a time for each version",
             changed.join(" and "),
+            if changed.len() == 1 {
+                "changes"
+            } else {
+                "change"
+            },
             names(&restart)
         );
         // The only copy that answers is one of those.
@@ -2396,7 +2401,7 @@ mod tests {
             g.nodes.insert("pool".into(), "models".into());
         });
         assert!(told(&both, &record)[0].starts_with(
-            "gpus.nvidia-h100-80gb.cpuPerGpu and gpus.nvidia-h100-80gb.nodes changes"
+            "gpus.nvidia-h100-80gb.cpuPerGpu and gpus.nvidia-h100-80gb.nodes change, so"
         ));
         // The same amount in other words, and a type that no model is on.
         let same = h100(&|g| g.memory_per_gpu = quantity("204800Mi"));
