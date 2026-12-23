@@ -18,7 +18,7 @@ use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
 use serde_json::{Value, json};
 use tenir_packs::Index;
-use tenir_packs::render::{ArgoCd, Generated, RenderError, door, model, model_door, render};
+use tenir_packs::render::{ArgoCd, Generated, RenderError, model, model_door, render};
 use tenir_record::model::{ModelPhase, PlacedModel, Router};
 use tenir_record::values::{ModelSource, Quantity};
 use tenir_record::{Charter, Name, Platform, Snapshot};
@@ -593,8 +593,8 @@ fn a_stopping_pod_outlasts_the_door_s_answers() {
     let server = grace(&pod(&tree, "triage-9667cf89"));
     let router =
         grace(&object(&tree, "Deployment", "triage-9667cf89-router")["spec"]["template"]["spec"]);
-    assert_eq!((server, router), (320, 320));
-    assert!(server > door::STOP_MOST_SECONDS);
+    assert_eq!((server, router), (605, 605));
+    assert!(server > model_door::STOP_MOST_SECONDS);
 }
 
 /// The object as its type reads it and writes it again: a field that the

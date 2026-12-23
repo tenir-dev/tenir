@@ -20,7 +20,7 @@
 //!
 //! KServe's preset starts the server through a shell, with `eval`, so the
 //! model's name and every argument keep to characters that a shell does not
-//! read ([`plain`]).
+//! read.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -71,13 +71,13 @@ const ROUTER_DRAIN: &str = "30s";
 
 /// How long before the kubelet kills a pod that stops, for a server and for
 /// a router: the time a stopping door waits for its answers
-/// ([`door::STOP_MOST_SECONDS`]), and 5 seconds to exit.
+/// ([`model_door::STOP_MOST_SECONDS`]), and 5 seconds to exit.
 ///
 /// The server's pre-stop, KServe's, sleeps 15 seconds, in which it still takes
 /// requests, and KServe gives the server what is left but 5 seconds to finish
-/// them: 300, the longest an answer may take. The router needs as long, since
-/// an answer passes through it to its last token.
-pub const STOP_GRACE_SECONDS: u64 = door::STOP_MOST_SECONDS + 5;
+/// them. The router needs as long, since an answer passes through it to its
+/// last token.
+pub const STOP_GRACE_SECONDS: u64 = model_door::STOP_MOST_SECONDS + 5;
 
 /// How many times a server is asked whether it started, once every ten
 /// seconds, before it is started again: an hour, since a large model is read
@@ -956,7 +956,6 @@ mod tests {
         assert!(preset.contains("- /bin/sleep\n            - \"15\"\n"));
         assert!(preset.contains("--shutdown-timeout {{ shutdownTimeout .Spec.Template 15 }}"));
         let finishes = STOP_GRACE_SECONDS - 15 - 5;
-        assert_eq!(finishes, tenir_record::agent::ANSWER_LIMIT_SECONDS);
-        assert_eq!(15 + finishes, door::STOP_MOST_SECONDS);
+        assert_eq!(15 + finishes, model_door::STOP_MOST_SECONDS);
     }
 }

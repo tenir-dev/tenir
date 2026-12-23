@@ -240,7 +240,7 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       serviceAccountName: support-assistant-5e4673b0-router
-      terminationGracePeriodSeconds: 320
+      terminationGracePeriodSeconds: 605
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -439,7 +439,7 @@ spec:
       runAsNonRoot: true
       seccompProfile:
         type: RuntimeDefault
-    terminationGracePeriodSeconds: 320
+    terminationGracePeriodSeconds: 605
     tolerations:
     - effect: NoSchedule
       key: nvidia.com/gpu
@@ -737,7 +737,7 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       serviceAccountName: support-assistant-fa78ff25-router
-      terminationGracePeriodSeconds: 320
+      terminationGracePeriodSeconds: 605
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -941,7 +941,7 @@ spec:
       runAsNonRoot: true
       seccompProfile:
         type: RuntimeDefault
-    terminationGracePeriodSeconds: 320
+    terminationGracePeriodSeconds: 605
     tolerations:
     - effect: NoSchedule
       key: nvidia.com/gpu
@@ -1210,7 +1210,7 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       serviceAccountName: triage-9667cf89-router
-      terminationGracePeriodSeconds: 320
+      terminationGracePeriodSeconds: 605
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -1374,7 +1374,7 @@ spec:
       runAsNonRoot: true
       seccompProfile:
         type: RuntimeDefault
-    terminationGracePeriodSeconds: 320
+    terminationGracePeriodSeconds: 605
     tolerations:
     - effect: NoSchedule
       key: nvidia.com/gpu
