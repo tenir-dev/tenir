@@ -226,7 +226,17 @@ func (r *router) Process(stream extproc.ExternalProcessor_ProcessServer) error {
 		}); err != nil {
 			return err
 		}
-		return stream.Send(&extproc.ProcessingResponse{Response: &extproc.ProcessingResponse_RequestBody{RequestBody: streamed(body, true)}})
+		// In pieces, as llm-d's does.
+		for {
+			piece := body[:min(len(body), 62_000)]
+			body = body[len(piece):]
+			if err := stream.Send(&extproc.ProcessingResponse{Response: &extproc.ProcessingResponse_RequestBody{RequestBody: streamed(piece, len(body) == 0)}}); err != nil {
+				return err
+			}
+			if len(body) == 0 {
+				return nil
+			}
+		}
 	}
 	for {
 		in, err := stream.Recv()

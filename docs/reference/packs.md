@@ -54,7 +54,7 @@ For each request the door:
 3. picks a version by the weights in the record;
 4. sets the objective of the class that the request names in `Tenir-Class`. A class the model does not have passes without one, and is counted apart;
 5. asks that version's router which pod should answer. The router sees the prompt, the class's objective and the headers that describe the request, and no other header a caller sent. While the router is down, frozen or stopping, any ready pod of the version answers;
-6. calls the pod. When the connection fails, it tries another one, for a request of up to 4 MiB.
+6. calls the pod. When the connection fails, it tries another one, for a request of up to 1 MiB.
 
 A version that is being proven has only the path `/<team>/<model>@<id>/v1`, which admits the service account `tenir-proof` of `tenir-models-<team>`. Callers that are Tenir's own tasks and agents are not admitted yet: their tokens have another issuer.
 
@@ -68,6 +68,7 @@ Without an answer of the model, a caller reads one sentence with the next step, 
 | 404 | `model_being_proven` | the model's first version is still being proven |
 | 404 | `model_retired` | the model's last version is ending its answers |
 | 404 | `unknown_path` | the model is there, and does not answer on that path |
+| 400, 403 | `request_refused` | the door or the model's router cannot take a request of this form. The sentence says why |
 | 429 | `model_full` | the model has no room for the request. It refuses batch work first |
 | 503 | `no_pod_ready` | no pod of the model can take the request |
 | 503 | `door_overloaded`, `tokens_not_checked` | the door is short of memory, or cannot read the cluster's signing keys |
