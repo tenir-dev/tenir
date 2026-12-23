@@ -1,0 +1,11 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared/answers.rs
+expression: "said[2]"
+---
+`Qwen/Qwen3.6-27B-FP8` is open only to accounts that were given access, and Tenir has no Hugging Face token; ask for access on the model's page, then ask ops to put a token of that account in a Secret and name it in the charter as `checkpoints.readSecret`.
+
+Tenir looks again by itself once that is done: there is nothing to push here.
+
+This is Tenir's last word here on the file as it is: it goes on looking, and `tenir status` has the latest. It answers again once the file changes or its card is ready.
+
+<!-- tenir:model cannot -->

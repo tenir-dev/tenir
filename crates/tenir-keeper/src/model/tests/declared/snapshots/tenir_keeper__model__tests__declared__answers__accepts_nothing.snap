@@ -1,0 +1,7 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared/answers.rs
+expression: all
+---
+Tenir has posted no card on the pull request yet, and a model is accepted on its card: wait for it, read it, then accept again. `tenir status` says what Tenir is doing
+the workload file on the pull request is not the one that Tenir's card is of: it changed after the card. Wait for Tenir's answer to the file as it is now, read it, then accept again
+Tenir's newest answer on the pull request is not a card: read it there. Once what it says is settled, Tenir posts a card; read that one, then accept again

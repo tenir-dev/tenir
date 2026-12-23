@@ -507,6 +507,73 @@ async fn accept_leaves_a_file_the_person_changed_after_the_card() {
     );
 }
 
+/// A model that Tenir has just said it cannot serve is not accepted on the
+/// card it had before: nothing is committed or approved, and the person is
+/// told what to read.
+#[tokio::test]
+async fn accept_leaves_a_model_that_tenir_cannot_serve() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let identity = Identity {
+        name: "tenir[bot]".into(),
+        email: "tenir@example.test".into(),
+    };
+    let host = LocalHost::create(
+        dir.path(),
+        &lab_record(),
+        "tenir[bot]",
+        identity,
+        Box::new(|_| Gate::Passed),
+    )
+    .unwrap();
+    let path = "workloads/growth/search/workload.yaml";
+    let file = b"kind: Workload\nversion: v1alpha1\ntype: model\nteam: growth\nmodel: { source: \"hf://x/y\" }\n";
+    let change = host
+        .open_change_as(
+            tenir_githost::NewChange {
+                branch: "declare/growth/search".into(),
+                title: "Declare growth/search".into(),
+                body: String::new(),
+                files: [(path.to_owned(), Some(file.to_vec()))].into(),
+            },
+            "alice",
+        )
+        .unwrap();
+    let card = tenir_githost::drafted::Draft {
+        on: host.change(&change).await.unwrap().head,
+        files: [(path.to_owned(), file.to_vec())].into(),
+    };
+    let card = format!("The card.\n\n{}", card.section().unwrap());
+    host.comment(&change, &card).await.unwrap();
+    let cannot = "It does not fit.\n\n<!-- tenir:model cannot -->";
+    host.comment(&change, cannot).await.unwrap();
+
+    let root = dir.path().to_str().unwrap();
+    let accept = [
+        "accept",
+        "growth/search",
+        "--local",
+        root,
+        "--as",
+        "alice",
+        "--no-wait",
+    ];
+    let main = host.head().await.unwrap();
+    let out = tenir(&accept);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        said.contains("Tenir's newest answer on the pull request is not a card: read it there."),
+        "{said}"
+    );
+    assert_eq!(host.head().await.unwrap(), main);
+
+    // Once that is settled and its card is there, the gate has the word.
+    host.comment(&change, &card).await.unwrap();
+    let out = tenir(&accept);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("waits on the gate"), "{said}");
+}
+
 /// With the gate failing the declaration, `tenir accept` ends with the
 /// gate's report and status 1, and the pull request stays open. Here it has
 /// no draft yet, so the gate refuses it. `--no-wait` says it as before.

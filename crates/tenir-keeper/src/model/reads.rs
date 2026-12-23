@@ -45,7 +45,7 @@ pub enum CannotRead {
     /// The model asks for a sign-in, or is not there, and the Secret that
     /// the charter names gave no token.
     NoToken {
-        refusal: Refusal,
+        refusal: Box<Refusal>,
         secret: String,
         /// Where Tenir reads the Secret: its own namespace.
         namespace: String,
@@ -103,7 +103,8 @@ impl Cure {
 impl CannotRead {
     pub fn cure(&self) -> Cure {
         match self {
-            Self::Refused(refusal) | Self::NoToken { refusal, .. } => Cure::of(refusal),
+            Self::Refused(refusal) => Cure::of(refusal),
+            Self::NoToken { refusal, .. } => Cure::of(refusal),
             Self::NotUsable(NotUsable::Token) => Cure::Elsewhere,
             Self::NotUsable(NotUsable::Client(_)) => Cure::Time,
             Self::NotUsable(NotUsable::Name(_)) => Cure::TheFile,
@@ -133,7 +134,7 @@ impl std::fmt::Display for CannotRead {
                 secret,
                 namespace,
                 why,
-            } => (refusal, secret, namespace, why),
+            } => (refusal.as_ref(), secret, namespace, why),
         };
         let secret = shown(secret);
         let (state, ask) = match why {
@@ -244,7 +245,7 @@ where
     let token = token(secret.clone())
         .await
         .map_err(|why| CannotRead::NoToken {
-            refusal,
+            refusal: Box::new(refusal),
             secret,
             namespace: namespace.to_owned(),
             why,

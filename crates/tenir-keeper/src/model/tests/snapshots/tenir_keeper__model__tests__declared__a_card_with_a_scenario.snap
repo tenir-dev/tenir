@@ -11,7 +11,7 @@ Called at:       https://door.tenir-models.svc/support/support-assistant/v1
 Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
                  documents: the first token within 5 s, then one every 80 ms, for 95% of calls
                  batch: answered when there is room, refused first when there is not
-Longest call:    100,352 tokens, prompt and answer together, for documents; a longer one is refused
+Longest call:    100,352 tokens for documents: 100,000 of prompt and 300 of answer, rounded up; a longer one is refused
 May use:         up to 2 nvidia-h100-80gb of support's 6: 1 to serve, 1 to try a new version beside it
 Answers well:    1 scenario passes
 Read:            28.8 GiB of weights, as the model's files say

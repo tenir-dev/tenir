@@ -1160,6 +1160,106 @@ async fn accept_stops_when_the_image_at_the_head_is_not_the_card_s() {
     );
 }
 
+/// A model is accepted only on Tenir's newest answer, which is a card, and
+/// with the file that the card is of: every line of the file is in what the
+/// card says. Anything else commits nothing and merges nothing, though the
+/// gate has passed.
+#[tokio::test]
+async fn accept_takes_a_model_only_on_the_card_of_its_own_file() {
+    use base64::Engine as _;
+    const BOT: &str = "tenir-dev[bot]";
+    let file = |prompt: u32| {
+        format!(
+            "kind: Workload\nversion: v1alpha1\ntype: model\nteam: growth\nmodel:\n  source: hf://x/y\nserve:\n  callers: [growth/triage]\ntraffic:\n  chat:\n    shape: {{ prompt: {prompt}, output: 300 }}\n    slo: {{ ttft: 1s, tpot: 50ms, goodput: 99% }}\n"
+        )
+    };
+    let draft = tenir_githost::drafted::Draft {
+        on: Revision("a".repeat(40)),
+        files: [(
+            "workloads/growth/notes/workload.yaml".to_owned(),
+            file(2000).into_bytes(),
+        )]
+        .into(),
+    };
+    let at = "2026-11-21T09:00:00Z";
+    let said = |by: &str, body: &str| json!({ "user": { "login": by }, "body": body, "created_at": at, "updated_at": at });
+    let card = said(BOT, &format!("The card.\n\n{}", draft.section().unwrap()));
+    let cannot = "It does not fit.\n\n<!-- tenir:model cannot -->";
+    let asks = "Only your team can say the rest.\n\n<!-- tenir:model asks traffic -->";
+    let not_a_card = Some("Tenir's newest answer on pull request #7 is not a card");
+    let cases = [
+        (json!([card]), 2000, None),
+        // What anyone else says of it stops nothing.
+        (json!([card, said("mallory", cannot)]), 2000, None),
+        (
+            json!([card]),
+            300_000,
+            Some("it changed after the card. Wait for Tenir's answer"),
+        ),
+        (json!([card, said(BOT, cannot)]), 2000, not_a_card),
+        (json!([card, said(BOT, asks)]), 2000, not_a_card),
+        (json!([said(BOT, asks)]), 2000, not_a_card),
+        (
+            json!([]),
+            2000,
+            Some("Tenir has posted no card on pull request #7 yet"),
+        ),
+    ];
+    for (comments, prompt, refused) in cases {
+        let server = MockServer::start().await;
+        declarations(
+            &server,
+            json!([{ "status": "completed", "conclusion": "success",
+                "app": { "id": 424242, "slug": "tenir-verify" } }]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{REPO}/issues/7/comments")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&comments))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        for (at, prompt) in [("a".repeat(40), 1000), ("draft123".to_owned(), prompt)] {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "{REPO}/contents/workloads/growth/notes/workload.yaml"
+                )))
+                .and(query_param("ref", at.as_str()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "content": base64::engine::general_purpose::STANDARD.encode(file(prompt)),
+                    "sha": "blob" })))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(0)
+            .named("committing a draft")
+            .mount(&server)
+            .await;
+        let accepted = match refused {
+            Some(_) => {
+                no_merge(&server, "PR_seven", "merging pull request #7").await;
+                accept(&server, &notes(Some(424242))).await
+            }
+            None => {
+                Mock::given(method("POST"))
+                    .and(path("/graphql"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(merged(7)))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                accept(&server, &notes(Some(424242))).await
+            }
+        };
+        match (accepted, refused) {
+            (Ok(7), None) => {}
+            (Err(why), Some(refused)) if why.to_string().contains(refused) => {}
+            (other, _) => panic!("{comments}: {other:?}"),
+        }
+    }
+}
+
 /// A card that only someone other than the charter's bot wrote gives
 /// nothing to commit, and neither does a card of Tenir's edited since.
 #[tokio::test]

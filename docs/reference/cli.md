@@ -235,11 +235,15 @@ Models are not ready in this release: with `--model` the command says so and ope
 
 The pull request adds a file of `type: model` with the source, and with the callers and the classes when you give them. The keeper reads the model's files on Hugging Face, and no weights: it uses no GPU and starts nothing. Then the pull request gets one of three answers:
 
-- **Its card.** It says who is served and how fast, on how many GPUs, what is still to prove, what ops approve, and what is not covered. It holds the workload file with the rest filled in: the commit that a branch or no revision stands for today, the name that callers send, and the GPUs. Tenir takes the type in the team's share that holds the model with the fewest GPUs, with room for one version to serve and one to be tried beside it, as far as the share goes. `tenir accept` commits the file in your name.
-- **One question,** when the file does not say who calls the model, or what its calls look like and are promised. The comment has the lines to paste, with a blank for each number: Tenir fills in none of them.
+- **Its card.** It says who is served and how fast, on how many GPUs, what is still to prove, what ops approve, and what is not covered. It holds the workload file with the rest filled in: the commit that a branch or no revision stands for today, the name that callers send, and the GPUs. Tenir takes the type in the team's share that holds the model with the fewest GPUs, with room for one version to serve and one to be tried beside it, as far as the share goes. A type that surely holds it goes before one that may be too small. `tenir accept` commits the file in your name.
+- **One question,** when the file does not say who calls the model, or what its calls look like and are promised. The comment has the lines to paste, with a blank for each number: Tenir fills in none of them, and names each one that is still blank once you have pasted them.
 - **Why it cannot be served,** in one sentence with what to do, such as a model that no GPU of the charter holds. `tenir status` says it too.
 
-When you change the file, Tenir answers again. When what stops the model is not in the file, such as a token that ops have to give, or Hugging Face that does not answer, Tenir looks again by itself.
+When you change the file, Tenir answers again. When what stops the model is not in the file, such as a token that ops have to give, or Hugging Face that does not answer, Tenir looks again by itself. While Hugging Face does not answer, what Tenir said last stands.
+
+`tenir accept` takes a model only on a card that is Tenir's newest answer, and only with the file that the card holds or the one it was made from. After any other change of the file, wait for the next answer.
+
+The file stays yours. When nothing is missing, Tenir does not touch it. When something is, Tenir adds it beside your lines and keeps your comments. In the rare file that cannot take them, Tenir writes it anew, and the card says that your comments are gone.
 
 A model that asks for a sign-in is read with the token in the Secret that the charter names as `checkpoints.readSecret`, under the key `HF_TOKEN`. A model in an object store or in a volume cannot be read yet.
 

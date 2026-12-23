@@ -13,8 +13,8 @@ Called at:       https://door.tenir-models.svc/support/support-assistant/v1
 Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
                  documents: the first token within 5 s, then one every 80 ms, for 95% of calls
                  batch: answered when there is room, refused first when there is not
-Longest call:    100,352 tokens, prompt and answer together, for documents; a longer one is refused
-May use:         up to 1 nvidia-h100-80gb, more than support's other models leave of its 1: 1 to serve
+Longest call:    100,352 tokens for documents: 100,000 of prompt and 300 of answer, rounded up; a longer one is refused
+May use:         up to 1 nvidia-h100-80gb: 1 to serve; of support's 1, its other models leave none
 Read:            28.8 GiB of weights, as the model's files say
 Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
 Still to prove:  every promise above, on 1 GPU, before a caller is let in
@@ -43,7 +43,7 @@ Called at:       https://door.tenir-models.svc/support/support-assistant/v1
 Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
                  documents: the first token within 5 s, then one every 80 ms, for 95% of calls
                  batch: answered when there is room, refused first when there is not
-Longest call:    100,352 tokens, prompt and answer together, for documents; a longer one is refused
+Longest call:    100,352 tokens for documents: 100,000 of prompt and 300 of answer, rounded up; a longer one is refused
 May use:         up to 1 nvidia-h100-80gb of support's 2: 1 to serve, and none to try a new version beside it
 Read:            28.8 GiB of weights, as the model's files say
 Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
@@ -72,14 +72,14 @@ Called at:       https://door.tenir-models.svc/support/support-assistant/v1
 Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
                  documents: the first token within 5 s, then one every 80 ms, for 95% of calls
                  batch: answered when there is room, refused first when there is not
-Longest call:    100,352 tokens, prompt and answer together, for documents; a longer one is refused
-May use:         up to 1 nvidia-h100-80gb, and the charter gives support none: 1 to serve
+Longest call:    100,352 tokens for documents: 100,000 of prompt and 300 of answer, rounded up; a longer one is refused
+May use:         up to 1 nvidia-h100-80gb: 1 to serve; the charter gives support none
 Read:            28.8 GiB of weights, as the model's files say
 Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
 Still to prove:  every promise above, on 1 GPU, before a caller is let in
 Needs ops:       it may hold 1 nvidia-h100-80gb, and the charter gives support's models none (allocations.support.gpus): ops can approve it in this pull request, or give support some in the charter; authority.allocation is ask
 Ops later:       approve the install of what serves models, which the platform does not have yet
-                 approve the GPU time of each proof: the charter gives support none for them
+                 approve each version that is proven: the charter gives support no GPU time for proofs
 Asks you first:  before it changes the model, its revision, a promise or who may call it
 Not covered:     whether its answers are good: add scenarios to have that checked
                  calls without the header: they are answered, and promised nothing
@@ -102,8 +102,8 @@ Called at:       https://door.tenir-models.svc/support/support-assistant/v1
 Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
                  documents: the first token within 5 s, then one every 80 ms, for 95% of calls
                  batch: answered when there is room, refused first when there is not
-Longest call:    100,352 tokens, prompt and answer together, for documents; a longer one is refused
-May use:         up to 1 nvidia-h100-80gb, and the charter gives support none: 1 to serve
+Longest call:    100,352 tokens for documents: 100,000 of prompt and 300 of answer, rounded up; a longer one is refused
+May use:         up to 1 nvidia-h100-80gb: 1 to serve; the charter gives support none
 Read:            28.8 GiB of weights, as the model's files say
 Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
 Still to prove:  every promise above, on 1 GPU, before a caller is let in
@@ -132,13 +132,13 @@ Called at:       https://door.tenir-models.svc/support/support-assistant/v1
 Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
                  documents: the first token within 5 s, then one every 80 ms, for 95% of calls
                  batch: answered when there is room, refused first when there is not
-Longest call:    100,352 tokens, prompt and answer together, for documents; a longer one is refused
+Longest call:    100,352 tokens for documents: 100,000 of prompt and 300 of answer, rounded up; a longer one is refused
 May use:         up to 2 nvidia-h100-80gb of support's 6: 1 to serve, 1 to try a new version beside it
 Read:            28.8 GiB of weights, as the model's files say
 Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
 Still to prove:  every promise above, on 1 GPU, before a caller is let in
 Ops later:       approve the install of what serves models, which the platform does not have yet
-                 approve the GPU time of each proof: the charter gives support none for them
+                 approve each version that is proven: the charter gives support no GPU time for proofs
 Asks you first:  before it changes the model, its revision, a promise or who may call it
 Not covered:     whether its answers are good: add scenarios to have that checked
                  calls without the header: they are answered, and promised nothing
@@ -150,7 +150,7 @@ Tenir filled in the commit, the name its callers send and the GPUs it may hold. 
 Accept it with `tenir accept support/support-assistant`: it commits the drafted file to this pull request in your name, then approves and merges it once the gate has passed. Or change the file in this pull request, and Tenir posts a new card.
 
 
-## ops settled the rest
+## ops settled the rest, the team's first model with it
 
 ```text
 support-assistant · proposed
@@ -161,12 +161,72 @@ Called at:       https://door.tenir-models.svc/support/support-assistant/v1
 Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
                  documents: the first token within 5 s, then one every 80 ms, for 95% of calls
                  batch: answered when there is room, refused first when there is not
-Longest call:    100,352 tokens, prompt and answer together, for documents; a longer one is refused
+Longest call:    100,352 tokens for documents: 100,000 of prompt and 300 of answer, rounded up; a longer one is refused
 May use:         up to 2 nvidia-h100-80gb of support's 6: 1 to serve, 1 to try a new version beside it
 Read:            28.8 GiB of weights, as the model's files say
 Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
 Still to prove:  every promise above, on 1 GPU, before a caller is let in
                  within support's 12 GPU-hours a week for proofs
+Asks you first:  before it changes the model, its revision, a promise or who may call it
+Not covered:     whether its answers are good: add scenarios to have that checked
+                 calls without the header: they are answered, and promised nothing
+Runs on:         KServe · llm-d router · vLLM · Tenir's door · no sandbox
+```
+
+Tenir filled in the commit, the name its callers send and the GPUs it may hold. The rest is as you wrote it.
+
+Accept it with `tenir accept support/support-assistant`: it commits the drafted file to this pull request in your name, then approves and merges it once the gate has passed. Or change the file in this pull request, and Tenir posts a new card.
+
+
+## the team's first model
+
+```text
+support-assistant · proposed
+Serves:          Qwen/Qwen3.6-27B-FP8 from Hugging Face, at commit a56219b8202864dc6d3e565be5ff1eea01f54cb4
+Called by:       growth/triage · pods of support-apps/assistant · nobody else
+Called at:       https://door.tenir-models.svc/support/support-assistant/v1
+                 with the model name support-assistant and the header Tenir-Class: chat, documents or batch
+Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+                 documents: the first token within 5 s, then one every 80 ms, for 95% of calls
+                 batch: answered when there is room, refused first when there is not
+Longest call:    100,352 tokens for documents: 100,000 of prompt and 300 of answer, rounded up; a longer one is refused
+May use:         up to 2 nvidia-h100-80gb of support's 6: 1 to serve, 1 to try a new version beside it
+Read:            28.8 GiB of weights, as the model's files say
+Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
+Still to prove:  every promise above, on 1 GPU, before a caller is let in
+                 within support's 12 GPU-hours a week for proofs
+Ops later:       approve the install of what serves models, which the platform does not have yet
+                 approve support's first model: its namespace and its GPU quota
+Asks you first:  before it changes the model, its revision, a promise or who may call it
+Not covered:     whether its answers are good: add scenarios to have that checked
+                 calls without the header: they are answered, and promised nothing
+Runs on:         KServe · llm-d router · vLLM · Tenir's door · no sandbox
+```
+
+Tenir filled in the commit, the name its callers send and the GPUs it may hold. The rest is as you wrote it.
+
+Accept it with `tenir accept support/support-assistant`: it commits the drafted file to this pull request in your name, then approves and merges it once the gate has passed. Or change the file in this pull request, and Tenir posts a new card.
+
+
+## nobody may bring the team's first model
+
+```text
+support-assistant · proposed
+Serves:          Qwen/Qwen3.6-27B-FP8 from Hugging Face, at commit a56219b8202864dc6d3e565be5ff1eea01f54cb4
+Called by:       growth/triage · pods of support-apps/assistant · nobody else
+Called at:       https://door.tenir-models.svc/support/support-assistant/v1
+                 with the model name support-assistant and the header Tenir-Class: chat, documents or batch
+Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+                 documents: the first token within 5 s, then one every 80 ms, for 95% of calls
+                 batch: answered when there is room, refused first when there is not
+Longest call:    100,352 tokens for documents: 100,000 of prompt and 300 of answer, rounded up; a longer one is refused
+May use:         up to 2 nvidia-h100-80gb of support's 6: 1 to serve, 1 to try a new version beside it
+Read:            28.8 GiB of weights, as the model's files say
+Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
+Still to prove:  every promise above, on 1 GPU, before a caller is let in
+                 within support's 12 GPU-hours a week for proofs
+Ops later:       approve the install of what serves models, which the platform does not have yet
+                 change authority.team in the charter: it lets nobody bring support's first model
 Asks you first:  before it changes the model, its revision, a promise or who may call it
 Not covered:     whether its answers are good: add scenarios to have that checked
                  calls without the header: they are answered, and promised nothing
@@ -189,8 +249,8 @@ Called at:       https://door.tenir-models.svc/support/support-assistant/v1
 Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
                  documents: the first token within 5 s, then one every 80 ms, for 95% of calls
                  batch: answered when there is room, refused first when there is not
-Longest call:    100,352 tokens, prompt and answer together, for documents; a longer one is refused
-May use:         up to 1 nvidia-h100-80gb, more than support's other models leave of its 1: 1 to serve
+Longest call:    100,352 tokens for documents: 100,000 of prompt and 300 of answer, rounded up; a longer one is refused
+May use:         up to 1 nvidia-h100-80gb: 1 to serve; of support's 1, its other models leave none
 Read:            28.8 GiB of weights, as the model's files say
 Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
 Still to prove:  every promise above, on 1 GPU, before a caller is let in
@@ -219,7 +279,7 @@ Called at:       https://door.tenir-models.svc/support/support-assistant/v1
 Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
                  documents: the first token within 5 s, then one every 80 ms, for 95% of calls
                  batch: answered when there is room, refused first when there is not
-Longest call:    100,352 tokens, prompt and answer together, for documents; a longer one is refused
+Longest call:    100,352 tokens for documents: 100,000 of prompt and 300 of answer, rounded up; a longer one is refused
 May use:         up to 4 nvidia-h100-80gb of support's 6: 2 to serve, 2 to try a new version beside it
 Read:            28.8 GiB of weights, as the model's files say
 Estimated:       it may not fit: the model's files leave it too close to tell, and its first run will
@@ -248,7 +308,7 @@ Called at:       https://door.tenir-models.svc/support/support-assistant/v1
 Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
                  documents: the first token within 5 s, then one every 80 ms, for 95% of calls
                  batch: answered when there is room, refused first when there is not
-Longest call:    100,352 tokens, prompt and answer together, for documents; a longer one is refused
+Longest call:    100,352 tokens for documents: 100,000 of prompt and 300 of answer, rounded up; a longer one is refused
 May use:         up to 2 nvidia-h100-80gb of support's 6: 1 to serve, 1 to try a new version beside it
 Read:            28.8 GiB of weights, as the model's files say
 Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
@@ -278,7 +338,7 @@ Called at:       https://door.tenir-models.svc/support/support-assistant/v1
 Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
                  documents: the first token within 5 s, then one every 80 ms, for 95% of calls
                  batch: answered when there is room, refused first when there is not
-Longest call:    100,352 tokens, prompt and answer together, for documents; a longer one is refused
+Longest call:    100,352 tokens for documents: 100,000 of prompt and 300 of answer, rounded up; a longer one is refused
 May use:         up to 2 nvidia-l4 of support's 3: 1 to serve, 1 to try a new version beside it
 Read:            28.8 GiB of weights, as the model's files say
 Estimated:       about 11 GiB of GPU memory left for the calls it answers, until its first run measures it

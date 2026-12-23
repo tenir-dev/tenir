@@ -233,14 +233,14 @@ impl Cannot {
         Some(cannot)
     }
 
-    /// The card is longer than the Git host takes.
-    pub fn too_long(card: &str) -> Self {
+    /// The card is longer than the Git host takes. `file` is the team's.
+    pub fn too_long(card: &str, file: &str) -> Self {
         Self::new(
             format!(
-                "its card would be {} characters, and the Git host takes at most {} in a comment: make the file shorter, starting with the longest lines, {}",
+                "its card would be {} characters, and the Git host takes at most {} in a comment: make the workload file shorter, starting with its longest lines, {}",
                 grouped(card.chars().count() as u64),
                 grouped(tenir_githost::COMMENT_CHARS_MAX as u64),
-                crate::draft::longest_lines(card)
+                crate::draft::longest_lines(file)
             ),
             Cure::TheFile,
         )
@@ -399,7 +399,7 @@ fn lacks_share(team: &Name, choice: &Choice, charter: &Charter) -> Option<String
     let lacks = match room {
         Room::Left(_) => return None,
         Room::Taken(n) if n == share => {
-            format!("{team}'s share has {share} `{gpu}`, too few for one copy")
+            format!("The share of {team} has {share} `{gpu}`, too few for one copy")
         }
         Room::Taken(n) => format!(
             "Of {team}'s {share} `{gpu}`, its other models leave {}",
@@ -408,10 +408,14 @@ fn lacks_share(team: &Name, choice: &Choice, charter: &Charter) -> Option<String
         Room::NoShare => format!("The charter gives {team} no `{gpu}`"),
     };
     let field = format!("`allocations.{team}.gpus`");
+    let more = match room {
+        Room::NoShare => "some",
+        Room::Left(_) | Room::Taken(_) => "more",
+    };
     match charter.authority(AuthorityClass::Allocation) {
         Authority::Alone => None,
         Authority::Ask => Some(format!(
-            "{lacks}: ops can approve this model all the same, once its card is here, or give {team} more under {field} in the charter."
+            "{lacks}: ops can approve this model all the same, once its card is here, or give {team} {more} under {field} in the charter."
         )),
         Authority::Never => Some(format!(
             "{lacks}: only ops can change that, under {field} in the charter."

@@ -34,7 +34,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::blanks::{blanks, is_model};
-use super::card::{Cannot, Card, Longest, MARK, Unsaid, WAITS, asks, is_question, reads_now};
+use super::card::{
+    CANNOT, Cannot, Card, Longest, MARK, Unsaid, WAITS, asks, is_question, reads_now,
+};
 use super::complete::complete;
 use super::reads::{CannotRead, Cure, Found, Reads, Wanted};
 use super::size::{Choice, choose};
@@ -44,9 +46,9 @@ use crate::{
 };
 
 /// How long one tick waits for the checkpoints it reads, all together.
-const WAIT: Duration = Duration::from_secs(5);
+pub(super) const WAIT: Duration = Duration::from_secs(5);
 /// How long what was read of a model is used, before it is read again.
-const FRESH_FOR: Duration = Duration::from_secs(3600);
+pub(super) const FRESH_FOR: Duration = Duration::from_secs(3600);
 
 /// Ends the last comment on one head, before its mark.
 const LAST: &str = "This is Tenir's last word here on the file as it is: it goes on looking, and `tenir status` has the latest. It answers again once the file changes or its card is ready.";
@@ -78,7 +80,7 @@ type Read = Result<Found, CannotRead>;
 
 /// What the keeper knows of one open declaration.
 #[derive(Default)]
-struct Memory {
+pub(super) struct Memory {
     /// What its status says, and the head that it is said of.
     said: Option<(Revision, String)>,
     /// How many comments it got on this head since its last card, but for
@@ -141,7 +143,7 @@ impl Memory {
 }
 
 impl Declared {
-    fn memory(&self) -> MutexGuard<'_, BTreeMap<u64, Memory>> {
+    pub(super) fn memory(&self) -> MutexGuard<'_, BTreeMap<u64, Memory>> {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -235,9 +237,13 @@ impl Declared {
 }
 
 /// Whether a comment of Tenir's stands while the model cannot be read: a
-/// question, or why it cannot be served. A card is of the file as it was.
-fn stands(comment: &str) -> bool {
-    !comment.contains(draft::DRAFTED) && !comment.contains(WAITS)
+/// question that is still open, or why it cannot be served.
+fn stands(comment: &str, unsaid: Option<Unsaid>) -> bool {
+    if is_question(comment) {
+        unsaid.is_some()
+    } else {
+        comment.contains(CANNOT)
+    }
 }
 
 /// What Tenir has to say of a declaration.
@@ -451,6 +457,9 @@ where
             Answer::Unread(errors.first().map(ToString::to_string).unwrap_or_default())
         };
         let number = status.change.number;
+        let unsaid = subject
+            .dir
+            .and_then(|dir| Unsaid::of(dir.workload.model.as_ref()?));
         // What stops a model counts on its head, and its card and the
         // question do not: they come once each.
         let mut counts = true;
@@ -466,12 +475,11 @@ where
                 None,
             ),
             // What Tenir said last stands while Hugging Face does not answer.
-            Answer::Cannot(cannot) if cannot.passes() && last.is_some_and(stands) => {
-                let unsaid = subject
-                    .dir
-                    .and_then(|dir| Unsaid::of(dir.workload.model.as_ref()?))
-                    .filter(|_| last.is_some_and(is_question));
-                let said = unsaid.map_or_else(|| cannot.stands(number), |u| u.status(number));
+            Answer::Cannot(cannot)
+                if cannot.passes() && last.is_some_and(|l| stands(l, unsaid)) =>
+            {
+                let asked = unsaid.filter(|_| last.is_some_and(is_question));
+                let said = asked.map_or_else(|| cannot.stands(number), |u| u.status(number));
                 (Some(said), None)
             }
             Answer::Cannot(cannot) => (Some(cannot.status(number)), Some(cannot.comment())),
@@ -500,7 +508,7 @@ where
             Answer::Card(body) => {
                 let body = with_main(&body, main_at);
                 if body.chars().count() > COMMENT_CHARS_MAX {
-                    let cannot = Cannot::too_long(&body);
+                    let cannot = Cannot::too_long(&body, &subject.text);
                     (Some(cannot.status(number)), Some(cannot.comment()))
                 } else {
                     counts = false;

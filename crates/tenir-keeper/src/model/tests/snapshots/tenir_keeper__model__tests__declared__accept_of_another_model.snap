@@ -2,4 +2,4 @@
 source: crates/tenir-keeper/src/model/tests/declared.rs
 expression: why
 ---
-the workload file at the pull request's head names the model hf://Qwen/Qwen3.6-27B-FP8:main, and Tenir's card is of hf://Qwen/Qwen3.6-27B-FP8:a56219b8202864dc6d3e565be5ff1eea01f54cb4. Tenir posts a new card for the file at the head; read it, then accept again
+the workload file on the pull request is not the one that Tenir's card is of: it changed after the card. Wait for Tenir's answer to the file as it is now, read it, then accept again

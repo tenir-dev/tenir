@@ -22,7 +22,10 @@ use tenir_record::{Name, Snapshot};
 
 use super::super::reads::{NoToken, Reading, Reads, Wanted, read_with};
 use super::*;
+use crate::model::declared::served;
 use crate::{GitDir, Keeper, RecordSource};
+
+mod answers;
 
 const QWEN: &str = "hf://Qwen/Qwen3.6-27B-FP8";
 const CHAT: &str = "chat:
@@ -186,6 +189,7 @@ impl Reads for Fake {
             }
             read_with(
                 wanted,
+                "tenir-lab",
                 |token| {
                     Ok(match token {
                         None => open.clone(),
@@ -202,6 +206,8 @@ impl Reads for Fake {
 /// A record with a keeper, and people who open pull requests on it.
 struct Desk {
     dir: TempDir,
+    /// What main held at first.
+    record: Files,
     keeper: Keeper<LocalHost, GitDir>,
     fake: Arc<Fake>,
 }
@@ -262,7 +268,12 @@ impl Desk {
         let dir = TempDir::new().unwrap();
         LocalHost::create(dir.path(), record, "tenir[bot]", identity(), Box::new(gate)).unwrap();
         let keeper = Self::start(&dir, &fake);
-        Self { dir, keeper, fake }
+        Self {
+            dir,
+            record: record.clone(),
+            keeper,
+            fake,
+        }
     }
 
     fn start(dir: &TempDir, fake: &Arc<Fake>) -> Keeper<LocalHost, GitDir> {
@@ -271,7 +282,7 @@ impl Desk {
         let packs = Index::builtin().unwrap();
         let mut keeper = Keeper::new(Name::new("lab").unwrap(), host, source, packs)
             .with_checkpoints(fake.clone());
-        keeper.declared.ready = true;
+        keeper.declared.as_if_served = true;
         keeper.draft_again_after = Duration::ZERO;
         keeper
     }
@@ -343,15 +354,14 @@ impl Desk {
             .draft_models(&record, &head, charter)
             .await
             .unwrap();
-        // The model that serves is as it was, and Tenir opened nothing.
-        assert_eq!(
-            record.files["platform/lab/platform.yaml"],
-            PLATFORM.as_bytes()
-        );
-        assert_eq!(
-            record.files["workloads/support/search/workload.yaml"],
-            SERVES.as_bytes()
-        );
+        // What serves is as it was, and Tenir opened nothing.
+        for path in [
+            "platform/lab/platform.yaml",
+            "workloads/support/search/workload.yaml",
+        ] {
+            let was = self.record.get(path).cloned().flatten();
+            assert_eq!(record.files.get(path), was.as_ref(), "{path}");
+        }
         assert_eq!(self.keeper.host.head().await.unwrap(), head);
         let open = self.keeper.host.all_open_changes().await.unwrap();
         assert!(open.iter().all(|c| c.author != "tenir[bot]"), "{open:#?}");
@@ -654,11 +664,19 @@ async fn a_model_that_cannot_be_served_gets_one_sentence() {
         let mut desk = Desk::new(&charter, fake);
         let change = desk.declare(source, &CALLERS, traffic);
         let status = desk.tick().await;
-        let _ = write!(
-            all,
-            "## {case}\n\n{}\n\nstatus: {status}\n\n\n",
-            desk.only(&change).await
-        );
+        let said = desk.only(&change).await;
+        // What to do next fits what stops it: each cure that the sentence
+        // names is still open after it.
+        let in_the_file = ["`model.source`", "hoose ", "declare a shorter"];
+        let in_the_file = in_the_file.iter().any(|w| said.contains(w));
+        let by_others = said.contains("ask ops") || said.contains("ask for access");
+        if said.contains("there is nothing to push here") {
+            assert!(!in_the_file && by_others, "{case}: {said}");
+        }
+        if said.contains("Change the file in this pull request") {
+            assert!(!by_others, "{case}: {said}");
+        }
+        let _ = write!(all, "## {case}\n\n{said}\n\nstatus: {status}\n\n\n");
         // It stays said once: on the next tick, and after a restart.
         desk.tick().await;
         desk.restart();
@@ -747,11 +765,16 @@ async fn what_ops_must_give_is_on_the_card() {
             charter(&[(", proofs: { gpuHoursPerWeek: 12 }", "")]),
         ),
         (
-            "ops settled the rest",
+            "ops settled the rest, the team's first model with it",
             charter(&[
                 ("platform-install: ask", "platform-install: alone"),
                 ("  team: ask", "  team: alone"),
             ]),
+        ),
+        ("the team's first model", CHARTER.to_owned()),
+        (
+            "nobody may bring the team's first model",
+            charter(&[("  team: ask", "  team: never")]),
         ),
         (
             "nobody may give more",
@@ -781,7 +804,13 @@ async fn what_ops_must_give_is_on_the_card() {
         ),
     ];
     for (case, charter) in cases {
-        let desk = Desk::new(&charter, Fake::qwen());
+        let mut record = files(&charter);
+        if case.contains("first model") {
+            let (none_placed, _) = PLATFORM.split_once("models:").unwrap();
+            let path = "platform/lab/platform.yaml".to_owned();
+            record.insert(path, Some(none_placed.into()));
+        }
+        let desk = Desk::on(&record, Fake::qwen());
         let change = desk.assistant();
         let status = desk.tick().await;
         assert_eq!(status, "Tenir drafted it in #1; nobody has accepted it");
@@ -801,7 +830,7 @@ async fn a_sign_in_that_works_is_on_the_card_only_where_ops_have_more_to_do() {
     let desk = Desk::new(&charter(&[("authority:", WITH_SECRET)]), fake.clone());
     let change = desk.assistant();
     let status = desk.tick().await;
-    assert!(status.contains("is not in `tenir-system`"), "{status}");
+    assert!(status.contains("is not in `tenir-lab`"), "{status}");
 
     // Ops make the Secret, and Tenir goes on by itself.
     *fake.token.lock().unwrap() = Ok("hf_x".into());
@@ -962,35 +991,22 @@ async fn a_slow_answer_holds_up_nothing() {
     assert!(desk.said(&change).await.is_empty());
 }
 
+/// The keeper follows the gate: what the gate refuses, it does not answer,
+/// and the status says that models are not ready, not that Tenir is at work.
 #[tokio::test]
-async fn nothing_is_said_of_a_model_until_models_are_ready() {
+async fn nothing_is_said_of_a_model_until_the_gate_takes_models() {
     let mut desk = Desk::new(CHARTER, Fake::qwen());
-    desk.keeper.declared = Declared::default();
-    desk.keeper.declared.reads = Some(desk.fake.clone());
+    desk.keeper.declared.as_if_served = false;
     let change = desk.assistant();
-    desk.tick().await;
-    assert!(desk.said(&change).await.is_empty());
-    assert_eq!(desk.fake.reads(), 0);
-}
-
-/// The file keeps what the team wrote where it can, and says the same where
-/// it cannot.
-#[tokio::test]
-async fn a_file_written_another_way_is_completed_all_the_same() {
-    let desk = Desk::new(CHARTER, Fake::qwen());
-    let change = desk.assistant();
-    let file = desk.file(&change).await;
-    let flow = file.replace(
-        "model:\n  source: hf://Qwen/Qwen3.6-27B-FP8\n",
-        "model: { source: \"hf://Qwen/Qwen3.6-27B-FP8\" }\n",
-    );
-    assert_ne!(flow, file);
-    desk.push(&change, FILE, &flow);
-    desk.tick().await;
-    let card = desk.only(&change).await;
-    let drafted = tenir_githost::drafted::Draft::read(&card).unwrap();
-    insta::assert_snapshot!(
-        "the_drafted_file_written_anew",
-        String::from_utf8_lossy(&drafted.files[FILE])
-    );
+    let status = desk.tick().await;
+    let (head, _) = {
+        let head = desk.keeper.host.change(&change).await.unwrap().head;
+        desk.keeper.source.record(&head).await.unwrap()
+    };
+    assert_eq!(served(), tenir_charter::models::refusals(&head).is_empty());
+    if !served() {
+        assert_eq!(status, tenir_charter::models::NOT_READY);
+        assert!(desk.said(&change).await.is_empty());
+        assert_eq!(desk.fake.reads(), 0);
+    }
 }

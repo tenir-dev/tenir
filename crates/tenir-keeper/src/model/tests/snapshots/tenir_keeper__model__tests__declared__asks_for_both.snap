@@ -22,7 +22,7 @@ traffic:
 
 A token is about four characters of English. Repeat `chat` for each kind of call, the one that matters most first. A kind of call can also say:
 
-- `sheddable: true` instead of `slo`: it can wait, and is refused first when there is no room.
+- `sheddable: true` instead of `slo`: it can wait, and is refused first when there is no room. At least one kind of call needs an `slo`.
 - `sharedPrefix` in `shape`: how many tokens at the start of the prompt are the same in every call, such as instructions.
 - `turns` and `gap` in `shape`: the calls are a conversation of so many turns, with so long between them.
 
