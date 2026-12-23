@@ -85,7 +85,7 @@ Plain boxes are Tenir's own namespaces, hexagons the platform's; a solid arrow i
 | `tenir-install` | Agent Substrate's install, upgrade, uninstall and access-policy Jobs, the account they run under, and the Job that restarts the credential provider. | None set by Tenir |
 | `ate-system` | Agent Substrate's control plane, router, egress gateway and credential provider, and the backup Job of its upgrade. | Not set by Tenir |
 | `ax-system` | AX's server, its PostgreSQL, and the Job that creates the database's password. | None set by Tenir |
-| `argocd` | Argo CD, when Tenir installed it; in every case, Tenir's two projects and applications and the record's Secret. | None set by Tenir |
+| `argocd` | Argo CD, when Tenir installed it; in every case, Tenir's projects and applications and the record's Secret. | None set by Tenir |
 
 AX's tasks run in Agent Substrate's atespaces, which are not Kubernetes namespaces: one per team, `tenir-trial` for trials, and `default` for the canary task. A team's agents' sessions are actors in the team's atespace too, named `<agent>--<hash>`, and each version's template there is named `<agent>-<hash>`. The [security model](../security-model.md#what-runs-where-and-with-what-rights) says what each of these holds and may reach.
 

@@ -7,8 +7,9 @@
 //! The detection is Stakpak's (`libs/shared/src/secrets` of Stakpak's agent,
 //! Apache-2.0) over gitleaks' default rules (`gitleaks.toml`, MIT), with
 //! Stakpak's own rules in `additional_rules.toml`; see
-//! `THIRD-PARTY-NOTICES.md`. The rule files are copied unchanged, and
-//! `gitleaks.rs` with one change: each rule compiles its regex the first time
+//! `THIRD-PARTY-NOTICES.md`. The rule files are copied with one change: the
+//! rule for a password in a URL lets an image's digest through. So is
+//! `gitleaks.rs`: each rule compiles its regex the first time
 //! a text names one of its keywords, so a text that names few compiles few.
 //! What differs from Stakpak's redaction: the markers are derived from the
 //! findings instead of drawn at random, so the same text always redacts the

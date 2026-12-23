@@ -38,9 +38,39 @@ id = "url-embedded-passwords"
 description = "Catch passwords embedded in URLs (e.g., redis://:password@host or postgres://user:password@host)"
 # Matches both ://:password@ (empty username) and ://user:password@ patterns
 # Uses [^@\s]+ to capture passwords that might contain special chars, then @ followed by host
-regex = '''(?i)://(?:[^:@\s]*:)([^@\s]{4,50})@[a-zA-Z0-9]'''
+# Changed for Tenir: when an image's digest follows the @, the match holds the
+# digest whole, so that the allowlist below can tell the two apart.
+regex = '''(?i)://(?:[^:@\s]*:)([^@\s]{4,50})@(?:(?-i:sha256:[0-9a-f]{64}|sha512:[0-9a-f]{128})\b@?|[a-zA-Z0-9])'''
 entropy = 0.5
 keywords = ["://", "@"]
+# Added for Tenir: an image named by its digest is no password, as in
+# https://ghcr.io/acme/notes:1.0@sha256:<64 hex digits>, or after a URL in a
+# line of JSON. It passes only when a whole digest follows the @, and every URL
+# before it is a host with at most a port, a path and a tag, which leaves no
+# place for a password. Anything else stays a password: user:word@sha256:...,
+# with no path, could be either.
+[[rules.allowlists]]
+description = "Allow an image's digest after a URL"
+regexTarget = "match"
+regexes = ['''(?ix)^://
+(?:
+  # A URL that a quote or a bracket ends, or a comma after its path; then text
+  # without a URL, and the next URL.
+  (?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::[0-9]{1,5})?
+  (?:(?:/[^\s"'<>`\\|,;()@:]*(?::\w[\w.-]*)?)?["'<>`\\|]|/[^\s"'<>`\\|,;()@:]*(?::\w[\w.-]*)?[,;)])
+  (?:[^\s@:]|:+(?:[^\s@:/]|/[^\s@:/]))*
+  ://
+)*
+(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::[0-9]{1,5})?
+(?:
+  # The image is the URL itself: its repository, and its tag if it has one.
+  (?:/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)+(?::\w[\w.-]*)?
+  |
+  # Or it comes in the text after a URL that ended as above.
+  (?:(?:/[^\s"'<>`\\|,;()@:]*(?::\w[\w.-]*)?)?["'<>`\\|]|/[^\s"'<>`\\|,;()@:]*(?::\w[\w.-]*)?[,;)])
+  (?:[^\s@:]|:+(?:[^\s@:/]|/[^\s@:/]))*\w
+)
+@(?-i:sha256:[0-9a-f]{64}|sha512:[0-9a-f]{128})$''']
 
 [[rules]]
 id = "huawei-access-key-id"
