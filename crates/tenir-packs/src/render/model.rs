@@ -215,7 +215,8 @@ fn arguments(version: &ModelVersion) -> Result<Vec<String>, String> {
         format!("--max-num-batched-tokens={BATCH_TOKENS}"),
         "--load-format=safetensors".to_owned(),
         "--enable-prefix-caching".to_owned(),
-        // A streamed answer says how many tokens it took, whoever asks.
+        // A streamed answer says how many tokens it took, whoever asks, and in
+        // every piece of it: the router needs the last to time a token.
         "--enable-force-include-usage".to_owned(),
     ];
     if version.gpu.count > 1 {
@@ -333,6 +334,23 @@ fn prometheus_namespace(charter: &Charter) -> Option<&str> {
     let mut parts = host.split('.').skip(1);
     let namespace = parts.next()?;
     matches!(parts.next(), None | Some("svc")).then_some(namespace)
+}
+
+/// The namespace of the Prometheus that reads the models' numbers: the
+/// cluster's, when the charter names it by its Service, before Tenir's own.
+pub(super) fn numbers_namespace<'a>(
+    platform: &Platform,
+    charter: Option<&'a Charter>,
+) -> Option<&'a str> {
+    charter
+        .and_then(prometheus_namespace)
+        .or(own_prometheus(platform).then_some("tenir-prometheus"))
+}
+
+/// Whether the platform has Tenir's own Prometheus.
+fn own_prometheus(platform: &Platform) -> bool {
+    let mut components = platform.components.iter();
+    components.any(|c| c.pack.as_str() == PROMETHEUS)
 }
 
 /// What every object of the models is made with.
@@ -941,7 +959,7 @@ pub(super) fn render(
     // On a KServe that the cluster had, the door is what Tenir brought.
     let own = Own {
         kserve: has(PACK),
-        prometheus: has(PROMETHEUS),
+        prometheus: own_prometheus(platform),
     };
     if platform.models.is_empty() || !(own.kserve || has(MODEL_DOOR)) {
         return Ok(generated);
@@ -966,12 +984,11 @@ pub(super) fn render(
                 )
             })
     };
-    // Tenir's own Prometheus, where the platform has it.
     let making = Making {
         charter,
         router_image: image("router")?,
         fetch_image: image("storageInitializer")?,
-        prometheus: prometheus_namespace(charter).or(own.prometheus.then_some("tenir-prometheus")),
+        prometheus: numbers_namespace(platform, Some(charter)),
     };
 
     let mut errors = Vec::new();

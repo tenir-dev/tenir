@@ -56,6 +56,9 @@ pub(super) struct Charted {
     pub door: super::door::Config,
     /// The files of the door in front of models.
     pub model_door: super::model_door::Config,
+    /// The namespace of the Prometheus that reads the models' numbers and
+    /// their door's.
+    pub prometheus: Option<String>,
     /// The charter's `registry`, whose Secrets the keeper and its service
     /// accounts name. Without it, the Secrets of `mustReuse.registry`.
     pub registry: Option<tenir_record::charter::Registry>,
@@ -1121,6 +1124,7 @@ fn context(
             "relay": charted.model_door.relay,
             "relayImage": charted.model_door.relay_image,
             "keeper": charted.model_door.keeper,
+            "prometheus": charted.prometheus,
             "stop": super::door::stop_command_within(super::model_door::STOP_MOST_SECONDS),
             "stopGrace": super::model_door::STOP_GRACE_SECONDS,
         },

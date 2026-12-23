@@ -38,7 +38,7 @@ data:
         # A page is 320 KB for a model with three classes. It grows with the names
         # that callers write: the router keeps a thousand, of any length.
         body_size_limit: 64MB
-        # 113 series for a class, under each of the model's two names.
+        # 102 series for a class, under each of the model's two names.
         sample_limit: 10000
         kubernetes_sd_configs:
           - role: pod
@@ -55,12 +55,14 @@ data:
             replacement: $1$2
             action: labelmap
         metric_relabel_configs:
-          # The times that a class is judged by, the length of its prompts and
-          # answers, how much of a prompt was in the cache already, and how much of
-          # it the router expected there. Nothing reads the rest, such as the
-          # router's own queues and the time of a whole answer.
+          # The times that a class is judged by, how large its requests are, and
+          # how much of a prompt the router expected in the cache. Nothing reads
+          # the rest, such as the router's own queues and the time of a whole
+          # answer. Its counts of tokens are left out because they are wrong for a
+          # streamed answer: the server says how many there are in every piece of
+          # it, and the router counts each piece as an answer.
           - source_labels: [__name__]
-            regex: llm_d_epp_request_(?:total|(?:ttft|streaming_tpot)_seconds_(?:bucket|count)|(?:input|output)_tokens_(?:bucket|sum|count)|cached_tokens_(?:sum|count))|llm_d_epp_prefix_indexer_hit_ratio_(?:sum|count)
+            regex: llm_d_epp_request_(?:total|(?:ttft|streaming_tpot)_seconds_(?:bucket|count)|size_bytes_(?:bucket|sum|count))|llm_d_epp_prefix_indexer_hit_ratio_(?:sum|count)
             action: keep
           # The router counts a call under whatever name the caller wrote. One for
           # a name that the model does not have is refused at once, and would pass
@@ -73,12 +75,14 @@ data:
           # that names a flow, and no rewrite gives a model a second name.
           - regex: fairness_id|target_model_name
             action: labeldrop
-      # Each version's servers: why a class waits.
+      # Each version's servers: why a class waits, and how long the prompts and
+      # the answers of all classes together are.
       - job_name: tenir-servers
         follow_redirects: false
-        # A page is 52 KB, and six of its series are kept.
+        # A page is 52 KB, and 46 of its series are kept for a model that reads
+        # 131,072 tokens. One that reads ten million has 12 more.
         body_size_limit: 4MB
-        sample_limit: 50
+        sample_limit: 200
         kubernetes_sd_configs:
           - role: pod
             namespaces: { names: {{ models.namespaces | tojson }} }
@@ -92,9 +96,11 @@ data:
             replacement: $1$2
             action: labelmap
         metric_relabel_configs:
-          # The server's own times know no class, so nothing judges by them.
+          # The server's own times know no class, so nothing judges by them. It
+          # counts what it finds in the memory of the GPU and in a cache beside it
+          # apart, the latter as `external`.
           - source_labels: [__name__]
-            regex: vllm:(?:num_requests_(?:running|waiting)|kv_cache_usage_perc|num_preemptions_total|prefix_cache_(?:queries|hits)_total)
+            regex: vllm:(?:num_requests_(?:running|waiting)|kv_cache_usage_perc|num_preemptions_total|(?:external_)?prefix_cache_(?:queries|hits)_total|request_(?:prompt|generation)_tokens_(?:bucket|sum|count))
             action: keep
           # One pod runs one engine and serves one name.
           - regex: engine|model_name
