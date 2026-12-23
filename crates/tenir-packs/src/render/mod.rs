@@ -86,7 +86,7 @@ pub struct Mismatch {
     pub message: String,
 }
 
-/// Every generated file under `system/`, `apps/` and `ax/`, and `REBUILD.md`,
+/// Every generated file under `system/`, `apps/`, `ax/` and `models/`, and `REBUILD.md`,
 /// that differs from the render of the record's sources, is missing, or has
 /// no source; and everything that cannot be rendered. Empty when the
 /// generated tree is exactly the render.

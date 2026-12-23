@@ -78,7 +78,13 @@ pub fn verdict(
     // What the head's markers are, which needs the packs: a marker at its
     // component's version is the keeper's settings change's alone.
     let markers = crate::settings::settings_markers(head.snapshot, packs);
-    let head_errors: Vec<RecordError> = head.errors.iter().cloned().chain(markers).collect();
+    let head_errors: Vec<RecordError> = head
+        .errors
+        .iter()
+        .cloned()
+        .chain(markers)
+        .chain(crate::models::refusals(head.snapshot))
+        .collect();
     let errors: Vec<RevisionError> = [("base", base.errors), ("head", head_errors.as_slice())]
         .into_iter()
         .flat_map(|(revision, errors)| {
@@ -332,10 +338,15 @@ impl Judge<'_> {
         };
         let workload = &dir.workload;
         let kind = workload.workload_type;
-        if !charter.allows(kind, Sandbox::Gvisor) {
+        let sandbox = kind.sandbox();
+        if !charter.allows(kind, sandbox) {
             return refused(format!(
-                "the charter of {} does not allow {kind}s in gVisor sandboxes",
-                charter.cluster
+                "the charter of {} does not allow {kind}s{}",
+                charter.cluster,
+                match sandbox {
+                    Sandbox::Gvisor => " in gVisor sandboxes",
+                    Sandbox::None => "",
+                }
             ));
         }
         // Before what it still needs: a name that no draft mends.
@@ -405,7 +416,7 @@ impl Judge<'_> {
         );
         let outside = match kind {
             WorkloadType::Agent if brings_image => image_outside_registry(workload, charter),
-            WorkloadType::Agent | WorkloadType::Task => None,
+            WorkloadType::Agent | WorkloadType::Task | WorkloadType::Model => None,
         };
         if let Some(why) = outside {
             return refused(why);
@@ -571,7 +582,7 @@ impl Judge<'_> {
                     w.name.as_str().len()
                 ));
             }
-            WorkloadType::Agent | WorkloadType::Task => {}
+            WorkloadType::Agent | WorkloadType::Task | WorkloadType::Model => {}
         }
         if let Some(why) = self.agent_reach(w, workload, resize) {
             return Some(why);
@@ -1066,6 +1077,7 @@ fn beyond_charter(
                 let unit = match workload.workload_type {
                     WorkloadType::Task => "runs",
                     WorkloadType::Agent => "sessions",
+                    WorkloadType::Model => "copies",
                 };
                 let runs = u128::from(a.at_once);
                 if a.cpu.millis() * runs > share.cpu.millis()

@@ -1,0 +1,9 @@
+# The record can say that a workload is a model, and nothing serves one yet: the gate says so.
+base: agents
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers declared", outcome: refused, why: "the charter of lab does not allow models" }
+errors:
+  - models are not ready in this build of Tenir

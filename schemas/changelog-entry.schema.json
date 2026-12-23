@@ -128,7 +128,9 @@
         "platform-remove",
         "reach",
         "allocation",
-        "team"
+        "team",
+        "model-climb",
+        "model-expose"
       ]
     },
     "ChangelogKind": {

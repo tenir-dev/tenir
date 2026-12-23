@@ -1786,6 +1786,7 @@ fn empty_platform(cluster: &Name, packs: &Index) -> tenir_record::Platform {
         components: Vec::new(),
         workloads: Vec::new(),
         agents: Vec::new(),
+        models: Vec::new(),
     }
 }
 
@@ -1891,7 +1892,7 @@ mod tests {
     fn agents_need_nothing(kind: WorkloadType) -> &'static [&'static str] {
         match kind {
             WorkloadType::Task => needs::of(kind),
-            WorkloadType::Agent => &[],
+            WorkloadType::Agent | WorkloadType::Model => &[],
         }
     }
 

@@ -34,6 +34,13 @@
     "kind": {
       "$ref": "#/$defs/PlatformKind"
     },
+    "models": {
+      "description": "The models on the platform, each with the versions that run.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PlacedModel"
+      }
+    },
     "release": {
       "description": "The Tenir release whose packs the platform follows.",
       "type": "string"
@@ -324,6 +331,148 @@
       "type": "string",
       "pattern": "^(/[A-Za-z0-9._-]+)+/?$"
     },
+    "KvCache": {
+      "description": "How the prompts already read are stored on the GPU.",
+      "oneOf": [
+        {
+          "description": "In 8 bits a number, which holds twice as many as 16 do.",
+          "type": "string",
+          "const": "fp8"
+        }
+      ]
+    },
+    "ModelGpu": {
+      "description": "The GPUs of one copy of a model.",
+      "type": "object",
+      "properties": {
+        "count": {
+          "description": "How many of them one copy has.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "type": {
+          "description": "The type, by its name in the charter's `gpus`.",
+          "$ref": "#/$defs/Name"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "count"
+      ]
+    },
+    "ModelPhase": {
+      "description": "Where a version of a model is in its life.",
+      "oneOf": [
+        {
+          "description": "It runs to be measured, and answers no caller.",
+          "type": "string",
+          "const": "proving"
+        },
+        {
+          "description": "It answers the model's callers.",
+          "type": "string",
+          "const": "serving"
+        },
+        {
+          "description": "Another version took over: it ends the answers it began.",
+          "type": "string",
+          "const": "leaving"
+        }
+      ]
+    },
+    "ModelSource": {
+      "description": "Where a model's files are: hf://owner/model:revision, s3://bucket/folder or pvc://claim/folder.",
+      "type": "string",
+      "pattern": "^(hf://[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(:[A-Za-z0-9._=+-]+)?|(s3|pvc)://[a-z0-9.-]+(/[A-Za-z0-9._=+-]+)*)/?$"
+    },
+    "ModelVersion": {
+      "description": "One way of running a model.",
+      "type": "object",
+      "properties": {
+        "cpuTier": {
+          "description": "The memory outside the GPU that keeps prompts already read, for each\ncopy. Left out when there is none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Quantity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gpu": {
+          "description": "The GPUs of one copy.",
+          "$ref": "#/$defs/ModelGpu"
+        },
+        "id": {
+          "description": "Eight characters computed from the version's settings, which are every\nfield but `replicas`, `weight` and `phase`. Tenir writes it.",
+          "type": "string"
+        },
+        "kvCache": {
+          "description": "How the prompts already read are stored on the GPU. Left out when it\nis the engine's own choice.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KvCache"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "maxModelLen": {
+          "description": "The longest prompt and answer together, in tokens.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "mtp": {
+          "description": "How many tokens the model guesses ahead at each step. Left out when\nit guesses none.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "phase": {
+          "description": "Where the version is in its life.",
+          "$ref": "#/$defs/ModelPhase"
+        },
+        "replicas": {
+          "description": "How many copies run.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "router": {
+          "description": "How a prompt finds the copy that answers it.",
+          "$ref": "#/$defs/Router"
+        },
+        "source": {
+          "description": "Where the model's files are. A source on Hugging Face names one\ncommit, so its files never change.",
+          "$ref": "#/$defs/ModelSource"
+        },
+        "weight": {
+          "description": "Out of 100 calls to the model, how many this version answers.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "source",
+        "gpu",
+        "maxModelLen",
+        "router",
+        "replicas",
+        "weight",
+        "phase"
+      ]
+    },
     "Name": {
       "description": "Lowercase letters, digits and inner hyphens, as in a Kubernetes namespace.",
       "type": "string",
@@ -574,6 +723,33 @@
         "allocation"
       ]
     },
+    "PlacedModel": {
+      "description": "A model on the platform.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The model's name in the team's folder.",
+          "$ref": "#/$defs/Name"
+        },
+        "team": {
+          "description": "The team that owns the model.",
+          "$ref": "#/$defs/Name"
+        },
+        "versions": {
+          "description": "The versions that run: one, or two while one takes over from the\nother.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ModelVersion"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "team",
+        "name",
+        "versions"
+      ]
+    },
     "PlatformKind": {
       "type": "string",
       "enum": [
@@ -590,6 +766,26 @@
         {
           "type": "number",
           "minimum": 0
+        }
+      ]
+    },
+    "Router": {
+      "description": "How a prompt finds the copy of the model that answers it.",
+      "oneOf": [
+        {
+          "description": "Any copy.",
+          "type": "string",
+          "const": "blind"
+        },
+        {
+          "description": "The copy that most likely read the start of the prompt before.",
+          "type": "string",
+          "const": "cacheAware"
+        },
+        {
+          "description": "The copy that says it holds the start of the prompt.",
+          "type": "string",
+          "const": "precise"
         }
       ]
     },

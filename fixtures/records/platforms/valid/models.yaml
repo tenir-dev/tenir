@@ -1,0 +1,40 @@
+# Two models: one whose better version is being proven beside the one that
+# serves, and one that has not served yet.
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.9.0
+models:
+  - team: support
+    name: support-assistant
+    versions:
+      - id: 5e4673b0
+        source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+        gpu: { type: nvidia-h100-80gb, count: 1 }
+        maxModelLen: 131072
+        router: blind
+        replicas: 2
+        weight: 100
+        phase: serving
+      - id: fa78ff25
+        source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+        gpu: { type: nvidia-h100-80gb, count: 1 }
+        maxModelLen: 131072
+        router: cacheAware
+        cpuTier: 60Gi
+        kvCache: fp8
+        mtp: 1
+        replicas: 1
+        weight: 0
+        phase: proving
+  - team: support
+    name: triage
+    versions:
+      - id: 9667cf89
+        source: s3://acme-models/triage-small
+        gpu: { type: nvidia-l4, count: 1 }
+        maxModelLen: 32768
+        router: blind
+        replicas: 1
+        weight: 0
+        phase: proving

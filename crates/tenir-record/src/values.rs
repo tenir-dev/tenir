@@ -766,6 +766,222 @@ string_schema!(
     "The name of a Kubernetes StorageClass."
 );
 
+/// Whether `key` is the name of a Kubernetes label: at most 63 letters,
+/// digits, `-`, `_` and `.`, starting and ending with a letter or a digit,
+/// after a DNS name and a `/` where it has them.
+pub fn is_label_key(key: &str) -> bool {
+    let (prefix, name) = match key.split_once('/') {
+        Some((prefix, name)) => (Some(prefix), name),
+        None => (None, key),
+    };
+    prefix.is_none_or(|p| StorageClassName::parse(p).is_ok())
+        && !name.is_empty()
+        && is_label_value(name)
+}
+
+/// Whether `value` is the value of a Kubernetes label: nothing, or at most 63
+/// letters, digits, `-`, `_` and `.`, starting and ending with a letter or a
+/// digit.
+pub fn is_label_value(value: &str) -> bool {
+    let edge = |b: Option<&u8>| b.is_none_or(u8::is_ascii_alphanumeric);
+    value.len() <= 63
+        && edge(value.as_bytes().first())
+        && edge(value.as_bytes().last())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Where the cluster's Prometheus answers, such as
+/// `http://prometheus.monitoring.svc:9090`: `https://` or `http://`, a host,
+/// an optional port and the path it is served under, if it has one. A
+/// trailing slash is dropped.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrometheusAddress {
+    text: String,
+}
+
+impl PrometheusAddress {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let wrong = |why: &str| {
+            Err(format!(
+                "{text:?} is not the address of a Prometheus: {why}. Give http://<host>:<port>, or https://<host>, such as http://prometheus.monitoring.svc:9090"
+            ))
+        };
+        let address = text.strip_suffix('/').unwrap_or(text);
+        let Some((scheme, rest)) = address
+            .split_once("://")
+            .filter(|(scheme, _)| matches!(*scheme, "http" | "https"))
+        else {
+            return wrong("it is neither http:// nor https://");
+        };
+        if rest.contains('@') {
+            // The address is left out: a refusal is published on the change.
+            return Err("it holds a user or a password, which never go in the record: give the address alone, such as http://prometheus.monitoring.svc:9090".into());
+        }
+        if rest.contains(['?', '#']) {
+            return wrong("something follows its path");
+        }
+        let (origin, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if let Err(why) = StorageEndpoint::parse(&format!("{scheme}://{origin}")) {
+            return wrong(if why.contains("its port") {
+                "its port is not a number from 1 to 65535"
+            } else {
+                "its host is not a host name in lower case or an IPv4 address"
+            });
+        }
+        if !path.is_empty() && NodePath::parse(&format!("/{path}")).is_err() {
+            return wrong("its path holds something else than letters, digits, '.', '_' and '-'");
+        }
+        Ok(Self {
+            text: address.to_owned(),
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+text_value!(PrometheusAddress);
+string_deserialize!(PrometheusAddress);
+string_schema!(
+    PrometheusAddress,
+    "^https?://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(:[1-9][0-9]{0,4})?(/[A-Za-z0-9._-]+)*/?$",
+    "Where the cluster's Prometheus answers, such as `http://prometheus.monitoring.svc:9090`."
+);
+
+/// Where a model's files are: `hf://owner/model` on Hugging Face, with a
+/// revision after a colon, `s3://bucket/folder` in an object store, or
+/// `pvc://claim/folder` in a volume of the team's models. A trailing slash is
+/// dropped.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModelSource {
+    text: String,
+}
+
+impl ModelSource {
+    const HUGGING_FACE: &'static str = "hf://";
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let not = |why: &str| Err(format!("{text:?} is not where a model is: {why}"));
+        let source = text.strip_suffix('/').unwrap_or(text);
+        let folder = |path: &str| {
+            path.split('/').all(|part| {
+                !matches!(part, "" | "." | "..")
+                    && part.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'=' | b'+')
+                    })
+            })
+        };
+        if let Some(rest) = source.strip_prefix(Self::HUGGING_FACE) {
+            let (repository, revision) = match rest.split_once(':') {
+                Some((repository, revision)) => (repository, Some(revision)),
+                None => (rest, None),
+            };
+            let named = |part: &str| {
+                let edge =
+                    |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+                part.len() <= 96
+                    && edge(part.as_bytes().first())
+                    && edge(part.as_bytes().last())
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                    && !part.contains("--")
+                    && !part.contains("..")
+            };
+            if !repository
+                .split_once('/')
+                .is_some_and(|(owner, model)| named(owner) && named(model))
+            {
+                return not(
+                    "hf:// is followed by an owner and a model of Hugging Face, such as hf://Qwen/Qwen3-8B",
+                );
+            }
+            return match revision {
+                Some("") => not(
+                    "nothing follows the colon: write a branch, a tag or a commit there, or leave the colon out",
+                ),
+                Some(r) if r.contains('/') => {
+                    not("a revision holds no /: name such a branch by its commit")
+                }
+                Some(r) if !folder(r) => {
+                    not("what follows the colon is not a branch, a tag or a commit")
+                }
+                _ => Ok(Self {
+                    text: source.to_owned(),
+                }),
+            };
+        }
+        if let Some(rest) = source.strip_prefix("s3://") {
+            let (bucket, path) = rest.split_once('/').unwrap_or((rest, ""));
+            if BucketName::parse(bucket).is_err() || !(path.is_empty() || folder(path)) {
+                return not(
+                    "s3:// is followed by a bucket and a folder in it, such as s3://acme-models/qwen3-8b",
+                );
+            }
+        } else if let Some(rest) = source.strip_prefix("pvc://") {
+            let (claim, path) = rest.split_once('/').unwrap_or((rest, ""));
+            if StorageClassName::parse(claim).is_err() || !(path.is_empty() || folder(path)) {
+                return not(
+                    "pvc:// is followed by a volume claim and a folder in it, such as pvc://acme-models/qwen3-8b",
+                );
+            }
+        } else {
+            return not(
+                "write hf://owner/model for one on Hugging Face, s3://bucket/folder or pvc://claim/folder",
+            );
+        }
+        Ok(Self {
+            text: source.to_owned(),
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// The branch, tag or commit of a model on Hugging Face, when it names
+    /// one.
+    pub fn revision(&self) -> Option<&str> {
+        self.text
+            .strip_prefix(Self::HUGGING_FACE)?
+            .split_once(':')
+            .map(|(_, revision)| revision)
+    }
+
+    /// Why the source does not say for good which files it means, if it does
+    /// not: a model on Hugging Face without its full commit, since a branch
+    /// or a tag can move. An object store and a volume have no commit to
+    /// name.
+    pub fn unpinned(&self) -> Option<String> {
+        if !self.text.starts_with(Self::HUGGING_FACE) {
+            return None;
+        }
+        let commit =
+            |r: &str| r.len() == 40 && r.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        match self.revision() {
+            Some(r) if commit(r) => None,
+            Some(r) => Some(format!(
+                "names the revision {r}, which can move: write the full commit after the colon, 40 characters"
+            )),
+            None => Some(
+                "names no revision, so its files can change: write the full commit after a colon, 40 characters"
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+text_value!(ModelSource);
+string_deserialize!(ModelSource);
+string_schema!(
+    ModelSource,
+    "^(hf://[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(:[A-Za-z0-9._=+-]+)?|(s3|pvc)://[a-z0-9.-]+(/[A-Za-z0-9._=+-]+)*)/?$",
+    "Where a model's files are: hf://owner/model:revision, s3://bucket/folder or pvc://claim/folder."
+);
+
 /// A login on the Git host, such as `alice`, or an app's bot such as
 /// `tenir[bot]`. Logins compare without regard to case, as GitHub's do.
 #[derive(Debug, Clone)]
@@ -1137,6 +1353,102 @@ string_schema!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_s_source_names_an_owner_and_a_model_a_bucket_or_a_claim() {
+        let commit = "9c925d64d72725edaf899c6cb9c377fd0709d9c5";
+        for good in [
+            "hf://Qwen/Qwen3-8B",
+            "hf://Qwen/Qwen3-8B:main",
+            "hf://meta-llama/Llama-3.1-8B-Instruct:v1.0",
+            "s3://acme-models",
+            "s3://acme-models/qwen3-8b/v2",
+            "pvc://acme-models",
+            "pvc://acme-models/Qwen3-8B",
+        ] {
+            assert_eq!(ModelSource::parse(good).unwrap().as_str(), good);
+        }
+        for (bad, why) in [
+            ("Qwen/Qwen3-8B", "write hf://owner/model"),
+            (
+                "https://huggingface.co/Qwen/Qwen3-8B",
+                "write hf://owner/model",
+            ),
+            ("hf://Qwen", "an owner and a model"),
+            (
+                "hf://Qwen/Qwen3-8B/model.safetensors",
+                "an owner and a model",
+            ),
+            ("hf://Qwen/Qwen3 8B", "an owner and a model"),
+            ("hf://Qwen/Qwen3-8B:", "nothing follows the colon"),
+            (
+                "hf://Qwen/Qwen3-8B:refs/pr/1",
+                "name such a branch by its commit",
+            ),
+            ("hf://Qwen/Qwen3-8B:a:b", "not a branch, a tag or a commit"),
+            ("s3://Acme/model", "a bucket and a folder"),
+            ("s3://acme-models/../other", "a bucket and a folder"),
+            ("s3://acme-models//model", "a bucket and a folder"),
+            ("pvc://Acme_models/model", "a volume claim and a folder"),
+        ] {
+            let said = ModelSource::parse(bad).unwrap_err();
+            assert!(said.contains(why), "{bad}: {said}");
+        }
+        let pinned = |text: &str| ModelSource::parse(text).unwrap().unpinned();
+        assert_eq!(pinned(&format!("hf://Qwen/Qwen3-8B:{commit}")), None);
+        assert_eq!(pinned("s3://acme-models/qwen3-8b"), None);
+        assert_eq!(pinned("pvc://acme-models"), None);
+        for moves in ["hf://Qwen/Qwen3-8B", "hf://Qwen/Qwen3-8B:9c925d6"] {
+            assert!(pinned(moves).unwrap().contains("full commit"), "{moves}");
+        }
+    }
+
+    #[test]
+    fn a_prometheus_answers_at_a_host_and_may_be_under_a_path() {
+        for good in [
+            "http://prometheus.monitoring.svc:9090",
+            "https://prometheus.example.com",
+            "https://metrics.example.com/prometheus",
+            "http://10.0.0.7:9090",
+        ] {
+            assert_eq!(PrometheusAddress::parse(good).unwrap().as_str(), good);
+        }
+        assert_eq!(
+            PrometheusAddress::parse("http://prometheus:9090/")
+                .unwrap()
+                .as_str(),
+            "http://prometheus:9090"
+        );
+        for bad in [
+            "",
+            "prometheus:9090",
+            "ftp://prometheus",
+            "http://",
+            "http://Prometheus:9090",
+            "http://prometheus:0",
+            "http://prometheus:9090//api",
+            "http://prometheus:9090/?a=b",
+            "http://a:b@prometheus:9090",
+        ] {
+            assert!(PrometheusAddress::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_node_s_label_has_a_name_and_a_value() {
+        for key in ["pool", "cloud.google.com/gke-accelerator", "a_b.c-d"] {
+            assert!(is_label_key(key), "{key}");
+        }
+        for key in ["", "/pool", "a/b/c", "gpu type", "-pool", "example.com/"] {
+            assert!(!is_label_key(key), "{key}");
+        }
+        for value in ["", "true", "NVIDIA-H100", "a.b_c"] {
+            assert!(is_label_value(value), "{value}");
+        }
+        for value in ["large models", "-x", "x-"] {
+            assert!(!is_label_value(value), "{value}");
+        }
+    }
 
     #[test]
     fn timestamps_and_workload_references() {

@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use crate::Version;
 use crate::agent::{KeptDir, UrlPath};
 use crate::charter::WorkloadType;
+use crate::model::PlacedModel;
 use crate::name::{Id, Name};
 use crate::parse::{Errors, FieldError, Validate};
 use crate::values::{Date, Duration, ImageRef, Quantity, Timestamp, WorkloadRef};
@@ -73,6 +74,9 @@ pub struct Platform {
     /// copy for each session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<PlacedAgent>,
+    /// The models on the platform, each with the versions that run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<PlacedModel>,
 }
 
 /// An agent as it was placed: everything of its accepted file that renders.
@@ -883,9 +887,10 @@ impl Validate for Platform {
                     );
                 }
             }
-            if !self.workloads.is_empty() || !self.agents.is_empty() {
+            let nothing = self.workloads.is_empty() && self.agents.is_empty();
+            if !nothing || !self.models.is_empty() {
                 errors.push(
-                    "workloads",
+                    if nothing { "models" } else { "workloads" },
                     "nothing is placed while a build is under way: a placement is a change of its own",
                 );
             }
@@ -1070,6 +1075,19 @@ impl Validate for Platform {
                     );
                 }
             }
+        }
+        for (i, m) in self.models.iter().enumerate() {
+            let field = format!("models[{i}]");
+            let workload = m.workload();
+            if placed.contains(&workload)
+                || self.models[..i].iter().any(|o| o.workload() == workload)
+            {
+                errors.push(
+                    format!("{field}.name"),
+                    format!("{workload} is placed more than once"),
+                );
+            }
+            m.validate(&mut errors, &field);
         }
         errors.into_vec()
     }

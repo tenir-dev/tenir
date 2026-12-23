@@ -1,4 +1,4 @@
-# expect: gpus | unknown field `gpus`
+# expect: quotas | unknown field `quotas`
 kind: Charter
 version: v1alpha1
 cluster: lab
@@ -6,7 +6,7 @@ bot: tenir[bot]
 people:
   ops: [avery]
 mayRun: [{ type: task, sandbox: gvisor }]
-gpus: 2
+quotas: 2
 authority:
   workload-same-version: alone
   platform-patch: alone

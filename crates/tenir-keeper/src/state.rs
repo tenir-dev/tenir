@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use tenir_charter::models::NOT_READY;
 use tenir_githost::Gate;
 use tenir_record::charter::WorkloadType;
 use tokio::sync::RwLock;
@@ -673,6 +674,8 @@ pub fn card(
         (WorkloadType::Agent, None) => {
             line("serves", "an agent, one copy per session".to_owned());
         }
+        // What a model serves is not in its file yet.
+        (WorkloadType::Model, _) => {}
         (WorkloadType::Task, _) => {
             let when = workload
                 .run
@@ -705,7 +708,7 @@ pub fn card(
                         a.at_once
                     )
                 }
-                WorkloadType::Task => {
+                WorkloadType::Task | WorkloadType::Model => {
                     format!(
                         "{} CPU, {} memory, {} at once",
                         a.cpu.as_str(),
@@ -830,6 +833,7 @@ pub fn workload_views(
         let open_decisions = decisions(w);
         let completeness = dir.workload.completeness(dir.scenarios.len());
         let (state, because) = match (completeness, dir.workload.workload_type) {
+            (_, WorkloadType::Model) => (WorkloadState::Proposed, NOT_READY.to_owned()),
             (Completeness::Declared, WorkloadType::Task | WorkloadType::Agent) => (
                 WorkloadState::Proposed,
                 if agent_on(w).is_some() {

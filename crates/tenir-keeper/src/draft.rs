@@ -1302,6 +1302,8 @@ mod tests {
             at_once: 1,
             expires_after: Some(Duration::parse("72h").unwrap()),
             sessions: None,
+            gpus: std::collections::BTreeMap::new(),
+            proofs: None,
         }
     }
 

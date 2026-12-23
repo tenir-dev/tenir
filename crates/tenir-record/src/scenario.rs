@@ -167,6 +167,9 @@ impl Scenario {
                 "it judges a run, and an agent's scenario makes requests and checks the answers",
             ),
             (WorkloadType::Task, false) | (WorkloadType::Agent, true) => None,
+            (WorkloadType::Model, _) => {
+                Some("it judges a run or an agent's answers, and a model has neither")
+            }
         }
     }
 }

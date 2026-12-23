@@ -1,0 +1,442 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A model on the platform: which versions of it run, and which one answers
+//! its callers. It is an entry of `models` in the platform file.
+//!
+//! ```yaml
+//! models:
+//!   - team: support
+//!     name: support-assistant
+//!     versions:
+//!       - id: fa78ff25
+//!         source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+//!         gpu: { type: nvidia-h100-80gb, count: 1 }
+//!         maxModelLen: 131072        # the longest prompt and answer, in tokens
+//!         router: cacheAware         # how a prompt finds its copy
+//!         cpuTier: 60Gi              # left out when there is none
+//!         kvCache: fp8               # left out when it is the engine's own choice
+//!         mtp: 1                     # left out when it is off
+//!         replicas: 2
+//!         weight: 100                # out of 100 calls, how many it answers
+//!         phase: serving             # proving, serving or leaving
+//! ```
+//!
+//! One way of running the model is one version. Its `id` is computed from
+//! what makes it that version ([`ModelVersion::computed_id`]), so the same
+//! settings always have the same id, and a change of any of them is another
+//! version, which runs beside the one that serves until it is proven.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::name::Name;
+use crate::parse::Errors;
+use crate::values::{ModelSource, Quantity, WorkloadRef};
+
+/// The most characters in a model's name. The cluster runs each version
+/// under the name and the version's id, and other names are made from that
+/// one, inside Kubernetes's 63.
+pub const NAME_MAX: usize = 30;
+
+/// The most characters in the name of a team that has models: its namespace
+/// is `tenir-models-<team>`, inside Kubernetes's 63.
+pub const TEAM_NAME_MAX: usize = 50;
+
+/// The most versions of one model at once: the one that serves, and one that
+/// is proving or leaving.
+pub const VERSIONS_MAX: usize = 2;
+
+/// A model on the platform.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PlacedModel {
+    /// The team that owns the model.
+    pub team: Name,
+    /// The model's name in the team's folder.
+    pub name: Name,
+    /// The versions that run: one, or two while one takes over from the
+    /// other.
+    pub versions: Vec<ModelVersion>,
+}
+
+/// One way of running a model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ModelVersion {
+    /// Eight characters computed from the version's settings, which are every
+    /// field but `replicas`, `weight` and `phase`. Tenir writes it.
+    pub id: String,
+    /// Where the model's files are. A source on Hugging Face names one
+    /// commit, so its files never change.
+    pub source: ModelSource,
+    /// The GPUs of one copy.
+    pub gpu: ModelGpu,
+    /// The longest prompt and answer together, in tokens.
+    pub max_model_len: u32,
+    /// How a prompt finds the copy that answers it.
+    pub router: Router,
+    /// The memory outside the GPU that keeps prompts already read, for each
+    /// copy. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_tier: Option<Quantity>,
+    /// How the prompts already read are stored on the GPU. Left out when it
+    /// is the engine's own choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_cache: Option<KvCache>,
+    /// How many tokens the model guesses ahead at each step. Left out when
+    /// it guesses none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtp: Option<u32>,
+    /// How many copies run.
+    pub replicas: u32,
+    /// Out of 100 calls to the model, how many this version answers.
+    pub weight: u32,
+    /// Where the version is in its life.
+    pub phase: ModelPhase,
+}
+
+/// The GPUs of one copy of a model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ModelGpu {
+    /// The type, by its name in the charter's `gpus`.
+    #[serde(rename = "type")]
+    pub kind: Name,
+    /// How many of them one copy has.
+    pub count: u32,
+}
+
+/// How a prompt finds the copy of the model that answers it.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum Router {
+    /// Any copy.
+    Blind,
+    /// The copy that most likely read the start of the prompt before.
+    CacheAware,
+    /// The copy that says it holds the start of the prompt.
+    Precise,
+}
+
+impl Router {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Router::Blind => "blind",
+            Router::CacheAware => "cacheAware",
+            Router::Precise => "precise",
+        }
+    }
+}
+
+/// How the prompts already read are stored on the GPU.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum KvCache {
+    /// In 8 bits a number, which holds twice as many as 16 do.
+    Fp8,
+}
+
+impl KvCache {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KvCache::Fp8 => "fp8",
+        }
+    }
+}
+
+/// Where a version of a model is in its life.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelPhase {
+    /// It runs to be measured, and answers no caller.
+    Proving,
+    /// It answers the model's callers.
+    Serving,
+    /// Another version took over: it ends the answers it began.
+    Leaving,
+}
+
+impl PlacedModel {
+    /// The model by team and name.
+    pub fn workload(&self) -> WorkloadRef {
+        WorkloadRef {
+            team: self.team.clone(),
+            name: self.name.clone(),
+        }
+    }
+
+    /// What is wrong with the entry, each under `field`.
+    pub(crate) fn validate(&self, errors: &mut Errors, field: &str) {
+        let length = self.name.as_str().len();
+        if length > NAME_MAX {
+            errors.push(
+                format!("{field}.name"),
+                format!("is {length} characters: a model's name has at most {NAME_MAX}"),
+            );
+        }
+        if self.name.as_str().starts_with(|c: char| c.is_ascii_digit()) {
+            errors.push(
+                format!("{field}.name"),
+                format!("{} starts with a digit: a model's name starts with a letter, as its Service's does", self.name),
+            );
+        }
+        let length = self.team.as_str().len();
+        if length > TEAM_NAME_MAX {
+            errors.push(
+                format!("{field}.team"),
+                format!("is {length} characters: the name of a team with models has at most {TEAM_NAME_MAX}, so that its namespace tenir-models-<team> stays within Kubernetes's 63"),
+            );
+        }
+        match self.versions.len() {
+            0 => errors.push(
+                format!("{field}.versions"),
+                "must have the version that runs: a model with none leaves the list",
+            ),
+            1..=VERSIONS_MAX => {}
+            n => errors.push(
+                format!("{field}.versions"),
+                format!("has {n} versions: at most {VERSIONS_MAX} run at once, so the one that leaves goes first"),
+            ),
+        }
+        for (i, version) in self.versions.iter().enumerate() {
+            let field = format!("{field}.versions[{i}]");
+            if self.versions[..i].iter().any(|v| v.id == version.id) {
+                errors.push(
+                    format!("{field}.id"),
+                    format!(
+                        "{} is there twice: two versions differ in a setting",
+                        version.id
+                    ),
+                );
+            }
+            version.validate(errors, &field);
+        }
+        let total: u64 = self.versions.iter().map(|v| u64::from(v.weight)).sum();
+        let serves = self.versions.iter().any(|v| v.phase == ModelPhase::Serving);
+        if serves && total != 100 {
+            errors.push(
+                format!("{field}.versions"),
+                format!(
+                    "the weights add up to {total}: those of a model that serves add up to 100"
+                ),
+            );
+        }
+        if !serves
+            && self
+                .versions
+                .iter()
+                .any(|v| v.phase != ModelPhase::Proving && v.weight > 0)
+        {
+            errors.push(
+                format!("{field}.versions"),
+                "no version serves, so no version has a weight above 0",
+            );
+        }
+    }
+}
+
+impl ModelVersion {
+    /// The id of these settings: the first 8 hex digits of the SHA-256 of one
+    /// `field=value` line for each, in the order below, each ended by a line
+    /// break. A field that is left out has no line, so a setting added later
+    /// changes no id. An amount is written in thousandths, so `1Gi` and
+    /// `1024Mi` are the same version. The number of copies, the weight and
+    /// the phase are no part of it: they change while the version stays.
+    ///
+    /// This is the one place that computes it. The names of what runs in the
+    /// cluster hold it, so a change here would start every model again.
+    pub fn computed_id(&self) -> String {
+        let mut lines = vec![
+            ("source", self.source.to_string()),
+            ("gpu.type", self.gpu.kind.to_string()),
+            ("gpu.count", self.gpu.count.to_string()),
+            ("maxModelLen", self.max_model_len.to_string()),
+            ("router", self.router.as_str().to_owned()),
+        ];
+        if let Some(memory) = &self.cpu_tier {
+            lines.push(("cpuTier", memory.millis().to_string()));
+        }
+        if let Some(stored) = self.kv_cache {
+            lines.push(("kvCache", stored.as_str().to_owned()));
+        }
+        if let Some(ahead) = self.mtp {
+            lines.push(("mtp", ahead.to_string()));
+        }
+        let mut hash = Sha256::new();
+        for (field, value) in lines {
+            hash.update(format!("{field}={value}\n"));
+        }
+        hash.finalize()[..4]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn validate(&self, errors: &mut Errors, field: &str) {
+        let id = self.computed_id();
+        if self.id != id {
+            errors.push(
+                format!("{field}.id"),
+                format!("{:?} is not the id of these settings, which is {id}: a change of a setting is another version", self.id),
+            );
+        }
+        if let Some(why) = self.source.unpinned() {
+            errors.push(format!("{field}.source"), why);
+        }
+        for (key, value) in [
+            ("gpu.count", Some(self.gpu.count)),
+            ("maxModelLen", Some(self.max_model_len)),
+        ] {
+            if value == Some(0) {
+                errors.push(format!("{field}.{key}"), "must be at least 1");
+            }
+        }
+        if self.cpu_tier.as_ref().is_some_and(|m| m.millis() == 0) {
+            errors.push(
+                format!("{field}.cpuTier"),
+                "must be more than zero: leave it out when there is none",
+            );
+        }
+        if self.mtp == Some(0) {
+            errors.push(
+                format!("{field}.mtp"),
+                "must be at least 1: leave it out when the model guesses none",
+            );
+        }
+        match self.phase {
+            ModelPhase::Proving if self.weight > 0 => errors.push(
+                format!("{field}.weight"),
+                "must be 0 while the version is proving: it answers no caller yet",
+            ),
+            ModelPhase::Proving | ModelPhase::Serving if self.replicas == 0 => errors.push(
+                format!("{field}.replicas"),
+                "must be at least 1: only a version that is leaving has none",
+            ),
+            ModelPhase::Leaving if self.replicas == 0 && self.weight > 0 => errors.push(
+                format!("{field}.weight"),
+                "must be 0 once no copy of the version runs",
+            ),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COMMIT: &str = "9c925d64d72725edaf899c6cb9c377fd0709d9c5";
+
+    fn version() -> ModelVersion {
+        ModelVersion {
+            id: String::new(),
+            source: ModelSource::parse(&format!("hf://Qwen/Qwen3-8B:{COMMIT}")).unwrap(),
+            gpu: ModelGpu {
+                kind: Name::new("nvidia-h100-80gb").unwrap(),
+                count: 1,
+            },
+            max_model_len: 131_072,
+            router: Router::Blind,
+            cpu_tier: None,
+            kv_cache: None,
+            mtp: None,
+            replicas: 1,
+            weight: 0,
+            phase: ModelPhase::Proving,
+        }
+    }
+
+    /// The ids are in the names of what runs: a build that computes others
+    /// starts every model again.
+    #[test]
+    fn the_id_of_a_version_never_changes() {
+        assert_eq!(version().computed_id(), "5e4673b0");
+        let full = ModelVersion {
+            router: Router::CacheAware,
+            cpu_tier: Some(Quantity::parse("60Gi").unwrap()),
+            kv_cache: Some(KvCache::Fp8),
+            mtp: Some(1),
+            ..version()
+        };
+        assert_eq!(full.computed_id(), "fa78ff25");
+    }
+
+    #[test]
+    fn every_setting_makes_another_version_and_nothing_else_does() {
+        let first = version();
+        let id = first.computed_id();
+        let changed: [fn(&mut ModelVersion); 9] = [
+            |v| v.source = ModelSource::parse("s3://acme-models/qwen3-8b").unwrap(),
+            |v| v.gpu.kind = Name::new("nvidia-l4").unwrap(),
+            |v| v.gpu.count = 2,
+            |v| v.max_model_len = 32_768,
+            |v| v.router = Router::Precise,
+            |v| v.router = Router::CacheAware,
+            |v| v.cpu_tier = Some(Quantity::parse("60Gi").unwrap()),
+            |v| v.kv_cache = Some(KvCache::Fp8),
+            |v| v.mtp = Some(1),
+        ];
+        let mut ids = std::collections::BTreeSet::from([id.clone()]);
+        for change in changed {
+            let mut other = first.clone();
+            change(&mut other);
+            assert!(ids.insert(other.computed_id()), "{other:?}");
+        }
+        let kept: [fn(&mut ModelVersion); 3] = [
+            |v| v.replicas = 4,
+            |v| v.weight = 100,
+            |v| v.phase = ModelPhase::Serving,
+        ];
+        for change in kept {
+            let mut same = first.clone();
+            change(&mut same);
+            assert_eq!(same.computed_id(), id, "{same:?}");
+        }
+    }
+
+    #[test]
+    fn an_amount_written_in_another_unit_is_the_same_version() {
+        let with = |amount: &str| {
+            ModelVersion {
+                cpu_tier: Some(Quantity::parse(amount).unwrap()),
+                ..version()
+            }
+            .computed_id()
+        };
+        assert_eq!(with("60Gi"), with("61440Mi"));
+    }
+
+    /// Eight hex digits can look like a number, such as `12345678` or
+    /// `1e234567`: the file quotes such an id, and reads it back as it was.
+    #[test]
+    fn an_id_that_looks_like_a_number_reads_back() {
+        for id in ["12345678", "1e234567", "00000000", "5e4673b0"] {
+            let written = ModelVersion {
+                id: id.to_owned(),
+                ..version()
+            };
+            let text = serde_saphyr::to_string(&written).unwrap();
+            let value: serde_json::Value = serde_saphyr::from_str(&text).unwrap();
+            assert_eq!(value["id"], id, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_words_of_a_setting_are_the_ones_the_file_holds() {
+        for router in [Router::Blind, Router::CacheAware, Router::Precise] {
+            assert_eq!(serde_json::to_value(router).unwrap(), router.as_str());
+        }
+        assert_eq!(
+            serde_json::to_value(KvCache::Fp8).unwrap(),
+            KvCache::Fp8.as_str()
+        );
+    }
+}

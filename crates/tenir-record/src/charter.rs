@@ -33,6 +33,26 @@
 //! imageCredentialProvider: { config: /etc/kubelet/credential-providers.yaml, binDir: /usr/libexec/kubelet-plugins }
 //! databaseVolume: { size: 100Gi, storageClass: standard-rwo }
 //! ```
+//!
+//! A charter that lets a team serve models says so, describes the cluster's
+//! GPUs and gives the team some of them:
+//!
+//! ```yaml
+//! mayRun: [{ type: model, sandbox: none }]
+//! gpus:
+//!   nvidia-h100-80gb:
+//!     nodes: { cloud.google.com/gke-accelerator: nvidia-h100-80gb }
+//!     memory: 80Gi               # of one GPU
+//!     perNode: 1
+//!     cpuPerGpu: "20"            # what of the node goes with each GPU
+//!     memoryPerGpu: 200Gi
+//! allocations:
+//!   support:
+//!     { cpu: "4", memory: 8Gi, atOnce: 2, gpus: { nvidia-h100-80gb: 6 }, proofs: { gpuHoursPerWeek: 12 } }
+//! checkpoints: { storageClass: standard-rwx, readSecret: hf-token }
+//! mustReuse: { prometheus: http://prometheus.monitoring.svc:9090 }
+//! authority: { model-climb: alone, model-expose: ask, ... }
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -45,8 +65,9 @@ use crate::agent::Caller;
 use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate};
 use crate::values::{
-    BucketName, ConsoleAddress, Date, Duration, Host, Login, NodePath, Quantity, RegistryPath,
-    SlackChannel, StorageClassName, StorageEndpoint, StorageRegion,
+    BucketName, ConsoleAddress, Date, Duration, Host, Login, NodePath, PrometheusAddress, Quantity,
+    RegistryPath, SlackChannel, StorageClassName, StorageEndpoint, StorageRegion, is_label_key,
+    is_label_value,
 };
 
 /// The key under `allocations` that holds the allocation for draft
@@ -69,12 +90,17 @@ pub struct Charter {
     pub people: People,
     /// The kinds of workload that may run on the cluster.
     pub may_run: Vec<MayRun>,
+    /// What each type of GPU on the cluster is, by the name that the
+    /// allocations and the models use for it. A model runs on a type that is
+    /// described here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gpus: BTreeMap<Name, GpuType>,
     /// Each team's share of the cluster, and the `draft` allocation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allocations: BTreeMap<Name, Allocation>,
-    /// Who may be named as a caller of each team's agents, besides the team's
-    /// own tasks and agents. A caller outside it is a change of the class
-    /// `reach`, which goes to ops.
+    /// Who may be named as a caller of each team's agents and models, besides
+    /// the team's own tasks and agents. A caller outside it is a change of
+    /// the class `reach`, which goes to ops.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub callers: BTreeMap<Name, Callers>,
     /// What each team's workloads may reach.
@@ -83,6 +109,10 @@ pub struct Charter {
     /// What each credential named under `reach` is, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub credentials: BTreeMap<Name, Credential>,
+    /// Where the models' files are kept on the cluster, and what reads them
+    /// where they are published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoints: Option<Checkpoints>,
     /// What Tenir must reuse instead of installing its own.
     #[serde(default)]
     pub must_reuse: MustReuse,
@@ -92,7 +122,8 @@ pub struct Charter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<Registry>,
     /// For every class of change, whether Tenir may make it alone, must ask
-    /// the owning crew, or must never make it.
+    /// the owning crew, or must never make it. `model-climb` and
+    /// `model-expose` may be left out, and are then read as `ask`.
     pub authority: BTreeMap<AuthorityClass, Authority>,
     /// Components that must stay where they are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -155,8 +186,8 @@ pub struct MayRun {
     pub sandbox: Sandbox,
 }
 
-/// The kinds of workload: a task runs to its end, and an agent serves HTTP
-/// until it is retired.
+/// The kinds of workload: a task runs to its end, an agent serves HTTP until
+/// it is retired, and a model answers prompts until it is retired.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -167,6 +198,9 @@ pub enum WorkloadType {
     /// An image that serves HTTP, run as one actor for each session or
     /// tenant.
     Agent,
+    /// A model that Tenir serves on the team's GPUs. The team brings no
+    /// image: it names the model, and Tenir runs it.
+    Model,
 }
 
 impl WorkloadType {
@@ -175,6 +209,17 @@ impl WorkloadType {
         match self {
             WorkloadType::Task => "task",
             WorkloadType::Agent => "agent",
+            WorkloadType::Model => "model",
+        }
+    }
+
+    /// The one sandbox this type of workload runs in. A task and an agent
+    /// are a team's own code, and run in gVisor. A model server runs none of
+    /// the team's code, and runs outside a sandbox.
+    pub fn sandbox(self) -> Sandbox {
+        match self {
+            WorkloadType::Task | WorkloadType::Agent => Sandbox::Gvisor,
+            WorkloadType::Model => Sandbox::None,
         }
     }
 
@@ -183,7 +228,7 @@ impl WorkloadType {
     pub fn has_sessions(self) -> bool {
         match self {
             WorkloadType::Agent => true,
-            WorkloadType::Task => false,
+            WorkloadType::Task | WorkloadType::Model => false,
         }
     }
 
@@ -192,7 +237,7 @@ impl WorkloadType {
     pub fn has_runs(self) -> bool {
         match self {
             WorkloadType::Task => true,
-            WorkloadType::Agent => false,
+            WorkloadType::Agent | WorkloadType::Model => false,
         }
     }
 }
@@ -203,13 +248,84 @@ impl fmt::Display for WorkloadType {
     }
 }
 
-/// The sandboxes a workload may run in. This release uses gVisor only.
+/// What a workload runs in: `gvisor` for a task and an agent, which are a
+/// team's own code, and `none` for a model, whose server runs none of it.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "lowercase")]
 pub enum Sandbox {
+    /// A gVisor sandbox.
     Gvisor,
+    /// No sandbox: a plain pod.
+    None,
+}
+
+impl Sandbox {
+    /// The sandbox as the charter writes it: `gvisor`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Sandbox::Gvisor => "gvisor",
+            Sandbox::None => "none",
+        }
+    }
+}
+
+/// One type of GPU on the cluster, as ops describe it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct GpuType {
+    /// The labels of the nodes that have this GPU: a node with all of them
+    /// is one.
+    #[serde(deserialize_with = "labels")]
+    pub nodes: BTreeMap<String, String>,
+    /// The memory of one GPU.
+    pub memory: Quantity,
+    /// How many of these GPUs one node has.
+    pub per_node: u32,
+    /// How much of the node's CPU goes with each GPU.
+    pub cpu_per_gpu: Quantity,
+    /// How much of the node's memory goes with each GPU.
+    pub memory_per_gpu: Quantity,
+}
+
+/// The labels of a node. `nvidia.com/gpu.present: true`, as people copy it
+/// from the cluster, is a boolean to YAML and not the text that a label
+/// holds, so the answer says to quote it.
+fn labels<'de, D: serde::Deserializer<'de>>(from: D) -> Result<BTreeMap<String, String>, D::Error> {
+    struct Value(String);
+    impl<'de> Deserialize<'de> for Value {
+        fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+            struct Quoted;
+            impl serde::de::Visitor<'_> for Quoted {
+                type Value = Value;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a label's value, in quotes")
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Value, E> {
+                    Ok(Value(v.to_owned()))
+                }
+                fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Value, E> {
+                    Err(E::custom(unquoted(v)))
+                }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Value, E> {
+                    Err(E::custom(unquoted(v)))
+                }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Value, E> {
+                    Err(E::custom(unquoted(v)))
+                }
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Value, E> {
+                    Err(E::custom(unquoted(v)))
+                }
+            }
+            from.deserialize_any(Quoted)
+        }
+    }
+    fn unquoted(value: impl std::fmt::Display) -> String {
+        format!("a label's value is text: write it in quotes, as \"{value}\"")
+    }
+    let read = BTreeMap::<String, Value>::deserialize(from)?;
+    Ok(read.into_iter().map(|(key, Value(v))| (key, v)).collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -227,10 +343,48 @@ pub struct Allocation {
     /// team's allocation has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<u32>,
+    /// The GPUs that the team's models may hold at once, all together, by
+    /// type. A model takes its CPU and memory from what the charter's `gpus`
+    /// give with each GPU, not from `cpu` and `memory` here. Only a team's
+    /// allocation has it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gpus: BTreeMap<Name, u32>,
+    /// What proving the team's models may cost. Without it, Tenir asks ops
+    /// before each proof. Only a team's allocation has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proofs: Option<Proofs>,
 }
 
-/// Who may be named as a caller of one team's agents, besides the team's own
-/// tasks and agents, which need no entry.
+/// What proving a team's models may cost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Proofs {
+    /// The most hours of GPU time that proofs may take in a week, all of the
+    /// team's models together. One GPU for one hour is one.
+    pub gpu_hours_per_week: u32,
+}
+
+/// Where the files of the models are kept on the cluster, and what reads
+/// them where they are published. Without it, each copy of a model downloads
+/// its own files, from places that ask for no sign-in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Checkpoints {
+    /// A StorageClass whose volumes many nodes can mount at once
+    /// (ReadWriteMany). With it, Tenir downloads a model once into a volume
+    /// of its team's, and the pods that serve it reach no network of their
+    /// own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<StorageClassName>,
+    /// The Secret that reads a model whose files ask for a sign-in. Ops make
+    /// it, in `tenir-system` and in each `tenir-models-<team>`. Tenir never
+    /// copies it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_secret: Option<Name>,
+}
+
+/// Who may be named as a caller of one team's agents and models, besides the
+/// team's own tasks and agents, which need no entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Callers {
@@ -315,6 +469,11 @@ pub struct MustReuse {
     /// registry here or under `registry`, not both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryPath>,
+    /// The Prometheus already on the cluster, by its address. Tenir reads
+    /// how fast the models answer from it. Without it, Tenir installs a
+    /// small one with the first model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prometheus: Option<PrometheusAddress>,
 }
 
 /// The registry, as the user set it up: Tenir pushes what it builds there,
@@ -464,10 +623,16 @@ pub enum AuthorityClass {
     Allocation,
     /// A new team on the cluster.
     Team,
+    /// A better way to run a model that serves, inside its team's GPUs, once
+    /// it is proven. A charter may leave it out: Tenir then asks.
+    ModelClimb,
+    /// A model that callers outside the cluster may reach. A charter may
+    /// leave it out: Tenir then asks.
+    ModelExpose,
 }
 
 impl AuthorityClass {
-    pub const ALL: [AuthorityClass; 9] = [
+    pub const ALL: [AuthorityClass; 11] = [
         AuthorityClass::WorkloadSameVersion,
         AuthorityClass::PlatformPatch,
         AuthorityClass::PlatformUpgrade,
@@ -477,7 +642,31 @@ impl AuthorityClass {
         AuthorityClass::Reach,
         AuthorityClass::Allocation,
         AuthorityClass::Team,
+        AuthorityClass::ModelClimb,
+        AuthorityClass::ModelExpose,
     ];
+
+    /// Whether a charter must name the class. The two about models came
+    /// later: a charter written before them stays valid.
+    pub fn is_required(self) -> bool {
+        !self.is_about_models()
+    }
+
+    /// Whether the class says something only of models.
+    pub fn is_about_models(self) -> bool {
+        match self {
+            AuthorityClass::ModelClimb | AuthorityClass::ModelExpose => true,
+            AuthorityClass::WorkloadSameVersion
+            | AuthorityClass::PlatformPatch
+            | AuthorityClass::PlatformUpgrade
+            | AuthorityClass::PlatformInstall
+            | AuthorityClass::PlatformSwap
+            | AuthorityClass::PlatformRemove
+            | AuthorityClass::Reach
+            | AuthorityClass::Allocation
+            | AuthorityClass::Team => false,
+        }
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -490,6 +679,8 @@ impl AuthorityClass {
             AuthorityClass::Reach => "reach",
             AuthorityClass::Allocation => "allocation",
             AuthorityClass::Team => "team",
+            AuthorityClass::ModelClimb => "model-climb",
+            AuthorityClass::ModelExpose => "model-expose",
         }
     }
 }
@@ -514,6 +705,8 @@ impl<'de> Deserialize<'de> for AuthorityClass {
             "reach",
             "allocation",
             "team",
+            "model-climb",
+            "model-expose",
         ];
         let text = String::deserialize(d)?;
         Self::ALL
@@ -861,13 +1054,23 @@ impl Charter {
         self.bot.matches(login)
     }
 
-    /// The authority for a class. A valid charter covers every class; a
-    /// missing entry means Tenir must ask.
+    /// The authority for a class. A valid charter covers every class but the
+    /// two about models; a missing entry means Tenir must ask.
     pub fn authority(&self, class: AuthorityClass) -> Authority {
         self.authority
             .get(&class)
             .copied()
             .unwrap_or(Authority::Ask)
+    }
+
+    /// The classes of change that this charter speaks about, in the order of
+    /// [`AuthorityClass::ALL`]: a class about models only when the charter
+    /// names it or lets models run.
+    pub fn classes(&self) -> impl Iterator<Item = AuthorityClass> + '_ {
+        let models = self.may_run.iter().any(|m| m.kind == WorkloadType::Model);
+        AuthorityClass::ALL
+            .into_iter()
+            .filter(move |c| c.is_required() || models || self.authority.contains_key(c))
     }
 
     pub fn draft_allocation(&self) -> Option<&Allocation> {
@@ -900,8 +1103,8 @@ impl Charter {
     }
 
     /// Whether the charter lets `caller` be named as a caller of `team`'s
-    /// agents: a Tenir task or agent of the team itself, with no entry in
-    /// `callers`; otherwise one the team's entry names.
+    /// agents and models: a Tenir task or agent of the team itself, with no
+    /// entry in `callers`; otherwise one the team's entry names.
     pub fn lets_call(&self, team: &Name, caller: &Caller) -> bool {
         caller.team() == Some(team) || self.callers.get(team).is_some_and(|c| c.allow(caller))
     }
@@ -951,6 +1154,28 @@ impl Validate for Charter {
         }
         let kinds: Vec<_> = self.may_run.iter().map(|m| (m.kind, m.sandbox)).collect();
         duplicates(&mut errors, "mayRun", &kinds);
+        for (i, entry) in self.may_run.iter().enumerate() {
+            let sandbox = entry.kind.sandbox();
+            if entry.sandbox != sandbox {
+                errors.push(
+                    format!("mayRun[{i}].sandbox"),
+                    format!(
+                        "{}: write {{ type: {}, sandbox: {} }}",
+                        match entry.kind {
+                            WorkloadType::Task =>
+                                "a task runs a team's code, and only in a gVisor sandbox",
+                            WorkloadType::Agent =>
+                                "an agent runs a team's code, and only in a gVisor sandbox",
+                            WorkloadType::Model =>
+                                "a model's server runs none of the team's code, and runs outside a sandbox",
+                        },
+                        entry.kind,
+                        sandbox.as_str()
+                    ),
+                );
+            }
+        }
+        self.validate_gpus(&mut errors);
 
         for (key, allocation) in &self.allocations {
             let field = format!("allocations.{key}");
@@ -985,6 +1210,7 @@ impl Validate for Charter {
                 Some(0) => errors.push(format!("{field}.sessions"), "must be at least 1"),
                 _ => {}
             }
+            self.validate_gpu_share(&mut errors, &field, draft, allocation);
         }
 
         for (team, callers) in &self.callers {
@@ -1054,7 +1280,7 @@ impl Validate for Charter {
         }
 
         for class in AuthorityClass::ALL {
-            if !self.authority.contains_key(&class) {
+            if class.is_required() && !self.authority.contains_key(&class) {
                 errors.push(
                     format!("authority.{class}"),
                     "missing: the authority table must cover every class",
@@ -1111,6 +1337,137 @@ impl Validate for Charter {
         }
 
         errors.into_vec()
+    }
+}
+
+impl Charter {
+    /// What is wrong with the types of GPU that the charter describes.
+    fn validate_gpus(&self, errors: &mut Errors) {
+        for (name, gpu) in &self.gpus {
+            let field = format!("gpus.{name}");
+            if gpu.nodes.is_empty() {
+                errors.push(
+                    format!("{field}.nodes"),
+                    "must name at least one label of the nodes that have this GPU, such as cloud.google.com/gke-accelerator: nvidia-h100-80gb",
+                );
+            }
+            for (key, value) in &gpu.nodes {
+                if !is_label_key(key) {
+                    errors.push(
+                        format!("{field}.nodes.{key}"),
+                        format!("{key:?} is not the name of a node's label, such as cloud.google.com/gke-accelerator"),
+                    );
+                } else if !is_label_value(value) {
+                    errors.push(
+                        format!("{field}.nodes.{key}"),
+                        format!("{value:?} is not a label's value: at most 63 letters, digits, '-', '_' and '.', starting and ending with a letter or a digit"),
+                    );
+                }
+            }
+            // Two types on the same nodes would count one GPU twice.
+            if let Some((other, _)) = self
+                .gpus
+                .iter()
+                .take_while(|(other, _)| *other != name)
+                .find(|(_, other)| !gpu.nodes.is_empty() && other.nodes == gpu.nodes)
+            {
+                errors.push(
+                    format!("{field}.nodes"),
+                    format!("are the nodes of {other} too: give each type a label that only its own nodes have"),
+                );
+            }
+            // An amount with its unit forgotten, or with another one's.
+            for (key, amount) in [
+                ("memory", &gpu.memory),
+                ("memoryPerGpu", &gpu.memory_per_gpu),
+            ] {
+                if amount < &Quantity::parse("1Gi").expect("a quantity") {
+                    errors.push(
+                        format!("{field}.{key}"),
+                        format!(
+                            "{} is less than 1Gi: write the unit too, such as 80Gi",
+                            amount.as_str()
+                        ),
+                    );
+                }
+            }
+            let cpu = &gpu.cpu_per_gpu;
+            if cpu.millis() == 0 {
+                errors.push(format!("{field}.cpuPerGpu"), "must be more than zero");
+            } else if cpu >= &Quantity::parse("1k").expect("a quantity") {
+                errors.push(
+                    format!("{field}.cpuPerGpu"),
+                    format!(
+                        "{} is an amount of memory: CPU is counted in cores, such as \"20\"",
+                        cpu.as_str()
+                    ),
+                );
+            }
+            if gpu.per_node == 0 {
+                errors.push(format!("{field}.perNode"), "must be at least 1");
+            }
+        }
+    }
+
+    /// What is wrong with the GPUs of one allocation, at `field`, and with
+    /// what its proofs may cost.
+    fn validate_gpu_share(
+        &self,
+        errors: &mut Errors,
+        field: &str,
+        draft: bool,
+        allocation: &Allocation,
+    ) {
+        if draft {
+            if !allocation.gpus.is_empty() {
+                errors.push(
+                    format!("{field}.gpus"),
+                    "only a team's allocation has GPUs: a draft holds none",
+                );
+            }
+            if allocation.proofs.is_some() {
+                errors.push(
+                    format!("{field}.proofs"),
+                    "only a team's allocation says what proofs may cost",
+                );
+            }
+            return;
+        }
+        for (gpu, count) in &allocation.gpus {
+            let field = format!("{field}.gpus.{gpu}");
+            if !self.gpus.contains_key(gpu) {
+                errors.push(
+                    &field,
+                    format!(
+                        "the charter does not say what {gpu} is: describe it under gpus, {}",
+                        match self.gpus.keys().map(Name::as_str).collect::<Vec<_>>() {
+                            known if known.is_empty() => "which has none yet".to_owned(),
+                            known => format!("or use one that is there: {}", known.join(", ")),
+                        }
+                    ),
+                );
+            }
+            if *count == 0 {
+                errors.push(
+                    &field,
+                    "must be at least 1: leave out a type the team has none of",
+                );
+            }
+        }
+        if let Some(proofs) = &allocation.proofs {
+            if allocation.gpus.is_empty() {
+                errors.push(
+                    format!("{field}.proofs"),
+                    "only a team with GPUs has models to prove: give it some under gpus, or remove proofs",
+                );
+            }
+            if proofs.gpu_hours_per_week == 0 {
+                errors.push(
+                    format!("{field}.proofs.gpuHoursPerWeek"),
+                    "must be at least 1: no model is kept without a proof",
+                );
+            }
+        }
     }
 }
 

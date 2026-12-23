@@ -531,6 +531,7 @@ impl AskFirst {
                 AskFirst::Agents,
                 AskFirst::Callers,
             ],
+            WorkloadType::Model => Vec::new(),
         }
     }
 }
@@ -781,6 +782,8 @@ impl Workload {
                     missing.push("a caller");
                 }
             }
+            // The file cannot name one yet, so no model is ever accepted.
+            WorkloadType::Model => missing.push("the model to serve"),
         }
         if scenarios > 0 && self.pass.is_none() {
             missing.push("a pass rule for the scenarios");
@@ -876,6 +879,7 @@ impl Validate for Workload {
         match self.workload_type {
             WorkloadType::Task => self.validate_task(&mut errors),
             WorkloadType::Agent => self.validate_agent(&mut errors),
+            WorkloadType::Model => {}
         }
         errors.into_vec()
     }

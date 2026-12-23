@@ -262,13 +262,18 @@ impl Validate for ChangelogEntry {
                 errors.push(field, "must not be empty");
             }
         }
-        if !self.rule.field.starts_with("authority.")
-            && !self.rule.field.starts_with("allocations.")
-            && !self.rule.field.starts_with("reach.")
-        {
+        const RULES: [&str; 6] = [
+            "authority.",
+            "allocations.",
+            "reach.",
+            "gpus.",
+            "checkpoints.",
+            "mustReuse.",
+        ];
+        if !RULES.iter().any(|r| self.rule.field.starts_with(r)) {
             errors.push(
                 "rule.field",
-                "must name a charter field under authority, allocations or reach",
+                "must name a charter field under authority, allocations, reach, gpus, checkpoints or mustReuse",
             );
         }
         // A step appears again only as its next try, once its last try

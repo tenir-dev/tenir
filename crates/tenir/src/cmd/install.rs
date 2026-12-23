@@ -264,6 +264,7 @@ pub fn manifests(args: &Install) -> anyhow::Result<String> {
             components,
             workloads: Vec::new(),
             agents: Vec::new(),
+            models: Vec::new(),
         },
     );
     let registry = match (&args.registry, &args.charter) {
