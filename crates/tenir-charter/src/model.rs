@@ -2500,6 +2500,14 @@ mod tests {
                 "places growth/answers with a volumeSize, and Tenir fetches none of its files into a volume: leave it out"
             ]
         );
+        // A version that would be fetched for nothing is told that alone.
+        let said = faults(&tree("models-accepted"), &tree("models-fetching"));
+        assert!(
+            said.iter()
+                .any(|f| f.contains("so nothing would be fetched")),
+            "{said:#?}"
+        );
+        assert!(!said.iter().any(|f| f.contains("volumeSize")), "{said:#?}");
     }
 
     /// The volume of a model that is there keeps its size. Only a version
@@ -2547,6 +2555,12 @@ mod tests {
                 "takes the volumeSize of growth/answers out, and its files are in that volume: it stays 160Gi"
             ]
         );
+        // A version whose files are in a volume of the team's own puts none there.
+        let mut own = beside(Some("192Gi"));
+        entry(&mut own).versions[1].source = ModelSource::parse("pvc://acme/qwen").unwrap();
+        assert!(faults(&serving, &own).contains(
+            &"makes the volume of growth/answers larger, 192Gi instead of 160Gi, and brings no version whose files go there: its size stays until one comes".to_owned()
+        ));
         // The move to the proof leaves it, as every move does.
         let (mut base, mut head) = (beside(Some("160Gi")), beside(Some("192Gi")));
         entry(&mut head).versions[1].phase = ModelPhase::Proving;

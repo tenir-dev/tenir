@@ -196,7 +196,7 @@ fn the_door_says_that_a_model_s_files_are_fetched() {
 #[test]
 fn what_could_not_run_is_not_fetched() {
     let why = |edit: &dyn Fn(&mut Platform, &mut Charter)| {
-        let errors = attempt(&record(|p, c| {
+        let errors = attempt(&as_written(|p, c| {
             fetching(p, c);
             edit(p, c);
         }))
@@ -209,7 +209,9 @@ fn what_could_not_run_is_not_fetched() {
             .contains("one copy has 5 GPUs of the type nvidia-l4, and a node has 4")
     );
     let nothing = "platform/lab/platform.yaml: models[1].versions[0].phase: is fetching, and nothing fetches its files: either they are in a volume already, or the charter names no checkpoints.storageClass";
-    assert_eq!(why(&|_, c| c.checkpoints = None), nothing);
+    // Which is all that is said of it, and not of its volume too.
+    let said = why(&|_, c| c.checkpoints = None);
+    assert!(said.contains(nothing) && !said.contains("models[1].volumeSize"));
     assert_eq!(
         why(&|p, _| {
             p.models[1].versions[0].source = ModelSource::parse("pvc://acme/triage").unwrap();
