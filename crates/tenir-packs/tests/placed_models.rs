@@ -210,6 +210,46 @@ fn nothing_without_kserve_and_nothing_without_a_model() {
 
 /// The door finds every version's router and pods under the names it calls,
 /// at the ports it calls, and every class it names has its objective.
+/// On a cluster that had KServe and cert-manager, neither is a component:
+/// the models are the same. Tenir's own KServe
+/// alone gets rights in the models' namespace from Tenir.
+#[test]
+fn a_model_on_the_cluster_s_own_kserve() {
+    let own = rendered(|_, _| {});
+    let adopted = rendered(|platform, _| {
+        platform
+            .components
+            .retain(|c| !["kserve", "cert-manager"].contains(&c.pack.as_str()));
+    });
+    let path = |part: &str| {
+        let has = |tree: &Generated| {
+            tree.files
+                .iter()
+                .filter(|(path, _)| path.to_string().contains(part))
+                .map(|(path, bytes)| (path.to_string(), bytes.clone()))
+                .collect::<Vec<_>>()
+        };
+        (has(&own), has(&adopted))
+    };
+    for same in ["/models/support/", "/models/door/"] {
+        let (own, adopted) = path(same);
+        assert_eq!(own, adopted, "{same}");
+        assert!(!own.is_empty(), "{same}");
+    }
+    let bindings = |tree: &Generated| -> BTreeSet<String> {
+        objects(tree)
+            .iter()
+            .filter(|o| o["kind"] == "RoleBinding" && o["metadata"]["namespace"] == NAMESPACE)
+            .map(|o| o["metadata"]["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let more: Vec<String> = bindings(&own)
+        .difference(&bindings(&adopted))
+        .cloned()
+        .collect();
+    assert_eq!(more, ["tenir-kserve-models"]);
+}
+
 #[test]
 fn the_door_calls_what_is_there() {
     let tree = rendered(|_, _| {});

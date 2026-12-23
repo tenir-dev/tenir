@@ -29,6 +29,7 @@ pub mod engine_jobs;
 pub mod evidence;
 pub mod execute;
 pub mod expiry;
+pub mod for_models;
 pub mod images;
 pub mod issuer;
 mod leftover;
@@ -388,6 +389,12 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// without it, as in tests that do not look, the planner takes
     /// `inputs.issuer`.
     pub issuers: Option<Arc<dyn issuer::ReadIssuer>>,
+    /// Where the keeper reads what the cluster has of what models run on,
+    /// at each tick that may plan it. Without it the plan holds none of it,
+    /// as in a build that serves no model.
+    pub for_models: Option<Arc<dyn for_models::ReadForModels>>,
+    /// What those reads found.
+    for_models_kept: Mutex<for_models::Kept>,
     /// What the reads of the issuer found: the last issuer read, kept while
     /// a later read fails.
     issuer_kept: Mutex<issuer::Kept>,
@@ -519,6 +526,7 @@ impl<H, S> Keeper<H, S> {
                 registry_endpoints: Vec::new(),
                 registry_read: false,
                 issuer: Default::default(),
+                for_models: None,
             },
             ax: None,
             ax_synced: Mutex::new(None),
@@ -543,6 +551,8 @@ impl<H, S> Keeper<H, S> {
             releases: None,
             images: None,
             issuers: None,
+            for_models: None,
+            for_models_kept: Mutex::new(for_models::Kept::default()),
             issuer_kept: Mutex::new(issuer::Kept::default()),
             issuer_within: ISSUER_WAIT,
             asked: Mutex::new(BTreeMap::new()),
@@ -682,6 +692,8 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             releases: self.releases,
             images: self.images,
             issuers: self.issuers,
+            for_models: self.for_models,
+            for_models_kept: self.for_models_kept,
             issuer_kept: self.issuer_kept,
             issuer_within: self.issuer_within,
             asked: self.asked,
@@ -750,7 +762,44 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
                 .issuer()
                 .unwrap_or_else(|| plan::Issuer::Unread("the keeper has not read it yet".into()));
         }
+        if self.for_models.is_some() {
+            inputs.for_models = Some(
+                self.for_models_kept
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .facts(),
+            );
+        }
         inputs
+    }
+
+    /// The same keeper, planning what models run on from what the cluster
+    /// has of it, which it reads at each tick.
+    pub fn with_for_models(mut self, for_models: Arc<dyn for_models::ReadForModels>) -> Self {
+        self.for_models = Some(for_models);
+        self
+    }
+
+    /// Reads again what the cluster has of what models run on, for this
+    /// tick's plan. A read that fails is logged once for each reason.
+    async fn read_for_models(&self) {
+        let Some(for_models) = &self.for_models else {
+            return;
+        };
+        let read = for_models.read().await;
+        let mut kept = self
+            .for_models_kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = kept.failing().map(str::to_owned);
+        kept.take(read);
+        if let Some(why) = kept.failing()
+            && before.as_deref() != Some(why)
+        {
+            eprintln!(
+                "tenir keeper: reading what the cluster has of what models run on failed: {why}; nothing of it is removed until it is read"
+            );
+        }
     }
 
     /// The same keeper, reading the issuer of the cluster's service account
@@ -810,7 +859,9 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             .change
             .branch
             .strip_prefix(&self.branch_prefix)
-            .is_some_and(|entry| entry.starts_with("install-door-"));
+            .is_some_and(|entry| {
+                entry.starts_with("install-door-") || entry.starts_with("install-model-door-")
+            });
         // A wait starts with a read that failed: a keeper that has not read
         // since it started, because the record wants no door, waits for
         // nothing.
@@ -3102,10 +3153,15 @@ where
                 errors: errors.iter().map(ToString::to_string).collect(),
             });
         }
-        // The door trusts the issuer the API server names: it is read before
-        // anything is planned, and only where the plan may want a door.
-        if plan::may_want_door(&record, &self.cluster) {
+        // A door trusts the issuer the API server names: it is read before
+        // anything is planned, and only where the plan may want a door. So is
+        // what the cluster has of what models run on.
+        let models = self.for_models.is_some() && plan::may_want_models(&record, &self.cluster);
+        if models || plan::may_want_door(&record, &self.cluster) {
             self.read_issuer().await;
+        }
+        if models {
+            self.read_for_models().await;
         }
         self.observe(&record).await;
         let Some(charter) = record.charters.get(&self.cluster) else {
@@ -3869,17 +3925,18 @@ where
 
     /// Whether `component` is built on `other`: on Argo CD, whose
     /// applications bring every other component's objects to the cluster,
-    /// and on what its pack's pin needs.
+    /// and on what its pack's pin needs. Of what models run on, on what it
+    /// comes after too: a door without KServe serves no model.
     fn needs(&self, component: &Planned, other: &Planned) -> bool {
         let (pack, needed) = (
             component.component.pack.as_str(),
             other.component.pack.as_str(),
         );
         (needed == "argo-cd" && pack != "argo-cd")
-            || self
-                .packs
-                .get(pack)
-                .is_some_and(|p| p.pin.needs.keys().any(|n| n.as_str() == needed))
+            || self.packs.get(pack).is_some_and(|p| {
+                p.pin.needs.keys().any(|n| n.as_str() == needed)
+                    || (plan::is_for_models(pack) && p.after.iter().any(|n| n.as_str() == needed))
+            })
     }
 
     /// What the keeper does while a decision holds the platform back, as

@@ -350,6 +350,29 @@ async fn a_missing_models_application_is_an_error_once_the_record_holds_a_model(
     );
 }
 
+/// Where the record itself brings the application, Argo CD makes it once it
+/// applies the commit: waiting for it first would hold that very commit.
+#[tokio::test]
+async fn an_application_that_the_record_brings_does_not_hold_the_commit_that_brings_it() {
+    let mut files = tree(&fixtures().join("records/trees/lab"));
+    let model = "platform/lab/models/support/assistant/version.yaml";
+    files.insert(model.into(), Some(b"kind: LLMInferenceService\n".to_vec()));
+    let applications = "platform/lab/system/argo-cd/applications.yaml";
+    let mut text = files
+        .get(applications)
+        .cloned()
+        .flatten()
+        .unwrap_or_default();
+    text.extend_from_slice(b"---\nkind: Application\nmetadata:\n  name: tenir-models\n");
+    files.insert(applications.into(), Some(text));
+    let setup = of_files(&files, Argo::pinned_to, Box::new(|_| Gate::Passed));
+    let status = setup.keeper.tick().await;
+    assert!(
+        !matches!(&status, Status::Failed { error, .. } if error.contains("tenir-models")),
+        "{status:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_forged_or_missing_check_does_not_let_a_failing_commit_through() {
     let setup = setup();

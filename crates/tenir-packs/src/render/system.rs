@@ -23,6 +23,7 @@ use super::model_door::models_namespace;
 use super::waiting::Waiting;
 use super::{Generated, Marks, RenderError, patch, yaml};
 use crate::model::{Action, Pack, PlatformCheck, Shape, Step};
+use crate::needs::{KSERVE, MODEL_DOOR};
 use crate::{Index, mirror};
 
 /// The waves of one level of needs: a pack's needs apply before it.
@@ -536,6 +537,8 @@ pub(crate) fn rendering_version<'c>(component: &'c Component, pack: &Pack) -> &'
 pub(super) struct OnPlatform<'a> {
     /// The packs of the components whose install is done (`installed`).
     installed: Vec<&'a str>,
+    /// Whether the cluster can serve a model ([`serves_models`]).
+    serves_models: bool,
     /// The packs of every component on the platform, installed or not.
     packs: BTreeSet<&'a str>,
     /// While the cluster is empty or its first build is under way: the
@@ -565,6 +568,7 @@ impl<'a> OnPlatform<'a> {
             .collect();
         Self {
             installed: installed(platform),
+            serves_models: serves_models(platform),
             packs: on,
             building: platform.build.is_some() || tenir_charter::build::empty(Some(platform)),
             defined,
@@ -649,6 +653,19 @@ fn installed(platform: &Platform) -> Vec<&str> {
         })
         .map(|c| c.pack.as_str())
         .collect()
+}
+
+/// Whether the platform can hold a model, so that Argo CD has the models'
+/// project and application and the keeper may read their kinds. Tenir's own
+/// KServe says so once it is installed. A KServe that the cluster had is no
+/// component, so there the door in front of models says it, from its install
+/// on: the check of that install reads what the application brings.
+fn serves_models(platform: &Platform) -> bool {
+    installed(platform).contains(&KSERVE)
+        || platform
+            .components
+            .iter()
+            .any(|c| c.pack.as_str() == MODEL_DOOR)
 }
 
 /// The release that `other`'s upgrades last rolled pods for: the version it
@@ -1079,6 +1096,7 @@ fn context(
         "images": images,
         "params": params,
         "installed": on.installed,
+        "servesModels": on.serves_models,
         "building": on.building,
         "keeperNamespace": on.keeper,
         "models": on.models(),

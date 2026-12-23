@@ -14,6 +14,10 @@ pin:
 # for InferenceService, inference graphs and the local model cache, are not
 # installed. Only models need it.
 #
+# A cluster that has KServe at this version keeps its own: Tenir uses it, and
+# this pack is no component there. At another version, Tenir serves no model
+# until ops have moved KServe: Tenir never upgrades one that it did not install.
+#
 # The files under upstream/ are what KServe v0.21.0's published charts render
 # with `helm template kserve-llmisvc <chart> --namespace kserve`, unchanged and
 # split by what a step applies, with upstream's licence in LICENSE. The charts are
@@ -71,8 +75,8 @@ parameters:
   # The names, separated by commas, of the kinds in
   # templates/inference-kinds.yaml that the cluster has from someone else, such
   # as GKE's own inferencepools.inference.networking.k8s.io. Tenir uses those
-  # and never applies, upgrades or removes them. The keeper does not install this
-  # pack while the cluster has one that is not named here
+  # and never applies, upgrades or removes them. The keeper fills it from the
+  # cluster when it plans the install, and looks once more before it opens it
   # (crates/tenir-keeper/src/checks/platform.rs, `survey`). The value stays as it
   # was at the install: Tenir would no longer upgrade one that it applied and that
   # is named here later.

@@ -375,7 +375,7 @@ where
                 match self.gitops.target(app).await {
                     Ok(target) => target.revision,
                     Err(tenir_cluster::Error::Missing(_))
-                        if app == &self.models && !self.has_models(&accepted).await? =>
+                        if app == &self.models && self.models_may_be_missing(&accepted).await? =>
                     {
                         continue;
                     }
@@ -409,17 +409,19 @@ where
         }
     }
 
-    /// Whether the record at `commit` holds what serves a model on this
-    /// cluster. Until it does, the application for `models/` may be missing:
-    /// it comes with KServe, which a platform without models does not have.
-    /// A commit is read once, not on every tick.
-    async fn has_models(&self, commit: &str) -> Result<bool, Error> {
+    /// Whether the application for `models/` may be missing while the record
+    /// at `commit` is applied: where that record holds nothing that serves a
+    /// model, as on a platform without models, and where it brings the
+    /// application itself, so that Argo CD makes it once it applies the
+    /// commit. Else someone else has to apply it, and its absence is an
+    /// error. A commit without models is read once, not on every tick.
+    async fn models_may_be_missing(&self, commit: &str) -> Result<bool, Error> {
         let known = self
             .refused
             .lock()
             .is_ok_and(|m| m.without_models.as_deref() == Some(commit));
         if known {
-            return Ok(false);
+            return Ok(true);
         }
         let (record, _) = self.source.record(&Revision(commit.to_owned())).await?;
         let models = format!("platform/{}/models/", self.cluster);
@@ -427,7 +429,7 @@ where
         if !has && let Ok(mut memory) = self.refused.lock() {
             memory.without_models = Some(commit.to_owned());
         }
-        Ok(has)
+        Ok(!has || crate::plan::brings_application(&record, &self.cluster))
     }
 
     /// Says `line` in the log, unless the keeper said it already.

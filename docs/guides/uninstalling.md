@@ -45,7 +45,7 @@ kubectl delete clusterrolebinding,clusterrole tenir-reader --ignore-not-found
 
 What each step deletes:
 
-1. **Argo CD's applications for the record**, `tenir-system` and `tenir-apps`, and `tenir-models` on a platform that has KServe, and their projects. Argo CD then stops applying the record. The applications carry no finalizer, so deleting them leaves the objects they applied as they are. This step comes first: while Argo CD applies the record, it would put the keeper back. Its third command deletes the Role and the RoleBinding `tenir-keeper-pin`, which let the keeper patch those applications.
+1. **Argo CD's applications for the record**, `tenir-system` and `tenir-apps`, and `tenir-models` on a platform that can serve a model, and their projects. Argo CD then stops applying the record. The applications carry no finalizer, so deleting them leaves the objects they applied as they are. This step comes first: while Argo CD applies the record, it would put the keeper back. Its third command deletes the Role and the RoleBinding `tenir-keeper-pin`, which let the keeper patch those applications.
 2. **The keeper**: its namespace, `tenir-system`, with its Deployment, settings, Secrets and accounts. Then its cluster-wide reader, `tenir-reader`. The registry's Secrets that you made in `tenir-system` go with that namespace, whether you run these commands or `tenir onboard down`: make them again before you put Tenir back. The copies of the pull Secret that you made in `tenir-door` and in each team's runs namespace for agents are in other namespaces and stay.
 
 ## What stays

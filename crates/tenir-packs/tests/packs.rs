@@ -1976,6 +1976,42 @@ fn models_have_a_project_and_an_application_once_kserve_is_installed() {
     }
 }
 
+/// A KServe that the cluster had is no component. The door in front of models
+/// is one, whatever the cluster had, and brings the same three files.
+#[test]
+fn models_have_a_project_and_an_application_on_the_cluster_s_own_kserve() {
+    let of = |models: &str| {
+        let release = env!("CARGO_PKG_VERSION");
+        let platform = format!(
+            "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: {release}\ncomponents:\n\
+             \x20 - name: argo-cd\n    pack: argo-cd\n    version: v3.6.1\n    reason: The cluster has no GitOps engine.\n\
+             \x20   parameters: {{ recordRepository: \"https://github.com/acme/record.git\" }}\n\
+             \x20 - name: tenir\n    pack: tenir\n    version: v{release}\n    reason: Tenir keeps this cluster.\n\
+             \x20   parameters: {{ recordRepository: \"https://github.com/acme/record.git\" }}\n{models}",
+        );
+        let (record, _) = Snapshot::from_files(BTreeMap::from([(
+            "platform/lab/platform.yaml".to_owned(),
+            platform.into_bytes(),
+        )]));
+        let packs = Index::builtin().expect("the packs load");
+        render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd)
+            .unwrap_or_else(|e| panic!("{e:#?}"))
+    };
+    let door = of(
+        "  - name: model-door\n    pack: model-door\n    version: v1.38.1\n    reason: Models need it.\n",
+    );
+    let kserve = with_kserve(false);
+    let neither = of("");
+    for file in [
+        "platform/lab/system/argo-cd/projects.yaml",
+        "platform/lab/system/argo-cd/applications.yaml",
+        "platform/lab/system/tenir/rbac.yaml",
+    ] {
+        assert_eq!(objects(&door, file), objects(&kserve, file), "{file}");
+        assert_ne!(objects(&door, file), objects(&neither, file), "{file}");
+    }
+}
+
 #[test]
 fn the_install_job_changes_when_its_settings_do() {
     let (none, none_hash) = settings(&rendered("agent-substrate/without-a-bucket"));

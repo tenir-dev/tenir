@@ -55,6 +55,7 @@ fn inputs() -> Inputs {
         registry_endpoints: Vec::new(),
         registry_read: false,
         issuer: Default::default(),
+        for_models: None,
     }
 }
 
@@ -2201,6 +2202,12 @@ impl Probe for Cluster {
             images: Vec::new(),
             pre_stop_sleeps: BTreeMap::from([("worker".into(), 150)]),
         }))
+    }
+    async fn for_models(
+        &self,
+        _: &tenir_cluster::for_models::Asked,
+    ) -> Result<tenir_cluster::for_models::Seen, String> {
+        Err("no model is planned here".into())
     }
     async fn missing_crds(&self, _: &[String]) -> Result<Vec<String>, String> {
         Ok(Vec::new())

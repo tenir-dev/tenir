@@ -11,6 +11,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 - The door in front of models, before a charter can allow one: one address for every model of the cluster, `https://door.tenir-models.svc/<team>/<model>/v1`, which checks who calls, sends each request to the pod that the model's router chooses, and still answers when that router does not. Nothing installs it yet ([Packs](docs/reference/packs.md#the-door-in-front-of-models)).
 - Tenir can tell from a model's files on Hugging Face whether it can serve it, before it fetches the weights: how many GPUs of one node it needs and how long a request it takes. A model that does not fit, is not there, is gated, needs its own code or has no safetensors weights gets one sentence that says so and what to do. No command uses it until models are ready.
 - Tenir can write what serves a model: a folder for each version, with its server, the router that picks a pod for each call, its limits and its NetworkPolicies. Nothing places one until models are ready.
+- Tenir can plan what models run on, before a charter can allow one: cert-manager, KServe, the door in front of models and Prometheus, using what the cluster already has of them and never changing it ([Packs](docs/reference/packs.md)). `tenir init` writes the two classes for models, `model-climb: alone` and `model-expose: ask`, and `tenir copy-images` takes `--charter`, for the images that only models need. Nothing is installed for models until they are ready.
 
 ### Fixed
 

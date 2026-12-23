@@ -44,10 +44,11 @@ spec:
   namespaceResourceWhitelist:
     - { group: "", kind: ConfigMap }
     - { group: batch, kind: CronJob }
-{%- if "kserve" in installed %}
+{%- if servesModels %}
 ---
 {#- Only a platform that has KServe can serve a model, so the project comes
-    when KServe is installed and goes with it. Nothing keeps Argo CD from
+    when KServe is installed and goes with it. On a KServe that the cluster
+    had, it comes and goes with the door in front of models. Nothing keeps Argo CD from
     pruning it, unlike the two above. #}
 apiVersion: argoproj.io/v1alpha1
 kind: AppProject

@@ -21,11 +21,12 @@ use std::process::ExitCode;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use tenir_cluster::collect::{Collection, Installed};
+use tenir_cluster::collect::{Collection, Installed, Reading};
+use tenir_cluster::for_models::{Seen as SeenForModels, There};
 use tenir_cluster::{Ask, Collector, Reader};
 use tenir_oci::registry::{Access, CredentialSource, Probe, ProbeReport};
 use tenir_packs::index::WORKER_POOL;
-use tenir_packs::needs::Needs;
+use tenir_packs::needs::{CERT_MANAGER, KSERVE, Needs, PROMETHEUS, only_for_models};
 use tenir_packs::requirements::{
     Capacity, HeldBack, NamedObject, Node, RegistryAccess, ServerVersion, SnapshotStorageSeen,
     StorageClass,
@@ -84,8 +85,9 @@ pub struct Preflight {
     /// the packs that the workload types in its mayRun need, counts the
     /// worker pool that its allocations make room for, in the room the
     /// platform needs, and judges its databaseVolume, its registry and its
-    /// snapshotStorage, each in either form. Without it, every pack is judged,
-    /// and the pool is counted at its least, one worker for AX's canary.
+    /// snapshotStorage, each in either form. Without it, every pack is judged
+    /// but those that only models need, and the pool is counted at its least,
+    /// one worker for AX's canary.
     #[arg(
         long,
         value_name = "FILE",
@@ -117,6 +119,10 @@ pub struct Observed {
     pub registry: Option<RegistrySeen>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_storage: Option<StorageSeen>,
+    /// What the cluster has of what models run on, or why it could not be
+    /// read, where the charter allows models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_models: Option<Reading<SeenForModels>>,
 }
 
 /// What is given for snapshots: where they go, and the Secret named, with
@@ -224,6 +230,10 @@ struct Report {
     findings: Vec<Finding>,
     gitops: GitOps,
     platform: Vec<Component>,
+    /// What models bring to the cluster, in one line, where the charter
+    /// allows them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    models: Option<String>,
     observed: Observed,
 }
 
@@ -266,9 +276,7 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
             args.database_storage_class.as_deref(),
         )?,
     };
-    let needs = charter
-        .as_ref()
-        .map(|charter| Needs::of(charter.may_run.iter().map(|m| m.kind)));
+    let needs = charter.as_ref().map(|charter| needs_of(charter, Needs::of));
     let pool = charter
         .as_ref()
         .zip(needs.as_ref())
@@ -304,7 +312,12 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
             .enable_all()
             .build()
             .context("starting the async runtime")?
-            .block_on(observe(args, registry.as_ref(), storage.as_ref()))?,
+            .block_on(observe(
+                args,
+                registry.as_ref(),
+                storage.as_ref(),
+                judging.models(),
+            ))?,
     };
     let index = super::packs()?;
     let report = report(&index, observed, judging);
@@ -318,6 +331,17 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// What the types that `charter` allows need, by `table`: a Prometheus of the
+/// cluster's that it names stands in for Tenir's.
+fn needs_of(charter: &Charter, table: impl Fn(Vec<WorkloadType>) -> Needs) -> Needs {
+    let needs = table(charter.may_run.iter().map(|m| m.kind).collect());
+    if charter.must_reuse.prometheus.is_some() {
+        needs.but(PROMETHEUS)
+    } else {
+        needs
+    }
 }
 
 /// Where snapshots go: the charter's, in either form, or else the flags'.
@@ -406,19 +430,46 @@ impl Judging<'_> {
         self.needs
             .is_none_or(|needs| needs.contains(pack.name.as_str()))
     }
+
+    /// Whether the charter allows models, in a build that serves them.
+    fn models(&self) -> bool {
+        self.needs.is_some_and(|needs| needs.contains(KSERVE))
+    }
 }
 
 async fn observe(
     args: &Preflight,
     registry: Option<&RegistryAsk>,
     storage: Option<&SnapshotStorage>,
+    models: bool,
 ) -> anyhow::Result<Observed> {
     let reader = match (&args.kubeconfig, &args.context) {
         (Some(path), context) => Reader::from_kubeconfig(path, context.as_deref()).await?,
         (None, Some(context)) => Reader::from_default_kubeconfig(Some(context)).await?,
         (None, None) => Reader::infer().await?,
     };
-    collect(&reader, registry, storage).await
+    let mut observed = collect(&reader, registry, storage).await?;
+    if models {
+        observed.for_models = Some(for_models(&reader).await?);
+    }
+    Ok(observed)
+}
+
+/// What the cluster has of what models run on, read as the keeper reads it.
+async fn for_models(reader: &Reader) -> anyhow::Result<Reading<SeenForModels>> {
+    let asked = tenir_keeper::for_models::asked(
+        &super::packs()?,
+        tenir_cluster::gitops::AppRef {
+            namespace: "argocd".to_owned(),
+            name: tenir_keeper::plan::MODELS_APPLICATION.to_owned(),
+        },
+    );
+    Ok(
+        match tenir_cluster::for_models::read(reader, &asked).await {
+            Ok(seen) => Reading::Value(seen),
+            Err(why) => Reading::Unread(why),
+        },
+    )
 }
 
 /// What a cluster offers, read through `reader`; the registry named for
@@ -499,6 +550,7 @@ pub(crate) async fn collect(
         collection,
         registry,
         snapshot_storage,
+        for_models: None,
     })
 }
 
@@ -659,9 +711,16 @@ pub(crate) fn judge(observed: Observed, judging: Judging<'_>) -> anyhow::Result<
 /// judged whichever pack asks for it: Tenir copies the images of every type
 /// there.
 fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
-    // No charter can allow a model yet, so no cluster has to meet what the
-    // packs for models ask.
-    let index = &index.without(tenir_packs::index::MODELS);
+    // What the cluster has already of what models run on is used, so it has
+    // nothing to meet. A charter that allows no model needs none of it.
+    let models = judging
+        .models()
+        .then(|| for_models_judged(index, observed.for_models.as_ref(), judging));
+    let left_out = match &models {
+        Some(models) => models.theirs.clone(),
+        None => only_for_models(index),
+    };
+    let index = &index.without(&left_out);
     let observations = observations(&observed);
     let parameters = parameters(judging.volume);
     let none = BTreeMap::new();
@@ -708,6 +767,18 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
             }
         }
     }
+    for finding in &mut findings {
+        if finding.pack.as_str() == PROMETHEUS
+            && finding.id.as_str() == "default-storage-class"
+            && finding.status == Status::NotMet
+        {
+            finding.reason = tenir_keeper::plan::NO_STORAGE_CLASS.to_owned();
+        }
+    }
+    let models = models.map(|models| {
+        findings.extend(models.findings);
+        models.line
+    });
     // What is on the cluster already requests its room there already.
     let there: Vec<&str> = platform.iter().map(|c| c.name).collect();
     findings.push(platform_room(
@@ -735,7 +806,121 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
         findings,
         gitops: gitops(&installed, &crds),
         platform,
+        models,
         observed,
+    }
+}
+
+/// What models run on, against what the cluster has of it.
+struct ForModelsJudged {
+    /// The packs that Tenir leaves out, since the cluster has its own.
+    theirs: Vec<&'static str>,
+    /// One for each that can neither be used nor installed.
+    findings: Vec<Finding>,
+    /// What models bring to the cluster.
+    line: String,
+}
+
+fn for_models_judged(
+    index: &Index,
+    read: Option<&Reading<SeenForModels>>,
+    judging: Judging<'_>,
+) -> ForModelsJudged {
+    let mut judged = ForModelsJudged {
+        theirs: Vec::new(),
+        findings: Vec::new(),
+        line: String::new(),
+    };
+    let mut used = Vec::new();
+    let mut finding = |pack: &'static str, status: Status, reason: String| {
+        judged.findings.push(Finding {
+            pack: Name::new(pack).expect("a pack's name"),
+            id: Name::new("one-there").expect("a valid name"),
+            source: format!("the {pack} on the cluster, and what models need of it"),
+            status,
+            reason,
+        });
+    };
+    match read {
+        Some(Reading::Value(seen)) => {
+            for (pack, what, there) in [
+                (CERT_MANAGER, "cert-manager", &seen.cert_manager),
+                (KSERVE, "KServe", &seen.kserve),
+            ] {
+                match there {
+                    There::Nothing => {}
+                    There::Tenirs => {
+                        judged.theirs.push(pack);
+                        used.push(format!("{what}, Tenir's own"));
+                    }
+                    There::Usable { version, namespace } => {
+                        judged.theirs.push(pack);
+                        used.push(format!("{what} {version}, in namespace {namespace}"));
+                        finding(
+                            pack,
+                            Status::Met,
+                            format!(
+                                "the cluster has {what} {version}, in namespace {namespace}, and Tenir uses it"
+                            ),
+                        );
+                    }
+                    There::Unusable(why) => {
+                        judged.theirs.push(pack);
+                        finding(pack, Status::NotMet, why.clone());
+                    }
+                }
+            }
+        }
+        Some(Reading::Unread(why)) => finding(
+            KSERVE,
+            Status::Unknown,
+            format!("whether the cluster has a cert-manager or a KServe could not be read: {why}"),
+        ),
+        None => finding(
+            KSERVE,
+            Status::Unknown,
+            "whether the cluster has a cert-manager or a KServe was not read".to_owned(),
+        ),
+    }
+    let brought: Vec<String> = only_for_models(index)
+        .into_iter()
+        .filter(|pack| !judged.theirs.contains(pack))
+        .filter_map(|name| index.get(name))
+        .filter(|pack| judging.needs(pack))
+        .map(|pack| {
+            let what = match pack.name.as_str() {
+                CERT_MANAGER => "cert-manager",
+                KSERVE => "KServe",
+                PROMETHEUS => "Prometheus",
+                _ => "a door in front of models, Envoy",
+            };
+            let brings = match pack.name.as_str() {
+                CERT_MANAGER => {
+                    "kinds and a webhook for the whole cluster, and rights on every Secret"
+                }
+                KSERVE => {
+                    "kinds and a webhook for the whole cluster, and a controller that reads every Secret"
+                }
+                PROMETHEUS => "a volume of 10Gi",
+                _ => "the one address of every model",
+            };
+            format!("{what} {} ({brings})", pack.pin.version())
+        })
+        .collect();
+    let mut line = format!("Tenir installs {}", and(&brought));
+    if !used.is_empty() {
+        let _ = write!(line, ", and uses what the cluster has: {}", and(&used));
+    }
+    judged.line = line;
+    judged
+}
+
+/// `a, b and c`.
+fn and(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 
@@ -999,6 +1184,9 @@ fn text(report: &Report) -> String {
         "\nPlatform already there: {}",
         described(&report.platform, "none")
     );
+    if let Some(models) = &report.models {
+        let _ = writeln!(out, "\nFor models: {models}.");
+    }
     let s = &report.summary;
     let not_checked = not_checked(&report.findings);
     let line = counts(s.met, s.not_met, &not_checked);
@@ -1261,5 +1449,161 @@ mod tests {
             "{room}"
         );
         assert!(!room.contains("worker"), "{room}");
+    }
+
+    fn nothing_for_models() -> SeenForModels {
+        SeenForModels {
+            cert_manager: There::Nothing,
+            kserve: There::Nothing,
+            router_kinds: Vec::new(),
+            default_storage_class: Some("standard".into()),
+            application: false,
+            served: tenir_cluster::for_models::Served::Read(Vec::new()),
+        }
+    }
+
+    /// The report on the recorded cluster, for a charter that allows models
+    /// alone, in a build that serves them.
+    fn for_a_model(charter: &Charter, seen: Option<Reading<SeenForModels>>) -> Report {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/preflight/ax-e2e.json"),
+        )
+        .expect("the observations");
+        let mut observed: Observed = serde_json::from_str(&text).expect("observed");
+        observed.collection.installed.clear();
+        observed.for_models = seen;
+        let needs = needs_of(charter, |kinds| {
+            Needs::by(tenir_packs::needs::as_if_models_were_served, kinds)
+        });
+        let judging = Judging {
+            needs: Some(&needs),
+            ..Judging::default()
+        };
+        report(&super::super::packs().unwrap(), observed, judging)
+    }
+
+    fn a_model_s_charter() -> Charter {
+        let mut charter = charter("");
+        charter.may_run.truncate(1);
+        charter.may_run[0].kind = WorkloadType::Model;
+        charter
+    }
+
+    fn of<'a>(report: &'a Report, pack: &str, id: &str) -> Option<&'a Finding> {
+        report
+            .findings
+            .iter()
+            .find(|f| f.pack.as_str() == pack && f.id.as_str() == id)
+    }
+
+    #[test]
+    fn a_charter_that_allows_models_is_judged_for_their_packs_and_told_what_they_bring() {
+        let report = for_a_model(
+            &a_model_s_charter(),
+            Some(Reading::Value(nothing_for_models())),
+        );
+        assert!(of(&report, "prometheus", "default-storage-class").is_some());
+        for finding in &report.findings {
+            assert!(
+                !["agent-substrate", "agents-door"].contains(&finding.pack.as_str()),
+                "{finding:?}"
+            );
+        }
+        let line = report.models.as_deref().expect("a line on models");
+        assert_eq!(
+            line,
+            "Tenir installs cert-manager v1.21.4 (kinds and a webhook for the whole cluster, and \
+             rights on every Secret), KServe v0.21.0 (kinds and a webhook for the whole cluster, \
+             and a controller that reads every Secret), a door in front of models, Envoy v1.38.1 \
+             (the one address of every model) and Prometheus v3.17.0 (a volume of 10Gi)"
+        );
+        assert!(text(&report).contains(&format!("\nFor models: {line}.\n")));
+    }
+
+    #[test]
+    fn what_the_cluster_has_of_what_models_run_on_is_used_or_said_not_to_be_usable() {
+        let mut seen = nothing_for_models();
+        seen.cert_manager = There::Usable {
+            version: "v1.16.2".into(),
+            namespace: "cert-manager".into(),
+        };
+        seen.kserve = There::Unusable("the cluster's KServe is too old".into());
+        let mut charter = a_model_s_charter();
+        charter.must_reuse.prometheus = Some(
+            tenir_record::values::PrometheusAddress::parse("http://prometheus.monitoring:9090")
+                .expect("an address"),
+        );
+        let report = for_a_model(&charter, Some(Reading::Value(seen)));
+        let used = of(&report, "cert-manager", "one-there").expect("a finding");
+        assert_eq!(used.status, Status::Met);
+        assert_eq!(
+            used.reason,
+            "the cluster has cert-manager v1.16.2, in namespace cert-manager, and Tenir uses it"
+        );
+        let kserve = of(&report, "kserve", "one-there").expect("a finding");
+        assert_eq!(kserve.status, Status::NotMet);
+        assert_eq!(kserve.reason, "the cluster's KServe is too old");
+        assert!(
+            of(&report, "prometheus", "default-storage-class").is_none(),
+            "the charter names the cluster's Prometheus"
+        );
+        assert_eq!(
+            report.models.as_deref(),
+            Some(
+                "Tenir installs a door in front of models, Envoy v1.38.1 (the one address of every \
+                 model), and uses what the cluster has: cert-manager v1.16.2, in namespace \
+                 cert-manager"
+            )
+        );
+    }
+
+    #[test]
+    fn what_could_not_be_read_is_unknown_and_never_taken_for_nothing() {
+        for seen in [Some(Reading::Unread("forbidden".into())), None] {
+            let report = for_a_model(&a_model_s_charter(), seen);
+            let finding = of(&report, "kserve", "one-there").expect("a finding");
+            assert_eq!(finding.status, Status::Unknown, "{finding:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_default_storage_class_the_charter_can_name_a_prometheus() {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/preflight/ax-e2e.json"),
+        )
+        .expect("the observations");
+        let observed: Observed = serde_json::from_str(&text).expect("observed");
+        assert!(observed.for_models.is_none(), "read only for models");
+        let needs = Needs::by(
+            tenir_packs::needs::as_if_models_were_served,
+            [WorkloadType::Model],
+        );
+        let mut without = observed;
+        without.for_models = Some(Reading::Value(nothing_for_models()));
+        without.collection.storage_classes.reading = Reading::Value(Vec::new());
+        let judging = Judging {
+            needs: Some(&needs),
+            ..Judging::default()
+        };
+        let report = report(&super::super::packs().unwrap(), without, judging);
+        let finding = of(&report, "prometheus", "default-storage-class").expect("a finding");
+        assert_eq!(finding.status, Status::NotMet);
+        assert_eq!(finding.reason, tenir_keeper::plan::NO_STORAGE_CLASS);
+    }
+
+    /// A charter that allows no model, or no charter, is judged and told
+    /// nothing of what models run on.
+    #[test]
+    fn no_model_no_word_of_what_they_run_on() {
+        let (ids, _) = judged_for(None);
+        let index = super::super::packs().unwrap();
+        for pack in only_for_models(&index) {
+            assert!(
+                !ids.iter().any(|id| id.starts_with(&format!("{pack}/"))),
+                "{pack}: {ids:?}"
+            );
+        }
     }
 }
