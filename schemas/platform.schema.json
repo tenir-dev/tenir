@@ -805,7 +805,7 @@
           }
         },
         "volumeSize": {
-          "description": "The size of the volume that Tenir fetches the model's files into, as\nthe charter's GPUs gave it when the model came\n(`Charter::volume_size`). A volume never gets smaller, so it stays\nwhatever becomes of the charter, and a version that comes may raise\nit. Left out when Tenir fetches no file of the model: the charter\nnames no `checkpoints.storageClass`, or the files are in a volume\nalready. Tenir writes it.",
+          "description": "The size of the volume that Tenir fetches the model's files into, as\nthe charter's GPUs gave it when the model came. A volume never gets\nsmaller, so it stays whatever becomes of the charter, and a version\nthat comes may raise it. Left out when Tenir fetches no file of the\nmodel: the charter names no `checkpoints.storageClass`, or the files\nare in a volume already. Tenir writes it.",
           "anyOf": [
             {
               "$ref": "#/$defs/Quantity"

@@ -159,6 +159,7 @@ This empties the cluster of everything Tenir brought. **It deletes data for good
 | The volume claim `data-postgres-0` in `ate-system`, 500Gi unless the charter sets another size | Agent Substrate's database: the agents' sessions and which snapshot is whose | The namespace `ate-system` |
 | The volume claim `data-ax-postgres-0` in `ax-system`, 10Gi | AX's database: the tasks and their history | The namespace `ax-system` |
 | The volume claim `data-prometheus-0` in `tenir-prometheus`, 10Gi, where the platform has KServe | 15 days of the numbers that models are judged by | The namespace `tenir-prometheus` |
+| The volume claims `<model>-checkpoints` in each `tenir-models-<team>`, where the charter names `checkpoints.storageClass` | The files of the team's models, which can be fetched again as long as their source has them | The team's namespace |
 | The Secrets in `cert-manager`, where Tenir installed it | The private keys of every `ClusterIssuer`, yours too | The namespace `cert-manager` |
 | The Secrets in each `tenir-runs-<team>` | The team's credentials, which you made there | The team's namespace |
 | `/var/lib/ate` on each node | Agent Substrate's cache of images, and its working files | The node itself |
@@ -183,7 +184,7 @@ Check which cluster `kubectl` points at, with `kubectl config current-context`: 
    ```bash
    kubectl delete namespace tenir-door --ignore-not-found
    kubectl delete namespace -l app.kubernetes.io/managed-by=tenir,tenir.dev/team
-   for policy in $(kubectl get validatingadmissionpolicybinding,validatingadmissionpolicy -o name | grep /tenir-keeper-trial-); do kubectl delete "$policy"; done
+   for policy in $(kubectl get validatingadmissionpolicybinding,validatingadmissionpolicy -o name | grep -E '/tenir-keeper-(trial|fetch)-'); do kubectl delete "$policy"; done
    ```
 
 2. What serves models, only if there is a namespace `kserve` that Tenir made: no release of Tenir makes one yet. First the models' door and Prometheus, with its numbers. Then see whether anyone still has a model on KServe:

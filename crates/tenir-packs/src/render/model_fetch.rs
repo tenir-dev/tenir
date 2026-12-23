@@ -124,11 +124,18 @@ pub struct Fetch<'a> {
 /// the namespace of the team's models. An error says why there is nothing to
 /// fetch, or nothing to read it with.
 ///
+/// A Job keeps the `--keep` that it was created with, and each of its tries
+/// removes what that leaves out. So one fetch at a time writes to a volume,
+/// and before this Job is created, every other fetch Job of the model is
+/// deleted and its pods are gone. The same before the model leaves: one that
+/// is declared again under its name has a volume of the same name.
+///
 /// It runs `tenir model-fetch --source <source> --into <folder> --keep
 /// <folder>...`, which has to do this, in this order:
 ///
 /// 1. It refuses an `--into` that is not `/checkpoints/` and one of the
-///    `--keep` folders, before it touches anything.
+///    `--keep` folders, and a `--keep` that [`is_checkpoint_folder`] does not
+///    know, before it touches anything.
 /// 2. It removes the files of versions that are gone, so that the volume has
 ///    room: each folder of the volume that [`is_checkpoint_folder`] knows and
 ///    no `--keep` names. It takes [`super::model::FETCH_DONE`] out of a folder

@@ -119,12 +119,11 @@ pub struct PlacedModel {
     /// accepted, in the order of their priority.
     pub classes: Vec<PlacedClass>,
     /// The size of the volume that Tenir fetches the model's files into, as
-    /// the charter's GPUs gave it when the model came
-    /// (`Charter::volume_size`). A volume never gets smaller, so it stays
-    /// whatever becomes of the charter, and a version that comes may raise
-    /// it. Left out when Tenir fetches no file of the model: the charter
-    /// names no `checkpoints.storageClass`, or the files are in a volume
-    /// already. Tenir writes it.
+    /// the charter's GPUs gave it when the model came. A volume never gets
+    /// smaller, so it stays whatever becomes of the charter, and a version
+    /// that comes may raise it. Left out when Tenir fetches no file of the
+    /// model: the charter names no `checkpoints.storageClass`, or the files
+    /// are in a volume already. Tenir writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_size: Option<Quantity>,
     /// The versions that run: one, or two while one takes over from the
