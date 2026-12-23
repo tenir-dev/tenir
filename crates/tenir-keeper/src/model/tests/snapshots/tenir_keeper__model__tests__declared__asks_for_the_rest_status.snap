@@ -2,4 +2,4 @@
 source: crates/tenir-keeper/src/model/tests/declared.rs
 expression: status
 ---
-Tenir waits in #1 for its team to say what its calls look like and are promised
+Tenir waits in #1 for its team to say what its calls look like and what they are promised

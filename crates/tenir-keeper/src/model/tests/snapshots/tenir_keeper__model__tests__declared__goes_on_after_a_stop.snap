@@ -2,6 +2,6 @@
 source: crates/tenir-keeper/src/model/tests/declared.rs
 expression: "said[3]"
 ---
-Tenir can go on with `Qwen/Qwen3.6-27B-FP8` now. It still waits for what it asked above: who calls it, and what its calls look like and are promised.
+Nothing stops `Qwen/Qwen3.6-27B-FP8` now, and it waits only for what Tenir asked above: who calls it, what its calls look like, and what they are promised.
 
 <!-- tenir:model reads -->

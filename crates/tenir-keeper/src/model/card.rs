@@ -74,9 +74,9 @@ impl Unsaid {
 
     fn in_words(self) -> &'static str {
         match (self.callers, self.traffic) {
-            (true, true) => "who calls it, and what its calls look like and are promised",
+            (true, true) => "who calls it, what its calls look like, and what they are promised",
             (true, false) => "who calls it",
-            _ => "what its calls look like and are promised",
+            _ => "what its calls look like and what they are promised",
         }
     }
 
@@ -130,24 +130,37 @@ impl Longest {
 /// What stops a model, in a sentence, and who can mend it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cannot {
-    pub sentence: String,
-    pub cure: Cure,
+    /// As it goes on after a colon.
+    sentence: String,
+    /// What else helps, in sentences of their own.
+    more: Option<String>,
+    cure: Cure,
 }
 
 impl Cannot {
     fn new(sentence: impl Into<String>, cure: Cure) -> Self {
-        let sentence = sentence.into();
-        // A sentence of the comment, whatever way it was written.
-        let mut letters = sentence.trim_end_matches('.').chars();
-        let sentence = letters
-            .next()
-            .map(|first| format!("{}{}.", first.to_uppercase(), letters.as_str()))
-            .unwrap_or_default();
-        Self { sentence, cure }
+        Self {
+            sentence: sentence.into().trim_end_matches('.').to_owned(),
+            more: None,
+            cure,
+        }
+    }
+
+    fn with(mut self, more: String) -> Self {
+        self.more = Some(more);
+        self
     }
 
     pub fn read(why: &CannotRead) -> Self {
-        Self::new(why.to_string(), why.cure())
+        let cure = why.cure();
+        let mut words = why.to_string();
+        // Tenir asks again by itself, so nobody is told that it is worth it.
+        if cure == Cure::Time
+            && let Some(end) = words.find("; ")
+        {
+            words.truncate(end);
+        }
+        Self::new(words, cure)
     }
 
     /// The charter lets no model run on the cluster.
@@ -155,7 +168,7 @@ impl Cannot {
         let cluster = &charter.cluster;
         Self::new(
             format!(
-                "The charter of {cluster} lets no model run: ask ops to add `{{ type: model, sandbox: none }}` under `mayRun` in `charter/{cluster}.yaml`"
+                "the charter of {cluster} lets no model run: ask ops to add `{{ type: model, sandbox: none }}` under `mayRun` in `charter/{cluster}.yaml`"
             ),
             Cure::Elsewhere,
         )
@@ -170,9 +183,9 @@ impl Cannot {
     pub fn accepted(workload: &WorkloadRef) -> Self {
         Self::new(
             format!(
-                "`{workload}` is accepted already, and Tenir cannot change an accepted model yet: what is accepted stays as it is, and you can declare this one beside it under another name"
+                "`{workload}` is accepted already, and Tenir cannot change an accepted model yet: what is accepted stays as it is"
             ),
-            Cure::TheFile,
+            Cure::AnotherName,
         )
     }
 
@@ -181,7 +194,7 @@ impl Cannot {
         let cluster = &charter.cluster;
         Self::new(
             format!(
-                "The files of {} ask for a sign-in, and Tenir needs a place in the cluster to keep them: ask ops to name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/{cluster}.yaml`",
+                "the files of {} ask for a sign-in, and Tenir needs a place in the cluster to keep them: ask ops to name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/{cluster}.yaml`",
                 shown(&found.checkpoint.model)
             ),
             Cure::Elsewhere,
@@ -200,7 +213,7 @@ impl Cannot {
         match why {
             NoChoice::NoGpuInCharter => Self::new(
                 format!(
-                    "The charter of {cluster} describes no GPU, and a model needs one: ask ops to describe the cluster's under `gpus` in `charter/{cluster}.yaml`, and to give {team} some under `allocations.{team}.gpus`"
+                    "the charter of {cluster} describes no GPU, and a model needs one: ask ops to describe the cluster's under `gpus` in `charter/{cluster}.yaml`, and to give {team} some under `allocations.{team}.gpus`"
                 ),
                 Cure::Elsewhere,
             ),
@@ -216,37 +229,32 @@ impl Cannot {
             }
             NoChoice::TooFew { gpu, wrote, needs } => Self::new(
                 format!(
-                    "One copy of {} needs {needs} `{gpu}`, and `allocation.gpus` allows {wrote}: write {needs} or more, or leave `allocation` out and Tenir chooses",
+                    "one copy of {} needs {needs} `{gpu}`, and `allocation.gpus` allows {wrote}: write {needs} or more, or leave `allocation` out and Tenir chooses",
                     shown(model)
                 ),
                 Cure::TheFile,
             ),
             NoChoice::Refused { refusal, gpu } => {
-                let mut cannot = Self::new(refusal.to_string(), Cure::TheFile);
-                match refusal {
-                    Refusal::DoesNotFit(_) => {
+                let cannot = Self::new(refusal.to_string(), Cure::TheFile);
+                match (refusal, longest) {
+                    (Refusal::DoesNotFit(_), _) => {
                         let per_node = charter.gpus.get(gpu).map_or(1, |g| g.per_node);
-                        let _ = write!(
-                            cannot.sentence,
-                            " Of the GPUs it may have here, `{gpu}` holds the most, with {per_node} on a node."
-                        );
+                        cannot.with(format!(
+                            "Of the GPUs it may have here, `{gpu}` holds the most, with {per_node} on a node."
+                        ))
                     }
-                    Refusal::PromptTooLong { .. } => {
-                        if let Some(Longest {
+                    (
+                        Refusal::PromptTooLong { .. },
+                        Some(Longest {
                             class,
                             turns: Some(turns),
                             ..
-                        }) = longest
-                        {
-                            let _ = write!(
-                                cannot.sentence,
-                                " It is the last of the {turns} turns of `{class}`, which carries all that was said before: fewer turns make it shorter too."
-                            );
-                        }
-                    }
-                    _ => {}
+                        }),
+                    ) => cannot.with(format!(
+                        "It is the last of the {turns} turns of `{class}`, which carries all that was said before: fewer turns make it shorter too."
+                    )),
+                    _ => cannot,
                 }
-                cannot
             }
         }
     }
@@ -262,20 +270,32 @@ impl Cannot {
                 "Tenir looks again by itself once that is done: there is nothing to push here.",
                 CANNOT,
             ),
+            Cure::AnotherName => (
+                "To serve this one beside it, declare it under another name.",
+                CANNOT,
+            ),
             Cure::Time => (
-                "Tenir asks again by itself: there is nothing for you to do.",
+                "Nothing is wrong with what you declared. Tenir asks again by itself: there is nothing for you to do.",
                 WAITS,
             ),
         };
-        format!("{}\n\n{next}\n\n{mark}", self.sentence)
+        let mut letters = self.sentence.chars();
+        let first = letters.next().map(char::to_uppercase);
+        let mut out: String = first.into_iter().flatten().chain(letters).collect();
+        out.push('.');
+        if let Some(more) = &self.more {
+            out.push(' ');
+            out.push_str(more);
+        }
+        format!("{out}\n\n{next}\n\n{mark}")
     }
 
     /// For the status of the pull request `number`.
     pub fn status(&self, number: u64) -> String {
-        let sentence = self.sentence.trim_end_matches('.');
+        let sentence = &self.sentence;
         match self.cure {
             Cure::Time => format!("Tenir has not read it yet in #{number}: {sentence}"),
-            Cure::TheFile | Cure::Elsewhere => {
+            Cure::TheFile | Cure::Elsewhere | Cure::AnotherName => {
                 format!("Tenir cannot serve it as #{number} declares it: {sentence}")
             }
         }
@@ -286,11 +306,10 @@ impl Cannot {
 /// number is in it: each of them is the team's.
 pub fn asks(workload: &WorkloadRef, unsaid: Unsaid, model: &str, choice: &Choice) -> String {
     let mut out = format!(
-        "Tenir read {}: its weights fit on {} `{}`. The rest only {} knows: {}. Put these lines in `workloads/{workload}/workload.yaml` in this pull request, with the blanks filled in, and Tenir's card follows.\n\n```yaml\n",
+        "Tenir read {}: its weights fit on {} `{}`. Only your team can say the rest: {}. Fill in the blanks below, add the lines to `workloads/{workload}/workload.yaml` in this pull request, and Tenir's card follows.\n\n```yaml\n",
         shown(model),
         choice.fit.gpus,
         choice.gpu,
-        workload.team,
         unsaid.in_words(),
     );
     if unsaid.callers {
@@ -307,11 +326,11 @@ pub fn asks(workload: &WorkloadRef, unsaid: Unsaid, model: &str, choice: &Choice
             "traffic:
   chat:          # a kind of call, under a name you choose
     shape:
-      prompt:    # how many tokens it sends, as a number or a range
-      output:    # how many tokens it gets back
+      prompt:    # tokens in the prompt, as a number or a range
+      output:    # tokens in the answer
     slo:
-      ttft:      # how soon the first token comes, in s or ms
-      tpot:      # how soon each one after it comes, in ms
+      ttft:      # the longest wait for the first token, in s or ms
+      tpot:      # the longest wait for each token after it, in ms
       goodput:   # how many of the calls get both, in %
 ",
         );
@@ -336,7 +355,7 @@ A token is about four characters of English. Repeat `chat` for each kind of call
 /// the question above it is still open.
 pub fn reads_now(model: &str, unsaid: Unsaid) -> String {
     format!(
-        "Tenir can go on with {} now. It still waits for what it asked above: {}.\n\n{READS}",
+        "Nothing stops {} now, and it waits only for what Tenir asked above: {}.\n\n{READS}",
         shown(model),
         unsaid.in_words()
     )
@@ -409,7 +428,7 @@ impl Card<'_> {
             Room::Left(_) => format!("up to {hold} {gpu} of {team}'s {share}"),
             Room::Taken => {
                 format!(
-                    "up to {hold} {gpu}, and {team}'s other models leave too few of its {share}"
+                    "up to {hold} {gpu}, more than {team}'s other models leave of its {share}"
                 )
             }
             Room::NoShare => format!("up to {hold} {gpu}, and the charter gives {team} none"),
@@ -439,9 +458,9 @@ impl Card<'_> {
             .and_then(|a| a.proofs.as_ref());
         if let Some(budget) = budget {
             lines.push(format!(
-                "within the {} GPU-hours a week that the charter gives {} for proofs",
-                budget.gpu_hours_per_week,
-                self.team()
+                "within {}'s {} GPU-hours a week for proofs",
+                self.team(),
+                budget.gpu_hours_per_week
             ));
         }
         lines
@@ -459,11 +478,11 @@ impl Card<'_> {
             match self.charter.authority(AuthorityClass::PlatformInstall) {
                 Authority::Alone => {}
                 Authority::Ask => lines.push(
-                    "approve the install of what serves models: the platform has none yet"
+                    "approve the install of what serves models, which the platform does not have yet"
                         .to_owned(),
                 ),
                 Authority::Never => lines.push(
-                    "change `platform-install` in the charter: it lets nobody install what serves models"
+                    "change authority.platform-install in the charter: it lets nobody install what serves models"
                         .to_owned(),
                 ),
             }
@@ -525,8 +544,11 @@ impl Card<'_> {
         rows.push((
             "Called at",
             vec![
-                format!("{DOOR}/{}/v1, as the model {served}", self.workload),
-                format!("with the header Tenir-Class: {}", listed(&classes, "or")),
+                format!("{DOOR}/{}/v1", self.workload),
+                format!(
+                    "with the model name {served} and the header Tenir-Class: {}",
+                    listed(&classes, "or")
+                ),
             ],
         ));
         rows.push((
@@ -540,7 +562,7 @@ impl Card<'_> {
         rows.push((
             "Longest call",
             vec![format!(
-                "{} tokens with its answer, for {}; a longer one is refused",
+                "{} tokens, prompt and answer together, for {}; a longer one is refused",
                 grouped(fit.max_model_len),
                 self.longest.class
             )],
@@ -551,18 +573,18 @@ impl Card<'_> {
         {
             rows.push((
                 "Answers well",
-                vec![format!(
-                    "{} scenario{}, each passed in {passes} of {runs} run{}",
-                    self.scenarios,
-                    if self.scenarios == 1 { "" } else { "s" },
-                    if runs == 1 { "" } else { "s" },
-                )],
+                vec![match (self.scenarios, runs) {
+                    (1, 1) => "1 scenario passes".to_owned(),
+                    (n, 1) => format!("{n} scenarios pass"),
+                    (1, _) => format!("1 scenario passes, in {passes} of {runs} runs"),
+                    (n, _) => format!("{n} scenarios pass, each in {passes} of {runs} runs"),
+                }],
             ));
         }
         rows.push((
             "Read",
             vec![format!(
-                "{} of weights, from the model's files; no GPU was used",
+                "{} of weights, as the model's files say",
                 needed(checkpoint.weights_bytes)
             )],
         ));
@@ -574,7 +596,7 @@ impl Card<'_> {
                     about(fit.cache_bytes)
                 )
             } else {
-                "it may be too big: the GPU memory left for its calls is too close to tell, and its first run will"
+                "it may not fit: the model's files leave it too close to tell, and its first run will"
                     .to_owned()
             }],
         ));
@@ -588,10 +610,11 @@ impl Card<'_> {
                     .to_owned(),
             ],
         ));
-        let mut not = Vec::new();
-        if self.scenarios == 0 {
-            not.push("whether its answers are good: add scenarios to have that checked".to_owned());
-        }
+        let mut not = vec![if self.scenarios == 0 {
+            "whether its answers are good: add scenarios to have that checked".to_owned()
+        } else {
+            "whether its answers are good beyond your scenarios".to_owned()
+        }];
         not.push("calls without the header: they are answered, and promised nothing".to_owned());
         rows.push(("Not covered", not));
         rows.push((
@@ -624,18 +647,14 @@ impl Card<'_> {
             );
         }
         let refused = self.needs.iter().any(|(label, _)| *label == "In the way");
-        let _ = writeln!(
-            out,
-            "{} Or change the file in this pull request, and Tenir posts a new card.\n",
-            if refused {
-                "It cannot be accepted while something is in the way.".to_owned()
-            } else {
-                format!(
-                    "Accept it with `tenir accept {}`: it commits the drafted file to this pull request in your name, then approves and merges it once the gate has passed.",
-                    self.workload
-                )
-            }
-        );
+        out.push_str(&if refused {
+            "It cannot be accepted while something is in the way. Once that is settled, or the file changes in this pull request, Tenir posts a new card.\n\n".to_owned()
+        } else {
+            format!(
+                "Accept it with `tenir accept {}`: it commits the drafted file to this pull request in your name, then approves and merges it once the gate has passed. Or change the file in this pull request, and Tenir posts a new card.\n\n",
+                self.workload
+            )
+        });
         out.push_str(&drafted.section()?);
         Some(out)
     }

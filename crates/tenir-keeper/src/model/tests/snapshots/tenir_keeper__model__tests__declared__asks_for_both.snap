@@ -2,7 +2,7 @@
 source: crates/tenir-keeper/src/model/tests/declared.rs
 expression: desk.only(&change).await
 ---
-Tenir read `Qwen/Qwen3.6-27B-FP8`: its weights fit on 1 `nvidia-h100-80gb`. The rest only support knows: who calls it, and what its calls look like and are promised. Put these lines in `workloads/support/support-assistant/workload.yaml` in this pull request, with the blanks filled in, and Tenir's card follows.
+Tenir read `Qwen/Qwen3.6-27B-FP8`: its weights fit on 1 `nvidia-h100-80gb`. Only your team can say the rest: who calls it, what its calls look like, and what they are promised. Fill in the blanks below, add the lines to `workloads/support/support-assistant/workload.yaml` in this pull request, and Tenir's card follows.
 
 ```yaml
 serve:
@@ -12,11 +12,11 @@ serve:
 traffic:
   chat:          # a kind of call, under a name you choose
     shape:
-      prompt:    # how many tokens it sends, as a number or a range
-      output:    # how many tokens it gets back
+      prompt:    # tokens in the prompt, as a number or a range
+      output:    # tokens in the answer
     slo:
-      ttft:      # how soon the first token comes, in s or ms
-      tpot:      # how soon each one after it comes, in ms
+      ttft:      # the longest wait for the first token, in s or ms
+      tpot:      # the longest wait for each token after it, in ms
       goodput:   # how many of the calls get both, in %
 ```
 

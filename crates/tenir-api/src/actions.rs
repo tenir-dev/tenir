@@ -161,7 +161,7 @@ pub struct DeclaredModel {
 
 /// What a source that Tenir cannot read is told, by the command and on a
 /// pull request alike.
-pub const ONLY_HUGGING_FACE: &str = "Tenir can read a model only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`";
+pub const ONLY_HUGGING_FACE: &str = "a model can come only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`";
 
 /// Whether Tenir can read what a model at `source` needs.
 pub fn is_readable(source: &ModelSource) -> bool {

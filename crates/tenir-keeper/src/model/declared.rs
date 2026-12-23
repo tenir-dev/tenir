@@ -128,7 +128,7 @@ impl Declared {
                     None => Some(Cure::Time),
                 };
                 let wait = match cure {
-                    None | Some(Cure::TheFile) => {
+                    None | Some(Cure::TheFile | Cure::AnotherName) => {
                         memory.tries = 0;
                         FRESH_FOR
                     }

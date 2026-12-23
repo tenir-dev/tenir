@@ -69,6 +69,8 @@ pub enum NoToken {
 pub enum Cure {
     /// The team, in the workload's file.
     TheFile,
+    /// The team, with a declaration of another name.
+    AnotherName,
     /// Ops or the model's owner, elsewhere: Tenir looks again by itself.
     Elsewhere,
     /// Nobody: it passes.

@@ -328,8 +328,10 @@ impl Desk {
             body: String::new(),
             files: [(path.to_owned(), Some(text.as_bytes().to_vec()))].into(),
         };
-        let change = self.keeper.host.open_change(change).await.unwrap();
-        self.keeper.host.merge(&change).await.unwrap();
+        let host = &self.keeper.host;
+        let change = host.open_change_as(change, "sam").unwrap();
+        host.approve(&change, "sam").unwrap();
+        host.merge(&change).await.unwrap();
     }
 
     /// One tick's part for the models, and then the status it shows of the
@@ -515,6 +517,10 @@ fn charter(changes: &[(&str, &str)]) -> String {
 }
 
 const SHARE: &str = "gpus: { nvidia-h100-80gb: 6, nvidia-l4: 1 }";
+const NO_SHARE: (&str, &str) = (
+    ", gpus: { nvidia-h100-80gb: 6, nvidia-l4: 1 }, proofs: { gpuHoursPerWeek: 12 }",
+    "",
+);
 const WITH_SECRET: &str =
     "checkpoints: { storageClass: standard-rwx, readSecret: hf-token }\nauthority:";
 
@@ -548,7 +554,7 @@ async fn a_model_that_cannot_be_served_gets_one_sentence() {
     let no_gpu = {
         let (before, rest) = CHARTER.split_once("gpus:\n").unwrap();
         let (_, after) = rest.split_once("allocations:\n").unwrap();
-        format!("{before}allocations:\n{after}").replace(SHARE, "sessions: 1")
+        format!("{before}allocations:\n{after}").replace(NO_SHARE.0, NO_SHARE.1)
     };
 
     let cases: Vec<(&str, String, Arc<Fake>, &str, &str)> = vec![
@@ -734,7 +740,7 @@ async fn what_ops_must_give_is_on_the_card() {
     let cases = [
         ("no GPU is free in the share", charter(&[(SHARE, taken)])),
         ("one is free", charter(&[(SHARE, one_left)])),
-        ("no share of any GPU", charter(&[(SHARE, "sessions: 1")])),
+        ("no share of any GPU", charter(&[NO_SHARE])),
         (
             "a share of a GPU that does not hold it",
             charter(&[(SHARE, "gpus: { nvidia-l4: 4 }")]),
