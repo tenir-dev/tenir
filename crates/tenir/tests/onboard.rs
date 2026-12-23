@@ -7241,6 +7241,8 @@ async fn down_that_is_refused_part_way_says_what_went() {
 /// without a word of what it holds.
 #[tokio::test]
 async fn down_leaves_a_secret_that_is_for_another_repository() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    let stood = Stood::built().on(&sample).await;
     for (url, ours) in [
         ("https://github.com/Alice/tenir-record", true),
         ("https://github.com/alice/tenir-record/", true),
@@ -7248,10 +7250,17 @@ async fn down_leaves_a_secret_that_is_for_another_repository() {
         ("https://git.example.com/alice/tenir-record.git", false),
         ("", false),
     ] {
-        let sample = Sample::new(KeepWrong::default()).await;
+        // Tenir is on the cluster again.
         sample.kept();
-        let stood = Stood::built().on(&sample).await;
-        stood.change(|s| s.key = Some(url));
+        sample.change_state(|state| {
+            state["done"]["install"] = json!({ "at": "2026-11-20T00:00:00Z" });
+        });
+        stood.change(|s| {
+            s.tenir = Some("Active");
+            s.keeper = true;
+            s.key = Some(url);
+            s.deleted.clear();
+        });
         let asked = stdout(&sample.run(&["down"]));
         assert_eq!(asked.contains("tenir-record-repository"), ours, "{asked}");
         let said = sample.taken_down();
