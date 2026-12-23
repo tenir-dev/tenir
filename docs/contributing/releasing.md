@@ -39,7 +39,7 @@ gh workflow run release.yml --repo tenir-dev/tenir --ref release-0.9.1 -f candid
 gh run list --repo tenir-dev/tenir --workflow release.yml --limit 1
 ```
 
-The second command shows the run and its number, the ID, which the next step needs. The run takes about 20 minutes. It builds everything the release would publish, publishes none of it, and keeps it for 7 days.
+The second command shows the run and its number, the ID, which the next step needs. The run takes 20 to 30 minutes. It builds everything the release would publish, publishes none of it, and keeps it for 7 days.
 
 One of its files is built on a Mac. When GitHub has no Mac free, it cancels the job `macos` after about 20 minutes, and the run fails. Choose *Re-run failed jobs* on the run's page: what was already built stays, and the number stays the same.
 
@@ -52,7 +52,7 @@ gh run list --repo tenir-dev/tenir --workflow suite.yml --limit 1
 
 Start it from the commit the candidate was built from. Any other is refused in the first minutes.
 
-It takes a little over an hour. The groups of checks run side by side, each on a machine of its own. In its first minutes, each kind of machine says how large it is; if one is too small for its work, an error on the run's page says so and names what it leaves out. Nothing needs you until the end. Then the table stands on the run's page, under the jobs, and in its artifact `acceptance-table`.
+It takes about an hour. The groups of checks run side by side, each on a machine of its own. In its first minutes, each kind of machine says how large it is; if one is too small for its work, an error on the run's page says so and names what it leaves out. Nothing needs you until the end. Then the table stands on the run's page, under the jobs, and in its artifact `acceptance-table`.
 
 GitHub's machines do not hold the keys of the live contract test and the onboarding test. The table lists those checks as not run, so this run alone never accepts a release. Someone who holds the keys runs them on their own machine, from the candidate's commit, with the number of the run you just started:
 
@@ -119,10 +119,10 @@ What it uses, measured on the code after 0.9.0 on 22 and 23 December 2026:
 
 | | Machines | Machine-minutes | From start to end |
 | --- | --- | --- | --- |
-| The candidate | 13, one of them a Mac for 17 minutes | 77 | 19 min |
-| Its acceptance | 14, the groups' with 4 CPUs and 16 GB | 249 | 1 h 05 min |
+| The candidate | 14, one of them a Mac for 17 minutes | 82 | 20 to 30 min |
+| Its acceptance | 14, the groups' with 4 CPUs and 16 GB | 267 | 58 min |
 
-The longest group is `agents`, with 62 minutes. The others are over after 36. No group used more than 6 GB of memory, or more than two CPUs on average. The 4 CPUs are for what the platform's pods ask for: one pod of Agent Substrate asks for just over 2 CPUs by itself, so no node of a 2-CPU machine takes it.
+The longest group is `agents`, with 53 minutes. The others are over after 36. No group used more than 6 GB of memory, or more than two CPUs on average. The 4 CPUs are for what the platform's pods ask for: one pod of Agent Substrate asks for just over 2 CPUs by itself, so no node of a 2-CPU machine takes it.
 
 A group stops at the first failure that leaves nothing to learn from the checks after it: when the platform cannot be built, the table gives the reason once, and the checks that needed the platform are not run. Runs of candidates wait for each other, all in one line.
 

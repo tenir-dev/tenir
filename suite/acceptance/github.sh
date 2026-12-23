@@ -20,5 +20,7 @@ for left in machine results; do
   gh run download "${run}" --repo "${repository}" --pattern "${left}-*" --dir "${dir}/${left}" \
     || echo "run ${run} left no ${left}"
 done
+# A later try lists the jobs it did not run again too, as they ran before.
 gh api --paginate "repos/${repository}/actions/runs/${run}/jobs?filter=all&per_page=100" \
-  --jq '.jobs[] | {started_at, completed_at, conclusion}' | jq -s . > "${dir}/jobs.json"
+  --jq '.jobs[] | {name, started_at, completed_at, conclusion}' \
+  | jq -s 'unique_by([.name, .started_at])' > "${dir}/jobs.json"
