@@ -55,7 +55,12 @@ pub struct Declare {
     /// A file with the classes of the model's calls and what each is
     /// promised, as the workload file has them under traffic:. Without it,
     /// Tenir asks for them on the pull request.
-    #[arg(long, value_name = "FILE", requires = "model")]
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "model",
+        conflicts_with = "image"
+    )]
     pub traffic: Option<std::path::PathBuf>,
     /// Print the file instead of opening the pull request.
     #[arg(long)]
