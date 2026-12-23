@@ -159,6 +159,9 @@ pub(super) fn header_len(first: &[u8], size: u64) -> Result<u64, String> {
         .first_chunk()
         .map(|bytes| u64::from_le_bytes(*bytes))
         .ok_or_else(|| "it is too short for a safetensors file".to_owned())?;
+    if len == 0 {
+        return Err("its header is empty".into());
+    }
     if len > HEADER_BYTES_MAX {
         return Err("its header is longer than any Tenir reads".into());
     }

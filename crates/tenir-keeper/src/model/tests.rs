@@ -282,10 +282,10 @@ async fn a_model_that_does_not_fit_says_so_with_its_numbers() {
     };
     assert_eq!(
         said(node(1, 24)),
-        "`Qwen/Qwen3.6-27B-FP8` needs about 38.6 GiB of GPU memory or more, an estimate, to serve requests of 102,400 tokens, and the GPUs that it can use on one node give it 22.0 GiB. Choose a smaller or more compressed version of the model, or ask ops for GPUs with more memory."
+        "`Qwen/Qwen3.6-27B-FP8` needs about 38.6 GiB of GPU memory or more, an estimate, to serve requests of 102,400 tokens, and the GPUs that it can use on one node give it 22.0 GiB. Choose a smaller or more compressed version of the model, or ask ops for GPUs with more memory or for more of them on one node."
     );
     // Its weights fit here, so a shorter request would help.
-    assert!(said(node(1, 32)).ends_with(" give it 29.4 GiB. Choose a smaller or more compressed version of the model, declare a shorter prompt or answer, or ask ops for GPUs with more memory."));
+    assert!(said(node(1, 32)).ends_with(" give it 29.4 GiB. Choose a smaller or more compressed version of the model, declare a shorter prompt or answer, or ask ops for GPUs with more memory or for more of them on one node."));
     // It can use four of these six GPUs.
     assert!(said(node(6, 8)).contains(" on one node give it 29.4 GiB. "));
     assert_eq!(
@@ -452,6 +452,7 @@ async fn a_hub_without_an_answer_is_nobodys_mistake() {
 async fn a_file_tenir_cannot_use_is_named() {
     let weights: (&str, &[u8]) = ("a.safetensors", b".");
     let lying: &[u8] = &[255, 0, 0, 0, 0, 0, 0, 0, b'{', b'}'];
+    let empty: &[u8] = &[0; 10];
     let index = br#"{"weight_map":{"a":"a.safetensors","b":"gone.safetensors"}}"#;
     let large = InMemory::new("x/y", "c0")
         .with(file("config.json", 2 << 20), b"")
@@ -476,6 +477,10 @@ async fn a_file_tenir_cannot_use_is_named() {
         (
             with_config(LLAMA, &[("a.safetensors", lying)]),
             "Tenir cannot use `a.safetensors` of `x/y`: its header is longer than the file itself; ",
+        ),
+        (
+            with_config(LLAMA, &[("a.safetensors", empty)]),
+            "Tenir cannot use `a.safetensors` of `x/y`: its header is empty; ",
         ),
         (
             with_config(LLAMA, &[weights, ("model.safetensors.index.json", index)]),

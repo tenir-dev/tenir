@@ -437,6 +437,7 @@ impl Source for Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -716,6 +717,31 @@ mod tests {
         // The whole file is no answer to a request for a part of it.
         let e = hub.range(COMMIT, "config.json", 0, 10).await.unwrap_err();
         assert_eq!(e, no_answer("not the part of the file that was asked for"));
+    }
+
+    /// An answer that does not say how long it is, and does not end.
+    #[tokio::test]
+    async fn an_answer_without_an_end_is_not_read_to_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let endless = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut asked = [0; 4096];
+            let _ = stream.read(&mut asked).await.unwrap();
+            let start = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+            stream.write_all(start).await.unwrap();
+            let mut sent = 0u32;
+            while stream.write_all(b"4\r\nmore\r\n").await.is_ok() {
+                sent += 1;
+            }
+            sent
+        });
+        let hub = Hub::new(NAME, None).unwrap().at(&address);
+        let read = hub.read(COMMIT, "config.json", 100);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(20), read);
+        assert_eq!(read.await.unwrap(), Err(SourceError::TooLarge));
+        // Tenir hung up.
+        assert!(endless.await.unwrap() > 0);
     }
 
     #[tokio::test]

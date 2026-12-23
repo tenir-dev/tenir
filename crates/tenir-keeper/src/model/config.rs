@@ -436,19 +436,70 @@ fn longest_context(settings: &Settings<'_>) -> Result<u64, Unusable> {
         text: None,
         all: settings.text_part(),
     };
-    let first = text.number(&["model_max_length"])?.filter(|n| *n > 0);
+    // Some files have a number there that no model reaches, and it says
+    // nothing.
+    let first = text
+        .get("model_max_length")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0);
     let mut lengths = Vec::from_iter(first);
     if first.is_none() {
         for name in LENGTHS {
             lengths.extend(settings.number(&[name])?);
         }
     }
-    lengths
+    let length = lengths
         .into_iter()
         .min()
         .filter(|n| *n > 0)
-        .map(u64::from)
-        .ok_or(Unusable::Unclear(Missing::Length))
+        .ok_or(Unusable::Unclear(Missing::Length))?;
+    let stretched = stretched(settings, length)?;
+    Ok(first.map_or(stretched, |first| stretched.max(first.into())))
+}
+
+/// The length with the positions stretched, as the configuration can ask.
+/// Most models that do it give the length they have before it.
+fn stretched(settings: &Settings<'_>, length: u32) -> Result<u64, Unusable> {
+    // These say the length that they have after it.
+    if settings.model_type().contains("gemma3") {
+        return Ok(length.into());
+    }
+    let Some(all) = settings
+        .get("rope_scaling")
+        .or_else(|| settings.get("rope_parameters"))
+        .and_then(Value::as_object)
+    else {
+        return Ok(length.into());
+    };
+    // Some have one for each type of layer. They stretch by the same.
+    let each: Vec<_> = if !all.is_empty() && all.values().all(Value::is_object) {
+        all.values().filter_map(Value::as_object).collect()
+    } else {
+        vec![all]
+    };
+    let (mut before, mut factor) = (f64::from(length), 1.0);
+    for rope in each {
+        let kind = rope
+            .get("rope_type")
+            .or_else(|| rope.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        if matches!(kind, "su" | "longrope" | "llama3") {
+            continue;
+        }
+        let number = |name: &str| rope.get(name).and_then(Value::as_f64);
+        factor = number("factor").unwrap_or(factor);
+        if kind == "yarn" {
+            before = number("original_max_position_embeddings").unwrap_or(before);
+        }
+    }
+    let after = before * factor;
+    if !(1.0..=f64::from(u32::MAX)).contains(&after) {
+        return Err(Unusable::Unclear(Missing::Length));
+    }
+    // It is in the range of the type, and a part of a token is none.
+    Ok(after as u64)
 }
 
 /// The number of KV heads, under each name that vLLM reads it from, in its
@@ -603,7 +654,9 @@ fn count(
         each.is_some_and(|of| of.iter().all(|kind| kind == 1))
     };
     let mixed = settings.text_part().iter().any(|(name, value)| {
-        !value.is_null() && !alike(value) && MIXED.iter().any(|m| name.starts_with(m))
+        // One layer in every one has full attention: all of them.
+        let each = name == "full_attn_mod" && value == 1;
+        !value.is_null() && !each && !alike(value) && MIXED.iter().any(|m| name.starts_with(m))
     });
     if mixed {
         of.perhaps = own;
@@ -894,6 +947,10 @@ mod tests {
             assert!(kv.unsure.is_some() && kv.state, "{more}");
         }
         assert_eq!(sure(json!({ "attn_type_list": [1, 1, 1, 1] })), [all(4)]);
+        // As Phi-4-mini says it.
+        assert_eq!(sure(json!({ "full_attn_mod": 1 })), [all(4)]);
+        let one_in_two = read(small(json!({ "full_attn_mod": 2 }))).unwrap();
+        assert!(one_in_two.kv.unsure.is_some());
         let window = json!({ "sliding_window": 1024 });
         let kv = read(small(window)).unwrap().kv;
         assert_eq!((kv.most, kv.least), (vec![all(4)], vec![last(4, 1024)]));
@@ -996,6 +1053,58 @@ mod tests {
         let apart = json!({ "model_max_length": 131_072, "text_config": { "hidden_size": 512 } });
         assert_eq!(longest(apart), 65_536);
         assert_eq!(longest(json!({ "seq_length": 2_048 })), 2_048);
+        // What Python writes for "no limit".
+        let none: Value =
+            serde_json::from_str(r#"{"model_max_length":1000000000000000019884624838656}"#)
+                .unwrap();
+        assert_eq!(longest(none), 65_536);
+    }
+
+    #[test]
+    fn positions_that_are_stretched_make_a_longer_length() {
+        let longest = |more: Value| read(small(more)).map(|c| c.longest_context);
+        for (rope, length) in [
+            // Vicuna 16K says the length before it.
+            (json!({ "type": "linear", "factor": 4.0 }), 262_144),
+            (json!({ "rope_type": "dynamic", "factor": 2.5 }), 163_840),
+            // DeepSeek V3 says the one after it.
+            (
+                json!({ "type": "yarn", "factor": 40, "original_max_position_embeddings": 4_096 }),
+                163_840,
+            ),
+            (json!({ "type": "yarn", "factor": 2.0 }), 131_072),
+            (json!({ "rope_type": "llama3", "factor": 8.0 }), 65_536),
+            (json!({ "type": "su", "factor": 8.0 }), 65_536),
+            (json!({ "type": "longrope", "short_factor": [1.0] }), 65_536),
+            (
+                json!({ "type": "mrope", "mrope_section": [16, 24, 24] }),
+                65_536,
+            ),
+            (json!({ "type": "linear", "factor": null }), 65_536),
+            (json!({ "rope_theta": 10_000.0 }), 65_536),
+            (json!({}), 65_536),
+            (
+                json!({ "full_attention": { "rope_type": "linear", "factor": 8.0 },
+                    "sliding_attention": { "rope_type": "default" } }),
+                524_288,
+            ),
+        ] {
+            for name in ["rope_scaling", "rope_parameters"] {
+                let more = json!({ name: rope.clone() });
+                assert_eq!(longest(more), Ok(length), "{name}: {rope}");
+            }
+        }
+        let gemma = json!({ "model_type": "gemma3_text",
+            "rope_scaling": { "rope_type": "linear", "factor": 8.0 } });
+        assert_eq!(longest(gemma), Ok(65_536));
+        // The longest that the file says itself stays allowed.
+        let both = json!({ "model_max_length": 65_536, "rope_scaling":
+            { "type": "yarn", "factor": 2.0, "original_max_position_embeddings": 4_096 } });
+        assert_eq!(longest(both), Ok(65_536));
+        for factor in [0.0, -1.0, 1e12] {
+            let none = json!({ "rope_scaling": { "type": "linear", "factor": factor } });
+            assert_eq!(longest(none), Err(Unusable::Unclear(Missing::Length)));
+        }
     }
 
     #[test]

@@ -472,10 +472,11 @@ pub fn fit(checkpoint: &Checkpoint, node: Node, traffic: Traffic) -> Result<Fit,
         .min(checkpoint.longest_context);
 
     let kv = &checkpoint.kv;
+    let splits = |gpus: u32| checkpoint.heads.is_multiple_of(gpus) && kv.splits(gpus);
     let mut gpus_used = 1;
     let mut perhaps = None;
     for gpus in (0..u32::BITS).map(|n| 1u32 << n) {
-        if gpus > node.gpus || !checkpoint.heads.is_multiple_of(gpus) || !kv.splits(gpus) {
+        if gpus > node.gpus || !splits(gpus) {
             break;
         }
         gpus_used = gpus;
@@ -520,6 +521,7 @@ pub fn fit(checkpoint: &Checkpoint, node: Node, traffic: Traffic) -> Result<Fit,
                 .saturating_mul(gpus.into()),
             at_least: kv.unsure.is_some(),
             gpus,
+            more_gpus: splits(gpus.saturating_mul(2)),
             node,
         }))
     })

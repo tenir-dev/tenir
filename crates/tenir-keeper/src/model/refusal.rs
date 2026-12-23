@@ -96,6 +96,8 @@ pub struct Short {
     /// The GPUs of one node, of which the model can use `gpus`.
     pub node: Node,
     pub gpus: u32,
+    /// The model could be spread over more GPUs, if one node had them.
+    pub more_gpus: bool,
 }
 
 impl Refusal {
@@ -156,7 +158,12 @@ impl fmt::Display for Short {
         };
         write!(
             f,
-            "Choose a smaller or more compressed version of the model, {shorter}or ask ops for GPUs with more memory."
+            "Choose a smaller or more compressed version of the model, {shorter}or ask ops for GPUs with more memory{}.",
+            if self.more_gpus {
+                " or for more of them on one node"
+            } else {
+                ""
+            }
         )
     }
 }
