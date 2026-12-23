@@ -67,6 +67,15 @@ pub fn answered(comments: &[Comment], charter: &Charter) -> bool {
     marked(comments, charter, DRAFTING) || marked(comments, charter, REFUSED)
 }
 
+/// Whether Tenir drafts a declaration of this type. It drafts no model yet:
+/// the gate says why on the pull request, and the keeper adds nothing.
+pub fn drafts(kind: WorkloadType) -> bool {
+    match kind {
+        WorkloadType::Task | WorkloadType::Agent => true,
+        WorkloadType::Model => false,
+    }
+}
+
 /// Why Tenir does not draft `workload` for `author`, when it does not:
 /// the author is not on the workload's team in the charter.
 pub fn refusal(charter: &Charter, workload: &WorkloadRef, author: &str) -> Option<String> {
@@ -138,6 +147,13 @@ where
             if dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared {
                 continue;
             }
+            if !drafts(dir.workload.workload_type) {
+                continue;
+            }
+            // Only a model names no image, and Tenir drafts none.
+            let Some(image) = dir.workload.image.as_ref().map(ToString::to_string) else {
+                continue;
+            };
             let refused = refusal(charter, &workload, &status.author);
             if let Some(reason) = refused {
                 host.comment(&status.change, &format!("{reason}\n\n{REFUSED}"))
@@ -149,7 +165,6 @@ where
                     reason,
                 });
             } else {
-                let image = dir.workload.image.to_string();
                 let said = match dir.workload.workload_type {
                     WorkloadType::Agent => {
                         let stage = match charter.registry() {
@@ -165,7 +180,7 @@ where
                             "Tenir is drafting the agent `{workload}`: it inspects `{image}`, {stage}, tries it once where the trial needs nothing a person must approve, and posts the completed workload file on this pull request with what it read and what the trial found, or why it was not tried.\n\n{DRAFTING}\n{AGENT}"
                         )
                     }
-                    WorkloadType::Task => {
+                    WorkloadType::Task | WorkloadType::Model => {
                         format!(
                             "Tenir is drafting `{workload}`: it inspects `{image}`, wraps it, runs it once under the draft allocation, then posts its card here with the drafted files, which `tenir accept` commits in your name.\n\n{DRAFTING}"
                         )

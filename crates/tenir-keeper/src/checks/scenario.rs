@@ -73,6 +73,11 @@ pub fn judge(
             "an answer is the check on an agent's request: a task's run is judged by its exit"
                 .to_owned(),
         ),
+        Check::Task(_) => (
+            false,
+            "another task is the check on a model: a task's run is judged by its own exit"
+                .to_owned(),
+        ),
         Check::ExitCode(want) => (
             code == i32::from(*want),
             format!("the agent exited with {code}, and the scenario wants {want}"),
@@ -208,7 +213,7 @@ pub fn plans(
         let mut task = template.clone();
         task.name = tag(workload, name);
         task.env.extend(scenario.settings.clone());
-        task.goal = Some(scenario.goal.clone());
+        task.goal.clone_from(&scenario.goal);
         task.debug = matches!(scenario.check, Some(Check::Command(_)));
         let prefix = format!(
             "workloads/{}/{}/scenarios/{name}/files/",
@@ -905,7 +910,8 @@ mod tests {
         Scenario {
             kind: tenir_record::scenario::ScenarioKind::Scenario,
             version: Version::V1alpha1,
-            goal: "Write the notes".into(),
+            goal: Some("Write the notes".into()),
+            messages: None,
             settings: Default::default(),
             runs,
             request: None,

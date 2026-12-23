@@ -1,0 +1,6 @@
+# expect: check.output | not a valid pattern
+kind: Scenario
+version: v1alpha1
+messages:
+  - { role: user, content: "How do I reset my VPN token?" }
+check: { output: "(" }

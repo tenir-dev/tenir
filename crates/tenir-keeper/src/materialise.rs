@@ -283,7 +283,7 @@ pub fn platform_waits(platform: &Platform, pending: &BTreeMap<String, String>) -
 
 /// Whether the placed entry is the accepted file.
 pub fn placed_as_accepted(placed: &Placed, accepted: &Workload) -> bool {
-    placed.original == accepted.image
+    Some(&placed.original) == accepted.image.as_ref()
         && placed.schedule == accepted.run.schedule
         && Some(&placed.finish_within) == accepted.run.finish_within.as_ref()
         && Some(&placed.allocation) == accepted.allocation.as_ref()
@@ -303,7 +303,10 @@ pub fn entry(
         next: None,
         workload: workload.clone(),
         image: ImageRef::parse(&wrapped.wrapped)?,
-        original: accepted.image.clone(),
+        original: accepted
+            .image
+            .clone()
+            .ok_or("an accepted workload names its image")?,
         command: wrapped.inspection.argv(),
         schedule: accepted.run.schedule.clone(),
         finish_within: accepted
@@ -320,13 +323,16 @@ pub fn entry(
 }
 
 /// The branch of the change that places `accepted`, the file of `workload`:
-/// one for each image.
+/// one for each image. A model names none, and no change places one yet.
 pub fn branch(branch_prefix: &str, workload: &WorkloadRef, accepted: &Workload) -> String {
     format!(
         "{branch_prefix}place/{}/{}-{}",
         workload.team,
         workload.name,
-        short(&accepted.image)
+        accepted
+            .image
+            .as_ref()
+            .map_or_else(|| "model".to_owned(), short)
     )
 }
 
@@ -640,6 +646,8 @@ pub async fn materialise<H: GitHost + Sync>(
         .filter(|(_, dir)| match dir.workload.workload_type {
             WorkloadType::Task => accepts(dir),
             WorkloadType::Agent => accepts_agent(dir),
+            // The keeper places no model yet.
+            WorkloadType::Model => false,
         })
         .map(|(w, dir)| (w, &dir.workload))
         .collect();
@@ -676,9 +684,13 @@ pub async fn materialise<H: GitHost + Sync>(
     // agent's, and an agent still to place waits for it.
     let mut unrendered: Option<(WorkloadRef, String)> = None;
     for (workload, file) in &accepted {
+        // Only a model names no image, and Tenir places none yet.
+        let Some(image) = &file.image else {
+            continue;
+        };
         let is_agent = match file.workload_type {
             WorkloadType::Agent => true,
-            WorkloadType::Task => false,
+            WorkloadType::Task | WorkloadType::Model => false,
         };
         if is_agent {
             // An accepted agent's trial's entry is no placement of it.
@@ -884,7 +896,7 @@ pub async fn materialise<H: GitHost + Sync>(
                             "Tenir places the agent `{workload}`'s new version {}, as it is now accepted, beside its version {}, which serves: `{}`, at {} CPU and {}. New sessions still get {}, and its sessions stay on the version they run. {BESIDE_WORDS}",
                             version(next),
                             version(&entry),
-                            file.image,
+                            image,
                             next.allocation.cpu,
                             next.allocation.memory,
                             version(&entry),
@@ -903,7 +915,7 @@ pub async fn materialise<H: GitHost + Sync>(
                     format!("Place {workload} again on {cluster}"),
                     format!(
                         "Tenir places the agent `{workload}` again, as it is now accepted, over its entry, which is still tried before it serves: its change of {fields} is placed whole, a new version too, since it has served no caller, and its only sessions were its trial's. Its image is `{}`. {}",
-                        file.image,
+                        image,
                         crate::serving_trial::PLACED_WORDS
                     ),
                 ),
@@ -911,14 +923,14 @@ pub async fn materialise<H: GitHost + Sync>(
                     format!("Place {workload} again on {cluster}"),
                     format!(
                         "Tenir places the agent `{workload}` again, as it is now accepted. Its change of {fields} is no new version: its image `{}`, its ready path, its per and tenantsFrom, its limits, its kept directories and its model stay, so the template its sessions' actors name stays and its sessions stay on the version they run. Its file under `apps/` and the door's files under `system/` come with it; the team's session driver takes the new file at its next pass, and the agent's callers, reach and `atOnce` then hold for every request and every session.",
-                        file.image
+                        image
                     ),
                 ),
                 None => (
                     format!("Place {workload} on {cluster}"),
                     format!(
                         "Tenir places the agent `{workload}` as it was accepted: `{}`, which Agent Substrate runs as it is, one copy for each session. Its file under `apps/` and its team's session driver under `system/` come with it. {}",
-                        file.image,
+                        image,
                         crate::serving_trial::PLACED_WORDS
                     ),
                 ),
@@ -979,10 +991,7 @@ pub async fn materialise<H: GitHost + Sync>(
             continue;
         }
         let key = format!("{}.{}", workload.team, workload.name);
-        let wrapped = match trials
-            .wrap(&key, file.image.as_str(), record, cluster)
-            .await
-        {
+        let wrapped = match trials.wrap(&key, image.as_str(), record, cluster).await {
             Wrap::Running => {
                 return Ok(Some(Status::Materialising {
                     workload: workload.to_string(),
@@ -1017,7 +1026,7 @@ pub async fn materialise<H: GitHost + Sync>(
                 format!("Prove {workload}'s new version on {cluster}"),
                 format!(
                     "`{workload}` has a new version: `{}` wrapped as `{}`. Tenir runs its scenarios beside the running version, which keeps running until they pass.",
-                    file.image, wrapped.wrapped
+                    image, wrapped.wrapped
                 ),
             )
         } else {
@@ -1028,7 +1037,7 @@ pub async fn materialise<H: GitHost + Sync>(
                 format!("Place {workload} on {cluster}"),
                 format!(
                     "Tenir places `{workload}` as it was accepted: `{}` wrapped as `{}`, running `{}`. Its objects under `system/`, `apps/` and `ax/` come with it.",
-                    file.image,
+                    image,
                     wrapped.wrapped,
                     wrapped.inspection.argv().join(" ")
                 ),

@@ -568,6 +568,15 @@ fn workload_fields(
             .map(|(path, bytes)| (path.clone(), bytes.clone()))
             .collect()
     };
+    // The fields are compared as JSON, which forgets the order of a model's
+    // classes, and that order is their priority.
+    let classes = |dir: &WorkloadDir| -> Vec<Name> {
+        let model = dir.workload.model.as_ref();
+        model.map_or_else(Vec::new, |m| m.traffic.names().cloned().collect())
+    };
+    if classes(b) != classes(h) && !fields.iter().any(|f| f == "traffic") {
+        fields.push("traffic".into());
+    }
     if b.scenarios != h.scenarios || starting_files(base) != starting_files(head) {
         fields.push("scenarios".into());
     }

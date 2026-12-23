@@ -1,0 +1,5 @@
+# expect: check | the messages need a check on the answer
+kind: Scenario
+version: v1alpha1
+messages:
+  - { role: user, content: "How do I reset my VPN token?" }

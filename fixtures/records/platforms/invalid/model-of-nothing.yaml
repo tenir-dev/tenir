@@ -1,0 +1,26 @@
+# expect: models[0].versions[0].gpu.count | must be at least 1
+# expect: models[0].versions[0].maxModelLen | must be at least 1
+# expect: models[0].versions[0].cpuTier | must be more than zero
+# expect: models[0].versions[0].mtp | must be at least 1
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.9.0
+models:
+  - team: support
+    name: support-assistant
+    servedName: support-assistant
+    callers: [growth/triage]
+    classes:
+      - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
+    versions:
+      - id: f84e2ee3
+        source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+        gpu: { type: nvidia-h100-80gb, count: 0 }
+        maxModelLen: 0
+        router: blind
+        cpuTier: 0
+        mtp: 0
+        replicas: 1
+        weight: 100
+        phase: serving

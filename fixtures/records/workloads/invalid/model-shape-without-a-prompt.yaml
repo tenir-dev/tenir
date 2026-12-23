@@ -1,0 +1,8 @@
+# expect: traffic.chat.shape | it lacks prompt
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: { source: hf://Qwen/Qwen3-8B }
+traffic:
+  chat: { shape: { output: 300 }, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }

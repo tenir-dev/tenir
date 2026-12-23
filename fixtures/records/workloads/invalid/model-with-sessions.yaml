@@ -1,0 +1,8 @@
+# expect: serve.per | a model has no sessions
+# expect: serve.sessions | serve has callers and nothing else
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: { source: hf://Qwen/Qwen3-8B }
+serve: { per: tenant, sessions: { max: 10 } }

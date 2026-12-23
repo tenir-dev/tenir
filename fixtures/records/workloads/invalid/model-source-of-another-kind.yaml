@@ -1,0 +1,6 @@
+# expect: model.source | write hf://owner/model
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: { source: https://huggingface.co/Qwen/Qwen3-8B }

@@ -1,0 +1,8 @@
+# expect: traffic.chat.slo.ttft | "1" is not a time such as 50ms, 1s or 1.5s
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: { source: hf://Qwen/Qwen3-8B }
+traffic:
+  chat: { shape: { prompt: 2000, output: 300 }, slo: { ttft: 1, tpot: 50ms, goodput: 99% } }

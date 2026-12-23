@@ -511,7 +511,7 @@ async fn a_declared_agent_is_drafted_from_its_staged_image_and_inspection() {
     let workload: tenir_record::workload::Workload = tenir_record::parse::from_yaml(&text).unwrap();
     // The staged image, by its digest, in the charter's registry.
     assert_eq!(
-        workload.image.to_string(),
+        workload.image.as_ref().unwrap().to_string(),
         format!("ghcr.io/acme/agents/helper:stage-5555555555555555@{STAGED_DIGEST}")
     );
     let serve = workload.serve.clone().unwrap();
@@ -610,7 +610,7 @@ async fn an_agent_whose_image_exposes_no_port_80_and_asks_no_path_is_drafted_wit
     let agent = tenir_keeper::draft::complete_agent(&declared, &found, &charter, &[]);
     // Unstaged, it is pinned where its owner keeps it, as a task's is.
     assert_eq!(
-        agent.completed.image.to_string(),
+        agent.completed.image.as_ref().unwrap().to_string(),
         format!("ghcr.io/acme/helper@{STAGED_DIGEST}")
     );
     assert!(agent.completed.serve.as_ref().unwrap().ready.is_none());
@@ -702,10 +702,12 @@ async fn what_the_owner_wrote_of_an_agent_stays() {
     };
     let agent = tenir_keeper::draft::complete_agent(&declared, &found, &charter, &[]);
     let mut expected = declared.clone();
-    expected.image = tenir_record::values::ImageRef::parse(&format!(
-        "ghcr.io/acme/agents/helper:stage-5@{STAGED_DIGEST}"
-    ))
-    .unwrap();
+    expected.image = Some(
+        tenir_record::values::ImageRef::parse(&format!(
+            "ghcr.io/acme/agents/helper:stage-5@{STAGED_DIGEST}"
+        ))
+        .unwrap(),
+    );
     assert_eq!(agent.completed, expected);
     assert!(agent.proposed.is_empty(), "{:?}", agent.proposed);
     assert!(agent.warnings.is_empty(), "{:?}", agent.warnings);

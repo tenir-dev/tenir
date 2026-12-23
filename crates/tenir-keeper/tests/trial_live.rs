@@ -315,8 +315,8 @@ async fn a_declaration_is_wrapped_tried_and_drafted() {
     let drafted = &drafted;
     assert_eq!(drafted.completeness(0), Completeness::Draft, "{drafted:#?}");
     assert!(
-        drafted.image.digest().is_some(),
-        "pinned: {}",
+        drafted.image.as_ref().unwrap().digest().is_some(),
+        "pinned: {:?}",
         drafted.image
     );
     let left = Api::<Job>::namespaced(admin.clone(), NAMESPACE)

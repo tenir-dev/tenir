@@ -1,0 +1,4 @@
+# expect: check.task | is not a workload such as
+kind: Scenario
+version: v1alpha1
+check: { task: contract-eval }

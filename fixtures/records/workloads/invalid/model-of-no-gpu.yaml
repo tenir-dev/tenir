@@ -1,0 +1,7 @@
+# expect: allocation.gpus.nvidia-h100-80gb | must be at least 1
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: { source: hf://Qwen/Qwen3-8B }
+allocation: { gpus: { nvidia-h100-80gb: 0 } }

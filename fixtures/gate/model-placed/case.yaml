@@ -1,0 +1,9 @@
+# A model that someone writes in the platform file is refused, as the platform file's models are
+# Tenir's to write and nothing serves one yet.
+base: agents
+author: avery
+approvals: []
+passes: false
+expect: []
+errors:
+  - models are not ready in this build of Tenir

@@ -1,0 +1,6 @@
+# expect: model.name | a model's name starts with a letter
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: { source: hf://Qwen/Qwen3-8B, name: 3-answers }

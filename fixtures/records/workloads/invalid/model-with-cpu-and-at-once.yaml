@@ -1,0 +1,10 @@
+# expect: allocation.cpu | a model takes its CPU and memory with its GPUs
+# expect: allocation.memory | as much for each as the charter says
+# expect: allocation.atOnce | Tenir chooses how many copies
+# expect: allocation.gpus | must say the most GPUs
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: { source: hf://Qwen/Qwen3-8B }
+allocation: { cpu: "4", memory: 8Gi, atOnce: 2 }

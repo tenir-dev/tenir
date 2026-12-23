@@ -29,6 +29,8 @@ pub enum ChangeClass {
     Reach,
     Allocation,
     Team,
+    ModelClimb,
+    ModelExpose,
 }
 
 impl ChangeClass {
@@ -45,6 +47,8 @@ impl ChangeClass {
             ChangeClass::Reach => AuthorityClass::Reach,
             ChangeClass::Allocation => AuthorityClass::Allocation,
             ChangeClass::Team => AuthorityClass::Team,
+            ChangeClass::ModelClimb => AuthorityClass::ModelClimb,
+            ChangeClass::ModelExpose => AuthorityClass::ModelExpose,
         })
     }
 
@@ -69,6 +73,8 @@ impl ChangeClass {
             ChangeClass::Reach => "a new host or credential",
             ChangeClass::Allocation => "more than a team's share",
             ChangeClass::Team => "a new team",
+            ChangeClass::ModelClimb => "a better way to run a model, proven",
+            ChangeClass::ModelExpose => "a model reachable from outside the cluster",
         }
     }
 }
@@ -102,6 +108,8 @@ impl From<AuthorityClass> for ChangeClass {
             AuthorityClass::Reach => ChangeClass::Reach,
             AuthorityClass::Allocation => ChangeClass::Allocation,
             AuthorityClass::Team => ChangeClass::Team,
+            AuthorityClass::ModelClimb => ChangeClass::ModelClimb,
+            AuthorityClass::ModelExpose => ChangeClass::ModelExpose,
         }
     }
 }
