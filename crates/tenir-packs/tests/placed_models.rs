@@ -197,22 +197,23 @@ fn the_files_of_a_model() {
     );
 }
 
-/// Without the component that runs models, or without a model, nothing of
-/// one is rendered.
+/// Without KServe and the door, or without a model, nothing of one is
+/// rendered.
 #[test]
-fn nothing_without_kserve_and_nothing_without_a_model() {
-    let without =
-        rendered(|platform, _| platform.components.retain(|c| c.pack.as_str() != "kserve"));
+fn nothing_without_what_serves_models_and_nothing_without_a_model() {
+    let without = rendered(|platform, _| {
+        platform
+            .components
+            .retain(|c| !["kserve", "model-door"].contains(&c.pack.as_str()));
+    });
     assert!(of_models(without).files.is_empty());
     let none = rendered(|platform, _| platform.models.clear());
     assert!(of_models(none).files.is_empty());
 }
 
-/// The door finds every version's router and pods under the names it calls,
-/// at the ports it calls, and every class it names has its objective.
 /// On a cluster that had KServe and cert-manager, neither is a component:
-/// the models are the same. Tenir's own KServe
-/// alone gets rights in the models' namespace from Tenir.
+/// the models are the same. Tenir's own KServe alone gets rights in the
+/// models' namespace from Tenir.
 #[test]
 fn a_model_on_the_cluster_s_own_kserve() {
     let own = rendered(|_, _| {});
@@ -250,6 +251,8 @@ fn a_model_on_the_cluster_s_own_kserve() {
     assert_eq!(more, ["tenir-kserve-models"]);
 }
 
+/// The door finds every version's router and pods under the names it calls,
+/// at the ports it calls, and every class it names has its objective.
 #[test]
 fn the_door_calls_what_is_there() {
     let tree = rendered(|_, _| {});
