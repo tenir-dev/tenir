@@ -5,4 +5,4 @@ author: alice
 approvals: []
 passes: false
 expect:
-  - { change: "workload growth/notes declared", outcome: needs, from: [ops], why: "with growth's other models it may hold 3 nvidia-h100-80gb, and the charter gives growth's models 2 for all of them (allocations.growth.gpus): none is left for this one" }
+  - { change: "workload growth/notes declared", outcome: needs, from: [ops], why: "with growth's other models it may hold 3 nvidia-h100-80gb, and the charter gives growth's models 2 for all of them (allocations.growth.gpus): none is left for this one, so ops can approve it in this pull request, or give growth more in the charter; authority.allocation is ask" }

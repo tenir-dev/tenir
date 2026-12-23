@@ -5,4 +5,4 @@ author: alice
 approvals: []
 passes: false
 expect:
-  - { change: "workload growth/answers declared", outcome: refused, why: "serve: { callers: [growth/triage] }; traffic: { chat: { shape: { prompt: 2000, output: 300 }, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } } }; allocation: { gpus: { nvidia-h100-80gb: 1 } }" }
+  - { change: "workload growth/answers declared", outcome: refused, why: 'such as `model.name: answers`, `serve: { callers: ["pod:<namespace>/<service account>"] }`, `traffic: { chat: { shape: { prompt: 2000, output: 300 }, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } } }` and `allocation: { gpus: { nvidia-h100-80gb: 1 } }`' }

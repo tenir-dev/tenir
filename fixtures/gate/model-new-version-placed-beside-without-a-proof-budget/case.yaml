@@ -1,0 +1,10 @@
+# A version comes on trial, and the charter gives growth no GPU time for proofs: ops
+# are asked, though the charter lets Tenir place it alone.
+base: models-without-proofs
+head: model-new-version-placed-beside
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: needs, class: workload-same-version, from: [ops], why: "proving version 34942485 takes GPU time, and the charter gives growth no budget for it (allocations.growth.proofs), so ops approve each proof" }

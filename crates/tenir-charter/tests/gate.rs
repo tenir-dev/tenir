@@ -10,7 +10,8 @@ use tenir_charter::evaluate::verdict_as_if_models_were_served;
 use tenir_charter::{Outcome, Report, Request, Revision, verdict};
 use tenir_packs::Index;
 use tenir_packs::render::ArgoCd;
-use tenir_record::{RecordError, Snapshot};
+use tenir_record::charter::{Authority, AuthorityClass};
+use tenir_record::{Name, RecordError, Snapshot};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -297,4 +298,66 @@ fn the_report_says_who_pushed_only_when_others_did() {
     );
     let json: serde_json::Value = serde_json::from_str(&unknown.to_json()).unwrap();
     assert_eq!(json["pushersUnknown"], true);
+}
+
+/// The approval of a proof that no budget pays for is asked beside the one
+/// that the placement needs, and no setting of the authority table takes it
+/// away.
+#[test]
+fn ops_approve_a_proof_without_a_budget_whatever_the_table_says() {
+    let tree = |name: &str| {
+        let root = common::fixtures().join("records/trees").join(name);
+        Snapshot::from_dir(&root).unwrap().0
+    };
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let (lab, growth) = (Name::new("lab").unwrap(), Name::new("growth").unwrap());
+    let asked = |team: Authority, budget: bool| -> Vec<String> {
+        let mut base = tree("models-accepted");
+        let charter = base.charters.get_mut(&lab).unwrap();
+        charter.authority.insert(AuthorityClass::Team, team);
+        if !budget {
+            charter.allocations.get_mut(&growth).unwrap().proofs = None;
+        }
+        let mut head = base.clone();
+        head.platforms = tree("models-proving").platforms;
+        let revision = |snapshot| Revision {
+            snapshot,
+            errors: &[],
+        };
+        let report = verdict_as_if_models_were_served(
+            revision(&base),
+            revision(&head),
+            Request {
+                actor: "tenir[bot]",
+                pushers: None,
+                approvals: &[],
+                rendered: true,
+                now: tenir_record::values::Timestamp::parse(&judged_at()).unwrap(),
+            },
+            &packs,
+        );
+        let placed = report
+            .verdicts
+            .iter()
+            .find(|v| {
+                v.change
+                    .starts_with("workload growth/answers placed on lab")
+            })
+            .expect("the model is placed");
+        match &placed.outcome {
+            Outcome::Needs { from } => from.iter().map(|r| r.why.clone()).collect(),
+            Outcome::Allowed { .. } => Vec::new(),
+            Outcome::Refused { why } => vec![format!("refused: {why}")],
+        }
+    };
+    const PROVING: &str = "proving version 5e4673b0 takes GPU time, and the charter gives growth no budget for it (allocations.growth.proofs), so ops approve each proof";
+    let ask = "authority.team is ask";
+    assert_eq!(asked(Authority::Ask, true), [ask]);
+    assert_eq!(asked(Authority::Ask, false), [ask, PROVING]);
+    assert_eq!(asked(Authority::Alone, true), Vec::<String>::new());
+    assert_eq!(asked(Authority::Alone, false), [PROVING]);
+    assert_eq!(
+        asked(Authority::Never, false),
+        ["refused: authority.team is never"]
+    );
 }

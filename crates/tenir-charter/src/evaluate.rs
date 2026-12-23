@@ -198,7 +198,20 @@ impl Judge<'_> {
                 let (Some(class), Some(undo)) = (c.class, c.undo) else {
                     return refused("the change has no class");
                 };
-                self.by_authority(charter, class, undo, None)
+                let mut needs = Vec::new();
+                if let Some(outcome) = self.authority_need(charter, class, undo, None, &mut needs) {
+                    return outcome;
+                }
+                // No setting of the table pays for a proof.
+                needs.extend(
+                    crate::model::proof_without_budget(charter, self.base, self.head, &c.change)
+                        .map(|why| self.need(Crew::Ops, charter, &why)),
+                );
+                let alone = match class.authority_class() {
+                    Some(ac) => format!("authority.{ac} is alone"),
+                    None => "allowed".to_owned(),
+                };
+                self.decide(needs, &alone)
             }
             Subject::PlatformNote { .. } => unreachable!("handled above for both authors"),
             Subject::Generated { .. } if !self.tenirs() => refused(
@@ -295,20 +308,24 @@ impl Judge<'_> {
                     if broken.len() == 1 { "s" } else { "" },
                 ));
             }
-            let broken = self.models_broken(cluster);
-            if !broken.is_empty() {
-                return refused(format!(
-                    "the change would break what the record accepts: {}. Ops can keep what the charter says there, or the team changes or retires the model first",
-                    broken.join(". ")
-                ));
+            // They hold GPUs by what the charter says, so ops do not take
+            // that away under them by mistake.
+            if self.base.charters.len() == 1
+                && let Some(why) = crate::model::broken_by_charter(self.base, self.head, cluster)
+            {
+                return refused(why);
             }
         }
-        match self.base.charters.get(cluster) {
-            None => no_charter(cluster),
-            Some(charter) => self.decide(
-                vec![self.need(Crew::Ops, charter, "only ops change the charter")],
-                "",
-            ),
+        let Some(charter) = self.base.charters.get(cluster) else {
+            return no_charter(cluster);
+        };
+        // What ops read, whether one of them approves the change or made it.
+        let kept = crate::model::callers_kept(self.base, self.head, cluster);
+        let with_kept = |why: String| [&[why], kept.as_slice()].concat().join("; ");
+        let why = with_kept("only ops change the charter".to_owned());
+        match self.decide(vec![self.need(Crew::Ops, charter, &why)], "") {
+            Outcome::Allowed { why } => allowed(with_kept(why)),
+            outcome => outcome,
         }
     }
 
@@ -411,9 +428,16 @@ impl Judge<'_> {
             Caller::Pod { .. } => None,
         });
         if let Some((caller, holds)) = reserved {
+            let team = &caller.team;
+            let why = if kind == WorkloadType::Model {
+                format!("Tenir keeps the name {team} for itself, as the place {holds}")
+            } else {
+                format!(
+                    "its runs and sessions are actors of the atespace {team}, which Tenir names itself, {holds}"
+                )
+            };
             return refused(format!(
-                "it lists {caller} among its callers, and team {team} may not call {kind}s: its runs and sessions are actors of the atespace {team}, which Tenir names itself, {holds}",
-                team = caller.team
+                "it lists {caller} among its callers, and team {team} may not call {kind}s: {why}"
             ));
         }
         if kind.has_sessions() && w.name.as_str().len() > AGENT_NAME_MAX {
@@ -568,21 +592,6 @@ impl Judge<'_> {
             }
         }
         broken
-    }
-
-    /// The accepted models that a change of the charter would break: they
-    /// hold GPUs and answer callers by what it says, so ops do not take that
-    /// away under them by mistake.
-    fn models_broken(&self, cluster: &Name) -> Vec<String> {
-        match (
-            self.base.charters.get(cluster),
-            self.head.charters.get(cluster),
-        ) {
-            (Some(base), Some(head)) if self.base.charters.len() == 1 => {
-                crate::model::broken_by_charter(base, head, self.head)
-            }
-            _ => Vec::new(),
-        }
     }
 
     /// What is wrong with the workload that no one's approval mends, as the
@@ -823,26 +832,6 @@ impl Judge<'_> {
         };
         let ops = self.need(Crew::Ops, charter, "a decline is taken back by ops");
         self.decide(vec![ops], "")
-    }
-
-    /// The outcome for a change that Tenir makes under the charter's
-    /// authority table. `owner` is the crew to ask for workload classes.
-    fn by_authority(
-        &self,
-        charter: &Charter,
-        class: ChangeClass,
-        undo: UndoKind,
-        owner: Option<&Crew>,
-    ) -> Outcome {
-        let mut needs = Vec::new();
-        if let Some(outcome) = self.authority_need(charter, class, undo, owner, &mut needs) {
-            return outcome;
-        }
-        let alone = match class.authority_class() {
-            Some(ac) => format!("authority.{ac} is alone"),
-            None => "allowed".to_owned(),
-        };
-        self.decide(needs, &alone)
     }
 
     /// Adds the approval that the authority table asks for. Returns the

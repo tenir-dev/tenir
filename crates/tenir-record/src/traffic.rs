@@ -444,6 +444,26 @@ impl JsonSchema for Shape {
 }
 
 impl Shape {
+    /// The tokens of the longest call, its prompt and its answer together.
+    /// Whoever chooses how long a call a model reads asks this.
+    ///
+    /// The last call of a conversation carries what was said before: the
+    /// first prompt, every answer, and what each later prompt added. The file
+    /// says how much a prompt adds only with `sharedPrefix`, as what the
+    /// longest prompt has beyond it. So for a conversation this is the least
+    /// that it takes, and a longer one is possible.
+    pub fn longest_call(&self) -> u128 {
+        let prompt = u128::from(self.prompt.longest());
+        let turns = self
+            .conversation
+            .as_ref()
+            .map_or(1, |c| u128::from(c.turns));
+        let added = self
+            .shared_prefix
+            .map_or(0, |shared| prompt.saturating_sub(u128::from(shared)));
+        prompt + turns * u128::from(self.output) + turns.saturating_sub(1) * added
+    }
+
     fn validate(&self, errors: &mut Errors, field: &str) {
         if self.prompt.shortest() == 0 {
             errors.push(format!("{field}.prompt"), "must be at least 1 token");
@@ -711,6 +731,40 @@ mod tests {
         ] {
             assert!(Tokens::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_last_call_of_a_conversation_carries_what_was_said_before() {
+        let longest = |text: &str| {
+            crate::parse::from_yaml::<TrafficClass>(&format!("shape: {text}\nsheddable: true\n"))
+                .unwrap()
+                .shape
+                .longest_call()
+        };
+        // A call that stands alone, whatever its calls share.
+        assert_eq!(longest("{ prompt: 2000, output: 300 }"), 2300);
+        assert_eq!(longest("{ prompt: 4000-30000, output: 500 }"), 30_500);
+        assert_eq!(
+            longest("{ prompt: 2000, sharedPrefix: 1500, output: 300 }"),
+            2300
+        );
+        // Eight answers, and seven prompts more: 300 each beyond the start
+        // they share, or an unknown length when they share none.
+        assert_eq!(
+            longest("{ prompt: 2300, sharedPrefix: 2000, output: 250, turns: 8, gap: 60s }"),
+            2300 + 8 * 250 + 7 * 300
+        );
+        assert_eq!(
+            longest("{ prompt: 1000-2300, output: 250, turns: 8, gap: 60s }"),
+            2300 + 8 * 250
+        );
+        let most = u128::from(u32::MAX);
+        assert_eq!(
+            longest(&format!(
+                "{{ prompt: 2-{most}, sharedPrefix: 1, output: {most}, turns: {most}, gap: 60s }}"
+            )),
+            most + most * most + (most - 1) * (most - 1)
+        );
     }
 
     /// The longest names together stay within what Kubernetes takes.
