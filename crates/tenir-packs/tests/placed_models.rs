@@ -517,7 +517,10 @@ fn only_the_door_the_router_and_prometheus_come_in() {
             charter.must_reuse.prometheus =
                 address.map(|a| tenir_record::values::PrometheusAddress::parse(a).unwrap());
         });
-        assert_eq!(peers(&tree, "triage-9667cf89-router"), [door.clone()]);
+        assert_eq!(
+            peers(&tree, "triage-9667cf89-router"),
+            std::slice::from_ref(&door)
+        );
     }
 }
 
