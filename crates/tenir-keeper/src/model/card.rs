@@ -818,6 +818,10 @@ impl Card<'_> {
         };
         match self.completed.kept {
             Kept::Whole => "Nothing was missing: the file stays as you wrote it.".to_owned(),
+            Kept::LineEnds => {
+                "Nothing was missing: only the ends of the lines change, from CRLF to LF."
+                    .to_owned()
+            }
             Kept::Beside => format!("{did}. The rest is as you wrote it."),
             Kept::Anew { comments } => {
                 let did = if filled.is_empty() {
@@ -857,7 +861,7 @@ impl Card<'_> {
         } else {
             let does = match self.completed.kept {
                 Kept::Whole => "approves and merges this pull request in your name",
-                Kept::Beside | Kept::Anew { .. } => {
+                Kept::LineEnds | Kept::Beside | Kept::Anew { .. } => {
                     "commits the drafted file to this pull request in your name, then approves and merges it"
                 }
             };

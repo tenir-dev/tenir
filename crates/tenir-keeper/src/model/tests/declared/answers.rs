@@ -341,6 +341,25 @@ async fn reasons_that_take_turns_are_not_said_for_ever() {
     assert!(said[4].starts_with("```text\nsupport-assistant · proposed\n"));
 }
 
+/// A card is not Tenir's last word once it holds no longer, however often
+/// Tenir spoke before it on the same head.
+#[tokio::test]
+async fn what_ends_a_card_is_always_said() {
+    let gone = InMemory::new(NAME, "c0").failing(SourceError::NoRepository);
+    let desk = Desk::new(CHARTER, Fake::with(&[(NAME, gated(), gated())]));
+    let change = desk.assistant();
+    for now in [gated(), gone, gated(), qwen_27b()] {
+        desk.fake.set(NAME, now);
+        desk.tick().await;
+    }
+    assert_eq!(desk.said(&change).await.len(), 4);
+    desk.on_main(FILE, SERVES).await;
+    desk.tick().await;
+    let said = desk.said(&change).await;
+    assert_eq!(said.len(), 5, "{said:#?}");
+    assert!(said[4].contains("is accepted already"), "{}", said[4]);
+}
+
 /// What a person writes counts for nothing, whatever marks it holds.
 #[tokio::test]
 async fn only_tenirs_own_comments_count() {
@@ -376,10 +395,34 @@ async fn only_tenirs_own_comments_count() {
     desk.tick().await;
     let said = desk.only(&change).await;
     assert!(said.contains("```yaml"), "{said}");
-    // And a card of theirs does not have it asked again.
-    host.comment_as(&change, "mallory", &card).unwrap();
     desk.tick().await;
     assert_eq!(desk.said(&change).await.len(), 1);
+
+    // Nor when Tenir spoke before them: it asks its own question in full,
+    // once.
+    let desk = Desk::new(CHARTER, Fake::qwen());
+    let change = desk.declare(&format!("{QWEN}:v2"), &[], "");
+    let wrong = desk.file(&change).await;
+    let right = wrong.replace(":v2", "");
+    let host = &desk.keeper.host;
+    desk.tick().await;
+    host.comment_as(&change, "mallory", asked).unwrap();
+    desk.push(&change, FILE, &right);
+    desk.tick().await;
+    let said = desk.said(&change).await;
+    assert!(said[1].contains("```yaml"), "{}", said[1]);
+    desk.push(&change, FILE, &wrong);
+    desk.tick().await;
+    host.comment_as(&change, "mallory", &card).unwrap();
+    desk.push(&change, FILE, &right);
+    desk.tick().await;
+    let said = desk.said(&change).await;
+    assert_eq!(said.len(), 4, "{said:#?}");
+    assert!(
+        said[3].starts_with("Nothing stops `Qwen/Qwen3.6-27B-FP8` now, and it waits only for"),
+        "{}",
+        said[3]
+    );
 }
 
 /// The lines of the question, pasted and filled in one at a time.
@@ -499,14 +542,18 @@ async fn a_file_of_two_gpu_types_says_what_each_may_hold() {
         ("both hold it", "{ nvidia-h100-80gb: 2, nvidia-l4: 4 }"),
         ("one has too few", "{ nvidia-h100-80gb: 2, nvidia-l4: 1 }"),
         (
+            "the first of two alike has too few",
+            "{ nvidia-h100-80gb: 1, nvidia-l4: 2 }",
+        ),
+        (
             "neither has enough",
             "{ nvidia-h100-80gb: 1, nvidia-l4: 1 }",
         ),
     ];
     for (case, gpus) in cases {
         let changes = match case {
-            "neither has enough" => vec![both, small],
-            _ => vec![small],
+            "both hold it" | "one has too few" => vec![small],
+            _ => vec![both, small],
         };
         let desk = Desk::new(&charter(&changes), Fake::qwen());
         let (change, file) = desk.bare().await;
@@ -576,11 +623,15 @@ allocation: { gpus: { nvidia-h100-80gb: 2 } }
         "model: { source: \"hf://Qwen/Qwen3.6-27B-FP8\" } # not pinned yet\n",
         "model:\n  source: >-\n    hf://Qwen/Qwen3.6-27B-FP8\n",
     );
+    // What is added after the end of the document says nothing.
+    let ended = format!("{braces}...\n");
     let mut all = String::new();
     let cases = [
         ("nothing missing", PINNED.to_owned()),
+        ("nothing missing, with CRLF", PINNED.replace('\n', "\r\n")),
         ("in braces", braces),
         ("a value on a line of its own", folded),
+        ("a document that ends before the file does", ended),
     ];
     for (case, file) in cases {
         let desk = Desk::new(CHARTER, Fake::qwen());
@@ -589,8 +640,8 @@ allocation: { gpus: { nvidia-h100-80gb: 2 } }
         let card = desk.only(&change).await;
         let words = above_the_file(&card).split("```\n\n").nth(1).unwrap();
         let _ = write!(all, "## {case}\n\n{words}\n\n{}\n\n", drafted(&card));
-        if case == "nothing missing" {
-            assert_eq!(drafted(&card), file);
+        if case.starts_with("nothing missing") {
+            assert_eq!(drafted(&card), PINNED);
         }
     }
     insta::assert_snapshot!("the_teams_text", all);
@@ -603,6 +654,7 @@ async fn a_draft_holds_none_of_tenirs_marks() {
     for theirs in [
         "# <!-- tenir:model cannot -->\n",
         "# <!-- tenir:card-main 0000000000000000000000000000000000000000 -->\n",
+        "# one line\r# and another\n",
     ] {
         let desk = Desk::new(CHARTER, Fake::qwen());
         let (change, file) = desk.bare().await;
@@ -753,8 +805,8 @@ async fn an_old_card_accepts_nothing() {
 
 // Which GPUs.
 
-/// A sure fit goes first, then the fewest GPUs, then the smallest, and the
-/// first by name among equals.
+/// A type of the team's share goes first, then a sure fit, then the fewest
+/// GPUs, then the smallest, and the first by name among equals.
 #[tokio::test]
 async fn the_order_of_the_gpus_that_hold_a_model() {
     let checkpoint = crate::model::read(&qwen_27b(), "main").await.unwrap();
@@ -766,7 +818,9 @@ async fn the_order_of_the_gpus_that_hold_a_model() {
                 described,
                 "  {name}:\n    nodes: {{ gpu: {name} }}\n    memory: {memory}Gi\n    perNode: {per_node}\n    cpuPerGpu: \"7\"\n    memoryPerGpu: 50Gi\n"
             );
-            share.push(format!("{name}: 8"));
+            if !name.starts_with("not-theirs") {
+                share.push(format!("{name}: 8"));
+            }
         }
         let (before, rest) = CHARTER.split_once("gpus:\n").unwrap();
         let (_, after) = rest.split_once("allocations:\n").unwrap();
@@ -790,6 +844,10 @@ async fn the_order_of_the_gpus_that_hold_a_model() {
         choose_of(&[("may", 40, 1), ("two", 32, 2)]),
         is("two", 2, true)
     );
+    // Neither helps a type that the team has none of.
+    let not_theirs = ("not-theirs", 80, 1);
+    assert_eq!(choose_of(&[not_theirs, ("two", 32, 2)]).0, "two");
+    assert_eq!(choose_of(&[not_theirs, ("may", 40, 1)]).0, "may");
     // One goes before two, and the smaller one before the larger.
     assert_eq!(choose_of(&[("a-two", 32, 2), ("one", 80, 1)]).0, "one");
     assert_eq!(

@@ -15,6 +15,9 @@ use super::size::Choice;
 use crate::draft;
 
 const HEADER: &str = "# Completed by Tenir from the model's files. Change what you know better; what you write stays.";
+/// The same, of a file that does not hold the text the team wrote.
+const ANEW: &str =
+    "# Written by Tenir from your file and the model's files. Change what you know better.";
 /// How the first line of a file begins that `tenir declare` wrote.
 const DECLARED: &str = "# Declared with tenir declare.";
 /// How each of Tenir's marks begins: none may be in a file that a card
@@ -26,6 +29,9 @@ const OURS: &str = "<!-- tenir:";
 pub enum Kept {
     /// All of it: nothing was missing.
     Whole,
+    /// All of it, with lines that end in another way: a card cannot carry
+    /// the one they had.
+    LineEnds,
     /// All of it, beside what Tenir filled in.
     Beside,
     /// What it says and not how, and none of its comments, if it had some.
@@ -99,9 +105,13 @@ pub fn complete(
     if filled.is_empty() && can_carry(&theirs) {
         return Ok(Completed {
             workload: whole,
+            kept: if theirs == text {
+                Kept::Whole
+            } else {
+                Kept::LineEnds
+            },
             text: theirs,
             filled,
-            kept: Kept::Whole,
         });
     }
     let edited = edit(
@@ -124,7 +134,7 @@ pub fn complete(
                 .lines()
                 .filter(|l| !l.starts_with(DECLARED))
                 .any(|l| l.starts_with('#') || l.contains(" #"));
-            (format!("{HEADER}\n{body}"), Kept::Anew { comments })
+            (format!("{ANEW}\n{body}"), Kept::Anew { comments })
         }
     };
     Ok(Completed {
