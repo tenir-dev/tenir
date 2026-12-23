@@ -840,7 +840,12 @@ fn checkpoints(model: &PlacedModel, class: &str, charter: &Charter) -> Value {
 
 /// The namespace of a team's models: what may run there, how much of it, and
 /// who may write there.
-fn team_objects(team: &Name, gpus: &BTreeMap<Name, u32>, charter: &Charter) -> Vec<Value> {
+fn team_objects(
+    team: &Name,
+    gpus: &BTreeMap<Name, u32>,
+    charter: &Charter,
+    own_prometheus: bool,
+) -> Vec<Value> {
     let namespace = models_namespace(team);
     let managed =
         json!({ "app.kubernetes.io/managed-by": "tenir", "tenir.dev/team": team.as_str() });
@@ -860,7 +865,7 @@ fn team_objects(team: &Name, gpus: &BTreeMap<Name, u32>, charter: &Charter) -> V
     let routers = ROUTERS_PER_GPU * count;
     let memory_mi = share(|gpu| mi(&gpu.memory_per_gpu)) + FETCH_MEMORY_MI;
     let cpu_m = share(|gpu| milli(&gpu.cpu_per_gpu)) + FETCH_CPU_M;
-    vec![
+    let mut objects = vec![
         json!({
             "apiVersion": "v1",
             "kind": "Namespace",
@@ -895,7 +900,18 @@ fn team_objects(team: &Name, gpus: &BTreeMap<Name, u32>, charter: &Charter) -> V
             "metadata": metadata(PROOF_ACCOUNT),
             "automountServiceAccountToken": false,
         }),
-    ]
+    ];
+    if own_prometheus {
+        // It finds the team's pods with it.
+        objects.push(json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": metadata("tenir-prometheus-models"),
+            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "tenir-prometheus-models" },
+            "subjects": [{ "kind": "ServiceAccount", "name": "prometheus", "namespace": "tenir-prometheus" }],
+        }));
+    }
+    objects
 }
 
 /// The files of the platform's models. None without the `kserve` component.
@@ -931,11 +947,16 @@ pub(super) fn render(
                 )
             })
     };
+    // Tenir's own Prometheus, where the platform has it.
+    let own = platform
+        .components
+        .iter()
+        .any(|c| c.pack.as_str() == "prometheus");
     let making = Making {
         charter,
         router_image: image("router")?,
         fetch_image: image("storageInitializer")?,
-        prometheus: prometheus_namespace(charter),
+        prometheus: prometheus_namespace(charter).or(own.then_some("tenir-prometheus")),
     };
 
     let mut errors = Vec::new();
@@ -991,7 +1012,7 @@ pub(super) fn render(
             Some(allocation) if !allocation.gpus.is_empty() => files.push((
                 Tree::System,
                 format!("{}/models.yaml", models_namespace(team)),
-                team_objects(team, &allocation.gpus, charter),
+                team_objects(team, &allocation.gpus, charter, own),
             )),
             _ => errors.push(RenderError::new(
                 format!("charter/{cluster}.yaml: allocations"),
