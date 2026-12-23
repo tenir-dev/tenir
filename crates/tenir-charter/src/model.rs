@@ -50,7 +50,7 @@ use tenir_record::charter::{Authority, AuthorityClass, Charter, WorkloadType};
 use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, Router};
 use tenir_record::scenario::Check;
 use tenir_record::snapshot::{RecordError, Snapshot, WorkloadDir};
-use tenir_record::values::{Quantity, WorkloadRef};
+use tenir_record::values::{ModelSource, Quantity, WorkloadRef};
 use tenir_record::workload::{Completeness, ModelWorkload, Workload};
 use tenir_record::{ChangeClass, Id, Name, changelog};
 
@@ -583,7 +583,9 @@ fn start_again(
 /// What ops read when these fields give a copy less: the team's quota gets
 /// smaller at once, and the copies that were there still count at their old
 /// size. With two copies or more of a version, the first new one may then be
-/// refused, and nothing stops the next old one before it is ready.
+/// refused, and its Deployment stops no other old one before that one is
+/// ready. A pod of the old ReplicaSet that somebody deletes comes back at its
+/// old size, so it is the ReplicaSet that has to go.
 fn may_wait(placed: &[PlacedModel], less: &[String], gpu: &Name) -> Option<String> {
     let waits: Vec<String> = placed
         .iter()
@@ -596,7 +598,7 @@ fn may_wait(placed: &[PlacedModel], less: &[String], gpu: &Name) -> Option<Strin
         .collect();
     (!less.is_empty() && !waits.is_empty()).then(|| {
         format!(
-            "{} {} down, and the team's quota with it, while the old copies still count in full: a new copy of {} may wait until the old ones are gone. If it does, ops delete the pods of the old copies, and nobody is answered until the new ones run",
+            "{} {} down, and the quota of each team's models with it, while the old copies still count in full: a new copy of {} may wait for ever beside an old one. If it does, ops put the old value back, or delete the version's old ReplicaSet in tenir-models-<team>: its last copies stop, and that version answers nobody until a new copy runs",
             less.join(" and "),
             if less.len() == 1 { "goes" } else { "go" },
             waits.join(", ")
@@ -1068,7 +1070,7 @@ fn volume_fault(
     };
     if size < had {
         return Some(format!(
-            "makes the volume of {w} smaller, {size} instead of {had}: a volume never gets smaller, whatever the charter gives by now, so its size stays. If the cluster refused to make it that large, ops set allowVolumeExpansion: true on its StorageClass. For a smaller one, the team retires {w} and declares it again"
+            "makes the volume of {w} smaller, {size} instead of {had}: a volume never gets smaller, whatever the charter gives by now, so its size stays. If the cluster refused to make it that large, ops set allowVolumeExpansion: true on its StorageClass. For a smaller one, the team retires {w}, and declares it again once Tenir has taken it off"
         ));
     }
     let comes = entry.versions.iter().any(|v| {
@@ -1090,29 +1092,38 @@ fn volume_fault(
             "makes the volume of {w} larger, {size} instead of {had}, and the charter gives {given}: a version that comes keeps the size, or raises it to what the charter gives, {from}"
         ));
     }
-    // One that came while the charter said too little of its GPUs.
+    // The charter had smaller GPUs when the model came, or said too little of
+    // them. Files that are in the volume already need no more room.
+    let brings_files = entry.versions.iter().any(|v| {
+        charter.fetches(&v.source)
+            && was.is_some_and(|was| was.versions.iter().all(|b| b.source != v.source))
+    });
     let needs = Quantity::of_mi(files_mi(entry, charter));
-    (comes && needs > *size && given > *size).then(|| {
+    (brings_files && needs > *size && given > *size).then(|| {
         format!(
-            "brings a version of {w} into its volume of {size}, and the files of its versions may take {needs}, the memory of the GPUs that they run on: raise its volumeSize to what the charter gives, {given}"
+            "brings a version of {w} into its volume of {size}, and the files of its versions may take {needs}, the memory of the GPUs that they run on: raise its volumeSize to what the charter gives, {given}. Where its StorageClass lets no volume grow, bring a version on fewer or smaller GPUs, or retire {w} and declare it again once Tenir has taken it off"
         )
     })
 }
 
-/// The most that the files in the model's volume take, in MiB: those of one
-/// version are no larger than the GPUs of its copy, and two versions with the
-/// same files share them.
+/// The room that the files in the model's volume may take, in MiB: for each
+/// source, the memory of the GPUs of one copy, which hold its weights. Two
+/// versions with the same files share them, and the smaller copy holds them.
 fn files_mi(entry: &PlacedModel, charter: &Charter) -> u64 {
-    let versions = &entry.versions;
-    let fetched = versions.iter().enumerate().filter(|(i, v)| {
-        charter.fetches(&v.source) && versions[..*i].iter().all(|b| b.source != v.source)
-    });
-    fetched
-        .filter_map(|(_, v)| {
-            let gpu = charter.gpus.get(&v.gpu.kind)?;
-            Some(gpu.memory.whole_mi().saturating_mul(v.gpu.count.into()))
-        })
-        .fold(0, u64::saturating_add)
+    let mut sources: Vec<(&ModelSource, u64)> = Vec::new();
+    for v in entry.versions.iter().filter(|v| charter.fetches(&v.source)) {
+        let Some(gpu) = charter.gpus.get(&v.gpu.kind) else {
+            continue;
+        };
+        let holds = gpu.memory.whole_mi().saturating_mul(v.gpu.count.into());
+        match sources.iter_mut().find(|(of, _)| **of == v.source) {
+            Some((_, least)) => *least = holds.min(*least),
+            None => sources.push((&v.source, holds)),
+        }
+    }
+    sources
+        .iter()
+        .fold(0, |all: u64, (_, holds)| all.saturating_add(*holds))
 }
 
 /// A model starts with none of the settings that are added to one that
@@ -2598,7 +2609,7 @@ mod tests {
                 )]
             );
         }
-        let smaller = "makes the volume of growth/answers smaller, 80Gi instead of 160Gi: a volume never gets smaller, whatever the charter gives by now, so its size stays. If the cluster refused to make it that large, ops set allowVolumeExpansion: true on its StorageClass. For a smaller one, the team retires growth/answers and declares it again";
+        let smaller = "makes the volume of growth/answers smaller, 80Gi instead of 160Gi: a volume never gets smaller, whatever the charter gives by now, so its size stays. If the cluster refused to make it that large, ops set allowVolumeExpansion: true on its StorageClass. For a smaller one, the team retires growth/answers, and declares it again once Tenir has taken it off";
         assert_eq!(faults(&serving, &beside(Some("80Gi"))), [smaller]);
         // And without one.
         let alone = |size| faults(&serving, &sized("models-serving", size));
@@ -2661,20 +2672,34 @@ mod tests {
             head
         };
         const OTHER: &str = "hf://Qwen/Qwen3-8B:2222222222222222222222222222222222222222";
-        let faults = |head: &Snapshot| -> Vec<String> {
-            let said = faults(&serving, head).into_iter();
+        let of_volumes = |base: &Snapshot, head: &Snapshot| -> Vec<String> {
+            let said = faults(base, head).into_iter();
             said.filter(|f| f.contains("volume")).collect()
         };
         assert_eq!(
-            faults(&beside("100Gi", OTHER)),
+            of_volumes(&serving, &beside("100Gi", OTHER)),
             [
-                "brings a version of growth/answers into its volume of 100Gi, and the files of its versions may take 160Gi, the memory of the GPUs that they run on: raise its volumeSize to what the charter gives, 160Gi"
+                "brings a version of growth/answers into its volume of 100Gi, and the files of its versions may take 160Gi, the memory of the GPUs that they run on: raise its volumeSize to what the charter gives, 160Gi. Where its StorageClass lets no volume grow, bring a version on fewer or smaller GPUs, or retire growth/answers and declare it again once Tenir has taken it off"
             ]
         );
-        assert_eq!(faults(&beside("160Gi", OTHER)), Vec::<String>::new());
-        // Two versions of the same files share them.
+        assert_eq!(
+            of_volumes(&serving, &beside("160Gi", OTHER)),
+            Vec::<String>::new()
+        );
+        // The same files with other settings are there already, also in a
+        // volume that is smaller than the GPUs by now.
         let same = entry(&mut serving.clone()).versions[0].source.to_string();
-        assert_eq!(faults(&beside("100Gi", &same)), Vec::<String>::new());
+        assert_eq!(
+            of_volumes(&serving, &beside("100Gi", &same)),
+            Vec::<String>::new()
+        );
+        let mut smaller = serving.clone();
+        entry(&mut smaller).volume_size = Some(quantity("60Gi"));
+        assert_eq!(
+            of_volumes(&smaller, &beside("60Gi", &same)),
+            Vec::<String>::new()
+        );
+        assert_eq!(of_volumes(&smaller, &beside("60Gi", OTHER)).len(), 1);
     }
 
     /// Ops approve a volume that grows, whoever makes the change and whatever
@@ -2748,7 +2773,7 @@ mod tests {
         assert_eq!(
             told(&less, &two)[1..],
             [
-                "gpus.nvidia-h100-80gb.cpuPerGpu goes down, and the team's quota with it, while the old copies still count in full: a new copy of growth/answers may wait until the old ones are gone. If it does, ops delete the pods of the old copies, and nobody is answered until the new ones run"
+                "gpus.nvidia-h100-80gb.cpuPerGpu goes down, and the quota of each team's models with it, while the old copies still count in full: a new copy of growth/answers may wait for ever beside an old one. If it does, ops put the old value back, or delete the version's old ReplicaSet in tenir-models-<team>: its last copies stop, and that version answers nobody until a new copy runs"
             ]
         );
         // One that is proven answers nobody anyway, and one whose files are
