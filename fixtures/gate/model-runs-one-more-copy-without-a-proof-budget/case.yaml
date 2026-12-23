@@ -1,0 +1,9 @@
+# A copy more of the version that serves is no proof, so nobody is asked.
+base: models-without-proofs
+head: model-runs-one-more-copy
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, class: workload-same-version }

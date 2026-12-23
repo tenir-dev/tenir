@@ -1,0 +1,9 @@
+# The retired model leaves the platform, and its GPUs go to the next one.
+base: models-retired
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/answers taken off lab", outcome: allowed, class: workload-same-version }
+  - { change: "workload growth/notes placed on lab", outcome: allowed, class: workload-same-version }

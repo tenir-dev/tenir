@@ -29,6 +29,11 @@ struct Case {
     /// Errors the head must have, each found in part in one error's message.
     #[serde(default)]
     errors: Vec<String>,
+    /// The case is about the rules of a model, which `tenir-charter`'s own
+    /// matrix judges as if this build served one. The command has no way to:
+    /// it judges each change the same, and refuses the head all the same.
+    #[serde(default, rename = "modelsServed")]
+    models_served: bool,
 }
 
 #[derive(Deserialize)]
@@ -177,7 +182,12 @@ fn the_gate_matrix_holds_through_the_command() {
     for name in names {
         let text =
             std::fs::read_to_string(fixtures().join("gate").join(&name).join("case.yaml")).unwrap();
-        let case: Case = serde_saphyr::from_str(&text).unwrap();
+        let mut case: Case = serde_saphyr::from_str(&text).unwrap();
+        if case.models_served {
+            case.passes = false;
+            case.errors
+                .push(tenir_charter::models::NOT_READY.to_owned());
+        }
         let repo = repository(&name, &case);
         // The matrix judges verdicts; the wraps' registry check has tests of
         // its own, and the fixtures' images are in no registry.

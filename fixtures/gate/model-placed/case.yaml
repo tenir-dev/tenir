@@ -1,0 +1,10 @@
+# A model that someone writes in the platform file is refused, as the platform file's models are
+# Tenir's to write and nothing serves one yet.
+base: agents
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/support-assistant placed on lab, with its new team", outcome: refused, why: "Tenir writes platform.yaml" }
+errors:
+  - models are not ready in this build of Tenir

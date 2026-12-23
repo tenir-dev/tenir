@@ -13,6 +13,7 @@ extend-exclude = [
   "crates/tenir-secrets/src/*.toml",
   "fixtures/secrets/",
   "crates/tenir-substrate/tests/fixtures/",
+  "crates/tenir-keeper/tests/fixtures/models/*/",
   "schemas/",
   "*.snap",
   "Cargo.lock",
@@ -21,7 +22,7 @@ extend-exclude = [
 [default]
 locale = "en"
 # Digests, keys and identifiers.
-extend-ignore-re = ["sha256:[0-9a-f]{64}", "[0-9a-f]{12,}"]
+extend-ignore-re = ["sha256:[0-9a-f]{64}", "[0-9a-f]{12,}", "\\bid: [0-9a-f]{8}\\b"]
 
 # The platform probe's tests hold a test CA: its PEM base64 lines are left
 # alone there and nowhere else. A type's glob matches a file's name, and

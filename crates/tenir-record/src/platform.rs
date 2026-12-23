@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use crate::Version;
 use crate::agent::{KeptDir, UrlPath};
 use crate::charter::WorkloadType;
+use crate::model::PlacedModel;
 use crate::name::{Id, Name};
 use crate::parse::{Errors, FieldError, Validate};
 use crate::values::{Date, Duration, ImageRef, Quantity, Timestamp, WorkloadRef};
@@ -73,6 +74,9 @@ pub struct Platform {
     /// copy for each session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<PlacedAgent>,
+    /// The models on the platform, each with the versions that run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<PlacedModel>,
 }
 
 /// An agent as it was placed: everything of its accepted file that renders.
@@ -210,7 +214,7 @@ impl AgentVersion {
     /// limits, kept directories (as a set) and model.
     pub fn is_of(&self, accepted: &Workload) -> bool {
         let files = |f: &[KeptDir]| f.iter().cloned().collect::<BTreeSet<_>>();
-        Some(&self.image) == Some(&accepted.image)
+        Some(&self.image) == accepted.image.as_ref()
             && accepted.serve.as_ref().and_then(|s| s.ready.as_ref()) == self.ready.as_ref()
             && accepted.allocation.as_ref().map(|a| &a.cpu) == Some(&self.cpu)
             && accepted.allocation.as_ref().map(|a| &a.memory) == Some(&self.memory)
@@ -250,12 +254,15 @@ impl PlacedAgent {
         accepted: &Workload,
         at: Option<Timestamp>,
     ) -> Result<Self, String> {
-        if !accepted.is_agent() {
+        if !accepted.workload_type.has_sessions() {
             return Err(format!("{workload} is not an agent"));
         }
         Ok(Self {
             workload: workload.clone(),
-            image: accepted.image.clone(),
+            image: accepted
+                .image
+                .clone()
+                .ok_or_else(|| format!("{workload} has no image"))?,
             serve: accepted
                 .serve
                 .clone()
@@ -279,11 +286,11 @@ impl PlacedAgent {
     /// by their names in the workload file; empty when the entry is the
     /// accepted file's.
     pub fn differs(&self, accepted: &Workload) -> Vec<&'static str> {
-        if !accepted.is_agent() {
+        if !accepted.workload_type.has_sessions() {
             return vec!["type"];
         }
         let mut differs = Vec::new();
-        if self.image != accepted.image {
+        if Some(&self.image) != accepted.image.as_ref() {
             differs.push("image");
         }
         // The kept directories and the tenants' callers are compared as sets,
@@ -350,7 +357,7 @@ impl PlacedAgent {
     /// stay out of reach and counted under `atOnce`, and nothing ends a
     /// session yet.
     pub fn new_version(&self, accepted: &Workload) -> Vec<&'static str> {
-        if !accepted.is_agent() {
+        if !accepted.workload_type.has_sessions() {
             return vec!["type"];
         }
         let serve = accepted.serve.as_ref();
@@ -364,7 +371,7 @@ impl PlacedAgent {
                 .collect::<BTreeSet<_>>()
         };
         let differs = [
-            self.image != accepted.image,
+            Some(&self.image) != accepted.image.as_ref(),
             serve.and_then(|s| s.ready.as_ref()) != self.serve.ready.as_ref(),
             serve.map(|s| s.per) != Some(self.serve.per),
             serve.map(|s| callers(&s.tenants_from)) != Some(callers(&self.serve.tenants_from)),
@@ -385,11 +392,11 @@ impl PlacedAgent {
     /// change would be no new version alone, so that a status can say what
     /// of a mixed change waits with the new version.
     pub fn besides_new_version(&self, accepted: &Workload) -> Vec<&'static str> {
-        if !accepted.is_agent() {
+        if !accepted.workload_type.has_sessions() {
             return Vec::new();
         }
         let mut rest = accepted.clone();
-        rest.image = self.image.clone();
+        rest.image = Some(self.image.clone());
         if let Some(serve) = rest.serve.as_mut() {
             serve.ready = self.serve.ready.clone();
             serve.per = self.serve.per;
@@ -418,7 +425,8 @@ impl PlacedAgent {
             version: Version::V1alpha1,
             workload_type: WorkloadType::Agent,
             team: self.workload.team.clone(),
-            image: self.image.clone(),
+            image: Some(self.image.clone()),
+            model: None,
             run: Run::default(),
             serve: Some(self.serve.clone()),
             keep: self.keep.clone(),
@@ -493,7 +501,11 @@ impl PlacedAgent {
     pub fn new_version_name(&self, accepted: &Workload) -> Result<Name, String> {
         use sha2::{Digest, Sha256};
         let taken = |n: &Name| self.live_names().contains(n);
-        let named = image_version_name(&accepted.image)?;
+        let image = accepted
+            .image
+            .as_ref()
+            .ok_or("an agent's file names its image")?;
+        let named = image_version_name(image)?;
         if !taken(&named) {
             return Ok(named);
         }
@@ -506,7 +518,7 @@ impl PlacedAgent {
         files.dedup();
         let allocation = accepted.allocation.as_ref();
         let fields = serde_json::json!({
-            "image": accepted.image.as_str(),
+            "image": image.as_str(),
             "ready": accepted.serve.as_ref().and_then(|s| s.ready.as_ref()).map(|r| r.as_str()),
             "cpu": allocation.map(|a| a.cpu.millis().to_string()),
             "memory": allocation.map(|a| a.memory.millis().to_string()),
@@ -883,9 +895,10 @@ impl Validate for Platform {
                     );
                 }
             }
-            if !self.workloads.is_empty() || !self.agents.is_empty() {
+            let nothing = self.workloads.is_empty() && self.agents.is_empty();
+            if !nothing || !self.models.is_empty() {
                 errors.push(
-                    "workloads",
+                    if nothing { "models" } else { "workloads" },
                     "nothing is placed while a build is under way: a placement is a change of its own",
                 );
             }
@@ -1070,6 +1083,19 @@ impl Validate for Platform {
                     );
                 }
             }
+        }
+        for (i, m) in self.models.iter().enumerate() {
+            let field = format!("models[{i}]");
+            let workload = m.workload();
+            if placed.contains(&workload)
+                || self.models[..i].iter().any(|o| o.workload() == workload)
+            {
+                errors.push(
+                    format!("{field}.name"),
+                    format!("{workload} is placed more than once"),
+                );
+            }
+            m.validate(&mut errors, &field);
         }
         errors.into_vec()
     }

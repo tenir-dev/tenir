@@ -17,7 +17,7 @@ use tenir_packs::render::door;
 use tenir_packs::{Index, Pack, render};
 use tenir_record::changelog::{CheckRecord, CheckResult};
 use tenir_record::layout::RecordPath;
-use tenir_record::platform::Component;
+use tenir_record::platform::{Component, Parameter};
 use tenir_record::{Name, Snapshot};
 
 use super::waits::{self, Cause, StepWait, Waiting};
@@ -991,6 +991,64 @@ enum PullRead {
 }
 
 impl<P: Probe + Sync> PlatformChecks<P> {
+    /// What of KServe's kinds the cluster has from someone else.
+    async fn kserve_there(&self, component: &Component) -> Found {
+        const OWN: [&str; 4] = [
+            "clusterstoragecontainers.serving.kserve.io",
+            "inferenceservices.serving.kserve.io",
+            "llminferenceserviceconfigs.serving.kserve.io",
+            "llminferenceservices.serving.kserve.io",
+        ];
+        // Those of a model's router, which a cluster may bring without KServe,
+        // as GKE does.
+        const ROUTER: [&str; 2] = [
+            "inferenceobjectives.llm-d.ai",
+            "inferencepools.inference.networking.k8s.io",
+        ];
+        let there = match self.kinds_there(&[&OWN[..], &ROUTER[..]].concat()).await {
+            Ok(there) => there,
+            Err(e) => {
+                return Found::Foreign {
+                    difference: format!("whether the cluster has a KServe could not be read: {e}"),
+                };
+            }
+        };
+        let (router, own): (Vec<String>, Vec<String>) = there
+            .into_iter()
+            .partition(|kind| ROUTER.contains(&kind.as_str()));
+        if !own.is_empty() {
+            return Found::Foreign {
+                difference: format!(
+                    "the cluster already has KServe's kinds {}, and Tenir installs no KServe over another: it would replace that one's settings. If they are only what a removed KServe left, this one of Tenir's included, delete their objects and then the kinds, and this goes on. An object that stays in deletion waits for a finalizer that KServe no longer takes off: remove it by hand",
+                    own.join(", ")
+                ),
+            };
+        }
+        let named: Vec<&str> = match component.parameters.get("crdsInCluster") {
+            Some(Parameter::Text(names)) => names.split(',').collect(),
+            _ => Vec::new(),
+        };
+        if router.iter().all(|kind| named.contains(&kind.as_str())) {
+            return Found::Nothing;
+        }
+        Found::Foreign {
+            difference: format!(
+                "the cluster already has the kinds {}, which are not Tenir's, and this release installs no KServe beside them",
+                router.join(", "),
+            ),
+        }
+    }
+
+    /// Which of these custom resource definitions the cluster has.
+    async fn kinds_there(&self, names: &[&str]) -> Result<Vec<String>, String> {
+        let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+        let missing = self.probe.missing_crds(&names).await?;
+        Ok(names
+            .into_iter()
+            .filter(|name| !missing.contains(name))
+            .collect())
+    }
+
     /// Why a team's session driver has no replica that leads, or nothing
     /// when one does. A replica leads while it holds
     /// the driver's Lease and renews it, so the Deployment must have a
@@ -1272,6 +1330,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 port,
                 path,
                 loaded,
+                clusters_only,
                 config_map,
                 key,
             } => (
@@ -1284,6 +1343,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                             *port,
                             path,
                             loaded,
+                            readouts(*clusters_only),
                             &format!("{config_map}'s {key}"),
                             version.trim(),
                         )
@@ -1583,8 +1643,8 @@ impl<P: Probe + Sync> PlatformChecks<P> {
 
     /// Whether every pod behind a Service's port holds `version`: each
     /// answers 200 on `<path><version>`, and its answer on `loaded` names
-    /// `version` for both of Envoy's readouts of the files it applied whole,
-    /// its listeners and its clusters. A look through the Service reaches
+    /// `version` for each of `readouts`, Envoy's own of the files it applied
+    /// whole. A look through the Service reaches
     /// one pod, so each pod is asked at its own address; one pod that does
     /// not hold the version fails the check, and the evidence says which pod
     /// and which file of it is behind.
@@ -1597,6 +1657,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
         port: u16,
         path: &str,
         loaded: &str,
+        readouts: &[(&str, &str)],
         what: &str,
         version: &str,
     ) -> CheckRecord {
@@ -1648,11 +1709,8 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                     continue;
                 }
             };
-            let files: Vec<String> = [
-                (door::LISTENERS_READOUT, "listeners"),
-                (door::CLUSTERS_READOUT, "clusters"),
-            ]
-            .into_iter()
+            let files: Vec<String> = readouts
+            .iter()
             .filter_map(|(readout, file)| match readout_value(&body, readout) {
                 Some(applied) if applied == version => None,
                 Some("") => Some(format!(
@@ -1693,8 +1751,13 @@ impl<P: Probe + Sync> PlatformChecks<P> {
                 name,
                 Passed,
                 format!(
-                    "each of the {} pods behind {behind} answered 200 on {at}, and its Envoy applied the listeners and clusters of {version} whole ({loaded}): {} hold {what}",
+                    "each of the {} pods behind {behind} answered 200 on {at}, and its Envoy applied the {} of {version} whole ({loaded}): {} hold {what}",
                     pods.len(),
+                    readouts
+                        .iter()
+                        .map(|(_, file)| *file)
+                        .collect::<Vec<_>>()
+                        .join(" and "),
                     holding.join(", ")
                 ),
             )
@@ -2139,6 +2202,16 @@ fn difference(missing: &BTreeSet<String>, extra: &BTreeSet<String>) -> String {
     parts.join("; ")
 }
 
+/// Envoy's readouts that a door's routes are judged by, each with the file it
+/// is of.
+fn readouts(clusters_only: bool) -> &'static [(&'static str, &'static str)] {
+    const ALL: &[(&str, &str)] = &[
+        (door::LISTENERS_READOUT, "listeners"),
+        (door::CLUSTERS_READOUT, "clusters"),
+    ];
+    if clusters_only { &ALL[1..] } else { ALL }
+}
+
 /// The value of one of Envoy's readouts in an answer of its statistics in
 /// text, a line `<readout>: "<value>"`; nothing when no line names it.
 fn readout_value<'a>(body: &'a str, readout: &str) -> Option<&'a str> {
@@ -2148,9 +2221,9 @@ fn readout_value<'a>(body: &'a str, readout: &str) -> Option<&'a str> {
     })
 }
 
-/// Whether a workload that a pack's `ready` check names is one of the two
+/// Whether a workload that a pack's `ready` check names is one of the
 /// places Tenir's own image belongs: a Deployment of the `tenir` component
-/// (the keeper), and the door's Deployment, whose key relay runs it.
+/// (the keeper), and the Deployment of each door, whose key relay runs it.
 /// Tenir's image in any other component's workload is an image no
 /// pack pins, as any other image in the door's pod is.
 fn runs_tenir(pack: &Pack, kind: WorkloadKind, name: &str) -> bool {
@@ -2158,6 +2231,9 @@ fn runs_tenir(pack: &Pack, kind: WorkloadKind, name: &str) -> bool {
         && match pack.name.as_str() {
             "tenir" => true,
             "door" => name == tenir_packs::render::door::DEPLOYMENT,
+            tenir_packs::render::model_door::PACK => {
+                name == tenir_packs::render::model_door::DEPLOYMENT
+            }
             _ => false,
         }
 }
@@ -2389,6 +2465,7 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
             port,
             path,
             loaded,
+            clusters_only,
             ..
         } = &check.check
         else {
@@ -2402,6 +2479,7 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
                 *port,
                 path,
                 loaded,
+                readouts(*clusters_only),
                 "the routes of the record's head",
                 version,
             )
@@ -2516,7 +2594,7 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
             .filter_map(|r| r.claims.as_ref())
             .map(|claims| {
                 claims.claim(pack, |name| match component.parameters.get(name) {
-                    Some(tenir_record::platform::Parameter::Text(text)) => Some(text.clone()),
+                    Some(Parameter::Text(text)) => Some(text.clone()),
                     _ => None,
                 })
             })
@@ -2663,6 +2741,35 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
                     _ => Found::Nothing,
                 }
             }
+            // Its kinds are cluster-wide, so a cluster has room for one of
+            // each, wherever its pods run. The survey comes before the
+            // install's first step, so what is there is another's, or what
+            // a removal or an install that was undone left.
+            "cert-manager" => match self
+                .kinds_there(&[
+                    "certificaterequests.cert-manager.io",
+                    "certificates.cert-manager.io",
+                    "challenges.acme.cert-manager.io",
+                    "clusterissuers.cert-manager.io",
+                    "issuers.cert-manager.io",
+                    "orders.acme.cert-manager.io",
+                ])
+                .await
+            {
+                Ok(there) if there.is_empty() => Found::Nothing,
+                Ok(there) => Found::Foreign {
+                    difference: format!(
+                        "the cluster already has cert-manager's kinds {}, and Tenir installs no cert-manager over another. This release cannot use one that is there. If they are only what a removed cert-manager left, one of Tenir's included, delete them and this goes on: every certificate and issuer goes with them",
+                        there.join(", ")
+                    ),
+                },
+                Err(e) => Found::Foreign {
+                    difference: format!(
+                        "whether the cluster has a cert-manager could not be read: {e}"
+                    ),
+                },
+            },
+            "kserve" => self.kserve_there(component).await,
             _ => Found::Nothing,
         }
     }

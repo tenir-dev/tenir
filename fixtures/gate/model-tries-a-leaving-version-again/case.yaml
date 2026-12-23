@@ -1,0 +1,9 @@
+# A version that served does not go back on trial.
+base: models-leaving
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, class: workload-same-version }
+errors: ["makes version 5e4673b0 of growth/answers proving again, and it is leaving: a version that served its callers is not put on trial again"]

@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, Method, Uri};
 use axum::response::Response;
 use serde::Serialize;
 use tenir_chat::MatterKind;
-use tenir_record::charter::{Authority, AuthorityClass, Charter};
+use tenir_record::charter::{Authority, Charter};
 use tenir_record::values::Quantity;
 
 use super::facts::record_facts;
@@ -67,9 +67,9 @@ struct Page {
 }
 
 fn classes(charter: &Charter, authority: Authority) -> String {
-    let names: Vec<String> = AuthorityClass::ALL
-        .iter()
-        .filter(|c| charter.authority(**c) == authority)
+    let names: Vec<String> = charter
+        .classes()
+        .filter(|c| charter.authority(*c) == authority)
         .map(|c| c.as_str().to_owned())
         .collect();
     if names.is_empty() {

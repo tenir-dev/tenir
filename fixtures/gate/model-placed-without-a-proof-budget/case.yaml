@@ -1,0 +1,10 @@
+# A model is placed for the first time, and the charter gives growth no GPU time for proofs: ops
+# are asked, though the charter lets Tenir place it alone.
+base: models-without-proofs
+head: model-placed-second-of-its-team
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/notes placed on lab", outcome: needs, class: workload-same-version, from: [ops], why: "proving version 1008310d takes GPU time, and the charter gives growth no budget for it (allocations.growth.proofs), so ops approve what is proven: each version, more copies of one on trial, and other classes for it. Another try of the same asks nobody" }

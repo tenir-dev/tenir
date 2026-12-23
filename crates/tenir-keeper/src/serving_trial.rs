@@ -442,7 +442,7 @@ pub(crate) async fn end_trial<H: GitHost + Sync>(
     file: &Workload,
 ) {
     let form = placed.form();
-    let file = if placed.image == file.image {
+    let file = if Some(&placed.image) == file.image.as_ref() {
         file
     } else {
         &form

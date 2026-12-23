@@ -1,0 +1,10 @@
+# support/triage calls the model today, and the charter would no longer let it: ops read that
+# it keeps its access, and who ends it.
+base: models-serving
+head: model-charter-drops-its-caller
+modelsServed: true
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: callers", outcome: allowed, why: "ops: avery is the author; callers.growth no longer lets support/triage call model growth/answers, and that caller keeps its access until growth takes it out of serve.callers in workloads/growth/answers/workload.yaml" }

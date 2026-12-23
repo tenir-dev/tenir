@@ -14,6 +14,7 @@ pub mod charter;
 pub mod class;
 pub mod decision;
 pub mod layout;
+pub mod model;
 pub mod name;
 pub mod parse;
 pub mod patch;
@@ -21,6 +22,7 @@ pub mod platform;
 pub mod scenario;
 pub mod schema;
 pub mod snapshot;
+pub mod traffic;
 pub mod values;
 pub mod workload;
 

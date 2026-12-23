@@ -1,0 +1,8 @@
+# Up, past the share: the team accepts it, and ops give the GPU.
+base: models-accepted
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers changed: allocation.gpus", outcome: needs, class: workload-new-version, from: [team growth, ops], why: "it may hold 3 nvidia-h100-80gb" }

@@ -1,0 +1,9 @@
+# The version that answers the callers goes, and one on trial takes its place.
+base: models-serving
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, class: workload-same-version }
+errors: ["removes version 5e4673b0 of growth/answers, which is serving: this build of Tenir does not move callers from one version of a model to another"]

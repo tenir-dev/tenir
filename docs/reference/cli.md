@@ -315,7 +315,7 @@ With `--apply` and `--context`, it applies them itself instead of printing them,
 
 It writes no Secret for the snapshot store: you make the one the charter's `snapshotStorage` names, in `ate-system`, as [onboarding by hand](../guides/onboarding-by-hand.md#7-install-tenir-on-the-cluster) shows. It writes no registry Secret either: with `--charter`, the keeper reads the registry with the Secret the charter's `registry` names, and Tenir's service accounts name its pull secret, as the record renders them afterwards. You make each of them in `tenir-system`, with the rights you choose, before the keeper starts.
 
-With `--uninstall`, it prints the commands that remove Tenir instead, in order, and what stays. See [Uninstalling](../guides/uninstalling.md).
+With `--uninstall`, it prints the commands that remove Tenir instead, in order, and what stays. With `--repository` too, the command that deletes Argo CD's Secret for the record, `tenir-record-repository`, is ready to run: it deletes the Secret only when it is for that repository. See [Uninstalling](../guides/uninstalling.md).
 
 | Flag | Meaning |
 | --- | --- |
@@ -476,7 +476,7 @@ When a step of the build fails, the keeper undoes the build in a pull request th
 
 The step `kept` waits until the sample task is kept, by the keeper's own rule read from the record's main branch: placed as it was accepted, and its latest proof ended `done`. A proof that failed ends the run with the keeper's reason. An entry of the changelog opened before the step `preflight` read the cluster is of an earlier cluster of the same name, and does not count. A file on the main branch that does not read stops the run, as it stops the keeper.
 
-Run again, a step finds what it made and goes on. `tenir onboard down` removes from the cluster what `tenir install --uninstall` lists, through the context Tenir was installed through, after asking, or with `--yes`: Argo CD's applications and projects of the record, the keeper's right to pin them, the keeper's namespace, and its cluster-wide reader. The Secrets that you made in `tenir-system` go with that namespace, and it says so, by their names: a run again holds the step `install` back until you make the registry's again, and gives the commands that make them. It never deletes a cluster. What the record built on the cluster stays, as does Argo CD: [Uninstalling](../guides/uninstalling.md#remove-what-stays) says how to remove them.
+Run again, a step finds what it made and goes on. `tenir onboard down` removes from the cluster what `tenir install --uninstall` lists, through the context Tenir was installed through, after asking, or with `--yes`: Argo CD's applications and projects of the record, the Secret `tenir-record-repository` that Argo CD read it with, the keeper's right to pin them, the keeper's namespace, and its cluster-wide reader. So no key of Tenir's GitHub App stays in the cluster. A Secret `tenir-record-repository` for another repository stays, and it says so. The Secrets that you made in `tenir-system` go with that namespace, and it says so, by their names: a run again holds the step `install` back until you make the registry's again, and gives the commands that make them. It never deletes a cluster. What the record built on the cluster stays, as does Argo CD: [Uninstalling](../guides/uninstalling.md#remove-what-stays) says how to remove them.
 
 Before it removes anything, `down` reads the cluster and the record's open pull requests and `platform.yaml`. When a failed first build waits to be undone, or a build, an upgrade, a removal or a change of settings is under way, or something of the platform is not ready, it says so first, with `--yes` too, and what to do to have it finished. When it cannot read the record, it says that. None of these stops it. Afterwards it says what was removed, what stays and whether that is ready, and what to do next. When Kubernetes takes more than two minutes to delete the namespace, it says that it is not gone yet; `tenir onboard` waits for that too before it installs. When a removal is refused part way, it says what went, and running it again goes on.
 
@@ -746,6 +746,7 @@ growth/echo has not run on its own yet. Its proof passed on 2026-11-30 at 09:29:
 | --- | --- |
 | `<WORKLOAD>` | The workload, as `<team>/<name>`. |
 | `--keeper <KEEPER>` | See [Through the keeper](#through-the-keeper). |
+| `--log <RUN>` | Print the end of the log of this run of the workload's own, as the task printed it: at most 20 lines and 4 KiB, through the secret filter, with the runner's record of the exit last. `<RUN>` is the run's name, as `tenir runs` lists it. On a terminal, control characters show as `^[` and the like. [What a run's log holds](upstream.md#what-a-runs-log-holds) says which lines cannot come back as they were printed. |
 | `--json` | Print the same as JSON: `{"workload", "runs", "proof"}`, where `runs` are the workload's own runs and `proof` is its latest proof, with each scenario and its runs, or `null`. |
 
 ```bash

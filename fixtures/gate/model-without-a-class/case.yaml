@@ -1,0 +1,8 @@
+# A model says what it is called with: without a class there is nothing to prove or to keep.
+base: models
+modelsServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers declared", outcome: refused, why: "it still needs a class of calls (traffic). Write it in workloads/growth/answers/workload.yaml, such as `traffic: { chat: { shape: { prompt: 2000, output: 300 }, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } } }`" }

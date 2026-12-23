@@ -1174,7 +1174,7 @@ fi
   echo "the fresh PATH holds, besides gh:${others:- none of docker, kind, kubectl, crane, jq, go and cargo}"
   echo "Tenir's first pull request: ${first_pr:-none}"
   echo "kept: ${kept_after:-no}"
-  [[ -z ${agent_dir} ]] || agent_summary | log_safe
+  [[ -z ${agent_dir} ]] || agent_summary
   if ((status != 0)) && [[ -n ${until} ]]; then
     echo "result: ${until} not done: ${first_failure}"
   elif [[ -n ${agent_dir} && -n ${task_kept} && -n ${agent_first_failure} ]]; then

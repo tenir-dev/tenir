@@ -8,7 +8,7 @@
 use anyhow::{Context, anyhow, bail};
 use tenir_githost::NewChange;
 use tenir_record::agent::Caller;
-use tenir_record::charter::Charter;
+use tenir_record::charter::{Charter, WorkloadType};
 use tenir_record::decision::{Answer, Crew, Decision};
 use tenir_record::parse::from_yaml;
 use tenir_record::values::{Login, Timestamp, WorkloadRef};
@@ -416,7 +416,10 @@ pub fn is_agent(record: &Snapshot, workload: &WorkloadRef) -> bool {
     record
         .workloads
         .get(workload)
-        .is_some_and(|dir| dir.workload.is_agent())
+        .is_some_and(|dir| match dir.workload.workload_type {
+            WorkloadType::Agent => true,
+            WorkloadType::Task | WorkloadType::Model => false,
+        })
         || record
             .platforms
             .values()

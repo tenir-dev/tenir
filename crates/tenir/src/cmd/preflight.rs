@@ -662,6 +662,9 @@ pub(crate) fn judge(observed: Observed, judging: Judging<'_>) -> anyhow::Result<
 /// judged whichever pack asks for it: Tenir copies the images of every type
 /// there.
 fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
+    // No charter can allow a model yet, so no cluster has to meet what the
+    // packs for models ask.
+    let index = &index.without(tenir_packs::index::MODELS);
     let observations = observations(index, &observed);
     let parameters = parameters(judging.volume);
     let none = BTreeMap::new();
@@ -774,18 +777,22 @@ fn parameters(volume: Option<&DatabaseVolume>) -> BTreeMap<String, BTreeMap<Stri
 }
 
 /// The namespaces that the packs' pods run in, each with its pack: the one
-/// its parameter names by default, and Agent Substrate's second one, which
-/// its installer makes.
+/// its parameter names by default, Agent Substrate's second one, which its
+/// installer makes, and those of the packs whose namespace is fixed.
 fn pack_namespaces(index: &Index) -> BTreeMap<String, String> {
     let named = index.packs().filter_map(|pack| {
         let namespace = super::install::namespace(index, pack.name.as_str());
         (!namespace.is_empty()).then(|| (namespace, pack.name.to_string()))
     });
     named
-        .chain([(
-            super::install::POD_CERTIFICATES.to_owned(),
-            "agent-substrate".to_owned(),
-        )])
+        .chain(
+            [
+                (super::install::POD_CERTIFICATES, "agent-substrate"),
+                ("kserve", "kserve"),
+                ("tenir-prometheus", "prometheus"),
+            ]
+            .map(|(namespace, pack)| (namespace.to_owned(), pack.to_owned())),
+        )
         .collect()
 }
 

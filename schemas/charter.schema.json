@@ -14,7 +14,7 @@
       }
     },
     "authority": {
-      "description": "For every class of change, whether Tenir may make it alone, must ask\nthe owning crew, or must never make it.",
+      "description": "For every class of change, whether Tenir may make it alone, must ask\nthe owning crew, or must never make it. `model-climb` and\n`model-expose` may be left out, and are then read as `ask`.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/Authority"
@@ -25,7 +25,7 @@
       "$ref": "#/$defs/Login"
     },
     "callers": {
-      "description": "Who may be named as a caller of each team's agents, besides the team's\nown tasks and agents. A caller outside it is a change of the class\n`reach`, which goes to ops.",
+      "description": "Who may be named as a caller of each team's agents and models, besides\nthe team's own tasks and agents. A caller outside it is a change of\nthe class `reach`, which goes to ops.",
       "type": "object",
       "additionalProperties": false,
       "patternProperties": {
@@ -33,6 +33,17 @@
           "$ref": "#/$defs/Callers"
         }
       }
+    },
+    "checkpoints": {
+      "description": "Where the models' files are kept on the cluster, and what reads them\nwhere they are published.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Checkpoints"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "cluster": {
       "description": "The cluster this charter governs. It names the file:\n`charter/<cluster>.yaml`.",
@@ -69,6 +80,16 @@
           "type": "null"
         }
       ]
+    },
+    "gpus": {
+      "description": "What each type of GPU on the cluster is, by the name that the\nallocations and the models use for it. A model runs on a type that is\ndescribed here.",
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$": {
+          "$ref": "#/$defs/GpuType"
+        }
+      }
     },
     "imageCredentialProvider": {
       "description": "The nodes' image credential provider, for a registry that asks the\nnodes to sign in. Without it, Agent Substrate pulls sandbox images\nanonymously.",
@@ -197,8 +218,31 @@
             }
           ]
         },
+        "gpus": {
+          "description": "The GPUs that the team's models may hold at once, all together, by\ntype. A model takes its CPU and memory from what the charter's `gpus`\ngive with each GPU, not from `cpu` and `memory` here. Only a team's\nallocation has it.",
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          }
+        },
         "memory": {
           "$ref": "#/$defs/Quantity"
+        },
+        "proofs": {
+          "description": "What proving the team's models may cost. Without it, ops approve what\nis proven: each version, more copies of one on trial, and other\nclasses for it. Another try of the same asks nobody. Only a team's\nallocation has it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Proofs"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "sessions": {
           "description": "The most sessions that the team's agents may have at once, running or\nsuspended, all together. Without it, the charter sets no cap. Only a\nteam's allocation has it.",
@@ -242,7 +286,7 @@
       "pattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
     },
     "Callers": {
-      "description": "Who may be named as a caller of one team's agents, besides the team's own\ntasks and agents, which need no entry.",
+      "description": "Who may be named as a caller of one team's agents and models, besides the\nteam's own tasks and agents, which need no entry.",
       "type": "object",
       "properties": {
         "namespaces": {
@@ -276,6 +320,35 @@
         "active",
         "held"
       ]
+    },
+    "Checkpoints": {
+      "description": "Where the files of the models are kept on the cluster, and what reads\nthem where they are published. Without it, each copy of a model downloads\nits own files, from places that ask for no sign-in.",
+      "type": "object",
+      "properties": {
+        "readSecret": {
+          "description": "The Secret that reads a model whose files ask for a sign-in. Ops make\nit, in `tenir-system` and in each `tenir-models-<team>`. Tenir never\ncopies it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Name"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "storageClass": {
+          "description": "A StorageClass whose volumes many nodes can mount at once\n(ReadWriteMany). With it, Tenir downloads a model once into a volume\nof its team's, and the pods that serve it reach no network of their\nown.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StorageClassName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "Console": {
       "description": "Tenir's console: pages in the cluster where whoever can read the record\nrepository signs in with GitHub, sees what Tenir keeps, asks it, starts\nruns and has Tenir prepare changes. Ops make its address reachable.",
@@ -382,6 +455,45 @@
         "argo-cd"
       ]
     },
+    "GpuType": {
+      "description": "One type of GPU on the cluster, as ops describe it.",
+      "type": "object",
+      "properties": {
+        "cpuPerGpu": {
+          "description": "How much of the node's CPU goes with each GPU.",
+          "$ref": "#/$defs/Quantity"
+        },
+        "memory": {
+          "description": "The memory of one GPU.",
+          "$ref": "#/$defs/Quantity"
+        },
+        "memoryPerGpu": {
+          "description": "How much of the node's memory goes with each GPU.",
+          "$ref": "#/$defs/Quantity"
+        },
+        "nodes": {
+          "description": "The labels of the nodes that have this GPU: a node with all of them\nis one.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "perNode": {
+          "description": "How many of these GPUs one node has.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "nodes",
+        "memory",
+        "perNode",
+        "cpuPerGpu",
+        "memoryPerGpu"
+      ]
+    },
     "Host": {
       "description": "A host name such as api.github.com.",
       "type": "string",
@@ -435,6 +547,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/GitOps"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prometheus": {
+          "description": "The Prometheus already on the cluster, by its address. Tenir reads\nhow fast the models answer from it. Without it, Tenir installs a\nsmall one with the first model.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrometheusAddress"
             },
             {
               "type": "null"
@@ -557,6 +680,27 @@
         "version"
       ]
     },
+    "PrometheusAddress": {
+      "description": "Where the cluster's Prometheus answers, such as `http://prometheus.monitoring.svc:9090`.",
+      "type": "string",
+      "pattern": "^https?://[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(:[1-9][0-9]{0,4})?(/[A-Za-z0-9._-]+)*/?$"
+    },
+    "Proofs": {
+      "description": "What proving a team's models may cost.",
+      "type": "object",
+      "properties": {
+        "gpuHoursPerWeek": {
+          "description": "The most hours of GPU time that proofs may take in a week, all of the\nteam's models together. One GPU for one hour is one.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "gpuHoursPerWeek"
+      ]
+    },
     "Quantity": {
       "description": "A Kubernetes quantity such as 4, 500m or 8Gi.",
       "anyOf": [
@@ -650,10 +794,18 @@
       "pattern": "^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)*$"
     },
     "Sandbox": {
-      "description": "The sandboxes a workload may run in. This release uses gVisor only.",
-      "type": "string",
-      "enum": [
-        "gvisor"
+      "description": "What a workload runs in: `gvisor` for a task and an agent, which are a\nteam's own code, and `none` for a model, whose server runs none of it.",
+      "oneOf": [
+        {
+          "description": "A gVisor sandbox.",
+          "type": "string",
+          "const": "gvisor"
+        },
+        {
+          "description": "No sandbox: a plain pod.",
+          "type": "string",
+          "const": "none"
+        }
       ]
     },
     "Slack": {
@@ -788,7 +940,7 @@
       ]
     },
     "WorkloadType": {
-      "description": "The kinds of workload: a task runs to its end, and an agent serves HTTP\nuntil it is retired.",
+      "description": "The kinds of workload: a task runs to its end, an agent serves HTTP until\nit is retired, and a model answers prompts until it is retired.",
       "oneOf": [
         {
           "description": "An image that runs to its end, on a schedule or on demand.",
@@ -799,6 +951,11 @@
           "description": "An image that serves HTTP, run as one actor for each session or\ntenant.",
           "type": "string",
           "const": "agent"
+        },
+        {
+          "description": "A model that Tenir serves on the team's GPUs. The team brings no\nimage: it names the model, and Tenir runs it.",
+          "type": "string",
+          "const": "model"
         }
       ]
     }

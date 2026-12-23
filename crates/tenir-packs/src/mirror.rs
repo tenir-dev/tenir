@@ -13,6 +13,7 @@ use tenir_record::platform::Platform;
 use tenir_record::values::{ImageRef, RegistryPath};
 
 use crate::Index;
+use crate::index::MODELS;
 
 /// One image to copy, by digest, into the charter's registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,10 +65,15 @@ pub fn tenir_copy(packs: &Index, registry: &RegistryPath, repository: &str) -> O
 /// Every image this release's packs pin, copied into `registry`. A record
 /// that does not yet name a component still renders that component's images
 /// once the build reaches it, and the registry has to hold them already.
-/// Tenir's own image is [`tenir_copy`].
+/// Tenir's own image is [`tenir_copy`]. The packs that only models need
+/// ([`MODELS`]) are left out while no charter can allow one: a model server's
+/// image alone is larger than all the others.
 pub fn release_copies(packs: &Index, registry: &RegistryPath) -> Vec<Copy> {
     let mut copies = Vec::new();
-    for pack in packs.packs() {
+    for pack in packs
+        .packs()
+        .filter(|pack| !MODELS.contains(&pack.name.as_str()))
+    {
         for image in pack.images.values() {
             let copy = Copy {
                 from: image.to_string(),
@@ -162,6 +168,7 @@ mod tests {
         let registry = RegistryPath::parse("localhost:5001/acme").unwrap();
         let copies = release_copies(&packs, &registry);
         let pinned: Vec<String> = packs
+            .without(MODELS)
             .packs()
             .flat_map(|pack| pack.images.values().map(ToString::to_string))
             .collect();
@@ -183,6 +190,10 @@ mod tests {
         unique.sort();
         unique.dedup();
         assert_eq!(copies.len(), unique.len(), "nothing else is copied");
+        assert!(
+            !copies.iter().any(|copy| copy.from.contains("/llm-d-cuda:")),
+            "no charter allows a model yet, so its server is not copied"
+        );
         assert!(
             !copies
                 .iter()

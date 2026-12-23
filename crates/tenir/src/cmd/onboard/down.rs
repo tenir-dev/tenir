@@ -30,10 +30,11 @@ use tenir_cluster::Reader;
 use tenir_record::platform::{Phase, Platform, SETTINGS_ENTRY};
 
 use super::approve::{self, Kind};
+use super::install::Key;
 use super::plan::{self, StepId};
 use super::state::State;
 use super::{Options, install, print, registry_secrets, resolve, run, waits};
-use crate::cmd::install::{POD_CERTIFICATES, Part, UNINSTALLING};
+use crate::cmd::install::{POD_CERTIFICATES, Part, RECORD_SECRET, UNINSTALLING};
 use crate::cmd::registry_secrets as registry;
 use crate::cmd::snapshot_storage::shell_word;
 
@@ -52,6 +53,8 @@ const KEEPER: &str = "tenir-keeper";
 const APP_SECRET: &str = "tenir-github-app";
 /// How the namespaces of the teams' runs begin.
 const RUNS: &str = "tenir-runs-";
+/// How the namespaces of the teams' models begin.
+const MODELS: &str = "tenir-models-";
 /// How many of the workloads not ready are named.
 const NAMED: usize = 4;
 
@@ -109,6 +112,10 @@ struct Facts<'a> {
     others: Vec<String>,
     standing: Result<Standing, String>,
     record: Result<Recorded, String>,
+    /// Whose the Secret is that Argo CD reads the record with, and the
+    /// namespace it is in.
+    key: Result<Key, String>,
+    argo_cd: String,
 }
 
 /// Exits with 2 when it waits on the person's word.
@@ -142,17 +149,29 @@ pub async fn down(options: &Options) -> anyhow::Result<ExitCode> {
         others: Vec::new(),
         standing: Err(String::new()),
         record: Ok(Recorded::default()),
+        key: Ok(Key::Missing),
+        argo_cd: crate::cmd::install::namespace(&crate::cmd::packs()?, "argo-cd"),
     };
+    let url = state
+        .record
+        .as_ref()
+        .map(|r| install::record_url(&options.github, &r.repository))
+        .unwrap_or_default();
     if !installed {
-        facts.standing = look(kubeconfig.as_deref(), &context, &facts.namespace).await;
+        (facts.standing, facts.key) = tokio::join!(
+            look(kubeconfig.as_deref(), &context, &facts.namespace),
+            whose_key(kubeconfig.as_deref(), &context, &url),
+        );
         print(&facts.not_installed());
         return Ok(ExitCode::SUCCESS);
     }
-    let (standing, record, secrets) = tokio::join!(
+    let (standing, record, secrets, key) = tokio::join!(
         look(kubeconfig.as_deref(), &context, &facts.namespace),
         under_way(&state, &options.api, &cluster),
         secrets(kubeconfig.as_deref(), &context, &facts.namespace),
+        whose_key(kubeconfig.as_deref(), &context, &url),
     );
+    facts.key = key;
     facts.standing = standing;
     facts.record = record;
     if let Some(there) = secrets {
@@ -182,7 +201,8 @@ pub async fn down(options: &Options) -> anyhow::Result<ExitCode> {
     print(&format!(
         "Removing Tenir from {server}, through the context {context}.\n"
     ));
-    let gone = install::remove(&client).await?;
+    let (gone, key) = install::remove(&client, &url).await?;
+    facts.key = Ok(key);
     if !is_gone(&client, &facts.namespace, Duration::ZERO).await? {
         print(&format!(
             "Waiting for Kubernetes to delete the namespace {}.\n",
@@ -316,6 +336,15 @@ async fn secrets(kubeconfig: Option<&Path>, context: &str, namespace: &str) -> O
     .ok()
 }
 
+/// Whose the Secret is that Argo CD reads the record with.
+async fn whose_key(kubeconfig: Option<&Path>, context: &str, url: &str) -> Result<Key, String> {
+    in_time(async {
+        let reader = super::cluster::reader(kubeconfig, context).await?;
+        install::key(&reader.read_only_client(), url).await
+    })
+    .await
+}
+
 /// Reads what is on the cluster, through a client that can only read.
 async fn look(
     kubeconfig: Option<&Path>,
@@ -383,6 +412,11 @@ async fn standing(reader: &Reader, namespace: &str) -> Result<Standing, tenir_cl
             });
         }
     }
+    // Without KServe, a cert-manager is the cluster's own.
+    if !there.contains(KSERVE) {
+        there.remove(CERT_MANAGER);
+        standing.not_ready.retain(|n| n.part != CERT_MANAGER);
+    }
     standing.parts = PARTS.into_iter().filter(|p| there.contains(p)).collect();
     for task in tasks.items {
         if task.metadata.namespace.is_some_and(|n| n.starts_with(RUNS)) {
@@ -396,13 +430,20 @@ async fn standing(reader: &Reader, namespace: &str) -> Result<Standing, tenir_cl
 }
 
 const ARGO_CD: &str = "Argo CD";
+const KSERVE: &str = "KServe";
+const CERT_MANAGER: &str = "cert-manager";
 /// The parts of the platform, in the order they are named.
-const PARTS: [&str; 6] = [
+const PARTS: [&str; 11] = [
     "Agent Substrate",
     "AX",
     "the workers",
     "the door",
     "the session drivers",
+    KSERVE,
+    "the models",
+    "the models' door",
+    "Prometheus",
+    CERT_MANAGER,
     ARGO_CD,
 ];
 
@@ -414,8 +455,13 @@ fn part(namespace: &str) -> Option<&'static str> {
         "ax-system" => PARTS[1],
         "tenir-workers" => PARTS[2],
         "tenir-door" => PARTS[3],
+        "kserve" => KSERVE,
+        "tenir-models" => PARTS[7],
+        "tenir-prometheus" => PARTS[8],
+        "cert-manager" => CERT_MANAGER,
         "argocd" => ARGO_CD,
         _ if namespace.starts_with(RUNS) => PARTS[4],
+        _ if namespace.starts_with(MODELS) => PARTS[6],
         _ => return None,
     })
 }
@@ -584,8 +630,19 @@ impl Facts<'_> {
                 all(&secrets)
             )
         };
+        let key = match self.key {
+            Ok(Key::Ours) => format!(
+                " So does the Secret {RECORD_SECRET} in {}, with the key of Tenir's GitHub App.",
+                self.argo_cd
+            ),
+            Err(_) => format!(
+                " So does the Secret {RECORD_SECRET} in {}, if it is there for this record.",
+                self.argo_cd
+            ),
+            Ok(Key::Another | Key::Missing) => String::new(),
+        };
         format!(
-            "Remove Tenir from {}, through the context {}? The keeper goes, with its namespace {}{with}. What it built, the registry and the record stay.",
+            "Remove Tenir from {}, through the context {}? The keeper goes, with its namespace {}{with}.{key} What it built, the registry and the record stay.",
             self.cluster, self.context, self.namespace
         )
     }
@@ -619,12 +676,24 @@ impl Facts<'_> {
         if gone.contains(&Part::Applications) {
             removed.push("Argo CD's applications and projects of the record".to_owned());
         }
+        if gone.contains(&Part::Key) {
+            removed.push(format!(
+                "the Secret {RECORD_SECRET} in {}, with the key of Tenir's GitHub App",
+                self.argo_cd
+            ));
+        }
         text.push_str(&if removed.is_empty() && !left {
             "Removed: nothing, since none of it was there.\n".to_owned()
         } else {
             format!("Removed: {}.\n", removed.join("; "))
         });
         text.push_str(&format!("Stays: {}\n", self.stays()));
+        if self.key == Ok(Key::Another) {
+            text.push_str(&format!(
+                "The Secret {RECORD_SECRET} in {} stays too: it is not for this record.\n",
+                self.argo_cd
+            ));
+        }
         text.push_str(&format!("Next: {}\n", self.next(left)));
         text
     }
@@ -765,6 +834,19 @@ impl Facts<'_> {
     /// The answer when this onboarding has installed nothing, or `down` ran
     /// already.
     fn not_installed(&self) -> String {
+        let keeper = self.standing.as_ref().is_ok_and(|s| s.keeper);
+        let mut text = self.nothing_removed();
+        // As a `down` before this one left it.
+        if self.key == Ok(Key::Ours) && !keeper {
+            text.push_str(&format!(
+                "The Secret {RECORD_SECRET} in {} is still there, with the key of Tenir's GitHub App. To delete it: {} -n {} delete secret {RECORD_SECRET}\n",
+                self.argo_cd, self.kubectl, self.argo_cd
+            ));
+        }
+        text
+    }
+
+    fn nothing_removed(&self) -> String {
         let cluster = self.cluster;
         let standing = match &self.standing {
             Ok(standing) => standing,

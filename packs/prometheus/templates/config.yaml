@@ -1,0 +1,136 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{#- A list of namespaces that is empty means the whole cluster to Prometheus, so
+    a job without one is left out. -#}
+# What Prometheus scrapes and what it keeps of it. It reads a new version of this
+# file by itself, without a restart.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus
+  namespace: tenir-prometheus
+data:
+  prometheus.yml: |
+    global:
+      # A class is judged over an hour, so what a pod counted after its last
+      # scrape, and is lost with it, stays small.
+      scrape_interval: 15s
+      scrape_timeout: 10s
+      # What a pod may add to one series: a model server is not Tenir's code, and
+      # each of these has no other bound. The most in use are 10 labels, a name of
+      # 25 characters, and a pod's name, which has at most 253.
+      label_limit: 30
+      label_name_length_limit: 100
+      label_value_length_limit: 500
+    storage:
+      tsdb:
+        # Four fifths of the volume, as Prometheus advises.
+        retention: { time: 15d, size: 8GB }
+    # No job follows a redirect: a pod that may reach nothing itself could send
+    # what it holds anywhere through this one. A pod that answers more than its
+    # job's limits loses its own numbers and no other's.
+    scrape_configs:
+{%- if models.namespaces %}
+      # Each version's router: how long every class waited for its first token
+      # and for each one after it. The class is the label `priority`.
+      - job_name: tenir-routers
+        follow_redirects: false
+        # A page is 320 KB for a model with three classes. It grows with the names
+        # that callers write: the router keeps a thousand, of any length.
+        body_size_limit: 64MB
+        # 102 series for a class, under each of the model's two names.
+        sample_limit: 10000
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces: { names: {{ models.namespaces | tojson }} }
+        relabel_configs:
+          # A pod that ended may have an address that another one has by now.
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name, __meta_kubernetes_pod_container_port_number, __meta_kubernetes_pod_phase]
+            regex: .+-[0-9a-f]{8}-router;9090;Running
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+            regex: (.+)-router
+            target_label: version
+          - regex: __meta_kubernetes_(?:(namespace)|(pod)_name)
+            replacement: $1$2
+            action: labelmap
+        metric_relabel_configs:
+          # The times that a class is judged by, how large its requests are, and
+          # how much of a prompt the router expected in the cache. Nothing reads
+          # the rest, such as the router's own queues and the time of a whole
+          # answer. Its counts of tokens are left out because they are wrong for a
+          # streamed answer: the server says how many there are in every piece of
+          # it, and the router counts each piece as an answer.
+          - source_labels: [__name__]
+            regex: llm_d_epp_request_(?:total|(?:ttft|streaming_tpot)_seconds_(?:bucket|count)|size_bytes_(?:bucket|sum|count))|llm_d_epp_prefix_indexer_hit_ratio_(?:sum|count)
+            action: keep
+          # The router counts a call under whatever name the caller wrote. One for
+          # a name that the model does not have is refused at once, and would pass
+          # for a fast answer. A model has the name in the record, and the one that
+          # KServe adds. What the router expects of the cache names no model.
+          - source_labels: [__name__, namespace, version, model_name]
+            regex: llm_d_epp_prefix_indexer_.+|[^;]+;(?:{% for model in models.served %}{{ model.namespace }};{{ model.name }}-[0-9a-f]{8};(?:publishers/{{ model.namespace }}/models/)?{{ model.servedName }}{% if not loop.last %}|{% endif %}{% endfor %})
+            action: keep
+          # The same on every series left: the door shows the router no header
+          # that names a flow, and no rewrite gives a model a second name.
+          - regex: fairness_id|target_model_name
+            action: labeldrop
+      # Each version's servers: why a class waits, and how long the prompts and
+      # the answers of all classes together are.
+      - job_name: tenir-servers
+        follow_redirects: false
+        # A page is 52 KB, and 46 of its series are kept for a model that reads
+        # 131,072 tokens. One that reads ten million has 12 more.
+        body_size_limit: 4MB
+        sample_limit: 200
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces: { names: {{ models.namespaces | tojson }} }
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_kserve_io_component, __meta_kubernetes_pod_label_app_kubernetes_io_name, __meta_kubernetes_pod_container_port_number, __meta_kubernetes_pod_phase]
+            regex: workload;.+-[0-9a-f]{8};8000;Running
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+            target_label: version
+          - regex: __meta_kubernetes_(?:(namespace)|(pod)_name)
+            replacement: $1$2
+            action: labelmap
+        metric_relabel_configs:
+          # The server's own times know no class, so nothing judges by them. It
+          # counts what it finds in the memory of the GPU and in a cache beside it
+          # apart, the latter as `external`.
+          - source_labels: [__name__]
+            regex: vllm:(?:num_requests_(?:running|waiting)|kv_cache_usage_perc|num_preemptions_total|(?:external_)?prefix_cache_(?:queries|hits)_total|request_(?:prompt|generation)_tokens_(?:bucket|sum|count))
+            action: keep
+          # One pod runs one engine and serves one name.
+          - regex: engine|model_name
+            action: labeldrop
+{%- endif %}
+{%- if "model-door" in installed %}
+      # The door: how many calls each model had, those without a class among them,
+      # and how each version answered. The router does not count an error apart.
+      - job_name: tenir-door
+        follow_redirects: false
+        # A model with two versions takes some 150 KB of the page and 60 series.
+        body_size_limit: 64MB
+        sample_limit: 20000
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces: { names: [tenir-models] }
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name, __meta_kubernetes_pod_container_port_number, __meta_kubernetes_pod_phase]
+            regex: door;8090;Running
+            action: keep
+          - regex: __meta_kubernetes_(?:(namespace)|(pod)_name)
+            replacement: $1$2
+            action: labelmap
+        metric_relabel_configs:
+          # Of Envoy's counters, the answers by route, `<team>/<model>/<how the call
+          # named its class>`, and by version, `<team>/<version>/pods`.
+          - source_labels: [__name__, envoy_cluster_name]
+            regex: envoy_vhost_route_upstream_rq_xx;|envoy_cluster_upstream_rq_xx;.+/pods
+            action: keep
+          # The door has one virtual host.
+          - regex: envoy_virtual_host
+            action: labeldrop
+{%- endif %}

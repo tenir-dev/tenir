@@ -1,0 +1,22 @@
+# A model, complete: three classes of calls in the order of their priority.
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model:
+  source: hf://Qwen/Qwen3.6-27B-FP8:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+  name: support-assistant
+serve:
+  callers: [growth/triage, "pod:support-apps/assistant"]
+traffic:
+  chat:
+    shape: { prompt: 2300, sharedPrefix: 2000, output: 250, turns: 8, gap: 60s }
+    slo: { ttft: 1s, tpot: 50ms, goodput: 99% }
+  documents:
+    shape: { prompt: 30000-100000, output: 300 }
+    slo: { ttft: 5s, tpot: 80ms, goodput: 95% }
+  batch:
+    shape: { prompt: 1500, sharedPrefix: 400, output: 120 }
+    sheddable: true
+pass: 9 of 10
+allocation: { gpus: { nvidia-h100-80gb: 6 } }

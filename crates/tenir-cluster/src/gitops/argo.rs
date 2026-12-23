@@ -30,7 +30,7 @@ impl<'r> ArgoCd<'r> {
     }
 
     /// Pins the applications through `writer`'s account, whose rights are
-    /// to patch Tenir's two applications and nothing else in Argo CD.
+    /// to patch Tenir's applications and nothing else in Argo CD.
     pub fn pinning_with(mut self, writer: &Writer) -> Self {
         self.writer = Some(writer.client.clone());
         self

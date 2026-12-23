@@ -1,0 +1,8 @@
+# GPUs are counted by their type: growth's four L4s are free, whatever its H100s do.
+base: models-accepted
+modelsServed: true
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/notes declared", outcome: allowed }

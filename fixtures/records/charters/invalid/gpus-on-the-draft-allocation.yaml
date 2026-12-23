@@ -1,0 +1,29 @@
+# expect: allocations.draft.gpus | only a team's allocation has GPUs
+# expect: allocations.draft.proofs | only a team's allocation says what proofs may cost
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams: { support: [sam] }
+mayRun: [{ type: model, sandbox: none }]
+gpus:
+  nvidia-h100-80gb:
+    nodes: { cloud.google.com/gke-accelerator: nvidia-h100-80gb }
+    memory: 80Gi
+    perNode: 1
+    cpuPerGpu: "20"
+    memoryPerGpu: 200Gi
+allocations:
+  draft: { cpu: "1", memory: 2Gi, atOnce: 1, expiresAfter: 72h, gpus: { nvidia-h100-80gb: 1 }, proofs: { gpuHoursPerWeek: 1 } }
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask

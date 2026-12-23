@@ -1,0 +1,7 @@
+# expect: keep | a model keeps no files
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: { source: hf://Qwen/Qwen3-8B }
+keep: { files: [/data] }

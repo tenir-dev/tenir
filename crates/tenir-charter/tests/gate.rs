@@ -6,10 +6,12 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
+use tenir_charter::evaluate::verdict_as_if_models_were_served;
 use tenir_charter::{Outcome, Report, Request, Revision, verdict};
 use tenir_packs::Index;
 use tenir_packs::render::ArgoCd;
-use tenir_record::{RecordError, Snapshot};
+use tenir_record::charter::{Authority, AuthorityClass};
+use tenir_record::{Name, RecordError, Snapshot};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +40,10 @@ struct Case {
     /// one, so that no verdict turns with the day the tests run.
     #[serde(default = "judged_at")]
     now: String,
+    /// The case is about the rules of a model: it is judged as if this build
+    /// served one, which only a test can ask for.
+    #[serde(default, rename = "modelsServed")]
+    models_served: bool,
 }
 
 fn judged_at() -> String {
@@ -108,7 +114,12 @@ fn run(name: &str) -> (Case, Report) {
         !(case.pushers_unknown && case.pushed.is_some()),
         "{name}: pushed and pushersUnknown"
     );
-    let report = verdict(
+    let judge = if case.models_served {
+        verdict_as_if_models_were_served
+    } else {
+        verdict
+    };
+    let report = judge(
         Revision {
             snapshot: &base,
             errors: &base_errors,
@@ -287,4 +298,169 @@ fn the_report_says_who_pushed_only_when_others_did() {
     );
     let json: serde_json::Value = serde_json::from_str(&unknown.to_json()).unwrap();
     assert_eq!(json["pushersUnknown"], true);
+}
+
+fn models_tree(name: &str) -> Snapshot {
+    let root = common::fixtures().join("records/trees").join(name);
+    Snapshot::from_dir(&root).unwrap().0
+}
+
+/// What the gate says of the change that starts with `change`, as if this
+/// build served models: the reasons that someone is asked, or `refused: `
+/// and why, or nothing.
+fn asked(base: &Snapshot, head: &Snapshot, actor: &str, change: &str) -> Vec<String> {
+    let revision = |snapshot| Revision {
+        snapshot,
+        errors: &[],
+    };
+    let report = verdict_as_if_models_were_served(
+        revision(base),
+        revision(head),
+        Request {
+            actor,
+            pushers: None,
+            approvals: &[],
+            rendered: true,
+            now: tenir_record::values::Timestamp::parse(&judged_at()).unwrap(),
+        },
+        &Index::builtin().expect("the packs in packs/ load"),
+    );
+    let found = report
+        .verdicts
+        .iter()
+        .find(|v| v.change.starts_with(change));
+    match &found.expect("the change is judged").outcome {
+        Outcome::Needs { from } => from.iter().map(|r| r.why.clone()).collect(),
+        Outcome::Allowed { .. } => Vec::new(),
+        Outcome::Refused { why } => vec![format!("refused: {why}")],
+    }
+}
+
+fn proving(what: &str) -> String {
+    format!(
+        "proving {what} takes GPU time, and the charter gives growth no budget for it (allocations.growth.proofs), so ops approve what is proven: each version, more copies of one on trial, and other classes for it. Another try of the same asks nobody"
+    )
+}
+
+/// The approval of a proof that no budget pays for is asked beside the one
+/// that the placement needs, and no setting of the authority table takes it
+/// away.
+#[test]
+fn ops_approve_a_proof_without_a_budget_whatever_the_table_says() {
+    let (lab, growth) = (Name::new("lab").unwrap(), Name::new("growth").unwrap());
+    let placed = |team: Authority, budget: bool| -> Vec<String> {
+        let mut base = models_tree("models-accepted");
+        let charter = base.charters.get_mut(&lab).unwrap();
+        charter.authority.insert(AuthorityClass::Team, team);
+        if !budget {
+            charter.allocations.get_mut(&growth).unwrap().proofs = None;
+        }
+        let mut head = base.clone();
+        head.platforms = models_tree("models-proving").platforms;
+        let change = "workload growth/answers placed on lab";
+        asked(&base, &head, "tenir[bot]", change)
+    };
+    let ask = "authority.team is ask";
+    let proving = proving("version 5e4673b0");
+    let proving = proving.as_str();
+    assert_eq!(placed(Authority::Ask, true), [ask]);
+    assert_eq!(placed(Authority::Ask, false), [ask, proving]);
+    assert_eq!(placed(Authority::Alone, true), Vec::<String>::new());
+    assert_eq!(placed(Authority::Alone, false), [proving]);
+    assert_eq!(
+        placed(Authority::Never, false),
+        ["refused: authority.team is never"]
+    );
+}
+
+/// Without a budget, ops are asked for what a version on trial is proven
+/// with each time that changes, and not for another try of the same.
+#[test]
+fn ops_approve_what_is_proven_and_not_each_try() {
+    use tenir_record::model::PlacedModel;
+    let (lab, growth) = (Name::new("lab").unwrap(), Name::new("growth").unwrap());
+    let judged = |budget: bool, from: &dyn Fn(&mut PlacedModel), to: &dyn Fn(&mut PlacedModel)| {
+        let mut base = models_tree("models-proving");
+        if !budget {
+            let charter = base.charters.get_mut(&lab).unwrap();
+            charter.allocations.get_mut(&growth).unwrap().proofs = None;
+        }
+        let mut head = base.clone();
+        from(&mut base.platforms.get_mut(&lab).unwrap().models[0]);
+        to(&mut head.platforms.get_mut(&lab).unwrap().models[0]);
+        asked(&base, &head, "tenir[bot]", "workload growth/answers")
+    };
+    let copies = |n: u32| move |m: &mut PlacedModel| m.versions[0].replicas = n;
+    let fewer = |m: &mut PlacedModel| {
+        m.classes.pop();
+    };
+    let nobody = Vec::<String>::new();
+    assert_eq!(
+        judged(false, &copies(1), &copies(2)),
+        [proving("version 5e4673b0 with 2 copies")]
+    );
+    assert_eq!(judged(true, &copies(1), &copies(2)), nobody);
+    assert_eq!(judged(false, &copies(2), &copies(1)), nobody);
+    assert_eq!(
+        judged(false, &|_| {}, &fewer),
+        [proving("version 5e4673b0 for other classes")]
+    );
+    assert_eq!(judged(true, &|_| {}, &fewer), nobody);
+    let a_caller = |m: &mut PlacedModel| {
+        m.callers.pop();
+    };
+    assert_eq!(judged(false, &|_| {}, &a_caller), nobody);
+    // Other settings under the id of the one on trial are refused, and are
+    // no version that ops approved.
+    let mirror = |m: &mut PlacedModel| {
+        m.versions[0].source =
+            tenir_record::values::ModelSource::parse("s3://acme-mirror/m-1453966002").unwrap();
+    };
+    assert_eq!(
+        judged(false, &|_| {}, &mirror),
+        [proving("version 5e4673b0")]
+    );
+
+    // The entry stays, and the changelog says that a second proof started.
+    let mut base = models_tree("models-proving");
+    let charter = base.charters.get_mut(&lab).unwrap();
+    charter.allocations.get_mut(&growth).unwrap().proofs = None;
+    let mut head = base.clone();
+    let proof = include_str!(
+        "../../../fixtures/gate/model-lets-its-callers-in/head/changelog/lab/prove-growth-answers-5e4673b0-1.yaml"
+    )
+    .replace("outcome: done\n", "");
+    head.changelog.insert(
+        (
+            lab.clone(),
+            tenir_record::Id::new("prove-growth-answers-5e4673b0-2").unwrap(),
+        ),
+        tenir_record::parse::from_yaml(&proof).unwrap(),
+    );
+    let change = "changelog lab/prove-growth-answers-5e4673b0-2 added";
+    assert_eq!(asked(&base, &head, "tenir[bot]", change), nobody);
+}
+
+/// The record says which charter a model is held to only when there is one.
+#[test]
+fn a_charter_answers_for_the_models_only_when_it_is_the_only_one() {
+    let lab = Name::new("lab").unwrap();
+    let judged = |others: bool| {
+        let mut base = models_tree("models-serving");
+        if others {
+            let mut other = base.charters[&lab].clone();
+            other.cluster = Name::new("prod").unwrap();
+            base.charters.insert(other.cluster.clone(), other);
+        }
+        let mut head = base.clone();
+        head.charters.get_mut(&lab).unwrap().gpus.clear();
+        asked(&base, &head, "avery", "charter lab changed")
+    };
+    let alone = judged(false);
+    assert!(
+        alone[0].starts_with("refused: the change would break what the record accepts"),
+        "{alone:#?}"
+    );
+    // With another, the gate cannot tell which of them the model is held to.
+    assert_eq!(judged(true), ["only ops change the charter"]);
 }

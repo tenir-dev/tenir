@@ -55,7 +55,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use tenir_githost::{ChangeRef, ChangeStatus, Comment, GitHost, NewChange};
-use tenir_record::charter::{Charter, WorkloadType};
+use tenir_record::charter::Charter;
 use tenir_record::platform::{PlacedAgent, Platform};
 use tenir_record::snapshot::WorkloadDir;
 use tenir_record::values::WorkloadRef;
@@ -391,7 +391,7 @@ where
         };
         let declared = size_of(&ran);
         let hash = entry_hash(entry);
-        let carry = run_key(entry, &dir.workload.image.to_string());
+        let carry = run_key(entry, &declaration.image);
         let Some(run) = trials.agent_trial(declaration, &hash).await else {
             return Ok(Step::Card(None));
         };
@@ -706,11 +706,7 @@ where
         let Some(platform) = platform else {
             return Some(agent_trial::not_tried::NO_PLATFORM.into());
         };
-        if !charter
-            .may_run
-            .iter()
-            .any(|m| m.kind == WorkloadType::Agent)
-        {
+        if !charter.may_run.iter().any(|m| m.kind.has_sessions()) {
             return Some(agent_trial::not_tried::NO_AGENTS.into());
         }
         let mut missing = Vec::new();
@@ -960,7 +956,7 @@ where
         }
         let charter = record.charters.get(cluster);
         let agents_allowed =
-            charter.is_some_and(|c| c.may_run.iter().any(|m| m.kind == WorkloadType::Agent));
+            charter.is_some_and(|c| c.may_run.iter().any(|m| m.kind.has_sessions()));
         if !agents_allowed {
             return Ok(None);
         }

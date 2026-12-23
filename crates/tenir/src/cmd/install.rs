@@ -19,6 +19,8 @@ use tenir_packs::render::{ArgoCd, render_bootstrap};
 use tenir_record::platform::{Component, Parameter, Platform, PlatformKind};
 use tenir_record::{Name, RecordPath, Snapshot, Version};
 
+use super::snapshot_storage::shell_word;
+
 /// The second namespace of Agent Substrate's, whose name its installer
 /// fixes.
 pub(crate) const POD_CERTIFICATES: &str = "podcertificate-controller-system";
@@ -159,11 +161,29 @@ pub(crate) fn namespace(packs: &tenir_packs::Index, pack: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The Secret that Argo CD reads the record with. A Secret of this name that
+/// is for another repository is not Tenir's to delete.
+pub(crate) const RECORD_SECRET: &str = "tenir-record-repository";
+
+/// Whether two addresses are of one repository, whose name GitHub reads
+/// without its case, and with or without `.git`.
+pub(crate) fn same_repository(one: &str, other: &str) -> bool {
+    !bare(one).is_empty() && bare(one).eq_ignore_ascii_case(bare(other))
+}
+
+fn bare(url: &str) -> &str {
+    let url = url.trim().trim_end_matches('/');
+    url.strip_suffix(".git").unwrap_or(url)
+}
+
 /// What a removal takes off the cluster, as a person knows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Part {
     /// Argo CD's applications and projects of the record.
     Applications,
+    /// The Secret Argo CD read the record with, which holds the key of
+    /// Tenir's GitHub App.
+    Key,
     /// The keeper, in Tenir's namespace.
     Keeper,
     /// What the keeper may do outside its namespace.
@@ -198,6 +218,19 @@ impl Removal {
             self.names.join(" ")
         )
     }
+
+    /// The command for the record's Secret, which deletes it only when it is
+    /// for `repository`. It prints nothing of what the Secret holds.
+    fn command_for(&self, repository: Option<&str>) -> String {
+        let url = bare(repository.unwrap_or("https://github.com/<owner>/<record>"));
+        let namespace = self.namespace.as_deref().unwrap_or_default();
+        format!(
+            "if kubectl -n {namespace} get secret {RECORD_SECRET} --ignore-not-found -o go-template='{{{{.data.url | base64decode}}}}' | grep -qixF -e {} -e {}; then {}; fi",
+            shell_word(url),
+            shell_word(&format!("{url}.git")),
+            self.command()
+        )
+    }
 }
 
 /// Everything that removes Tenir from a cluster, in order: what `tenir
@@ -209,21 +242,30 @@ pub(crate) fn removals() -> anyhow::Result<Vec<Removal>> {
     let packs = super::packs()?;
     let argo = namespace(&packs, "argo-cd");
     let tenir = namespace(&packs, "tenir");
-    let both = || vec!["tenir-system".to_owned(), "tenir-apps".to_owned()];
+    // The one for models is there on a platform that has KServe.
+    let every = || ["tenir-system", "tenir-apps", "tenir-models"].map(str::to_owned);
     Ok(vec![
         Removal {
             part: Part::Applications,
             api_version: ARGO_CD,
             kinds: &[("Application", "applications")],
             namespace: Some(argo.clone()),
-            names: both(),
+            names: every().into(),
         },
         Removal {
             part: Part::Applications,
             api_version: ARGO_CD,
             kinds: &[("AppProject", "appprojects")],
             namespace: Some(argo.clone()),
-            names: both(),
+            names: every().into(),
+        },
+        // Only once Argo CD follows nothing of the record.
+        Removal {
+            part: Part::Key,
+            api_version: "v1",
+            kinds: &[("Secret", "secrets")],
+            namespace: Some(argo.clone()),
+            names: vec![RECORD_SECRET.to_owned()],
         },
         Removal {
             part: Part::Rights,
@@ -265,7 +307,20 @@ pub fn uninstall(args: &Install) -> anyhow::Result<String> {
         // The keeper's namespace begins the second step.
         keeper |= removal.part == Part::Keeper;
         let step = if keeper { &mut keeping } else { &mut following };
-        step.push_str(&removal.command());
+        if removal.part == Part::Key {
+            step.push_str(
+                "# The Secret Argo CD read the record with, which holds the private key of the\n\
+                 # GitHub App: it goes only when it is for this record.\n",
+            );
+            if args.repository.is_none() {
+                step.push_str(
+                    "# Put your record in place of <owner>/<record>, or give --repository.\n",
+                );
+            }
+            step.push_str(&removal.command_for(args.repository.as_deref()));
+        } else {
+            step.push_str(&removal.command());
+        }
         step.push('\n');
     }
     let argo_stays = match args.gitops {
@@ -305,10 +360,10 @@ pub fn uninstall(args: &Install) -> anyhow::Result<String> {
          #   tenir-install's agent-substrate-installer for Agent Substrate's install\n\
          #   and upgrade Jobs. Delete it, and the tenir-install namespace, once\n\
          #   nothing will install or upgrade Agent Substrate again.\n\
+         # - Where the platform has KServe: KServe, the models in tenir-models-<team>,\n\
+         #   the door in front of them in tenir-models, and the Prometheus and the\n\
+         #   cert-manager that Tenir installed for them.\n\
          {argo_stays}\n\
-         # - In {argo}, the Secret tenir-record-repository, which Argo CD read the record\n\
-         #   with: it holds the private key of Tenir's GitHub App. To delete it:\n\
-         #   kubectl -n {argo} delete secret tenir-record-repository\n\
          # - The grants the platform gave the keeper's account, tenir-keeper-egress-log\n\
          #   and the trial access in the worker pool's namespace. They name an account\n\
          #   that is gone.\n\
@@ -373,6 +428,7 @@ pub fn manifests(args: &Install) -> anyhow::Result<String> {
             components,
             workloads: Vec::new(),
             agents: Vec::new(),
+            models: Vec::new(),
         },
     );
     let registry = match (&args.registry, &args.charter) {

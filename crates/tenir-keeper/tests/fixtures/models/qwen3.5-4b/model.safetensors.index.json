@@ -1,0 +1,9 @@
+{
+  "metadata": {
+    "total_size": 9319737856
+  },
+  "weight_map": {
+    "model.language_model.embed_tokens.weight": "model.safetensors-00001-of-00002.safetensors",
+    "model.language_model.layers.26.mlp.gate_proj.weight": "model.safetensors-00002-of-00002.safetensors"
+  }
+}
