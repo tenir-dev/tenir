@@ -1857,22 +1857,33 @@ mod tests {
     /// whatever its weight.
     #[test]
     fn a_version_comes_onto_a_placed_model_on_trial_only() {
-        let base = tree("models-serving");
         for (phase, weight) in [
             (ModelPhase::Serving, 0),
             (ModelPhase::Serving, 50),
             (ModelPhase::Leaving, 0),
         ] {
-            let mut head = tree("models-beside");
-            let version = &mut entry(&mut head).versions[1];
-            (version.phase, version.weight) = (phase, weight);
-            let said = faults(&base, &head);
-            assert_eq!(said.len(), 1, "{said:#?}");
-            let start = format!(
-                "brings version 34942485 of growth/answers as {}: a version comes as proving",
-                phase.as_str()
-            );
-            assert!(said[0].starts_with(&start), "{said:#?}");
+            for (base, mut head, first) in [
+                (
+                    tree("models-serving"),
+                    tree("models-beside"),
+                    "a version comes as proving",
+                ),
+                (
+                    on_volumes("models-serving"),
+                    on_volumes("models-beside"),
+                    "the charter keeps the models' files in a volume (checkpoints.storageClass), so a version comes as fetching",
+                ),
+            ] {
+                let version = &mut entry(&mut head).versions[1];
+                (version.phase, version.weight) = (phase, weight);
+                let said = faults(&base, &head);
+                assert_eq!(said.len(), 1, "{said:#?}");
+                let start = format!(
+                    "brings version 34942485 of growth/answers as {}: {first}",
+                    phase.as_str()
+                );
+                assert!(said[0].starts_with(&start), "{said:#?}");
+            }
         }
     }
 
@@ -1979,8 +1990,15 @@ mod tests {
         // Beside one that serves.
         let mut beside = on_volumes("models-beside");
         entry(&mut beside).versions[1].phase = ModelPhase::Fetching;
-        let alone = on_volumes("models-serving");
+        let mut alone = on_volumes("models-serving");
         assert_eq!(faults(&alone, &beside), Vec::<String>::new());
+        assert_eq!(faults(&beside, &alone), Vec::<String>::new());
+        // The file may still ask for what the one that goes was to read.
+        for record in [&mut beside, &mut alone] {
+            let serves = &mut entry(record).versions[0];
+            serves.max_model_len = 10;
+            serves.id = serves.computed_id();
+        }
         assert_eq!(faults(&beside, &alone), Vec::<String>::new());
     }
 

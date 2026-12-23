@@ -653,6 +653,7 @@ fn the_guard_refuses_every_other_job() {
             json!({ "name": "HF_TOKEN", "value": "x" }),
             container,
         ),
+        (format!("{CONTAINER}/env/0/value"), json!("x"), container),
         (
             format!("{CONTAINER}/env/0"),
             secret("other", "HF_TOKEN"),
@@ -851,6 +852,27 @@ fn the_guard_refuses_every_other_job() {
             said.iter().any(|s| s.starts_with(rule)),
             "{at} = {value} is refused by {said:#?}"
         );
+    }
+    // Each part belongs to its version, and none goes with another's.
+    let other = as_stored(job_of(&placed, 1, true).unwrap());
+    for (job, from) in [(&good, &other), (&other, &good)] {
+        for parts in [
+            vec!["/metadata/name".to_owned()],
+            vec![format!("{CONTAINER}/args")],
+            vec![format!("{POD}/volumes/0/persistentVolumeClaim/claimName")],
+            vec![
+                "/metadata/labels/tenir.dev~1model".to_owned(),
+                "/spec/template/metadata/labels/tenir.dev~1model".to_owned(),
+            ],
+        ] {
+            let mut mixed = job.clone();
+            for part in &parts {
+                *mixed.pointer_mut(part).unwrap() = from.pointer(part).unwrap().clone();
+            }
+            let said = refusals(&policy, "CREATE", &mixed);
+            assert_eq!(said.len(), 1, "{parts:?}: {said:#?}");
+            assert!(said[0].starts_with(what), "{parts:?}: {said:#?}");
+        }
     }
     // A name of its own in place of the one that the files have.
     let mut generated = good.clone();
