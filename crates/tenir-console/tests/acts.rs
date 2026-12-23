@@ -65,7 +65,7 @@ impl Hands for LocalHands {
             ))
         })
     }
-    fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()> {
+    fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, bool> {
         Box::pin(async move {
             self.host
                 .approve(
@@ -80,7 +80,7 @@ impl Hands for LocalHands {
                 .lock()
                 .unwrap()
                 .push(format!("{} approved #{number}", login_of(token)));
-            Ok(())
+            Ok(true)
         })
     }
     fn merge<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()> {
@@ -326,6 +326,11 @@ async fn a_change_that_tenir_prepares_opens_what_slack_s_prepare_opens() {
         text(&retired.body)
     );
     assert!(
+        text(&retired.body).contains("growth/triage is not retired until #2 is merged."),
+        "{}",
+        text(&retired.body)
+    );
+    assert!(
         acting.hands.done.lock().unwrap().is_empty(),
         "nothing in a person's name"
     );
@@ -538,8 +543,13 @@ async fn with_the_switch_on_each_kind_opens_what_the_cli_opens() {
         text(&held.body)
     );
     assert!(
-        text(&held.body).contains("Once the gate passes it, the console merges it in your name.")
+        text(&held.body).contains("Tenir is not held on lab until #1 is merged."),
+        "{}",
+        text(&held.body)
     );
+    assert!(text(&held.body).contains(
+        "If the gate passes it within 3 minutes, the console merges it in your name. If #1 is still open after that, merge it on GitHub yourself."
+    ));
     let alice = sign_in(&acting.world, "alice").await;
     let image = format!("ghcr.io/acme/digest@sha256:{}", "d".repeat(64));
     let declared = act(
@@ -555,6 +565,11 @@ async fn with_the_switch_on_each_kind_opens_what_the_cli_opens() {
     .await;
     assert!(
         text(&declared.body).contains("alice opened #2, Declare growth/digest, in their own name."),
+        "{}",
+        text(&declared.body)
+    );
+    assert!(
+        text(&declared.body).contains("It is not placed before its team accepts that draft."),
         "{}",
         text(&declared.body)
     );
@@ -579,6 +594,13 @@ async fn with_the_switch_on_each_kind_opens_what_the_cli_opens() {
     assert!(
         text(&version.body)
             .contains("alice opened #3, A new version of growth/release-notes, in their own name."),
+        "{}",
+        text(&version.body)
+    );
+    assert!(
+        text(&version.body).contains(
+            "Merge it on GitHub yourself once the gate has passed: Tenir merges only its own pull requests."
+        ),
         "{}",
         text(&version.body)
     );

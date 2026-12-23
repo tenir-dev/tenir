@@ -8,21 +8,22 @@
 //! by hand. The registry's Secrets are the person's: the keeper and Tenir's
 //! service accounts name them, and Tenir writes none. Then it waits until the keeper is ready, and keeps where it
 //! answers: its Service, which a later command reaches through a
-//! port-forward of the person's own. `down` removes what `tenir install
-//! --uninstall` lists, through the same context, and nothing else.
+//! port-forward of the person's own. [`remove`] deletes what `tenir install
+//! --uninstall` lists, and nothing else.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use k8s_openapi::api::apps::v1::Deployment;
+use k8s_openapi::api::core::v1::Secret;
 use kube::Api;
 use serde_json::{Value, json};
 
 use super::record;
 use super::state::App;
 use crate::cmd::apply;
-use crate::cmd::install::{self as bootstrap, Gitops, Install};
+use crate::cmd::install::{self as bootstrap, Gitops, Install, Part};
 use crate::cmd::login::{Keeper, KeeperService};
 
 /// The keeper's Deployment and Service, as `tenir install` names them.
@@ -87,11 +88,7 @@ fn manifests(
 pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<(String, Keeper)> {
     let manifests = manifests(
         inputs.cluster,
-        format!(
-            "{}/{}.git",
-            inputs.web.trim_end_matches('/'),
-            inputs.record.repository
-        ),
+        record_url(inputs.web, &inputs.record.repository),
         inputs.image,
         inputs.registry_endpoint,
         &inputs.registry,
@@ -188,101 +185,86 @@ fn with_credentials(objects: Vec<Value>, inputs: &Inputs<'_>) -> anyhow::Result<
     Ok(with)
 }
 
-/// What `tenir install --uninstall` lists, deleted through the context, in
-/// its order: Argo CD's applications and projects of the record, then the
-/// keeper's namespace and its cluster-wide reader. What the record built
-/// stays, and so do the cluster and Argo CD. The objects deleted, by name.
-pub async fn remove(
-    kubeconfig: Option<&Path>,
-    context: &str,
-    say: &dyn Fn(&str),
-) -> anyhow::Result<Vec<String>> {
-    let packs = crate::cmd::packs()?;
-    let argo = bootstrap::namespace(&packs, "argo-cd");
-    let tenir = bootstrap::namespace(&packs, "tenir");
-    let (client, server) = apply::client(kubeconfig, context).await?;
-    say(&format!(
-        "removing what Tenir installed from {server}, through the context {context}"
-    ));
-    let argo_cd = "argoproj.io/v1alpha1";
-    let rbac = "rbac.authorization.k8s.io/v1";
-    let objects: [(&str, &str, &str, Option<&str>, &str); 11] = [
-        (
-            argo_cd,
-            "Application",
-            "applications",
-            Some(&argo),
-            "tenir-system",
-        ),
-        (
-            argo_cd,
-            "Application",
-            "applications",
-            Some(&argo),
-            "tenir-apps",
-        ),
-        (
-            argo_cd,
-            "Application",
-            "applications",
-            Some(&argo),
-            "tenir-serving",
-        ),
-        (
-            argo_cd,
-            "Application",
-            "applications",
-            Some(&argo),
-            "tenir-models",
-        ),
-        (
-            argo_cd,
-            "AppProject",
-            "appprojects",
-            Some(&argo),
-            "tenir-system",
-        ),
-        (
-            argo_cd,
-            "AppProject",
-            "appprojects",
-            Some(&argo),
-            "tenir-apps",
-        ),
-        (
-            argo_cd,
-            "AppProject",
-            "appprojects",
-            Some(&argo),
-            "tenir-serving",
-        ),
-        (
-            argo_cd,
-            "AppProject",
-            "appprojects",
-            Some(&argo),
-            "tenir-models",
-        ),
-        ("v1", "Namespace", "namespaces", None, &tenir),
-        (
-            rbac,
-            "ClusterRoleBinding",
-            "clusterrolebindings",
-            None,
-            "tenir-reader",
-        ),
-        (rbac, "ClusterRole", "clusterroles", None, "tenir-reader"),
-    ];
+/// The record as Argo CD clones it, from GitHub's pages at `web`.
+pub fn record_url(web: &str, repository: &str) -> String {
+    format!("{}/{repository}.git", web.trim_end_matches('/'))
+}
+
+/// The Secret that Argo CD reads a record with, as `down` finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    /// For this record: it goes with Tenir.
+    Ours,
+    /// For anything else: it stays.
+    Another,
+    Missing,
+}
+
+/// Whose the Secret is that Argo CD reads the record at `url` with. Its
+/// address alone is looked at, and nothing it holds is ever said.
+pub async fn key(client: &kube::Client, url: &str) -> anyhow::Result<Key> {
+    let namespace = bootstrap::namespace(&crate::cmd::packs()?, "argo-cd");
+    let found = Api::<Secret>::namespaced(client.clone(), &namespace)
+        .get_opt(bootstrap::RECORD_SECRET)
+        .await
+        .with_context(|| {
+            format!(
+                "reading the Secret {namespace}/{}",
+                bootstrap::RECORD_SECRET
+            )
+        })?;
+    let Some(secret) = found else {
+        return Ok(Key::Missing);
+    };
+    let address = secret.data.as_ref().and_then(|d| d.get("url"));
+    let ours = address
+        .and_then(|a| std::str::from_utf8(&a.0).ok())
+        .is_some_and(|a| bootstrap::same_repository(a, url));
+    Ok(if ours { Key::Ours } else { Key::Another })
+}
+
+/// Deletes what `tenir install --uninstall` lists, in its order, and gives
+/// the parts that something of was there, and whose the record's Secret was.
+/// What the record built stays, and so do the cluster and Argo CD, and that
+/// Secret when it is not for the record at `url`. A deletion that fails says
+/// what went before it.
+pub async fn remove(client: &kube::Client, url: &str) -> anyhow::Result<(Vec<Part>, Key)> {
+    let key = key(client, url).await.context("nothing was removed")?;
     let mut gone = Vec::new();
-    for (api_version, kind, plural, namespace, name) in objects {
-        if apply::delete(&client, api_version, kind, plural, namespace, name).await? {
-            gone.push(match namespace {
-                Some(namespace) => format!("{kind} {namespace}/{name}"),
-                None => format!("{kind} {name}"),
-            });
+    let mut names: Vec<String> = Vec::new();
+    for removal in bootstrap::removals()? {
+        if removal.part == Part::Key && key != Key::Ours {
+            continue;
+        }
+        let namespace = removal.namespace.as_deref();
+        for (kind, plural) in removal.kinds {
+            for name in &removal.names {
+                let there =
+                    apply::delete(client, removal.api_version, kind, plural, namespace, name)
+                        .await
+                        .with_context(|| {
+                            if names.is_empty() {
+                                "nothing was removed".to_owned()
+                            } else {
+                                format!(
+                                    "Tenir is only partly removed: {} went. Once the cause is fixed, run tenir onboard down again",
+                                    names.join(", ")
+                                )
+                            }
+                        })?;
+                if there {
+                    names.push(match namespace {
+                        Some(namespace) => format!("{kind} {namespace}/{name}"),
+                        None => format!("{kind} {name}"),
+                    });
+                    if !gone.contains(&removal.part) {
+                        gone.push(removal.part);
+                    }
+                }
+            }
         }
     }
-    Ok(gone)
+    Ok((gone, key))
 }
 
 /// Whether the keeper's Deployment runs its latest version, ready.

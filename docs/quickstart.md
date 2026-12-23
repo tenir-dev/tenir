@@ -110,7 +110,7 @@ tenir runs growth/echo
 
 `tenir status growth/echo` shows the workload's card: what Tenir keeps true and what the workload may use. `tenir run` starts a run now, and `tenir runs` lists the recent ones with their exit codes.
 
-`tenir onboard down` removes Tenir from your cluster, as `tenir install --uninstall` lists it, through the same context. The cluster, the registry and what the platform built stay, and the record repository and the two apps stay on GitHub until you delete them.
+`tenir onboard down` takes Tenir off your cluster. The platform it built stays, with the registry and the record, and `tenir onboard` puts Tenir back. [Uninstalling](guides/uninstalling.md) says how to remove everything.
 
 ## Next
 

@@ -394,7 +394,7 @@ Tenir adds a decision at `decisions/<id>.yaml` in a pull request of its own, and
 tenir decide 20261122t090000-growth-release-notes-version keep-last-version
 ```
 
-The answer is a pull request in your name, and the gate checks that you are in the crew that owns the decision. A change that waits for a crew's approval is the other form of decision: `tenir status` lists both.
+The answer is a pull request in your name, and counts once you merge it. The gate checks that you are in the crew that owns the decision. A change that waits for a crew's approval is the other form of decision: `tenir status` lists both.
 
 A question can stop standing before anyone answers it. When a run was refused a host and a later run of the workload is not, for instance after ops add the host to the reach, Tenir withdraws the decision in a pull request of its own that says why. A withdrawn decision asks nothing more, and nobody answers it.
 
@@ -406,7 +406,7 @@ Only Tenir writes the changelog, and the gate refuses any change that rewrites o
 
 ## Hold, pin and release
 
-Ops have three commands that change the charter, each in a pull request in their own name.
+Ops have three commands that change the charter, each in a pull request in their own name that they merge themselves. Until then nothing has changed, and the command says so first.
 
 - **Hold** stops Tenir: `tenir hold --cluster lab` sets the charter's `state` to `held`. Once it merges, the keeper opens and merges nothing, and the gate fails every pull request from Tenir and accepts no new workload. Scheduled runs go on.
 - **Release** lets Tenir go on: `tenir release --cluster lab` sets `state` back to `active`. A pull request of Tenir's that was open during the hold is built again on the default branch's head, and needs its approvals again.

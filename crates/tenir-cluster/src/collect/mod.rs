@@ -56,6 +56,8 @@ pub struct Ask {
     pub api_groups: Vec<String>,
     /// The namespaces whose workloads say what is installed.
     pub namespaces: Vec<String>,
+    /// The namespaces whose pods' requests are told apart from the rest.
+    pub pods_in: Vec<String>,
 }
 
 impl Default for Ask {
@@ -65,6 +67,7 @@ impl Default for Ask {
             namespaces: ["ate-system", "ax-system", "argocd", "flux-system"]
                 .map(str::to_owned)
                 .to_vec(),
+            pods_in: Vec::new(),
         }
     }
 }
@@ -79,6 +82,11 @@ pub struct Collection {
     pub nodes: Fact<Vec<NodeInfo>>,
     /// What the pods that have not finished request.
     pub pod_requests: Fact<Requests>,
+    /// Of those, what the pods of each namespace asked about request, their
+    /// Jobs' left out. `None` when the pods could not be read, and in
+    /// observations saved before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pods_in: Option<Vec<NamespaceRequests>>,
     pub storage_classes: Fact<Vec<StorageClassInfo>>,
     pub namespaces: Fact<Vec<NamespaceInfo>>,
     /// The names of the custom resource definitions, such as `workerpools.ate.dev`.
@@ -147,6 +155,16 @@ pub struct Requests {
     pub pods: usize,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
+}
+
+/// What a namespace's pods request: those that have a node, and those that
+/// wait for one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NamespaceRequests {
+    pub namespace: String,
+    pub running: Requests,
+    pub waiting: Requests,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -266,12 +284,18 @@ impl<'a> Collector<'a> {
                 .await
                 .map(|list| list.items.iter().map(node_info).collect::<Vec<_>>()),
         );
+        let pods = reader
+            .list::<Pod>(&ListParams::default().fields(RUNNING_PODS))
+            .await;
+        let pods_in = pods.as_ref().ok().map(|list| {
+            ask.pods_in
+                .iter()
+                .map(|namespace| requests_in(namespace, &list.items))
+                .collect()
+        });
         let pod_requests = self.fact(
             format!("GET /api/v1/pods?fieldSelector={RUNNING_PODS}"),
-            reader
-                .list::<Pod>(&ListParams::default().fields(RUNNING_PODS))
-                .await
-                .map(|list| requests(&list.items)),
+            pods.map(|list| requests(&list.items)),
         );
         let storage_classes = self.fact(
             "GET /apis/storage.k8s.io/v1/storageclasses".to_owned(),
@@ -343,6 +367,7 @@ impl<'a> Collector<'a> {
             api_resources,
             nodes,
             pod_requests,
+            pods_in,
             storage_classes,
             namespaces,
             crds,
@@ -506,6 +531,25 @@ pub fn node_info(node: &Node) -> NodeInfo {
     }
 }
 
+/// What the pods of `namespace` request. A Job's pod is left out: it ends,
+/// and what it asked for is free again.
+fn requests_in(namespace: &str, pods: &[Pod]) -> NamespaceRequests {
+    let (running, waiting): (Vec<Pod>, Vec<Pod>) = pods
+        .iter()
+        .filter(|pod| pod.metadata.namespace.as_deref() == Some(namespace))
+        .filter(|pod| {
+            let owners = pod.metadata.owner_references.iter().flatten();
+            owners.into_iter().all(|owner| owner.kind != "Job")
+        })
+        .cloned()
+        .partition(|pod| pod.spec.as_ref().is_some_and(|s| s.node_name.is_some()));
+    NamespaceRequests {
+        namespace: namespace.to_owned(),
+        running: requests(&running),
+        waiting: requests(&waiting),
+    }
+}
+
 /// The scheduler's view of a pod, as Kubernetes counts it: its containers'
 /// requests summed with those of its init containers that restart always
 /// (sidecars, which run beside the containers), or, when more, the most
@@ -596,7 +640,7 @@ mod tests {
     use k8s_openapi::api::core::v1::{Node, NodeSpec, Pod, Taint};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
-    use super::{node_info, requests};
+    use super::{node_info, requests, requests_in};
 
     fn taint(key: &str, value: Option<&str>, effect: &str) -> Taint {
         Taint {
@@ -712,5 +756,42 @@ mod tests {
             (counted.cpu_millis, counted.memory_bytes),
             (510, (128 + 32 + 16) * mib)
         );
+    }
+
+    /// The pods of a namespace, told apart by whether they have a node. A
+    /// Job's pod ends, and another namespace's is not the platform's.
+    #[test]
+    fn a_namespace_s_pods_are_those_that_run_and_those_that_wait() {
+        let in_workers = |node: Option<&str>, owner: &str| {
+            let mut pod = pod(vec![container("worker", "750m", "1Gi", None)], Vec::new());
+            pod.metadata.namespace = Some("tenir-workers".into());
+            pod.metadata.owner_references = Some(vec![
+                k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference {
+                    kind: owner.into(),
+                    ..Default::default()
+                },
+            ]);
+            if let Some(spec) = &mut pod.spec {
+                spec.node_name = node.map(str::to_owned);
+            }
+            pod
+        };
+        let mut other = in_workers(Some("a"), "ReplicaSet");
+        other.metadata.namespace = Some("acme".into());
+        let counted = requests_in(
+            "tenir-workers",
+            &[
+                in_workers(Some("a"), "ReplicaSet"),
+                in_workers(Some("b"), "ReplicaSet"),
+                in_workers(None, "ReplicaSet"),
+                in_workers(Some("a"), "Job"),
+                other,
+            ],
+        );
+        assert_eq!(
+            (counted.running.pods, counted.running.cpu_millis),
+            (2, 1500)
+        );
+        assert_eq!((counted.waiting.pods, counted.waiting.cpu_millis), (1, 750));
     }
 }

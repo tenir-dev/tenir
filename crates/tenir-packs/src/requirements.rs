@@ -12,6 +12,7 @@ use std::fmt;
 use serde::Serialize;
 use tenir_record::name::Name;
 
+use crate::index::WORKER_POOL;
 use crate::model::{Architecture, Check, Claim, KernelVersion, MinorVersion, Pack};
 use crate::sizing::{PoolSize, worker_pool};
 
@@ -34,6 +35,9 @@ pub struct Observations {
     pub storage_classes: Option<Vec<StorageClass>>,
     /// The nodes' allocatable CPU and memory, and what pods already request.
     pub capacity: Option<Capacity>,
+    /// What the platform's own pods request of that, by pack. A pack that is
+    /// not named runs nothing.
+    pub running: Option<BTreeMap<String, Running>>,
     /// The registry the charter names for wrapped images, and its Secrets.
     pub registry: Option<RegistryAccess>,
     /// What is given for snapshots, and whether the Secret it names is on
@@ -89,6 +93,17 @@ pub struct Capacity {
     pub taking_pods: usize,
     /// The nodes that new pods cannot land on, and why.
     pub held_back: Vec<HeldBack>,
+}
+
+/// What the pods of one part of the platform request already: a pack's, by
+/// its name, the worker pool's among them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Running {
+    /// What those that have a node request.
+    pub cpu_millis: u128,
+    pub memory_bytes: u128,
+    /// Others of them wait for a node still.
+    pub waiting: bool,
 }
 
 /// A node that new pods cannot land on: cordoned, or with taints that keep
@@ -215,9 +230,10 @@ pub fn evaluate(
 /// allocations make room for ([`crate::sizing::charter_pool`]), of no workers
 /// when no workload that it allows runs in one. Without a
 /// charter, the pool is counted at its least, one worker for AX's canary,
-/// and the reason says that the allocations add more. The packs named in
-/// `there` are on the cluster already: their pods' requests are among those
-/// the nodes hold, so their rooms are left out, and the reason says so.
+/// and the reason says that the allocations add more. What runs already is
+/// among what the nodes hold, so only the difference is needed, and the
+/// reason says what is there. That is `observed.running`; without it, the
+/// packs named in `there` are taken to run whole.
 pub fn platform_room<'a>(
     packs: impl IntoIterator<Item = &'a Pack>,
     there: &[&str],
@@ -278,22 +294,45 @@ fn summed<'a>(
     let mut parts = Vec::new();
     let mut sources: Vec<&str> = Vec::new();
     let mut left_out = Vec::new();
+    // What runs of a part, when that was read.
+    let running = |name: &str| {
+        observed
+            .running
+            .as_ref()
+            .map(|running| running.get(name).copied().unwrap_or_default())
+    };
     for pack in packs {
         for requirement in &pack.requires {
             let Check::Room {
-                cpu: c, memory: m, ..
+                cpu: c,
+                memory: m,
+                largest_pod,
             } = &requirement.check
             else {
                 continue;
             };
-            if there.contains(&pack.name.as_str()) {
-                left_out.push(pack.name.to_string());
+            let name = pack.name.as_str();
+            let (c, m) = (c.millis(), m.millis() / 1000);
+            // A pack whose largest pod runs, with none waiting, is there: a
+            // room counts the pods that an option turns on too.
+            let whole = match running(name) {
+                None => there.contains(&name),
+                Some(runs) => {
+                    !runs.waiting
+                        && largest_pod.as_ref().is_some_and(|pod| {
+                            runs.cpu_millis >= pod.cpu.millis()
+                                && runs.memory_bytes >= pod.memory.millis() / 1000
+                        })
+                }
+            };
+            let more = missing(c, m, running(name));
+            if whole || more == (0, 0) {
+                left_out.push(name.to_owned());
                 continue;
             }
-            let (c, m) = (c.millis(), m.millis() / 1000);
-            cpu_millis += c;
-            memory_bytes += m;
-            parts.push(format!("{} and {} for {}", cpu(c), memory(m), pack.name));
+            cpu_millis += more.0;
+            memory_bytes += more.1;
+            parts.push(format!("{} for {name}", asked(more, (c, m))));
             if !sources.contains(&requirement.source.as_str()) {
                 sources.push(&requirement.source);
             }
@@ -306,13 +345,11 @@ fn summed<'a>(
     };
     let workers = u128::from(size.replicas);
     let (worker_cpu, worker_memory) = (size.cpu.millis(), size.memory.millis() / 1000);
-    cpu_millis += workers * worker_cpu;
-    memory_bytes += workers * worker_memory;
-    let spent = format!(
-        "{} and {}",
-        cpu(workers * worker_cpu),
-        memory(workers * worker_memory)
-    );
+    let whole = (workers * worker_cpu, workers * worker_memory);
+    let more = missing(whole.0, whole.1, running(WORKER_POOL));
+    cpu_millis += more.0;
+    memory_bytes += more.1;
+    let spent = asked(more, whole);
     let workers = |by: &str| {
         format!(
             "{spent} for the worker pool, {} worker{} of {} and {}, as {by}",
@@ -322,15 +359,18 @@ fn summed<'a>(
             memory(worker_memory)
         )
     };
+    let sized = match pool {
+        Pool::Charter(_) => workers("the charter's allocations size it"),
+        Pool::Planned(_) => workers("the plan sizes it"),
+        Pool::Least => {
+            format!("{spent} for the worker pool at its least, one worker for AX's canary")
+        }
+    };
     // A platform whose workloads need no pool has one of no workers.
-    if size.replicas > 0 {
-        parts.push(match pool {
-            Pool::Charter(_) => workers("the charter's allocations size it"),
-            Pool::Planned(_) => workers("the plan sizes it"),
-            Pool::Least => {
-                format!("{spent} for the worker pool at its least, one worker for AX's canary")
-            }
-        });
+    if size.replicas > 0 && more == (0, 0) {
+        left_out.push("the worker pool".to_owned());
+    } else if size.replicas > 0 {
+        parts.push(sized);
     }
     for part in beside {
         cpu_millis += part.cpu_millis;
@@ -350,12 +390,16 @@ fn summed<'a>(
         [one] => format!(" besides {one}, which is there already"),
         several => format!(" besides {}, which are there already", listed(several)),
     };
-    let needs = format!(
-        "the platform needs {} and {}{besides}: {}",
-        cpu(cpu_millis),
-        memory(memory_bytes),
-        listed_parts(&parts)
-    );
+    let needs = if parts.is_empty() {
+        format!("the platform needs no more{besides}")
+    } else {
+        format!(
+            "the platform needs {} and {}{besides}: {}",
+            cpu(cpu_millis),
+            memory(memory_bytes),
+            listed_parts(&parts)
+        )
+    };
     let (status, mut reason) = room(cpu_millis, memory_bytes, &needs, observed);
     if size.estimated {
         reason.push_str(
@@ -377,6 +421,22 @@ fn summed<'a>(
         status,
         reason,
     }
+}
+
+/// What a part of `cpu_millis` and `memory_bytes` needs beyond what runs of
+/// it.
+fn missing(cpu_millis: u128, memory_bytes: u128, running: Option<Running>) -> (u128, u128) {
+    let running = running.unwrap_or_default();
+    (
+        cpu_millis.saturating_sub(running.cpu_millis),
+        memory_bytes.saturating_sub(running.memory_bytes),
+    )
+}
+
+/// `750m CPU and 1.0 GiB`, and `more` after it when some of `whole` runs.
+fn asked(more: (u128, u128), whole: (u128, u128)) -> String {
+    let beyond = if more == whole { "" } else { " more" };
+    format!("{} and {}{beyond}", cpu(more.0), memory(more.1))
 }
 
 /// Parts that each hold an "and" of their own: `a`, `a, and b`, or `a, b,
@@ -1513,6 +1573,118 @@ mod tests {
             "{}",
             one.reason
         );
+    }
+
+    /// The platform as it stands when Tenir alone was taken off: each pack's
+    /// pods, by pack, in millicores and MiB, and whether others wait.
+    fn runs(observed: Observations, parts: &[(&str, u128, u128, bool)]) -> Observations {
+        let running = parts
+            .iter()
+            .map(|(pack, cpu_millis, mib, waiting)| {
+                let runs = Running {
+                    cpu_millis: *cpu_millis,
+                    memory_bytes: mib << 20,
+                    waiting: *waiting,
+                };
+                ((*pack).to_owned(), runs)
+            })
+            .collect();
+        Observations {
+            running: Some(running),
+            ..observed
+        }
+    }
+
+    const SUBSTRATE: (&str, u128, u128, bool) = ("agent-substrate", 2310, 1824, false);
+    const AX: (&str, u128, u128, bool) = ("ax", 200, 384, false);
+
+    /// Installing Tenir again beside the platform it left: only Tenir's own
+    /// pods need room. The workers that run were counted twice, and the
+    /// install stopped on a cluster it had room on.
+    #[test]
+    fn workers_that_run_already_are_not_counted_again() {
+        let pool = onboard_pool();
+        let stood = [SUBSTRATE, AX, ("worker-pool", 2250, 3072, false)];
+        let judged = platform_room(
+            &release(),
+            &["agent-substrate", "ax"],
+            Some(&pool),
+            &runs(free(500, 1024), &stood),
+        );
+        assert_eq!(
+            (judged.status, judged.reason.as_str()),
+            (
+                Status::Met,
+                "500m CPU and 1.0 GiB are free, the platform needs 190m CPU and 576 MiB \
+                 besides agent-substrate, ax, and the worker pool, which are there already: \
+                 190m CPU and 576 MiB for tenir"
+            )
+        );
+        // And with Tenir there too, whose console and Slack are off.
+        let mut all = stood.to_vec();
+        all.push(("tenir", 100, 256, false));
+        let mut packs = release();
+        packs.pop();
+        packs.push(pack(
+            "tenir",
+            &format!(
+                "requires:\n  - {{ id: room, source: {ROOMS:?}, check: {{ room: {{ cpu: 190m, memory: 576Mi, largestPod: {{ name: tenir-keeper, cpu: 100m, memory: 256Mi }} }} }} }}\n"
+            ),
+        ));
+        let judged = platform_room(&packs, &[], Some(&pool), &runs(free(0, 0), &all));
+        assert_eq!(
+            (judged.status, judged.reason.as_str()),
+            (
+                Status::Met,
+                "0 CPU and 0 MiB are free, the platform needs no more besides \
+                 agent-substrate, ax, tenir, and the worker pool, which are there already"
+            )
+        );
+    }
+
+    /// A pool that must grow, or whose workers must, needs the difference.
+    #[test]
+    fn a_pool_that_must_grow_needs_the_difference() {
+        let pool = onboard_pool();
+        let one = [SUBSTRATE, AX, ("worker-pool", 750, 1024, false)];
+        let judged = |free: Observations| platform_room(&release(), &[], Some(&pool), &free);
+        let short = judged(runs(free(1_600, 4 << 10), &one));
+        assert_eq!(short.status, Status::NotMet, "{}", short.reason);
+        assert!(
+            short.reason.contains(
+                "the platform needs 1690m CPU and 2.6 GiB besides agent-substrate and ax, \
+                 which are there already: 190m CPU and 576 MiB for tenir, and \
+                 1500m CPU and 2.0 GiB more for the worker pool, 3 workers of 750m CPU and 1.0 GiB"
+            ),
+            "{}",
+            short.reason
+        );
+        assert_eq!(judged(runs(free(1_690, 4 << 10), &one)).status, Status::Met);
+    }
+
+    /// Only what has a node is there. A half-installed pack still needs what
+    /// did not start, and a pod that waits is no room taken.
+    #[test]
+    fn a_pack_whose_pods_wait_still_needs_their_room() {
+        let half = [("agent-substrate", 300, 768, true), AX];
+        let judged = platform_room(
+            &release(),
+            &["agent-substrate", "ax"],
+            None,
+            &runs(free(2_000, 8 << 10), &half),
+        );
+        assert_eq!(judged.status, Status::NotMet, "{}", judged.reason);
+        assert!(
+            judged
+                .reason
+                .contains("2010m CPU and 1.0 GiB more for agent-substrate"),
+            "{}",
+            judged.reason
+        );
+        // An empty cluster needs all of it, as before.
+        let empty = platform_room(&release(), &[], None, &runs(free(12_000, 16 << 10), &[]));
+        let before = platform_room(&release(), &[], None, &free(12_000, 16 << 10));
+        assert_eq!(empty.reason, before.reason);
     }
 
     /// A quarter of a GiB shows as it is; anything else to a tenth.

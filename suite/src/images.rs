@@ -111,15 +111,87 @@ pub fn copy_all(copies: &[mirror::Copy]) -> anyhow::Result<()> {
         if present.is_some() && present == pinned {
             continue;
         }
-        crane(&["copy", &copy.from, &to])?;
-        println!("  copied {} to {}", copy.from, copy.to);
+        let sources = sources(&copy.from);
+        let from = copy_from_one_of(&sources, &to)?;
+        println!("  copied {from} to {}", copy.to);
     }
     Ok(())
 }
 
+/// Where an image can be read. Docker's own images stand in three public
+/// registries under the same digests, each with a limit of its own on what
+/// one address may read, and GitHub's machines share their addresses with
+/// others. An image pinned by its digest is the same image from any of them.
+fn sources(from: &str) -> Vec<String> {
+    const LIBRARIES: [&str; 3] = [
+        "public.ecr.aws/docker/library/",
+        "mirror.gcr.io/library/",
+        "docker.io/library/",
+    ];
+    let mut sources = vec![from.to_owned()];
+    let bare = LIBRARIES
+        .iter()
+        .find_map(|library| from.strip_prefix(library))
+        .or_else(|| (!from.contains('/')).then_some(from));
+    if let Some(image) = bare
+        && image.contains("@sha256:")
+    {
+        let others = LIBRARIES.iter().map(|library| format!("{library}{image}"));
+        sources.extend(others.filter(|other| other != from));
+    }
+    sources
+}
+
+/// Copies the image from the first of its sources that gives it, and asks all
+/// of them again after a pause. Gives the source.
+fn copy_from_one_of<'a>(sources: &'a [String], to: &str) -> anyhow::Result<&'a str> {
+    let mut refusals = Vec::new();
+    for pause in [0, 20, 60] {
+        std::thread::sleep(std::time::Duration::from_secs(pause));
+        refusals.clear();
+        for from in sources {
+            match crane(&["copy", from, to]) {
+                Ok(_) => return Ok(from),
+                Err(e) => {
+                    let said = format!("{e:#}");
+                    let last = said.lines().last().unwrap_or_default();
+                    println!("  not copied from {from}: {last}");
+                    let host = from.split('/').next().unwrap_or(from);
+                    // The registry's own words come last.
+                    let word = last.rsplit(": ").next().unwrap_or(last);
+                    refusals.push(format!("{host} says {word}"));
+                }
+            }
+        }
+    }
+    let image = sources[0].split('@').next().unwrap_or(&sources[0]);
+    bail!(
+        "the image {image} could not be copied: {}",
+        refusals.join(", ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{endpoint, renamed};
+    use super::{endpoint, renamed, sources};
+
+    #[test]
+    fn dockers_own_images_are_read_from_three_registries() {
+        assert_eq!(
+            sources("public.ecr.aws/docker/library/redis:8@sha256:ef21"),
+            [
+                "public.ecr.aws/docker/library/redis:8@sha256:ef21",
+                "mirror.gcr.io/library/redis:8@sha256:ef21",
+                "docker.io/library/redis:8@sha256:ef21",
+            ]
+        );
+        assert_eq!(sources("postgres:18@sha256:9a8a").len(), 4);
+        // Without a digest another registry may hold another image, and
+        // anything else stands in one place.
+        for alone in ["postgres:18", "quay.io/argoproj/argocd:v3@sha256:296e"] {
+            assert_eq!(sources(alone), [alone]);
+        }
+    }
 
     /// This machine copies to, and reads, the registry the charters name
     /// under its address on the cluster's network by its own name for it,

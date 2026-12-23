@@ -14,6 +14,7 @@ use base64::Engine as _;
 use reqwest::Method;
 use serde_json::{Value, json};
 use tenir_record::Snapshot;
+use tenir_record::platform::Platform;
 
 use super::gh::GitHub;
 
@@ -261,6 +262,35 @@ impl Record {
         since: Option<jiff::Timestamp>,
     ) -> anyhow::Result<Snapshot> {
         let cluster = &self.cluster;
+        let mut snapshot = self
+            .read(|path| {
+                path == format!("charter/{cluster}.yaml")
+                    || path == format!("platform/{cluster}/platform.yaml")
+                    || path.starts_with("decisions/")
+                    || path.starts_with(&format!("workloads/{team}/{name}/"))
+                    || path.starts_with(&format!("changelog/{cluster}/build-{cluster}-"))
+                    || path.starts_with(&format!("changelog/{cluster}/prove-{team}-{name}-"))
+            })
+            .await?;
+        if let Some(since) = since {
+            snapshot
+                .changelog
+                .retain(|_, entry| entry.opened_at.as_jiff() >= since);
+        }
+        Ok(snapshot)
+    }
+
+    /// The cluster's platform on `main`: what is built, what a change under
+    /// way moves, and which agents serve. `None` before anything is built.
+    pub async fn platform(&self) -> anyhow::Result<Option<Platform>> {
+        let file = format!("platform/{}/platform.yaml", self.cluster);
+        let snapshot = self.read(|path| path == file).await?;
+        Ok(snapshot.platforms.into_values().next())
+    }
+
+    /// The files of the record on `main` whose path is `wanted`, read at one
+    /// commit.
+    async fn read(&self, wanted: impl Fn(&str) -> bool) -> anyhow::Result<Snapshot> {
         let tree = self
             .github
             .expect(
@@ -270,14 +300,6 @@ impl Record {
                 &[200],
             )
             .await?;
-        let wanted = |path: &str| {
-            path == format!("charter/{cluster}.yaml")
-                || path == format!("platform/{cluster}/platform.yaml")
-                || path.starts_with("decisions/")
-                || path.starts_with(&format!("workloads/{team}/{name}/"))
-                || path.starts_with(&format!("changelog/{cluster}/build-{cluster}-"))
-                || path.starts_with(&format!("changelog/{cluster}/prove-{team}-{name}-"))
-        };
         let mut files = BTreeMap::new();
         for entry in tree["tree"].as_array().into_iter().flatten() {
             let (Some(path), Some(sha)) = (entry["path"].as_str(), entry["sha"].as_str()) else {
@@ -305,18 +327,13 @@ impl Record {
                 .with_context(|| format!("reading {path} on main"))?;
             files.insert(path.to_owned(), bytes);
         }
-        let (mut snapshot, errors) = Snapshot::from_files(files);
+        let (snapshot, errors) = Snapshot::from_files(files);
         if !errors.is_empty() {
             let errors: Vec<String> = errors.iter().take(5).map(ToString::to_string).collect();
             anyhow::bail!(
                 "the record on main does not read, and the keeper stops until it is fixed: {}",
                 errors.join("; ")
             );
-        }
-        if let Some(since) = since {
-            snapshot
-                .changelog
-                .retain(|_, entry| entry.opened_at.as_jiff() >= since);
         }
         Ok(snapshot)
     }

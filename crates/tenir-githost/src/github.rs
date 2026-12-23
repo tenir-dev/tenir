@@ -1007,8 +1007,9 @@ pub async fn open_as_person(
     ))
 }
 
-/// Approves a pull request in a person's name, with their token. On their
-/// own pull request GitHub takes no approval, and nothing is done.
+/// Approves a pull request in a person's name, with their token. Whether
+/// GitHub took the approval: on their own pull request it takes none, and
+/// nothing is done.
 pub async fn approve_as_person(
     api: &str,
     owner: &str,
@@ -1016,7 +1017,7 @@ pub async fn approve_as_person(
     token: &str,
     number: u64,
     body: &str,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let client = Octocrab::builder()
         .base_uri(api)
         .map_err(host)?
@@ -1030,8 +1031,10 @@ pub async fn approve_as_person(
         )
         .await;
     match approved {
-        Ok(_) => Ok(()),
-        Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 422 => Ok(()),
+        Ok(_) => Ok(true),
+        Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 422 => {
+            Ok(false)
+        }
         Err(e) => Err(host(e)),
     }
 }

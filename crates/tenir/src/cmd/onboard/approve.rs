@@ -215,6 +215,37 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    /// From what the state holds, with the person's own sign-in.
+    pub async fn of(
+        state: &super::state::State,
+        api: &str,
+        cluster: &str,
+        team: &str,
+    ) -> anyhow::Result<Self> {
+        let (Some(record), Some(verify), Some(tenir)) =
+            (&state.record, &state.apps.verify, &state.apps.tenir)
+        else {
+            anyhow::bail!("the record repository and the two apps are not made yet");
+        };
+        let sign_in = crate::cmd::login::identity().await?;
+        Ok(Self {
+            record: Record {
+                github: super::gh::GitHub::signed_in(api, &sign_in).await?,
+                repository: record.repository.clone(),
+                login: sign_in.login,
+                verify_app: verify.id,
+                cluster: cluster.to_owned(),
+            },
+            bot: format!("{}[bot]", tenir.slug),
+            team: team.to_owned(),
+            since: state
+                .done
+                .get(super::plan::StepId::Preflight.name())
+                .map(|d| d.at),
+            keeper: state.keeper.clone(),
+        })
+    }
+
     async fn snapshot(&self) -> anyhow::Result<Snapshot> {
         self.record.snapshot(&self.team, NAME, self.since).await
     }

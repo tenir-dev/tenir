@@ -12,7 +12,8 @@
 //! `TENIR_TEST_TENIR_IMAGE` a Tenir image with this checkout's wrap,
 //! `TENIR_TEST_WORKLOAD_IMAGE` the workload's image pinned by digest,
 //! `TENIR_TEST_REGISTRY_PATH` the charter's registry and
-//! `TENIR_TEST_WRAP_ENDPOINT` where pods reach it.
+//! `TENIR_TEST_WRAP_ENDPOINT` and `TENIR_TEST_HOST_ENDPOINT` where the trial's
+//! Jobs and this machine reach a registry, as in `trial_live.rs`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -228,7 +229,11 @@ async fn an_accepted_workload_is_placed_after_ops_approve_its_new_team() {
     let kube = Path::new(&kubeconfig);
     let mut settings = TrialSettings::new(tenir, ax.clone());
     settings.job_ax = "http://ax-server.ax-system.svc:8080".into();
-    settings.job_endpoints = vec![endpoint.parse().unwrap()];
+    let endpoints = |list: &str| list.split(',').map(|e| e.parse().unwrap()).collect();
+    settings.job_endpoints = endpoints(&endpoint);
+    if let Some(here) = var("TENIR_TEST_HOST_ENDPOINT") {
+        settings.endpoints = endpoints(&here);
+    }
     let trials = ClusterTrials {
         reader: Reader::from_kubeconfig(kube, Some(&context)).await.unwrap(),
         writer: Writer::from_kubeconfig(kube, Some(&context), Scope::tenir())

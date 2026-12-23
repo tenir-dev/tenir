@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use tenir_api::host::{self, GitHub};
+use tenir_api::said::Said;
 use tenir_githost::NewChange;
 use tenir_githost::local::LocalHost;
 use tenir_record::Snapshot;
@@ -90,24 +91,22 @@ impl Session {
         }
     }
 
-    /// Opens the change in the person's name. On this machine it merges
-    /// once the gate has passed. On GitHub it waits for the gate, and the
-    /// person merges it then: Tenir merges only its own pull requests.
-    pub fn open(&self, change: NewChange) -> anyhow::Result<String> {
-        match &self.host {
+    /// Opens the change in the person's name, and says what is so then. On
+    /// this machine it merges once the gate has passed, so it is done. On
+    /// GitHub nothing has changed yet: the person merges it once the gate
+    /// has passed, since Tenir merges only its own pull requests.
+    pub fn open(&self, change: NewChange, said: &Said) -> anyhow::Result<String> {
+        let lines = match &self.host {
             Host::Local(local) => {
                 let opened = self.block_on(host::open_local(local, self.login.as_str(), change))?;
-                Ok(format!("pull request #{} merged", opened.number))
+                said.merged(opened.number, None)
             }
             Host::GitHub(github) => {
                 let opened = self.block_on(github.open(&change))?;
-                Ok(format!(
-                    "pull request #{}: {}. Merge it once the gate has passed: Tenir merges only its own pull requests",
-                    opened.number,
-                    opened.url.unwrap_or_default()
-                ))
+                said.asked(opened.number, opened.url.as_deref())
             }
-        }
+        };
+        Ok(lines.join("\n"))
     }
 
     /// Opens the change in the person's name, and leaves it open.

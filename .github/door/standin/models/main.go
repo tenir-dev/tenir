@@ -54,7 +54,9 @@ func check(ok bool, what string, args ...any) {
 		word = "FAILED"
 		failures++
 	}
-	fmt.Printf("%s: %s\n", word, fmt.Sprintf(what, args...))
+	// A pod's answer holds the prompt it was sent, and a line of half a
+	// megabyte holds up the log of the job for minutes.
+	fmt.Printf("%s: %.2000s\n", word, fmt.Sprintf(what, args...))
 }
 
 type call struct {
@@ -882,7 +884,11 @@ func (w *world) variants() []variant {
 				time.Sleep(500 * time.Millisecond)
 				c := chat
 				c.client, c.long = w.client2, longPrompt
-				refused(name+", one has no second try", w.send(c), 503, "no_pod_ready")
+				// The refused connection sometimes comes back before more of
+				// the prompt arrived than is kept without the limit. That
+				// request has a second try, so one alone proves nothing.
+				answers := tally(w.many(40, c), byPod)
+				check(answers["503"] > 0, "%s, one can have no second try: %v", name, answers)
 				_ = errors.Join(older.pods[0].start(), newer.pods[0].start())
 			},
 		},
