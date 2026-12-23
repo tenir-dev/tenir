@@ -4,10 +4,12 @@
 //! `tenir run <workload>` asks the keeper to start a run of the workload
 //! from its CronJob, and `tenir runs <workload>` lists its recent runs with
 //! their results, and the runs of its latest proof, which are its
-//! scenarios' and not its own. Both reach the keeper through a port-forward, such as
+//! scenarios' and not its own; with `--log <run>`, it prints the end of that
+//! run's log. Both reach the keeper through a port-forward, such as
 //! `kubectl -n tenir-system port-forward deploy/tenir-keeper 8080`. Until
 //! Tenir signs people in, whoever may port-forward to the keeper may use them.
 
+use std::io::IsTerminal as _;
 use std::process::ExitCode;
 
 use anyhow::{Context, anyhow};
@@ -40,6 +42,11 @@ pub struct Runs {
     /// the runs of its scenarios, or null.
     #[arg(long)]
     pub json: bool,
+    /// Print the end of the log of this run of the workload's own, as the
+    /// task printed it: at most 20 lines and 4 KiB, through the secret
+    /// filter, with AX's runner's record of the exit last.
+    #[arg(long, value_name = "RUN", conflicts_with = "json")]
+    pub log: Option<String>,
 }
 
 /// The workload's runs, under the keeper's address.
@@ -174,6 +181,38 @@ fn listed(workload: &str, runs: &[RunSummary], proof: Option<&Proof>) -> String 
     out
 }
 
+/// The end of a run's log, as `tenir runs --log` prints it.
+fn log_of(workload: &str, runs: &[RunSummary], run: &str) -> anyhow::Result<String> {
+    let found = runs.iter().find(|r| r.job == run).ok_or_else(|| {
+        anyhow!("{workload} has no run {run} of its own on the cluster; tenir runs {workload} lists those it has, and a proof's runs keep no log")
+    })?;
+    match &found.result {
+        Some(result) => Ok(result.log_tail.clone()),
+        None if ["waiting", "running"].contains(&found.state.as_str()) => Err(anyhow!(
+            "{run} is {}, and its log comes once it has ended",
+            found.state
+        )),
+        None => Err(anyhow!("{run} {} and left no log", found.state)),
+    }
+}
+
+/// A log for a terminal: a control character in it other than a tab or the
+/// end of a line shows as `^[` and the like, so that what a task printed
+/// moves no cursor and sets no title.
+fn for_terminal(log: &str) -> String {
+    let mut out = String::with_capacity(log.len());
+    for c in log.chars() {
+        match c {
+            '\t' | '\n' => out.push(c),
+            '\0'..='\x1f' => out.extend(['^', char::from(c as u8 + b'@')]),
+            '\x7f' => out.push_str("^?"),
+            c if c.is_control() => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The answer as `tenir runs --json` prints it.
 fn as_json(workload: &str, runs: Value, proof: Option<Value>) -> Value {
     json!({ "workload": workload, "runs": runs, "proof": proof })
@@ -239,6 +278,15 @@ pub fn runs(args: &Runs) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let runs: Vec<RunSummary> = serde_json::from_value(body).context("the keeper's answer")?;
+    if let Some(run) = &args.log {
+        let log = log_of(&args.workload, &runs, run)?;
+        if std::io::stdout().is_terminal() {
+            println!("{}", for_terminal(&log));
+        } else {
+            println!("{log}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let proof: Option<Proof> = proof
         .map(serde_json::from_value)
         .transpose()
@@ -323,6 +371,29 @@ mod tests {
         assert_eq!(lines[2], "", "{out}");
         assert!(lines[3].starts_with("Its proof passed on"), "{out}");
         assert!(lines[4].starts_with("PROOF'S RUN"), "{out}");
+    }
+
+    /// `--log` prints the lines as the task printed them, and says why when
+    /// there is none.
+    #[test]
+    fn the_log_of_a_run_is_what_the_task_printed() {
+        let log = "status 200\n{\"id\":\"x\",\"starts\":1}\n  indented\ttab\n\u{1b}[31mred";
+        let mut result = tenir_keeper::run::RunResult::missing("growth/echo", "x", String::new());
+        result.log_tail = log.into();
+        let runs: Vec<RunSummary> = serde_json::from_value(json!([
+            { "job": "echo-1", "started": null, "state": "succeeded", "result": result },
+            { "job": "echo-2", "started": null, "state": "running", "result": null },
+        ]))
+        .unwrap();
+        let printed = log_of("growth/echo", &runs, "echo-1").unwrap();
+        assert_eq!(printed, log);
+        assert_eq!(for_terminal(&printed), log.replace('\u{1b}', "^["));
+        let why = |run| log_of("growth/echo", &runs, run).unwrap_err().to_string();
+        assert_eq!(
+            why("echo-2"),
+            "echo-2 is running, and its log comes once it has ended"
+        );
+        assert!(why("echo-3").starts_with("growth/echo has no run echo-3 of its own"));
     }
 
     /// `--json` carries the same: the workload's own runs and its proof.

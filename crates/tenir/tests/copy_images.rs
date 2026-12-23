@@ -21,12 +21,17 @@ fn copy_images(args: &[&str]) -> Output {
 }
 
 /// Every image under `images:` in the packs' files, as the quickstart read
-/// them with `sed`.
+/// them with `sed`, but those of the packs that only models need.
 fn pinned_in_the_packs() -> BTreeSet<String> {
     let packs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs");
     let mut found = BTreeSet::new();
     for entry in std::fs::read_dir(&packs).expect("the packs") {
-        let file = entry.expect("an entry").path().join("pack.yaml");
+        let entry = entry.expect("an entry");
+        let name = entry.file_name();
+        if tenir_packs::index::MODELS.contains(&name.to_str().expect("a name")) {
+            continue;
+        }
+        let file = entry.path().join("pack.yaml");
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };

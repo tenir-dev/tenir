@@ -61,8 +61,8 @@ fn identity(name: &str) -> Identity {
     }
 }
 
-/// Argo CD, as the keeper sees it: two applications that apply the commit
-/// they are pinned to.
+/// Argo CD, as the keeper sees it: applications that apply the commit they
+/// are pinned to. One that it does not hold is missing.
 #[derive(Clone, Default)]
 struct Argo {
     at: Arc<Mutex<BTreeMap<String, String>>>,
@@ -107,7 +107,7 @@ impl GitOpsEngine for Argo {
     }
 
     async fn target(&self, app: &AppRef) -> Result<Target, tenir_cluster::Error> {
-        if self.missing {
+        if self.missing || !self.at.lock().unwrap().contains_key(&app.name) {
             return Err(tenir_cluster::Error::Missing(format!(
                 "application {}/{}",
                 app.namespace, app.name
@@ -163,11 +163,16 @@ fn over(name: &str, argo: impl Fn(&str) -> Argo) -> Setup {
 
 /// The same, with the check that `gate` is.
 fn with_gate(name: &str, argo: impl Fn(&str) -> Argo, gate: Box<GateFn>) -> Setup {
-    let dir = TempDir::new().unwrap();
     let files = tree(&fixtures().join("records/trees").join(name));
+    of_files(&files, argo, gate)
+}
+
+/// The same, of a record's files.
+fn of_files(files: &Files, argo: impl Fn(&str) -> Argo, gate: Box<GateFn>) -> Setup {
+    let dir = TempDir::new().unwrap();
     let host = LocalHost::create(
         dir.path(),
-        &files,
+        files,
         "tenir[bot]",
         identity("tenir[bot]"),
         gate,
@@ -308,6 +313,40 @@ async fn a_passing_commit_is_applied() {
             ("tenir-system".to_owned(), good.clone()),
             ("tenir-apps".to_owned(), good.clone()),
         ]
+    );
+}
+
+/// A platform that can serve a model has a third application, which the
+/// keeper pins as it does the other two.
+#[tokio::test]
+async fn the_models_application_is_pinned_where_there_is_one() {
+    let setup = over("lab", |first| {
+        let argo = Argo::pinned_to(first);
+        argo.at
+            .lock()
+            .unwrap()
+            .insert("tenir-models".into(), "main".into());
+        argo
+    });
+    setup.keeper.tick().await;
+    assert_eq!(
+        setup.argo.pins(),
+        [("tenir-models".to_owned(), setup.first.clone())]
+    );
+}
+
+/// Once the record holds a model, an application that is gone is an error,
+/// as it is for the other two: nothing would apply the model.
+#[tokio::test]
+async fn a_missing_models_application_is_an_error_once_the_record_holds_a_model() {
+    let mut files = tree(&fixtures().join("records/trees/lab"));
+    let model = "platform/lab/models/support/assistant/version.yaml";
+    files.insert(model.into(), Some(b"kind: LLMInferenceService\n".to_vec()));
+    let setup = of_files(&files, Argo::pinned_to, Box::new(|_| Gate::Passed));
+    let status = setup.keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Failed { error, .. } if error.contains("argocd/tenir-models")),
+        "{status:?}"
     );
 }
 

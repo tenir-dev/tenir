@@ -639,7 +639,7 @@ shown_run() {
   printf '%s $ %s\n' "$(date -u +%H:%M:%SZ)" "${shown}" >>"${agent_log}"
   bounded "${limit}" "$@" >"${agent_out}" 2>&1 </dev/null
   code=$?
-  sed 's/^/  | /' "${agent_out}" | log_safe >>"${agent_log}"
+  sed 's/^/  | /' "${agent_out}" >>"${agent_log}"
   printf '  (ended with %s after %s)\n' "${code}" "$(took $(($(date +%s) - began)))" >>"${agent_log}"
   ((code != 124)) || echo "  (stopped after ${limit}s)" >>"${agent_log}"
   return "${code}"
@@ -668,19 +668,12 @@ t_run() {
   printf '%s (the test) $ %s\n' "$(date -u +%H:%M:%SZ)" "${shown}" >>"${agent_log}"
   bounded "${limit}" "$@" >"${agent_out}" 2>&1 </dev/null
   code=$?
-  sed 's/^/  | /' "${agent_out}" | log_safe >>"${agent_log}"
+  sed 's/^/  | /' "${agent_out}" >>"${agent_log}"
   printf '  (ended with %s after %s)\n' "${code}" "$(took $(($(date +%s) - began)))" >>"${agent_log}"
   return "${code}"
 }
-# What goes into a log, with an image named by its digest kept apart from a
-# URL before it on the same line: the secret filter's rule for a password in
-# a URL (crates/tenir-secrets/src/additional_rules.toml,
-# url-embedded-passwords) reads "https://<host>/<path>:<tag>@sha256:…" with
-# no space between as one. A space before the digest's @ breaks that, and
-# changes nothing a person reads.
-log_safe() { sed '/:\/\//s/@sha256:/ @sha256:/g'; }
 # A note in the step's log.
-note_log() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*" | log_safe >>"${agent_log}"; }
+note_log() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*" >>"${agent_log}"; }
 # GitHub's answer to the path $1, read by the test into $2.
 gh_read() { bounded 60 gh api "$1" >"$2" 2>"${ad}/gh.err"; }
 # Why the step fails, said once.
@@ -728,7 +721,7 @@ person_change() {
         continue
       fi
       note_log "the person's ${path}, as it goes in:"
-      sed 's/^/  > /' "${file}" | log_safe >>"${agent_log}"
+      sed 's/^/  > /' "${file}" >>"${agent_log}"
       shown_run 60 "gh api -X PUT repos/${record}/contents/${path} (the file above, on ${head})" \
         gh api -X PUT "repos/${record}/contents/${path}" -f "message=${title}" -f "branch=${head}" \
         -f "content=$(base64 <"${file}" | tr -d '\n')" ${blob:+-f "sha=${blob}"} --silent ||
@@ -862,9 +855,9 @@ status_of() {
   first=$(head -n 1 "${file}.new")
   if [[ ${first} != "$(head -n 1 "${file}" 2>/dev/null)" ]]; then
     say "the person types: tenir status ${w}"
-    say "  | $(log_safe <<<"${first}")"
+    say "  | ${first}"
     printf '%s $ tenir status %s\n' "$(date -u +%H:%M:%SZ)" "${w}" >>"${agent_log}"
-    sed 's/^/  | /' "${file}.new" | log_safe >>"${agent_log}"
+    sed 's/^/  | /' "${file}.new" >>"${agent_log}"
   fi
   mv -f "${file}.new" "${file}"
   status_split "${w}" "${file}"
@@ -1079,8 +1072,8 @@ wait_card() {
 
 # Tenir's card ${ad}/card-$1.md, kept in the step's log and beside it.
 keep_card() {
-  sed 's/^/  > /' "${ad}/card-$1.md" | log_safe >>"${agent_log}"
-  log_safe <"${ad}/card-$1.md" >"${agent_logs}/card-$1.md"
+  sed 's/^/  > /' "${ad}/card-$1.md" >>"${agent_log}"
+  cp "${ad}/card-$1.md" "${agent_logs}/card-$1.md"
 }
 
 # The open declaration of the workload $1 (declare/<team>/<name>): its
@@ -1240,7 +1233,7 @@ EOF
     done
   } >"${ad}/callers.yaml"
   note_log "the callers' pods, as the person writes them:"
-  sed 's/^/  > /' "${ad}/callers.yaml" | log_safe >>"${agent_log}"
+  sed 's/^/  > /' "${ad}/callers.yaml" >>"${agent_log}"
   p_kubectl 120 apply -f "${ad}/callers.yaml" || { no "applying the callers' pods: $(tail -n 1 "${agent_out}")"; return; }
   p_kubectl 330 -n "${agent_callers}" wait --for=condition=Ready pod/caller-a pod/stranger --timeout=300s ||
     { no "the callers' pods are not ready within 5m: $(tail -n 1 "${agent_out}")"; return; }
@@ -1437,7 +1430,7 @@ agent_task() {
       note_log "the declaration holds the drafted file with ${team}/notes in its reach already"
     else
       note_log "the person copies the drafted file from the card, names ${team}/notes in its reach.agents, and pushes it:"
-      sed 's/^/  > /' "${ad}/caller-declared.new" | log_safe >>"${agent_log}"
+      sed 's/^/  > /' "${ad}/caller-declared.new" >>"${agent_log}"
       shown_run 60 "gh api -X PUT repos/${record}/contents/${path} (the file above, on declare/${team}/caller)" \
         gh api -X PUT "repos/${record}/contents/${path}" -f "message=${caller} reaches ${team}/notes" \
         -f "branch=declare/${team}/caller" -f "content=$(base64 <"${ad}/caller-declared.new" | tr -d '\n')" -f "sha=${blob}" --silent ||
@@ -1468,8 +1461,8 @@ agent_task() {
   p_tenir 120 runs "${caller}" || true
   note_log "the run ${job}: ${run_state}, exit ${code}; what it printed:"
   sed '1d; s/^/  > /' <<<"${lines}" >>"${agent_log}"
-  # fixtures/agents/caller/agent prints "status <code>", then "body:
-  # <answer>", and exits 0 only on an answer 2xx. The keeper keeps the last
+  # fixtures/agents/caller/agent prints "status <code>", then the answer, a
+  # line of JSON, and exits 0 only on an answer 2xx. The keeper keeps the last
   # 20 lines of the task's log, from the worker pool's log, which can lose
   # lines (crates/tenir-keeper/src/run.rs, tail): the run passes on its exit
   # code 0, and fails on a status line that is not 200.
@@ -1479,7 +1472,7 @@ agent_task() {
     return
   fi
   if grep -qx 'status 200' <<<"${lines}"; then
-    agent_note[8]="the run ${job}: status 200, $(grep -m 1 '^body: ' <<<"${lines}" | cut -c1-120)"
+    agent_note[8]="the run ${job}: status 200, $(grep -m 1 '^{' <<<"${lines}" | cut -c1-120)"
   else
     agent_note[8]="the run ${job} exited 0, which the caller does only on an answer 2xx; its log as the keeper kept it holds no status line"
   fi
@@ -1661,7 +1654,7 @@ for p in json.load(open(sys.argv[1])):
     bounded 60 "${kube[@]}" describe nodes 2>&1 | sed -n '/^Name:/p;/^Allocatable:/,/^System Info:/p;/^Allocated resources:/,/^Events:/p'
     echo "== the keeper's last lines"
     bounded 60 "${kube[@]}" -n tenir-system logs deploy/tenir-keeper --tail=150 2>&1
-  } </dev/null | log_safe >"${file}"
+  } </dev/null >"${file}"
   say "  what a person would look at: ${file}"
 }
 

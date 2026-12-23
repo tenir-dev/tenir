@@ -101,7 +101,13 @@ pub fn verdict_as_if_models_were_served(
     // What the head's markers are, which needs the packs: a marker at its
     // component's version is the keeper's settings change's alone.
     let markers = crate::settings::settings_markers(head.snapshot, packs);
-    let head_errors: Vec<RecordError> = head.errors.iter().cloned().chain(markers).collect();
+    let head_errors: Vec<RecordError> = head
+        .errors
+        .iter()
+        .cloned()
+        .chain(markers)
+        .chain(crate::models::refusals(head.snapshot))
+        .collect();
     let errors: Vec<RevisionError> = [("base", base.errors), ("head", head_errors.as_slice())]
         .into_iter()
         .flat_map(|(revision, errors)| {

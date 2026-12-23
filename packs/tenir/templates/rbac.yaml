@@ -55,6 +55,25 @@ rules:
       - storage.k8s.io
     resources: ["*"]
     verbs: [get, list, watch]
+{%- if "kserve" in installed %}
+  # What a model is served with, by name: other kinds of these groups, such as
+  # KEDA's TriggerAuthentication, can hold a credential.
+  - apiGroups: [cert-manager.io]
+    resources: [certificates, issuers]
+    verbs: [get, list, watch]
+  - apiGroups: [inference.networking.k8s.io]
+    resources: [inferencepools]
+    verbs: [get, list, watch]
+  - apiGroups: [keda.sh]
+    resources: [scaledobjects]
+    verbs: [get, list, watch]
+  - apiGroups: [llm-d.ai]
+    resources: [inferenceobjectives]
+    verbs: [get, list, watch]
+  - apiGroups: [serving.kserve.io]
+    resources: [llminferenceserviceconfigs, llminferenceservices]
+    verbs: [get, list, watch]
+{%- endif %}
   - nonResourceURLs: [/version, /api, /api/*, /apis, /apis/*]
     verbs: [get]
 ---

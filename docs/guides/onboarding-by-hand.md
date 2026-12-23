@@ -105,7 +105,7 @@ If you have no cluster and you are on a laptop, kind is one way to have one. Age
 
 > `tenir onboard discover` reports the same preflight among its findings, and `tenir onboard`'s step `preflight` stops on a requirement that is not met.
 
-`tenir preflight` reads what the cluster offers and judges it against what every pack in this release needs. It only reads. `--registry` names the registry path Tenir pushes the images it builds to, and `--push-secret` and `--read-secret` the Secrets you made for it. Preflight checks that each is in `tenir-system`, from its metadata alone, and asks the registry for a pull as anyone, which never decides. The snapshot flags give the bucket as Agent Substrate names it: preflight checks that `storage.snapshotLocation` is given and that the Secret is in `ate-system`, from its metadata alone. It asks the bucket nothing: the first snapshot that Agent Substrate writes shows that the store works.
+`tenir preflight` reads what the cluster offers and judges it against what the platform needs. It only reads. `--registry` names the registry path Tenir pushes the images it builds to, and `--push-secret` and `--read-secret` the Secrets you made for it. Preflight checks that each is in `tenir-system`, from its metadata alone, and asks the registry for a pull as anyone, which never decides. The snapshot flags give the bucket as Agent Substrate names it: preflight checks that `storage.snapshotLocation` is given and that the Secret is in `ate-system`, from its metadata alone. It asks the bucket nothing: the first snapshot that Agent Substrate writes shows that the store works.
 
 ```bash
 FLAGS="--context lab-context --registry registry.example.com/acme/agents
