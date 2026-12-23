@@ -1716,6 +1716,24 @@ mod tests {
             "Tenir installs nothing on this cluster as it is: the charter pins kserve at v0.20.0, \
              and this release serves models with v0.21.0 alone"
         );
+        // One that ran out holds nothing.
+        charter.pins[0].until =
+            Some(serde_json::from_value(serde_json::json!("2026-01-31")).expect("a date"));
+        assert!(line(&charter, |_| {}).starts_with("Tenir installs cert-manager"));
+        // A Prometheus of Tenir's that the charter no longer asks for is none
+        // that Tenir uses.
+        let mut named = charter.clone();
+        named.must_reuse.prometheus = Some(
+            tenir_record::values::PrometheusAddress::parse("http://prometheus.monitoring:9090")
+                .expect("an address"),
+        );
+        let mut seen = nothing_for_models();
+        seen.application = true;
+        let left = with_namespaces(&named, seen, &["tenir-prometheus"]);
+        assert!(
+            left.starts_with("Tenir installs cert-manager") && !left.contains("Prometheus"),
+            "{left}"
+        );
         charter.pins.clear();
         charter.must_reuse.gitops =
             Some(serde_json::from_value(serde_json::json!("argo-cd")).expect("an engine"));

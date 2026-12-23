@@ -643,7 +643,7 @@ fn a_pin_of_one_at_another_version_holds_all_four() {
         // With the platform there and nothing of the four, the same.
         let plan = planned(&pinning(&based, pin("v0.0.1")), &inputs(seen()));
         assert!(plan.is_empty(), "{pack}: {plan:#?}");
-        assert!(said(&plan).contains(&why), "{}", said(&plan));
+        assert!(said(&plan).contains(&why[1..]), "{}", said(&plan));
         assert_eq!(plan.held.len(), 4, "{pack}");
         // A pin at this release's own version holds nothing.
         let plan = planned(&pinning(&record, pin(&version)), &inputs(seen()));

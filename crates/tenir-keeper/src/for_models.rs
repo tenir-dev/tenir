@@ -145,6 +145,11 @@ impl Turn {
         }
         self.last = Some(at);
     }
+
+    /// Whether the keeper has looked for less than `within`.
+    fn young(&self, within: Duration, at: Timestamp) -> bool {
+        self.again.is_some_and(|again| !past(again, within, at))
+    }
 }
 
 /// Whether an open pull request for models is still what the record leads
@@ -185,10 +190,10 @@ where
     /// again, since the keeper has looked at it for less than that.
     pub(crate) fn models_waited(&self, entry: &str, at: Timestamp) -> bool {
         plan::of_models(entry)
-            && self.models_turn.lock().is_ok_and(|turn| {
-                turn.again
-                    .is_some_and(|again| !past(again, self.apply_within, at))
-            })
+            && self
+                .models_turn
+                .lock()
+                .is_ok_and(|turn| turn.young(self.apply_within, at))
     }
 
     /// The models' part of a tick: `open`, its pull request that waits, then
@@ -436,6 +441,29 @@ mod tests {
         ] {
             assert_eq!(plan::of_models(entry), models, "{entry}");
         }
+    }
+
+    /// While the rest of the platform is under change nobody looks at a step
+    /// for models, and that time is none of what it has to be applied in.
+    #[test]
+    fn a_step_for_models_has_its_time_again_after_the_rest_of_the_platform_moved() {
+        let at = |minute: u32| {
+            let time = format!("2026-12-23T{:02}:{:02}:00Z", 8 + minute / 60, minute % 60);
+            Timestamp::parse(&time).unwrap()
+        };
+        let within = Duration::from_secs(30 * 60);
+        let mut turn = Turn::default();
+        for minute in 0..=40 {
+            turn.reached(at(minute));
+        }
+        assert!(turn.young(within, at(20)));
+        assert!(!turn.young(within, at(40)), "it was looked at all along");
+        // An hour of something else, and it is looked at again.
+        turn.reached(at(100));
+        assert!(turn.young(within, at(100)));
+        assert!(turn.young(within, at(120)));
+        turn.reached(at(104));
+        assert!(!turn.young(within, at(140)));
     }
 
     #[test]

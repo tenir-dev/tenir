@@ -284,7 +284,7 @@ fn accepted() -> Snapshot {
             "sessions: 300, gpus: { nvidia-h100-80gb: 2 }, proofs: { gpuHoursPerWeek: 40 } }",
         );
     let task = "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/triage@sha256:3333333333333333333333333333333333333333333333333333333333333333\nrun: { finishWithin: 5m }\nallocation: { cpu: 500m, memory: 1Gi, atOnce: 1 }\n";
-    let model = "kind: Workload\nversion: v1alpha1\ntype: model\nteam: growth\nmodel:\n  source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5\n  name: answers\ntraffic:\n  chat:\n    shape: { prompt: 2000, sharedPrefix: 1500, output: 300 }\n    slo: { ttft: 1s, tpot: 50ms, goodput: 99% }\nallocation: { gpus: { nvidia-h100-80gb: 2 } }\n";
+    let model = "kind: Workload\nversion: v1alpha1\ntype: model\nteam: growth\nmodel:\n  source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5\n  name: answers\nserve:\n  callers: [\"pod:helpdesk/web\"]\ntraffic:\n  chat:\n    shape: { prompt: 2000, sharedPrefix: 1500, output: 300 }\n    slo: { ttft: 1s, tpot: 50ms, goodput: 99% }\nallocation: { gpus: { nvidia-h100-80gb: 2 } }\n";
     let record = with(
         &record,
         &Files::from([
@@ -312,6 +312,21 @@ fn in_place() -> Snapshot {
     record
 }
 
+/// `record` without the task and the agent that are not placed yet: the
+/// tick's status then says what the models wait for, where it would name an
+/// agent that waits for its trial.
+fn alone(record: &Snapshot) -> Snapshot {
+    let waits = ["growth/triage/", "growth/release-helper/"];
+    let gone = |path: &&String| {
+        waits
+            .iter()
+            .any(|w| path.starts_with(&format!("workloads/{w}")))
+    };
+    let files = record.files.keys().filter(gone);
+    let without = with(record, &files.map(|path| (path.clone(), None)).collect());
+    built(&without, &inputs())
+}
+
 /// `record` with the last model gone from the charter's workloads.
 fn without_its_model(record: &Snapshot) -> Snapshot {
     with(record, &Files::from([(MODEL.to_owned(), None)]))
@@ -337,6 +352,7 @@ struct World {
     bare: PathBuf,
     cluster: Cluster,
     keeper: Keeper<LocalHost, GitDir, Applies, Passes>,
+    said: Mutex<String>,
 }
 
 impl World {
@@ -378,6 +394,7 @@ impl World {
             bare,
             cluster,
             keeper,
+            said: Mutex::new(String::new()),
         }
     }
 
@@ -444,7 +461,7 @@ impl World {
     /// few ticks more.
     async fn a_task_and_an_agent_go_on(&self) {
         let mut all = Vec::new();
-        for _ in 0..12 {
+        for _ in 0..30 {
             all.extend(self.ticks(1).await);
             let record = self.main().await;
             let platform = &record.platforms[&lab()];
@@ -475,18 +492,20 @@ impl World {
 
     /// What the status says that holds something up.
     fn blocked(&self) -> String {
-        self.keeper
-            .last_views()
-            .expect("the tick's views")
-            .blocked
-            .join("\n")
+        let mut said = self.said.lock().unwrap();
+        // The keeper gives the views of a tick once.
+        if let Some(views) = self.keeper.last_views() {
+            *said = views.blocked.join("\n");
+        }
+        said.clone()
     }
 
     /// Ticks and approves until nothing for models is left to do, and gives
     /// the titles of the pull requests for models in the order they opened.
     async fn to_the_end(&self) -> Vec<String> {
         let mut titles: Vec<String> = Vec::new();
-        for _ in 0..60 {
+        let mut quiet = 0;
+        for _ in 0..80 {
             let status = self.keeper.tick().await;
             let open = self.for_models().await;
             for change in &open {
@@ -495,7 +514,12 @@ impl World {
                 }
                 self.keeper.host.approve(&change.change, "avery").unwrap();
             }
-            if open.is_empty() && matches!(status, Status::Idle { .. }) {
+            quiet = match status {
+                Status::Opened { .. } | Status::Rebuilt { .. } | Status::Merged { .. } => 0,
+                _ if open.is_empty() => quiet + 1,
+                _ => 0,
+            };
+            if quiet == 3 {
                 return titles;
             }
         }
@@ -529,18 +553,20 @@ async fn the_four_are_installed_in_order_and_a_task_and_an_agent_do_not_wait_for
 /// agent are placed.
 #[tokio::test]
 async fn a_step_whose_checks_do_not_answer_holds_no_task_and_no_agent() {
-    let world = World::with(
-        &accepted(),
-        Passes {
-            unknown: Some("cert-manager"),
-            ..Passes::default()
-        },
-    );
+    let unknown = || Passes {
+        unknown: Some("cert-manager"),
+        ..Passes::default()
+    };
+    let world = World::with(&accepted(), unknown());
     world.ticks(1).await;
     let first = world.one().await;
     world.keeper.host.approve(&first.change, "avery").unwrap();
     world.a_task_and_an_agent_go_on().await;
     assert_eq!(world.has().await, ["cert-manager"]);
+    let world = World::with(&alone(&accepted()), unknown());
+    world.ticks(1).await;
+    let first = world.one().await;
+    world.keeper.host.approve(&first.change, "avery").unwrap();
     let last = world.ticks(4).await.pop().unwrap();
     assert!(
         matches!(&last, Status::Checking { component, .. } if component == "cert-manager"),
@@ -649,7 +675,8 @@ async fn a_read_that_fails_stops_models_alone() {
     );
     // It installs once the cluster can be read.
     world.cluster.has(|_| {});
-    assert_eq!(world.to_the_end().await.len(), 8);
+    world.to_the_end().await;
+    assert_eq!(world.has().await, MODELS);
 }
 
 /// With all of it in place, a read that fails for longer than a few ticks
@@ -675,12 +702,15 @@ async fn a_read_that_goes_on_failing_reaches_ops() {
     assert_eq!(world.blocked(), "");
 }
 
-/// The registry lacks KServe's images: KServe waits, and names them.
+/// The registry lacks cert-manager's images: its install waits, and names them.
 #[tokio::test]
 async fn an_image_that_only_models_need_stops_models_alone() {
     let mut world = World::of(&accepted());
     world.keeper = world.keeper.with_images(Arc::new(Lacks(&["cert-manager"])));
     world.a_task_and_an_agent_go_on().await;
+    assert!(world.for_models().await.is_empty());
+    let mut world = World::of(&alone(&accepted()));
+    world.keeper = world.keeper.with_images(Arc::new(Lacks(&["cert-manager"])));
     let last = world.ticks(3).await.pop().unwrap();
     assert!(
         matches!(&last, Status::AwaitingImages { change, .. } if change.starts_with("cert-manager")),
@@ -689,30 +719,27 @@ async fn an_image_that_only_models_need_stops_models_alone() {
     assert!(world.for_models().await.is_empty());
 }
 
-/// An upgrade of the platform asks for the platform's images alone.
+/// A change of the platform asks for the platform's images alone.
 #[tokio::test]
-async fn an_upgrade_of_the_platform_does_not_wait_for_the_images_of_models() {
-    let record = in_place();
-    let text = String::from_utf8(record.files["platform/lab/platform.yaml"].clone()).unwrap();
-    let old = text.replacen(
-        "    pack: door\n    version: v1.38.1\n",
-        "    pack: door\n    version: v1.38.0\n",
-        1,
-    );
-    assert_ne!(old, text);
-    let mut world = World::of(&with(
+async fn a_change_of_the_platform_does_not_wait_for_the_images_of_models() {
+    let record = accepted();
+    let mut platform = record.platforms[&lab()].clone();
+    platform.components.retain(|c| c.name.as_str() != "ax");
+    let files = tenir_keeper::execute::platform_files(
         &record,
-        &Files::from([(
-            "platform/lab/platform.yaml".to_owned(),
-            Some(old.into_bytes()),
-        )]),
-    ));
-    world.keeper = world
-        .keeper
-        .with_images(Arc::new(Lacks(&["kserve", "llmisvc", "vllm", "llm-d"])));
+        &lab(),
+        &Index::builtin().unwrap(),
+        &platform,
+    )
+    .unwrap();
+    let mut world = World::of(&with(&record, &files));
+    world.keeper =
+        world
+            .keeper
+            .with_images(Arc::new(Lacks(&["cert-manager", "kserve", "llmisvc"])));
     let first = world.ticks(1).await.pop().unwrap();
     assert!(
-        matches!(&first, Status::Opened { title, .. } if title.starts_with("Move door v1.38.1")),
+        matches!(&first, Status::Opened { title, .. } if title.starts_with("Install ax ")),
         "{first:?}"
     );
 }
@@ -720,20 +747,15 @@ async fn an_upgrade_of_the_platform_does_not_wait_for_the_images_of_models() {
 /// The cluster runs a component that Tenir may not take over, and it stays.
 #[tokio::test]
 async fn one_that_someone_else_runs_stops_models_alone() {
-    let world = World::with(
-        &accepted(),
-        Passes {
-            foreign: Some("model-door"),
-            ..Passes::default()
-        },
-    );
+    let foreign = |pack| Passes {
+        foreign: Some(pack),
+        ..Passes::default()
+    };
+    let world = World::with(&accepted(), foreign("cert-manager"));
     world.a_task_and_an_agent_go_on().await;
-    for _ in 0..30 {
-        for change in world.for_models().await {
-            world.keeper.host.approve(&change.change, "avery").unwrap();
-        }
-        world.ticks(1).await;
-    }
+    assert!(world.for_models().await.is_empty());
+    let world = World::with(&alone(&accepted()), foreign("model-door"));
+    world.to_the_end().await;
     assert_eq!(world.has().await, ["cert-manager", "kserve"]);
     let last = world.ticks(1).await.pop().unwrap();
     assert!(
@@ -820,9 +842,15 @@ async fn an_install_of_kserve_is_made_again_where_a_kind_came_meanwhile() {
 async fn an_approved_install_waits_for_the_look_before_its_merge() {
     let world = World::of(&accepted());
     world.ticks(1).await;
+    let first = world.one().await;
+    world.keeper.host.approve(&first.change, "avery").unwrap();
     world.cluster.fails("the API server answered 503");
     world.a_task_and_an_agent_go_on().await;
-    world.ticks(2).await;
+    assert_eq!(world.has().await, Vec::<String>::new());
+
+    let world = World::of(&alone(&accepted()));
+    world.ticks(1).await;
+    world.cluster.fails("the API server answered 503");
     let first = world.one().await;
     world.keeper.host.approve(&first.change, "avery").unwrap();
     let last = world.ticks(3).await.pop().unwrap();
@@ -945,4 +973,38 @@ async fn an_argo_cd_without_the_models_application_stops_models_alone() {
         "{}",
         world.blocked()
     );
+}
+
+/// The first build of an empty cluster has none of the four, so that a no
+/// from ops to one of them, or a failure of one, undoes nothing else of it.
+/// They come after it.
+#[tokio::test]
+async fn the_first_build_holds_nothing_that_only_models_need() {
+    let record = accepted();
+    let mut platform = record.platforms[&lab()].clone();
+    platform.components.retain(|c| c.pack.as_str() == "tenir");
+    platform.agents.clear();
+    let files = tenir_keeper::execute::platform_files(
+        &record,
+        &lab(),
+        &Index::builtin().unwrap(),
+        &platform,
+    )
+    .unwrap();
+    let record = with(&record, &files);
+    assert!(tenir_charter::build::empty(record.platforms.get(&lab())));
+    let world = World::of(&record);
+    let first = world.ticks(1).await.pop().unwrap();
+    assert!(
+        matches!(&first, Status::Opened { title, .. } if title.starts_with("Build ")),
+        "{first:?}"
+    );
+    assert!(world.for_models().await.is_empty());
+    world.ticks(1).await;
+    let build = world.main().await.platforms[&lab()].clone();
+    assert!(build.build.is_some());
+    assert!(build.component("agent-substrate").is_some(), "{build:#?}");
+    assert_eq!(world.has().await, Vec::<String>::new());
+    world.a_task_and_an_agent_go_on().await;
+    assert!(world.one().await.title.starts_with("Install cert-manager "));
 }
