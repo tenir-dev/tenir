@@ -150,7 +150,7 @@ pub const UPSTREAM_LIMIT: u32 = 20_000;
 /// The pack's templates that render from the API server's issuer.
 pub const ISSUER_RENDERS: [&str; 2] = ["door.yaml", "config.yaml"];
 
-/// What the pod mounts where, beside [`door::CONFIG_DIR`].
+/// What the pod mounts where, beside the files of the pack, `/etc/door`.
 pub const ROUTES_DIR: &str = "/etc/door-routes";
 
 /// The status listener's path for Envoy's counters, in Prometheus' format.
@@ -177,7 +177,7 @@ const ROUTE_CONFIG: &str = "models";
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Config {
     /// The files of the pack's own ConfigMap, mounted at
-    /// [`door::CONFIG_DIR`].
+    /// `/etc/door`.
     pub files: BTreeMap<String, String>,
     /// Their digest, on the pods' template: a change of them rolls the pods.
     pub digest: String,
