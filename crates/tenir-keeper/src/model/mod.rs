@@ -39,6 +39,7 @@ mod last_words;
 pub mod on_cluster;
 pub mod place;
 pub mod proof;
+mod proving;
 mod reading;
 pub mod reads;
 pub mod refusal;

@@ -1,0 +1,511 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What Tenir asks about the proof of a version, and what the record says of
+//! the answer.
+//!
+//! - `decisions/proof-<team>-<model>-<version>-<n>.yaml`: the version missed
+//!   what the model promises, which its team decides about, or its proof had no
+//!   result, which is Tenir's own trouble and so ops'. The change that opens it
+//!   stops the server, and holds the entry of the proof `<n>`.
+//! - `decisions/proof-hours-<team>-<model>-<version>-<n>.yaml`: the proof `<n>`
+//!   has no room in the week's GPU time. Ops are asked once for each proof.
+//!
+//! The first one's cause holds hashes of what was proven and of what the
+//! model's file set for its server. So a file that changes either starts the
+//! model anew, and nothing else does.
+
+use tenir_packs::render::model_proof::load::proven;
+use tenir_record::changelog::{ChangelogEntry, CheckResult, Outcome, StepResult};
+use tenir_record::charter::Charter;
+use tenir_record::decision::{Crew, Decision, DecisionKind, DecisionOption, Withdrawn};
+use tenir_record::model::{ModelVersion, PlacedModel};
+use tenir_record::values::{Timestamp, WorkloadRef};
+use tenir_record::workload::Workload;
+use tenir_record::{Id, Name, Snapshot, Version};
+
+use super::super::place::short;
+use super::super::proof::entry_id;
+use super::super::stopped::set_by;
+use super::week::{Room, hours};
+
+/// The options of the decisions.
+const RETRY: &str = "retry";
+const LEAVE: &str = "leave";
+const SPEND: &str = "spend";
+const WAIT: &str = "wait";
+
+fn cause(model: &PlacedModel, version: &ModelVersion) -> String {
+    format!("proof/{}/{}/{}/", model.team, model.name, version.id)
+}
+
+fn hours_cause(model: &PlacedModel, version: &ModelVersion, number: u32) -> String {
+    format!(
+        "proof-hours/{}/{}/{}/{number}",
+        model.team, model.name, version.id
+    )
+}
+
+/// The number of the last proof of `version` that the record has, or none.
+/// Two models can share the start of such an id, and then one passes over the
+/// numbers of the other.
+pub(super) fn recorded(
+    record: &Snapshot,
+    cluster: &Name,
+    model: &PlacedModel,
+    version: &ModelVersion,
+) -> Option<u32> {
+    last(record, cluster, model, version, |_| true).map(|(number, _)| number)
+}
+
+/// The last entry of a proof of `version` that `counts`, with its number.
+fn last<'a>(
+    record: &'a Snapshot,
+    cluster: &Name,
+    model: &PlacedModel,
+    version: &ModelVersion,
+    counts: impl Fn(&ChangelogEntry) -> bool,
+) -> Option<(u32, &'a ChangelogEntry)> {
+    let first = entry_id(model, version, 1).ok()?;
+    let stem = first.as_str().strip_suffix('1')?;
+    let entries = record.changelog.iter();
+    entries
+        .filter(|((of, _), entry)| of == cluster && counts(entry))
+        .filter_map(|((_, id), entry)| Some((id.as_str().strip_prefix(stem)?.parse().ok()?, entry)))
+        .max_by_key(|(number, _)| *number)
+}
+
+/// The entry of the last proof of `version`.
+fn last_proof<'a>(
+    record: &'a Snapshot,
+    cluster: &Name,
+    model: &PlacedModel,
+    version: &ModelVersion,
+) -> Option<(u32, &'a ChangelogEntry)> {
+    let of = model.workload();
+    last(record, cluster, model, version, |entry| {
+        entry.workloads.contains(&of)
+    })
+}
+
+/// What the entry of the proof says that let the callers of `version` in: which
+/// classes it did not prove, and which it judged by few requests.
+pub(super) fn proven_by(
+    record: &Snapshot,
+    cluster: &Name,
+    model: &PlacedModel,
+    version: &ModelVersion,
+) -> Option<String> {
+    let (_, entry) = last_proof(record, cluster, model, version)?;
+    if entry.outcome != Some(Outcome::Done) {
+        return None;
+    }
+    let passed = |s: &&tenir_record::changelog::Step| s.result == Some(StepResult::Passed);
+    let few = entry
+        .steps
+        .iter()
+        .filter(passed)
+        .map(|s| s.summary.as_str());
+    let few = few.filter(|s| s.contains(", judged on "));
+    let said: Vec<&str> = [entry.reason.as_str()].into_iter().chain(few).collect();
+    Some(said.join(". "))
+}
+
+/// Why the server of a version is stopped after its proof.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::model) struct Left<'a> {
+    /// What was asked, unless a person took the question away.
+    asked: Option<(&'a Id, &'a Decision)>,
+}
+
+/// What the record says of the proof after which the server of `version` was
+/// stopped, or nothing when it was stopped since it did not come up.
+pub(in crate::model) fn left<'a>(
+    record: &'a Snapshot,
+    cluster: &Name,
+    model: &PlacedModel,
+    version: &ModelVersion,
+) -> Option<Left<'a>> {
+    let here = || {
+        record
+            .decisions
+            .iter()
+            .filter(|(_, d)| d.cluster == *cluster)
+    };
+    let start = format!("start/{}/{}/{}/", model.team, model.name, version.id);
+    let starts = here().filter(|(_, d)| d.cause.starts_with(&start));
+    let start = starts.map(|(_, d)| d.opened_at.as_jiff()).max();
+    let is_later = |at: Timestamp| start.is_none_or(|start| at.as_jiff() > start);
+    let of = cause(model, version);
+    let asked = here().filter_map(|(id, decision)| {
+        let number: u32 = decision
+            .cause
+            .strip_prefix(&of)?
+            .split('/')
+            .next()?
+            .parse()
+            .ok()?;
+        Some((number, id, decision))
+    });
+    if let Some((_, id, asked)) = asked.max_by_key(|(number, _, _)| *number) {
+        let asked = is_later(asked.opened_at).then_some((id, asked));
+        return asked.map(|asked| Left { asked: Some(asked) });
+    }
+    let (_, entry) = last_proof(record, cluster, model, version)?;
+    let finished = entry.steps.iter().filter_map(|s| s.finished_at);
+    let finished = finished.max_by_key(|at| at.as_jiff())?;
+    is_later(finished).then_some(Left { asked: None })
+}
+
+impl Left<'_> {
+    /// Whether `file` sets something else than when the version was proven.
+    /// Nothing when no decision tells.
+    pub(in crate::model) fn has_moved(
+        &self,
+        model: &PlacedModel,
+        version: &ModelVersion,
+        file: &Workload,
+    ) -> Option<bool> {
+        let (_, asked) = self.asked?;
+        let mut parts = asked.cause.rsplit('/');
+        let (of, set) = (parts.next()?, parts.next()?);
+        let traffic = &file.model.as_ref()?.traffic;
+        let now = proven(model, version, traffic).ok();
+        Some(set != set_by(file) || now.as_deref().map(hash) != Some(of))
+    }
+
+    /// Whether the version is proven again as it is.
+    pub(in crate::model) fn goes_on(&self) -> bool {
+        self.asked.is_none_or(|(_, asked)| {
+            let answer = asked.answer.as_ref().map(|a| a.option.as_str());
+            !asked.is_open() && answer != Some(LEAVE)
+        })
+    }
+
+    /// What the status says, after `placed on <cluster>: `.
+    pub(in crate::model) fn words(&self, model: &PlacedModel) -> String {
+        let Some((id, asked)) = self.asked.filter(|_| !self.goes_on()) else {
+            return "its server was stopped after its proof, and Tenir starts it again and proves it once more".to_owned();
+        };
+        let who = &asked.owner;
+        let who = match who {
+            Crew::Ops => "ops".to_owned(),
+            Crew::Team(team) => team.to_string(),
+        };
+        let mut stopped = "its server is stopped".to_owned();
+        if !asked.is_open() {
+            stopped.push_str(&format!(", as {who} decided"));
+        }
+        stopped.push_str(", and holds no GPU");
+        if let Some(version) = model.versions.first() {
+            let count = version.gpu.count * version.replicas.max(1);
+            let counts = if count == 1 { "counts" } else { "count" };
+            stopped.push_str(&format!(
+                ", though {count} `{}` still {counts} in the share of {}, so that it can come back",
+                version.gpu.kind, model.team
+            ));
+        }
+        if asked.is_open() {
+            let asks = if asked.owner == Crew::Ops {
+                "Ops answer"
+            } else {
+                "Or it answers"
+            };
+            return format!(
+                "{stopped}. {} {asks} with `tenir decide {id} {RETRY}`, which proves it again as it is, or `tenir decide {id} {LEAVE}`",
+                asked.question
+            );
+        }
+        format!(
+            "{stopped}. Tenir proves it again once {} changes the source, the classes or the GPUs in `workloads/{}/workload.yaml`, or once someone removes `decisions/{id}.yaml`",
+            model.team,
+            model.workload()
+        )
+    }
+}
+
+/// The start of a digest, which is enough to tell two apart.
+fn hash(digest: &str) -> &str {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    hex.get(..16).unwrap_or(hex)
+}
+
+/// An id that starts with `first` and that no decision about something else
+/// has.
+fn id_of(record: &Snapshot, cluster: &Name, first: &str, cause: &str) -> Result<Id, String> {
+    let id = Id::new(first.to_owned()).map_err(|e| e.to_string())?;
+    let mine = |d: &Decision| d.cluster == *cluster && d.cause == cause;
+    if record.decisions.get(&id).is_none_or(mine) {
+        return Ok(id);
+    }
+    let whose = short(&(cluster, cause));
+    Id::new(format!("{first}-{}", &whose[..8])).map_err(|e| e.to_string())
+}
+
+fn option(id: &str, summary: &str, cost: String) -> Result<DecisionOption, String> {
+    Ok(DecisionOption {
+        id: Name::new(id).map_err(|e| e.to_string())?,
+        summary: summary.to_owned(),
+        cost,
+    })
+}
+
+/// How a proof ended that lets nobody in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Ends {
+    /// A class missed its promise.
+    Missed,
+    /// Its Jobs had no result, and why the last one had none.
+    Untold(String),
+}
+
+/// Which proof a question is about.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct About<'a> {
+    pub record: &'a Snapshot,
+    pub cluster: &'a Name,
+    pub charter: &'a Charter,
+    pub model: &'a PlacedModel,
+    pub version: &'a ModelVersion,
+    pub file: &'a Workload,
+    pub number: u32,
+    /// The digest of what was proven.
+    pub of: &'a str,
+}
+
+impl About<'_> {
+    fn gpus(&self) -> String {
+        let count = self.version.gpu.count * self.version.replicas.max(1);
+        format!("{count} `{}`", self.version.gpu.kind)
+    }
+
+    fn decision(
+        &self,
+        owner: Crew,
+        cause: String,
+        question: String,
+        options: Vec<DecisionOption>,
+        fallback: String,
+    ) -> Decision {
+        Decision {
+            kind: DecisionKind::Decision,
+            version: Version::V1alpha1,
+            cluster: self.cluster.clone(),
+            owner,
+            cause,
+            about: Some(self.model.workload()),
+            question,
+            options,
+            fallback,
+            opened_at: crate::now(),
+            answer: None,
+            withdrawn: None,
+        }
+    }
+
+    /// The question that comes with the end of the server: to the team after a
+    /// miss, and to ops after a proof without a result.
+    pub(super) fn after(
+        &self,
+        ends: &Ends,
+        entry: &ChangelogEntry,
+    ) -> Result<(Id, Decision), String> {
+        let (model, version) = (self.model, self.version);
+        let (team, name) = (&model.team, &model.name);
+        let gpus = self.gpus();
+        let (owner, question, again) = match ends {
+            Ends::Missed => (
+                Crew::Team(team.clone()),
+                format!(
+                    "{name} misses what it promises, so nobody may call it: {}. {}",
+                    missed(entry),
+                    self.ways()
+                ),
+                "Start its server and prove it again, with the same promise.",
+            ),
+            Ends::Untold(why) => (
+                Crew::Ops,
+                format!(
+                    "Tenir could not measure {name} of {team}, and that is its own trouble and not the model's: {why}. The model is not open to its callers."
+                ),
+                "Start its server and prove it again, once ops have looked at that.",
+            ),
+        };
+        let likely = match ends {
+            Ends::Missed => "and most likely ends the same way.",
+            Ends::Untold(_) => "and ends the same way while the cause is there.",
+        };
+        let stays = if self.charter.fetches(&version.source) {
+            ", and what was fetched of it stays"
+        } else {
+            ""
+        };
+        let options = vec![
+            option(
+                RETRY,
+                again,
+                format!("It takes {gpus} again for as long as that takes, {likely}"),
+            )?,
+            option(
+                LEAVE,
+                "Leave its server stopped.",
+                format!("Nobody can call the model. Its file stays accepted{stays}."),
+            )?,
+        ];
+        let number = self.number;
+        let first = format!("proof-{team}-{name}-{}-{number}", version.id);
+        let cause = format!(
+            "{}{number}/{}/{}",
+            cause(model, version),
+            set_by(self.file),
+            hash(self.of)
+        );
+        let id = id_of(self.record, self.cluster, &first, &cause)?;
+        let fallback = format!("The server of {name} stays stopped and holds no GPU.");
+        let asked = self.decision(owner, cause, question, options, fallback);
+        Ok((id, asked))
+    }
+
+    /// What the team can do about a miss.
+    fn ways(&self) -> String {
+        let (team, kind) = (&self.model.team, &self.version.gpu.kind);
+        let memory = |gpu: &Name| self.charter.gpus.get(gpu).map(|gpu| &gpu.memory);
+        let share = self.charter.team_allocation(team);
+        let others = share.iter().flat_map(|share| &share.gpus);
+        let larger: Vec<String> = others
+            .filter(|(gpu, count)| **count > 0 && memory(gpu) > memory(kind))
+            .map(|(gpu, _)| format!("`{gpu}`"))
+            .collect();
+        let larger = if larger.is_empty() {
+            format!(
+                "asks ops for a larger GPU than `{kind}`, and names that one in `allocation.gpus` instead"
+            )
+        } else {
+            format!(
+                "names the larger GPU {} in `allocation.gpus` instead of `{kind}`",
+                larger.join(" or ")
+            )
+        };
+        let folder = format!("workloads/{}/", self.model.workload());
+        format!(
+            "{team} has three ways on. It changes the promise of a class or the shape of its calls in `{folder}workload.yaml`. It {larger}. Either way Tenir proves the model again by itself. Or it removes `{folder}`, and Tenir takes the model off."
+        )
+    }
+
+    /// The question of ops for GPU time beyond the week's limit. `whole` is
+    /// what is left of the proof, in seconds of GPU time.
+    pub(super) fn hours(&self, room: &Room, whole: u64) -> Result<(Id, Decision), String> {
+        let (team, name) = (&self.model.team, &self.model.name);
+        let options = vec![
+            option(
+                SPEND,
+                "Prove it now, beyond the week's limit.",
+                format!(
+                    "Up to {} GPU-hours, for all that is left of this proof.",
+                    hours(whole)
+                ),
+            )?,
+            option(
+                WAIT,
+                "Wait until the week has room.",
+                format!(
+                    "Nobody can call the model until then, and its server holds {} meanwhile. {}",
+                    self.gpus(),
+                    room.when(team)
+                ),
+            )?,
+        ];
+        let number = self.number;
+        let first = format!("proof-hours-{team}-{name}-{}-{number}", self.version.id);
+        let cause = hours_cause(self.model, self.version, number);
+        let id = id_of(self.record, self.cluster, &first, &cause)?;
+        let asked = self.decision(
+            Crew::Ops,
+            cause,
+            format!(
+                "The proof of {name} has no room in the week's GPU time of {team}: {}. May it run beyond that?",
+                room.words(team)
+            ),
+            options,
+            format!("The proof of {name} waits until the week has room for it."),
+        );
+        Ok((id, asked))
+    }
+}
+
+/// Which class missed what, by how much and at what load, as the entry of the
+/// proof says it.
+fn missed(entry: &ChangelogEntry) -> String {
+    let failed = |result: CheckResult| result == CheckResult::Failed;
+    let steps = entry.steps.iter().filter_map(|step| {
+        let checks = step.checks.iter().filter(|c| failed(c.result));
+        let at: Vec<&str> = checks.map(|c| c.evidence.as_str()).collect();
+        (!at.is_empty()).then(|| format!("{}. That was at {}", step.summary, at.join(", and at ")))
+    });
+    steps.collect::<Vec<_>>().join(". ")
+}
+
+/// What ops said about the GPU time of the proof `number`.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Hours<'a> {
+    /// They were not asked.
+    Unasked,
+    /// They were, and have not said yet.
+    Asked(&'a Id, Timestamp),
+    /// It waits for room in the week, since they said so.
+    Waits(Timestamp),
+    /// It may go beyond the limit.
+    Spend,
+}
+
+pub(super) fn about_hours<'a>(
+    record: &'a Snapshot,
+    cluster: &Name,
+    model: &PlacedModel,
+    version: &ModelVersion,
+    number: u32,
+) -> Hours<'a> {
+    let cause = hours_cause(model, version, number);
+    let mut asked = record.decisions.iter();
+    let Some((id, asked)) = asked.find(|(_, d)| d.cluster == *cluster && d.cause == cause) else {
+        return Hours::Unasked;
+    };
+    match &asked.answer {
+        Some(answer) if answer.option.as_str() == SPEND => Hours::Spend,
+        Some(answer) => Hours::Waits(answer.at),
+        None => Hours::Asked(id, asked.opened_at),
+    }
+}
+
+/// How ops let a proof go beyond the limit.
+pub(super) fn spends(id: &Id) -> String {
+    format!("`tenir decide {id} {SPEND}`")
+}
+
+/// The open questions about the proofs of `workload`, withdrawn because of
+/// `why`.
+pub(super) fn withdrawn(
+    record: &Snapshot,
+    cluster: &Name,
+    workload: &WorkloadRef,
+    why: &str,
+) -> Vec<(Id, Decision)> {
+    let WorkloadRef { team, name } = workload;
+    let of = [
+        format!("proof/{team}/{name}/"),
+        format!("proof-hours/{team}/{name}/"),
+    ];
+    let open = record.decisions.iter().filter(|(_, d)| {
+        let about = of.iter().any(|of| d.cause.starts_with(of));
+        about && d.is_open() && d.cluster == *cluster
+    });
+    open.map(|(id, d)| {
+        let withdrawn = Some(Withdrawn {
+            at: crate::now(),
+            why: why.to_owned(),
+        });
+        let d = d.clone();
+        (id.clone(), Decision { withdrawn, ..d })
+    })
+    .collect()
+}

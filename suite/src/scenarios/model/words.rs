@@ -21,9 +21,19 @@ pub enum State {
     FilesThere,
     ServerStarts,
     BeingProven,
+    /// It passed, and one change opens it.
+    Opens,
+    Serves,
+    /// It missed its promise, or could not be measured or started, and its
+    /// server is stopped.
+    Stopped,
     Leaving,
     Gone,
 }
+
+/// The states that a model reaches only by how it does, so that nobody has to
+/// be told of them on every way.
+const BY_HOW_IT_DOES: [State; 3] = [State::Opens, State::Serves, State::Stopped];
 
 /// The model waits for another change of Tenir's, while what models run on is
 /// put in place or once it is there.
@@ -32,7 +42,7 @@ const AFTER_ANOTHER: &str = "accepted: Tenir places it on lab after *";
 /// Each state with the sentence that has to be read of it, then others that
 /// may be read of it too: a moment before, or for a reason that they give. A
 /// `*` stands for what differs from run to run.
-const WORDS: [(State, &str, &[&str]); 10] = [
+const WORDS: [(State, &str, &[&str]); 13] = [
     (
         State::Declared,
         "Tenir drafted it in #*; nobody has accepted it",
@@ -85,13 +95,51 @@ const WORDS: [(State, &str, &[&str]); 10] = [
         "placed on lab: its files are there, and its server is starting",
         &[
             "placed on lab: its server is starting",
+            // Where the charter keeps no files, each server fetches its own.
+            "placed on lab: its server fetches its files now, and starts once they are there*",
+            "placed on lab: its server is starting, and fetches its files first*",
             "placed on lab: its files are there, and its server is starting. It waits: *",
+            "placed on lab: its files are there, and its server is starting. Its last pod did not last: *",
+            "placed on lab: its server and its router are ready, and KServe, which runs the server, has not said so yet*",
+            "placed on lab: its server is ready, and the router in front of it, which passes it each call, is not*",
+            "placed on lab: its server is ready, and the door in front of all models is not, so nothing can call it yet*",
         ],
     ),
     (
         State::BeingProven,
-        "placed on lab: its server is ready, and nobody may call it before it is proven",
+        "placed on lab: it is being proven, and nobody may call it before that is over. Tenir sends it *, part * of *. *",
+        &[
+            "placed on lab: its server is ready, and nobody may call it before it is proven",
+            "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir proves it once *",
+            "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir proves it after *",
+            // Its right to start a proof comes with a sync of Argo CD's.
+            "placed on lab: its server is ready, and nobody may call it before it is proven. The cluster does not let Tenir start its proof yet, *",
+            // For room in the week's GPU time.
+            "placed on lab: its server is ready, and Tenir asks ops for the GPU time to prove it*",
+            "placed on lab: its server is ready, and nobody may call it before it is proven. Its proof has waited for *",
+            "placed on lab: what is to be proven has changed, and Tenir writes down what its last proof took, before it proves it again*",
+        ],
+    ),
+    (
+        State::Opens,
+        "placed on lab: it keeps what it promises, and Tenir opens it to its callers in #*",
+        &["placed on lab: it keeps what it promises, and Tenir opens it to its callers*"],
+    ),
+    (
+        State::Serves,
+        "it serves its callers on lab, at `https://door.tenir-models.svc/*/v1`, and Tenir keeps it*",
         &[],
+    ),
+    (
+        State::Stopped,
+        "placed on lab: its server is stopped*, and holds no GPU*",
+        &[
+            "placed on lab: it misses what it promises. What went wrong: *",
+            "placed on lab: it is not proven. What went wrong: *",
+            "placed on lab: its server does not come up. What went wrong: *",
+            "placed on lab: its server was stopped, and Tenir starts it again*",
+            "placed on lab: its server was stopped after its proof, and Tenir starts it again and proves it once more",
+        ],
     ),
     (
         State::Leaving,
@@ -107,7 +155,7 @@ const WORDS: [(State, &str, &[&str]); 10] = [
 
 /// What a team may read while Hugging Face, or the cluster, gives the keeper
 /// no answer: true, of no state of its own, and gone once there is one.
-const PASSING: [&str; 8] = [
+const PASSING: [&str; 10] = [
     "Tenir has not read it yet in #*: Hugging Face gave no answer about *",
     "Hugging Face does not answer now; what Tenir last said in #* holds",
     "accepted: Tenir could not read the model yet, and asks again by itself: Hugging Face gave no answer about *",
@@ -116,6 +164,8 @@ const PASSING: [&str; 8] = [
     "placed on lab: its files are being fetched. The cluster does not say now how far that is, and Tenir asks again by itself",
     "no longer accepted: Tenir takes it off lab once it knows that no fetch of its files runs. The cluster does not say so now, and Tenir asks again by itself",
     "placed on lab: its files are there. Tenir cannot see its server now, and asks again by itself",
+    "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir cannot see its proof now, and asks again by itself*",
+    "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir cannot read the last result of its proof now, and asks again by itself",
 ];
 const SLOW_DOWN: &str =
     "placed on lab: its files are not all there: Hugging Face asks Tenir to slow down*";
@@ -297,7 +347,7 @@ impl Words {
     pub fn wrong(&self) -> Vec<String> {
         let missing = WORDS
             .iter()
-            .filter(|(state, ..)| !self.said.contains(state))
+            .filter(|(state, ..)| !self.said.contains(state) && !BY_HOW_IT_DOES.contains(state))
             .map(|(state, own, _)| format!("nobody was told of {state:?}: \"{own}\""));
         self.wrong.iter().cloned().chain(missing).collect()
     }
@@ -307,7 +357,7 @@ impl Words {
 mod tests {
     use super::*;
 
-    const WHOLE_WAY: [&str; 18] = [
+    const WHOLE_WAY: [&str; 21] = [
         "Tenir is reading the model's files in #1",
         "Tenir drafted it in #1; nobody has accepted it",
         "accepted: Tenir first puts in place on lab what models run on, of which the door in front of models is still missing",
@@ -323,7 +373,10 @@ mod tests {
         "placed on lab: its files are there, and Tenir starts its server after #6, which has just merged",
         "placed on lab: its files are there, and Tenir starts its server in #7",
         "placed on lab: its files are there, and its server is starting",
-        "placed on lab: its server is ready, and nobody may call it before it is proven",
+        "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir proves it once the door in front of models has its certificate",
+        "placed on lab: it is being proven, and nobody may call it before that is over. Tenir sends it the calls of its class chat alone, part 1 of 1. From now on it takes 3 hours and 5 minutes at most, when no part has to run again",
+        "placed on lab: it keeps what it promises, and Tenir opens it to its callers in #8",
+        "it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and Tenir keeps it. By its proof, growth/answers@6e814d75 keeps what growth/answers promises to the class chat, alone at its lowest load",
         "no longer accepted: Tenir is taking it off lab in #8",
         "its file is gone from the record",
     ];
@@ -378,7 +431,7 @@ mod tests {
         let near = "placed on lab: its files are being fetched";
         assert!(is_of(State::Fetching, false, far) && !is_of(State::Fetching, false, near));
         assert!(is_of(State::Fetching, true, near));
-        assert!(!is_of(State::Fetching, true, WHOLE_WAY[17]));
+        assert!(!is_of(State::Fetching, true, WHOLE_WAY[20]));
     }
 
     #[test]
@@ -387,7 +440,7 @@ mod tests {
         assert!(words.wrong().is_empty(), "{:#?}", words.wrong());
         assert!(words.reached(State::Gone));
         assert_eq!(words.told().len(), WHOLE_WAY.len());
-        assert_eq!(words.now(), WHOLE_WAY[17]);
+        assert_eq!(words.now(), WHOLE_WAY[20]);
     }
 
     #[test]

@@ -1,0 +1,1122 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A placed model whose server is ready: the keeper proves it with its own
+//! traffic, and opens it, or stops it and asks. The keeper starts again with
+//! nothing in its memory at each point.
+//!
+//! The proof's Jobs are ended here as a cluster ends them, and say what
+//! `tenir model-proof` says of the real reports of inference-perf in
+//! `fixtures/model-proof`. No model answered for those: see the README there.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use k8s_openapi::api::batch::v1::Job;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tenir_cluster::for_models::{Seen, Served, There};
+use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, Target};
+use tenir_githost::local::{GateFn, LocalHost};
+use tenir_githost::repo::{Identity, Workdir};
+use tenir_githost::{ChangeStatus, Files, Gate, GitHost};
+use tenir_keeper::adopt::Found as OnTheCluster;
+use tenir_keeper::declare::Declaration;
+use tenir_keeper::execute::{Checker, platform_files};
+use tenir_keeper::for_models::ReadForModels;
+use tenir_keeper::model::on_cluster::{Answer, Fetches, OnCluster, Server};
+use tenir_keeper::model::proof::{Done, Ended, Failed, Kind, Said as Says, Sent, report};
+use tenir_keeper::model::reads::{Found, Reading, Reads, Wanted};
+use tenir_keeper::model::{CacheType, Checkpoint, Kept, KvCache};
+use tenir_keeper::plan::{ForModels, Inputs, plan};
+use tenir_keeper::trial::{Progress as TrialProgress, Trials, Wrap};
+use tenir_keeper::{GitDir, Keeper, Status, now};
+use tenir_packs::gate::Said;
+use tenir_packs::model::Step;
+use tenir_packs::render::model_proof::Plan;
+use tenir_packs::render::model_proof::load::sha256;
+use tenir_packs::{Index, Pack};
+use tenir_record::changelog::{CheckRecord, CheckResult};
+use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, Router};
+use tenir_record::platform::Component;
+use tenir_record::values::{Login, Timestamp, WorkloadRef};
+use tenir_record::{Decision, Name, Snapshot};
+
+const MODEL: &str = "workloads/growth/answers/workload.yaml";
+const CHARTER: &str = "charter/lab.yaml";
+const SHOP: &str = "hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5";
+
+fn lab() -> Name {
+    Name::new("lab").unwrap()
+}
+
+/// Argo CD, which applies every commit at once.
+#[derive(Clone)]
+struct Applies;
+
+impl GitOpsEngine for Applies {
+    async fn applied(&self, _: &AppRef, revision: &str) -> Result<Applied, tenir_cluster::Error> {
+        Ok(Applied {
+            synced: true,
+            revision: Some(revision.to_owned()),
+            healthy: true,
+            message: None,
+        })
+    }
+
+    async fn target(&self, _: &AppRef) -> Result<Target, tenir_cluster::Error> {
+        Ok(Target {
+            revision: "main".into(),
+            keeps_a_pin: true,
+            synced: None,
+        })
+    }
+
+    async fn pin(&self, _: &AppRef, _: &str) -> Result<(), tenir_cluster::Error> {
+        Ok(())
+    }
+}
+
+/// Every step's check passes.
+struct Passes;
+
+impl Checker for Passes {
+    async fn check(&self, _: &Name, _: &Component, _: &Pack, step: &Step) -> Vec<CheckRecord> {
+        vec![CheckRecord {
+            name: step.id.to_string(),
+            result: CheckResult::Passed,
+            at: now(),
+            evidence: "ready".into(),
+        }]
+    }
+
+    async fn survey(&self, _: &Name, _: &Component, _: &Pack) -> OnTheCluster {
+        OnTheCluster::Nothing
+    }
+}
+
+/// What the cluster has of what models run on: nothing that is not Tenir's.
+struct ForThem;
+
+fn seen() -> Seen {
+    Seen {
+        cert_manager: There::Nothing,
+        kserve: There::Nothing,
+        router_kinds: Vec::new(),
+        default_storage_class: Some("standard".into()),
+        no_application: Vec::new(),
+        unpinned: Vec::new(),
+        namespaces: Vec::new(),
+        served: Served::Read(Vec::new()),
+    }
+}
+
+impl ReadForModels for ForThem {
+    fn read(&self) -> Pin<Box<dyn Future<Output = Result<Seen, String>> + Send + '_>> {
+        Box::pin(async { Ok(seen()) })
+    }
+}
+
+/// Hugging Face: every model there is the same small one.
+struct Hub;
+
+impl Reads for Hub {
+    fn read<'a>(&'a self, wanted: &'a Wanted) -> Reading<'a> {
+        let kept = vec![Kept {
+            layers: 36,
+            heads: 8,
+            head_bytes: 512,
+            last: None,
+        }];
+        Box::pin(async move {
+            Ok(Found {
+                checkpoint: Checkpoint {
+                    model: wanted.model.clone(),
+                    commit: wanted.revision.clone(),
+                    files: Vec::new(),
+                    weight_files: Vec::new(),
+                    only_safetensors: true,
+                    weights_bytes: 16_381_516_776,
+                    least_weights_bytes: 16_381_516_776,
+                    stored_bytes: 16_381_516_776,
+                    architecture: "Qwen3ForCausalLM".into(),
+                    layer_types: Vec::new(),
+                    heads: 32,
+                    kv_heads: 8,
+                    head_dim: 128,
+                    longest_context: 40_960,
+                    mtp_layers: 0,
+                    quantization: None,
+                    kv: KvCache {
+                        of_layers: 36,
+                        of_type: Some(CacheType::Bits16),
+                        most: kept.clone(),
+                        least: kept,
+                        state: false,
+                        unsure: None,
+                    },
+                },
+                signed_in: false,
+            })
+        })
+    }
+}
+
+/// The cluster: every server is ready but those named here, and it has the
+/// proofs' Jobs that the keeper started.
+#[derive(Clone, Default)]
+struct OnLab(Arc<Mutex<OnIt>>);
+
+#[derive(Default)]
+struct OnIt {
+    /// The models whose server is not there.
+    gone: Vec<String>,
+    jobs: Vec<Value>,
+    pods: Vec<Value>,
+    /// The log of each pod.
+    logs: BTreeMap<String, String>,
+    /// The name of every Job that was ever started, in order.
+    started: Vec<String>,
+    /// Why the cluster does not let a proof start.
+    refuses: Option<String>,
+    /// The door has no certificate yet.
+    no_door: bool,
+    /// Prometheus was asked so often.
+    asked: usize,
+    /// It does not answer.
+    no_numbers: bool,
+}
+
+/// Ten minutes for each Job, from three hours ago on.
+fn minute(n: usize) -> Timestamp {
+    static BEGAN: OnceLock<Timestamp> = OnceLock::new();
+    let began = BEGAN.get_or_init(|| {
+        let at = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(3);
+        Timestamp::from_jiff(at.round(jiff::Unit::Second).unwrap())
+    });
+    let after = jiff::SignedDuration::from_mins(i64::try_from(n).unwrap());
+    Timestamp::from_jiff(began.as_jiff() + after)
+}
+
+impl OnLab {
+    fn has(&self) -> MutexGuard<'_, OnIt> {
+        self.0.lock().unwrap()
+    }
+
+    /// The Job that runs, with its plan.
+    fn runs(&self) -> Option<(String, Plan)> {
+        let there = self.has();
+        let mut jobs = there.jobs.iter();
+        let job = jobs.find(|j| j["status"].is_null())?;
+        let args = &job["spec"]["template"]["spec"]["containers"][0]["args"];
+        let plan = serde_json::from_str(args[4].as_str().unwrap()).unwrap();
+        Some((job["metadata"]["name"].as_str().unwrap().to_owned(), plan))
+    }
+
+    /// The Job that runs ends, and says this, or nothing.
+    fn ends(&self, with: Option<Says>) {
+        let (name, _) = self.runs().expect("a Job runs");
+        let mut there = self.has();
+        let n = there.started.len();
+        let pod = format!("{name}-x7k2p");
+        let passed = matches!(with, Some(Says::Done(_)));
+        let job = there.jobs.iter_mut();
+        let job = job
+            .into_iter()
+            .find(|j| j["metadata"]["name"] == *name)
+            .unwrap();
+        job["status"] = if passed {
+            json!({ "succeeded": 1, "completionTime": minute(n * 10 + 9) })
+        } else {
+            json!({ "conditions": [{
+                "type": "Failed", "status": "True", "reason": "BackoffLimitExceeded",
+                "lastTransitionTime": minute(n * 10 + 9),
+            }] })
+        };
+        if let Some(said) = with {
+            there
+                .logs
+                .insert(pod.clone(), format!("chat: sent\n{}\n", said.line()));
+            there.pods.push(json!({
+                "metadata": {
+                    "name": pod, "namespace": "tenir-models-growth",
+                    "labels": { "job-name": name, "tenir.dev/job": "model-proof" },
+                },
+                "status": {
+                    "phase": if passed { "Succeeded" } else { "Failed" },
+                    "containerStatuses": [{
+                        "name": "proof", "image": "x", "imageID": "x", "ready": false, "restartCount": 0,
+                        "state": { "terminated": { "exitCode": 0, "message": said.message() } },
+                    }],
+                },
+            }));
+        }
+    }
+
+    /// It measures what the reports of the fixture say. The class `chat` keeps
+    /// its promise at `kept` of each hundred requests at the lowest load.
+    fn measures(&self, kept: u64) {
+        let (_, plan) = self.runs().expect("a Job runs");
+        let began = self.has().started.len() * 10;
+        self.ends(Some(Says::Done(done(&plan, began + 1, kept))));
+    }
+
+    fn fails(&self, kind: Kind, why: &str) {
+        let why = why.to_owned();
+        self.ends(Some(Says::Failed(Failed { kind, why })));
+    }
+
+    fn started(&self) -> Vec<String> {
+        self.has().started.clone()
+    }
+}
+
+/// What the Job of `plan` says with the fixture's reports: the class chat at
+/// two loads, of which it bears one, the class batch, and both.
+fn done(plan: &Plan, began: usize, kept: u64) -> Done {
+    let files: &[&[&str]] = match plan.alone.as_ref().map(Name::as_str) {
+        Some("chat") => &[&["chat-1"], &["chat-2"]],
+        Some(_) => &[&["batch-1"]],
+        None => &[&["together-chat", "together-batch"]],
+    };
+    let read = |name: &str| {
+        let file = format!("../../fixtures/model-proof/{name}.json");
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap()
+    };
+    let mut stages = Vec::new();
+    for (n, files) in files.iter().enumerate() {
+        let classes = plan.at(n).zip(*files).map(|((class, stage), file)| {
+            let (report, times) = (read(file), read(&format!("{file}-turns")));
+            let mut measured = report::measured(&report, &times, class, stage).unwrap();
+            if n == 0
+                && kept < 100
+                && let Some(had) = &mut measured.kept
+            {
+                *had = measured.sent * kept / 100;
+            }
+            measured
+        });
+        stages.push(Sent {
+            classes: classes.collect(),
+            began: minute(began + n),
+            ended: minute(began + n + 1),
+        });
+        if kept < 100 {
+            break;
+        }
+    }
+    let raw: Vec<u8> = files
+        .iter()
+        .flat_map(|f| *f)
+        .flat_map(|f| read(f))
+        .collect();
+    Done {
+        of: plan.of.clone(),
+        number: plan.number,
+        alone: plan.alone.clone(),
+        ended: if stages.len() < plan.stages() {
+            Ended::Missed
+        } else {
+            Ended::Whole
+        },
+        stages,
+        without: Vec::new(),
+        seconds: 120,
+        reports: sha256(&raw),
+    }
+}
+
+impl OnCluster for OnLab {
+    fn fetches<'a>(&'a self, _: &'a Name) -> Answer<'a, Fetches> {
+        Box::pin(async { Ok(Fetches::default()) })
+    }
+
+    fn proofs<'a>(&'a self, _: &'a Name) -> Answer<'a, Fetches> {
+        let there = self.has();
+        let read = |all: &Vec<Value>| serde_json::to_value(all).unwrap();
+        let jobs: Vec<Job> = serde_json::from_value(read(&there.jobs)).unwrap();
+        let mut found = Fetches {
+            jobs,
+            ..Fetches::default()
+        };
+        found.there.pods = serde_json::from_value(read(&there.pods)).unwrap();
+        Box::pin(async { Ok(found) })
+    }
+
+    fn door_ca(&self) -> Answer<'_, Option<String>> {
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let door_ca = (!self.has().no_door).then(|| pem.to_owned());
+        Box::pin(async { Ok(door_ca) })
+    }
+
+    fn number<'a>(
+        &'a self,
+        address: &'a str,
+        query: &'a str,
+        _: Timestamp,
+    ) -> Answer<'a, Option<f64>> {
+        assert_eq!(address, "http://prometheus.tenir-prometheus.svc:9090");
+        assert!(query.contains("namespace=\"tenir-models-growth\",version=\"answers-"));
+        let mut there = self.has();
+        there.asked += 1;
+        let answer = if there.no_numbers {
+            Err("connection refused".to_owned())
+        } else if query.contains("kv_cache_usage_perc") {
+            Ok(Some(0.4123))
+        } else if query.contains("prefix_cache_hits") {
+            Ok(Some(0.75))
+        } else if query.contains("preemptions") {
+            Ok(Some(0.0))
+        } else {
+            Ok(None)
+        };
+        Box::pin(async { answer })
+    }
+
+    fn log<'a>(&'a self, _: &'a Name, pod: &'a str) -> Answer<'a, String> {
+        let log = self.has().logs.get(pod).cloned();
+        Box::pin(async { log.ok_or_else(|| "no such pod".to_owned()) })
+    }
+
+    fn start<'a>(&'a self, _: &'a Name, job: &'a Job) -> Answer<'a, ()> {
+        let mut there = self.has();
+        let mut job = serde_json::to_value(job).unwrap();
+        let name = job["metadata"]["name"].as_str().unwrap().to_owned();
+        let taken = there.jobs.iter().any(|j| j["metadata"]["name"] == *name);
+        let refused = there.refuses.clone();
+        let answer = match refused {
+            Some(why) => Err(why),
+            None if taken => Err(format!("jobs.batch \"{name}\" already exists")),
+            None => {
+                there.started.push(name);
+                job["metadata"]["creationTimestamp"] = json!(minute(there.started.len() * 10));
+                there.jobs.push(job);
+                Ok(())
+            }
+        };
+        Box::pin(async { answer })
+    }
+
+    fn delete<'a>(&'a self, _: &'a Name, job: &'a str) -> Answer<'a, ()> {
+        let mut there = self.has();
+        there.jobs.retain(|j| j["metadata"]["name"] != *job);
+        there
+            .pods
+            .retain(|p| p["metadata"]["labels"]["job-name"] != *job);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn node_answers<'a>(&'a self, _: &'a str) -> Answer<'a, Option<bool>> {
+        Box::pin(async { Ok(Some(true)) })
+    }
+
+    fn server<'a>(&'a self, _: &'a Name, name: &'a str, _: u32) -> Answer<'a, Server> {
+        let gone = self.has().gone.iter().any(|m| name.starts_with(m.as_str()));
+        let found = if gone {
+            Server::Starting(Box::default())
+        } else {
+            Server::Ready
+        };
+        Box::pin(async { Ok(found) })
+    }
+}
+
+/// Wraps a task's image at once.
+struct Wraps;
+
+impl Trials for Wraps {
+    fn wrap<'a>(
+        &'a self,
+        _: &'a str,
+        image: &'a str,
+        _: &'a Snapshot,
+        _: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = Wrap> + Send + 'a>> {
+        Box::pin(async move {
+            Wrap::Wrapped(Box::new(tenir_oci::Wrapped {
+                original: image.into(),
+                layer: format!("sha256:{}", "1".repeat(64)),
+                wrapped: format!("ghcr.io/acme/agents/eval:wrap-2-2@sha256:{}", "e".repeat(64)),
+                digest: format!("sha256:{}", "e".repeat(64)),
+                copied: 0,
+                inspection: serde_json::from_value(json!({
+                    "reference": image, "pinned": image, "digest": format!("sha256:{}", "f".repeat(64)),
+                    "os": "linux", "architecture": "arm64", "command": ["python3"], "layers": 1, "size": 1,
+                }))
+                .unwrap(),
+            }))
+        })
+    }
+
+    fn clean_wrap<'a>(&'a self, _: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+
+    fn advance<'a>(
+        &'a self,
+        _: &'a Declaration,
+        _: &'a Snapshot,
+        _: &'a Name,
+    ) -> Pin<Box<dyn Future<Output = TrialProgress> + Send + 'a>> {
+        Box::pin(async { TrialProgress::Running })
+    }
+
+    fn clean<'a>(&'a self, _: &'a Declaration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+}
+
+/// This release's packs. The objects of their upstream manifests are megabytes,
+/// and every copy of one index reads them once.
+fn packs() -> Index {
+    static PACKS: OnceLock<Index> = OnceLock::new();
+    PACKS.get_or_init(|| Index::builtin().unwrap()).clone()
+}
+
+fn inputs() -> Inputs {
+    Inputs {
+        keeper_image: "ghcr.io/tenir-dev/tenir:0.9.0".into(),
+        keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
+        record_repository: "https://github.com/acme/record.git".into(),
+        default_storage_class: None,
+        gitops_present: false,
+        today: None,
+        also: vec!["tenir".into()],
+        registry_endpoints: Vec::new(),
+        registry_read: false,
+        issuer: Default::default(),
+        for_models: None,
+    }
+}
+
+/// `record` with `files` laid over it.
+fn with(record: &Snapshot, files: &Files) -> Snapshot {
+    let mut all = record.files.clone();
+    for (path, bytes) in files {
+        match bytes {
+            Some(bytes) => all.insert(path.clone(), bytes.clone()),
+            None => all.remove(path),
+        };
+    }
+    let (record, errors) = Snapshot::from_files(all);
+    assert!(errors.is_empty(), "{errors:#?}");
+    record
+}
+
+fn text(path: &str, text: impl Into<String>) -> Files {
+    Files::from([(path.to_owned(), Some(text.into().into_bytes()))])
+}
+
+const CHAT: &str = "  chat:\n    shape: { prompt: 2000, sharedPrefix: 1500, output: 300 }\n    slo: { ttft: 1s, tpot: 50ms, goodput: 99% }\n";
+const BATCH: &str =
+    "  batch:\n    shape: { prompt: 4000-30000, output: 500 }\n    sheddable: true\n";
+
+/// The file of a model named `name` with these classes, which holds one H100 at
+/// most.
+fn model(name: &str, classes: &str) -> String {
+    format!(
+        "kind: Workload\nversion: v1alpha1\ntype: model\nteam: growth\nmodel:\n  source: {SHOP}\n  name: {name}\nserve:\n  callers: [\"pod:helpdesk/web\"]\ntraffic:\n{classes}allocation: {{ gpus: {{ nvidia-h100-80gb: 1 }} }}\n"
+    )
+}
+
+/// The record of a cluster that keeps the files of models in volumes, with
+/// these models accepted and nothing else. Its charter goes through `edit`.
+fn record(models: &[(&str, &str)], edit: impl Fn(String) -> String) -> Snapshot {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees");
+    let (tree, errors) = Snapshot::from_dir(&root.join("models-with-volumes")).unwrap();
+    assert!(errors.is_empty(), "{errors:#?}");
+    let mut files = Files::new();
+    for path in tree.files.keys() {
+        if path.contains("/scenarios/") || path.contains("/answers-eval/") {
+            files.insert(path.clone(), None);
+        }
+    }
+    for (name, classes) in models {
+        files.extend(text(
+            &format!("workloads/growth/{name}/workload.yaml"),
+            model(name, classes),
+        ));
+    }
+    let charter = String::from_utf8(tree.files[CHARTER].clone()).unwrap();
+    files.extend(text(CHARTER, edit(charter)));
+    with(&tree, &files)
+}
+
+/// `record` with everything on the platform that its workloads run on.
+fn ready(record: &Snapshot) -> Snapshot {
+    on(record, Some(ForModels::Read(Box::new(seen()))))
+}
+
+/// `record` with the platform that the planner gives it for `for_models`.
+fn on(record: &Snapshot, for_models: Option<ForModels>) -> Snapshot {
+    let packs = packs();
+    let inputs = Inputs {
+        for_models,
+        ..inputs()
+    };
+    let mut platform = record.platforms[&lab()].clone();
+    platform.components = plan(record, &lab(), &packs, &inputs)
+        .components
+        .into_iter()
+        .map(|p| p.component)
+        .collect();
+    with(
+        record,
+        &platform_files(record, &lab(), &packs, &platform).unwrap(),
+    )
+}
+
+fn identity(name: &str) -> Identity {
+    Identity {
+        name: name.into(),
+        email: format!("{name}@example.test"),
+    }
+}
+
+/// What the gate does with the changes of a kind, where it is not what
+/// `tenir verify` says.
+type Held = Arc<Mutex<BTreeMap<&'static str, Gate>>>;
+
+/// The gate as `tenir verify` runs it, in a build that serves models.
+fn gate(held: &Held) -> Box<GateFn> {
+    let held = held.clone();
+    let packs = packs();
+    Box::new(move |input| {
+        let held = held.lock().unwrap();
+        let kept = held
+            .iter()
+            .find(|(part, _)| input.paths.iter().any(|p| p.contains(**part)));
+        if let Some((_, gate)) = kept {
+            return gate.clone();
+        }
+        let asked = tenir_packs::gate::Asked {
+            actor: input.actor,
+            pushers: Some(input.pushers),
+            approvals: input.approvals,
+            now: now(),
+        };
+        let (base, head) = (&input.base.0, &input.head.0);
+        let judged =
+            tenir_packs::gate::judge(input.repository, base, head, asked, &packs, &|_, _| {
+                Vec::new()
+            });
+        let mut report = match judged {
+            Ok(report) => report,
+            Err(summary) => return Gate::Failed { summary },
+        };
+        // This build refuses every model, and that alone is not judged here.
+        report
+            .errors
+            .retain(|e| !e.message.starts_with("models are not ready"));
+        report.passed = report.errors.is_empty() && report.verdicts.iter().all(|v| v.allowed());
+        match tenir_packs::gate::said(&report) {
+            Said::Passed => Gate::Passed,
+            Said::Waiting | Said::Failed(_) => Gate::Failed {
+                summary: report.to_text(),
+            },
+        }
+    })
+}
+
+/// The model `name` as Tenir placed it for its file, with its files fetched.
+fn proving(name: &str, record: &Snapshot) -> PlacedModel {
+    let workload = WorkloadRef::parse(&format!("growth/{name}")).unwrap();
+    let file = &record.workloads[&workload].workload;
+    let mut version = ModelVersion {
+        id: String::new(),
+        source: file.model.as_ref().unwrap().source.clone(),
+        gpu: ModelGpu {
+            kind: Name::new("nvidia-h100-80gb").unwrap(),
+            count: 1,
+        },
+        // The longest call, rounded up as Tenir does.
+        max_model_len: if file.model.as_ref().unwrap().traffic.len() > 1 {
+            30_720
+        } else {
+            3_072
+        },
+        router: Router::Blind,
+        cpu_tier: None,
+        kv_cache: None,
+        mtp: None,
+        replicas: 1,
+        weight: 0,
+        phase: ModelPhase::Proving,
+    };
+    version.id = version.computed_id();
+    let size = record.charters[&lab()].volume_size([&version]);
+    PlacedModel::of(&workload, file, vec![version], size).unwrap()
+}
+
+/// `record` with `models` on its platform.
+fn placing(record: &Snapshot, models: Vec<PlacedModel>) -> Snapshot {
+    let mut platform = record.platforms[&lab()].clone();
+    platform.models = models;
+    let packs = packs();
+    with(
+        record,
+        &platform_files(record, &lab(), &packs, &platform).unwrap(),
+    )
+}
+
+/// These models on the platform, each with its files there and its server
+/// being proven.
+fn starting(models: &[(&str, &str)], edit: impl Fn(String) -> String) -> Snapshot {
+    let record = ready(&record(models, edit));
+    let placed = models.iter().map(|(name, _)| proving(name, &record));
+    placing(&record, placed.collect())
+}
+
+/// The smallest record: one model with one class.
+fn alone() -> Snapshot {
+    starting(&[("answers", CHAT)], |charter| charter)
+}
+
+struct World {
+    dir: TempDir,
+    bare: PathBuf,
+    held: Held,
+    on: OnLab,
+    keeper: Keeper<LocalHost, GitDir, Applies, Passes>,
+}
+
+impl World {
+    fn of(record: &Snapshot) -> Self {
+        let dir = TempDir::new().unwrap();
+        let files = record.files.iter();
+        let files = files.map(|(path, bytes)| (path.clone(), Some(bytes.clone())));
+        let (held, on) = (Held::default(), OnLab::default());
+        let bot = identity("tenir[bot]");
+        let host = LocalHost::create(dir.path(), &files.collect(), "tenir[bot]", bot, gate(&held));
+        let host = host.unwrap();
+        let bare = host.repository().to_owned();
+        let keeper = Self::keeper(host, packs(), &bare, &on);
+        Self {
+            dir,
+            bare,
+            held,
+            on,
+            keeper,
+        }
+    }
+
+    fn keeper(
+        host: LocalHost,
+        packs: Index,
+        bare: &Path,
+        on: &OnLab,
+    ) -> Keeper<LocalHost, GitDir, Applies, Passes> {
+        let mut keeper = Keeper::new(lab(), host, GitDir(bare.to_owned()), packs)
+            .with(Applies, Passes, inputs())
+            .with_trials(Arc::new(Wraps))
+            .with_for_models(Arc::new(ForThem))
+            .with_models_on(Arc::new(on.clone()));
+        keeper.declared.reads = Some(Arc::new(Hub));
+        keeper
+    }
+
+    /// The keeper stops, and starts again with nothing in its memory.
+    fn starts_again(&mut self) {
+        let bot = identity("tenir[bot]");
+        let host = LocalHost::open(self.dir.path(), "tenir[bot]", bot, gate(&self.held));
+        self.keeper = Self::keeper(host.unwrap(), packs(), &self.bare, &self.on);
+    }
+
+    async fn main(&self) -> Snapshot {
+        let head = self.keeper.host.head().await.unwrap();
+        let (record, errors) = Snapshot::from_git(&self.bare, &head.0).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        record
+    }
+
+    async fn placed(&self, name: &str) -> Option<PlacedModel> {
+        let record = self.main().await;
+        let mut models = record.platforms[&lab()].models.iter();
+        models.find(|m| m.name.as_str() == name).cloned()
+    }
+
+    async fn is_stopped(&self) -> bool {
+        self.placed("answers").await.unwrap().stopped
+    }
+
+    /// Commits `files` straight to main.
+    fn commit(&self, files: &Files, message: &str) {
+        let dir = TempDir::new().unwrap();
+        let work = Workdir::clone(
+            self.bare.to_str().unwrap(),
+            &dir.path().join("work"),
+            identity("alice"),
+        )
+        .unwrap();
+        work.checkout("main").unwrap();
+        work.commit(files, message).unwrap();
+        work.push("main").unwrap();
+    }
+
+    /// One tick, and what the status says of `growth/<name>` after it.
+    async fn tick(&self, name: &str) -> (Status, String) {
+        let status = self.keeper.tick().await;
+        assert!(
+            !matches!(status, Status::Invalid { .. } | Status::Failed { .. }),
+            "{status:?}"
+        );
+        let views = self.keeper.last_views().expect("the tick's views");
+        let mut views = views.workloads.into_iter();
+        let view = views.find(|v| v.workload == format!("growth/{name}"));
+        (status, view.map_or_else(String::new, |v| v.because))
+    }
+
+    async fn says(&self) -> String {
+        self.tick("answers").await.1
+    }
+
+    /// `n` ticks, with every approval that a change waits for.
+    async fn goes_on(&self, n: usize) {
+        for _ in 0..n {
+            self.tick("answers").await;
+            for change in self.open().await {
+                self.keeper.host.approve(&change.change, "avery").unwrap();
+            }
+        }
+    }
+
+    /// `n` ticks in which nobody approves anything.
+    async fn goes_on_alone(&self, n: usize) {
+        for _ in 0..n {
+            self.tick("answers").await;
+        }
+    }
+
+    async fn open(&self) -> Vec<ChangeStatus> {
+        self.keeper.host.all_open_changes().await.unwrap()
+    }
+
+    fn hold(&self, part: &'static str, gate: Gate) {
+        self.held.lock().unwrap().insert(part, gate);
+    }
+
+    fn lets_go(&self) {
+        self.held.lock().unwrap().clear();
+    }
+
+    /// The decisions of the record, by the name of their file.
+    async fn decisions(&self) -> BTreeMap<String, Decision> {
+        let decisions = self.main().await.decisions.into_iter();
+        decisions.map(|(id, d)| (id.to_string(), d)).collect()
+    }
+
+    /// The entries of proofs, by their names, each step on a line of its own.
+    async fn proofs(&self) -> Vec<(String, String)> {
+        let entries = self.main().await.changelog.into_iter();
+        let proofs = entries.filter(|((_, id), _)| id.as_str().starts_with("prove-"));
+        let read = |((_, id), entry): ((Name, tenir_record::Id), tenir_record::ChangelogEntry)| {
+            let mut lines = vec![entry.reason];
+            for step in entry.steps {
+                lines.push(format!("- {:?} {}", step.result.unwrap(), step.summary));
+                for check in step.checks {
+                    let CheckRecord { name, evidence, .. } = check;
+                    lines.push(format!("  - {:?} {name}: {evidence}", check.result));
+                }
+            }
+            (id.to_string(), lines.join("\n"))
+        };
+        proofs.map(read).collect()
+    }
+
+    /// The team answers the decision `id`, in a change of its own.
+    async fn answers(&self, id: &str, option: &str) {
+        let mut decision = self.decisions().await[id].clone();
+        decision.answer = Some(tenir_record::decision::Answer {
+            option: Name::new(option).unwrap(),
+            by: Login::parse("alice").unwrap(),
+            at: now(),
+        });
+        let file = serde_saphyr::to_string(&decision).unwrap();
+        self.commit(&text(&format!("decisions/{id}.yaml"), file), "An answer");
+    }
+}
+
+/// The Jobs of `answers`, without the name of its version.
+fn parts(world: &World) -> Vec<String> {
+    let started = world.on.started();
+    let of = |name: &String| {
+        let mut parts = name.splitn(3, '-');
+        let (model, _) = (parts.next().unwrap(), parts.next());
+        format!("{model}: {}", parts.next().unwrap())
+    };
+    started.iter().map(of).collect()
+}
+
+/// `said` without the times, the hashes and the version of a run.
+fn steady(said: &str) -> String {
+    let mut out = String::new();
+    for word in said.split_inclusive([' ', '\n']) {
+        let bare = word.trim_end().trim_end_matches([',', ':', '.', ';']);
+        if bare.len() >= 20 && Timestamp::parse(bare).is_ok() {
+            out.push_str(&word.replace(bare, "<time>"));
+        } else if bare.starts_with("sha256:") {
+            out.push_str(&word.replace(bare, "sha256:<digest>"));
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+/// The whole way of a model that keeps its promise, with the keeper stopped at
+/// each point: every part runs once, one change opens it with the evidence,
+/// and nobody has to approve that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_is_proven_and_opened_once() {
+    let classes = format!("{CHAT}{BATCH}");
+    let models = [("answers", classes.as_str())];
+    let mut world = World::of(&starting(&models, |charter| charter));
+    let mut said = Vec::new();
+
+    // Nothing is sent before the door is there and the cluster lets it.
+    world.on.has().no_door = true;
+    said.push(world.says().await);
+    world.on.has().no_door = false;
+    world.on.has().refuses = Some("jobs.batch is forbidden: no such right".into());
+    said.push(world.says().await);
+    world.on.has().refuses = None;
+    assert!(parts(&world).is_empty());
+
+    for n in 1..=3 {
+        said.push(world.says().await);
+        world.starts_again();
+        said.push(world.says().await);
+        assert_eq!(world.on.started().len(), n, "none is started twice");
+        assert!(world.open().await.is_empty());
+        world.on.measures(100);
+        world.starts_again();
+    }
+    let all = ["chat-1", "batch-1", "1"].map(|part| format!("answers: {part}"));
+    assert_eq!(parts(&world), all);
+
+    // Its change is open, and main moves on: it is still the one change.
+    world.hold("platform/lab/platform.yaml", Gate::Pending);
+    world.says().await;
+    said.push(world.says().await);
+    let opened = world.open().await;
+    assert_eq!(opened.len(), 1);
+    said.push(opened[0].title.clone());
+    world.starts_again();
+    let charter = String::from_utf8(world.main().await.files[CHARTER].clone()).unwrap();
+    world.commit(&text(CHARTER, format!("# Aside.\n{charter}")), "Aside");
+    world.goes_on_alone(2).await;
+    let now = world.open().await;
+    assert_eq!(now.len(), 1);
+    assert_eq!(now[0].change, opened[0].change);
+    // Its server is away for a moment, and the change waits.
+    world.on.has().gone = vec!["answers".into()];
+    world.lets_go();
+    world.goes_on_alone(2).await;
+    assert_eq!(world.open().await.len(), 1);
+    assert_eq!(
+        world.placed("answers").await.unwrap().versions[0].phase,
+        ModelPhase::Proving
+    );
+    world.on.has().gone.clear();
+    world.goes_on_alone(3).await;
+
+    let placed = world.placed("answers").await.unwrap();
+    let version = &placed.versions[0];
+    assert_eq!((version.phase, version.weight), (ModelPhase::Serving, 100));
+    said.push(world.says().await);
+    world.starts_again();
+    assert_eq!(&world.says().await, said.last().unwrap());
+    assert_eq!(world.on.started().len(), 3);
+    assert!(world.open().await.is_empty());
+    assert!(world.decisions().await.is_empty());
+    let entries = world.proofs().await;
+    let [(id, entry)] = &entries[..] else {
+        panic!("one entry: {entries:#?}");
+    };
+    said.push(format!("{id}\n{entry}"));
+    insta::assert_snapshot!(steady(&said.join("\n\n")));
+}
+
+/// A model that misses its promise is not opened: its GPUs are free, and its
+/// team is asked once. Another try is another proof, and a file that promises
+/// something else answers the question.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_misses_its_promise_is_stopped_and_its_team_asked_once() {
+    let mut world = World::of(&alone());
+    world.on.has().no_numbers = true;
+    world.says().await;
+    world.on.measures(91);
+    world.starts_again();
+    world.hold("platform/lab/platform.yaml", Gate::Pending);
+    world.says().await;
+    let mut said = vec![world.says().await];
+    world.starts_again();
+    world.lets_go();
+    world.goes_on_alone(2).await;
+    let asked = world.decisions().await;
+    let [(first, question)] = &asked.iter().collect::<Vec<_>>()[..] else {
+        panic!("one question: {asked:#?}");
+    };
+    assert_eq!(question.owner.to_string(), "team growth");
+    for option in &question.options {
+        said.push(format!("{}: {} {}", option.id, option.summary, option.cost));
+    }
+    assert!(world.is_stopped().await);
+    world.on.has().gone = vec!["answers".into()];
+    said.push(world.says().await);
+    world.starts_again();
+    let (status, says) = world.tick("answers").await;
+    assert!(matches!(status, Status::Idle { .. }), "{status:?}");
+    assert_eq!(&says, said.last().unwrap());
+
+    // Another try, which is proof 2 and starts from the first part.
+    world.answers(first, "retry").await;
+    world.goes_on_alone(3).await;
+    assert!(!world.is_stopped().await);
+    world.on.has().gone.clear();
+    world.goes_on_alone(2).await;
+    assert_eq!(parts(&world), ["answers: chat-1", "answers: chat-1"]);
+    assert_eq!(world.on.runs().unwrap().1.number, 2);
+    world.on.measures(91);
+    world.goes_on_alone(3).await;
+    assert!(world.is_stopped().await);
+    assert_eq!(world.decisions().await.len(), 2);
+    world.on.has().gone = vec!["answers".into()];
+
+    // Another caller changes nothing of that. A looser promise does.
+    let caller = model("answers", CHAT).replace("helpdesk/web", "helpdesk/chat");
+    world.commit(&text(MODEL, caller), "Another caller");
+    world.goes_on(3).await;
+    assert!(world.is_stopped().await);
+    let looser = model("answers", &CHAT.replace("99%", "90%"));
+    world.commit(&text(MODEL, looser), "A looser promise");
+    world.goes_on(3).await;
+    assert!(!world.is_stopped().await);
+    let second = world.decisions().await.into_values().next_back().unwrap();
+    assert!(second.withdrawn.is_some());
+    world.on.has().gone.clear();
+    world.goes_on_alone(2).await;
+    assert_eq!(world.on.runs().unwrap().1.number, 3);
+    world.on.measures(91);
+    world.goes_on_alone(3).await;
+    said.push(world.says().await);
+    let numbers = world.proofs().await;
+    assert_eq!(numbers.len(), 3);
+    insta::assert_snapshot!(steady(&said.join("\n\n")));
+}
+
+/// A Job without a result says nothing of the model. It runs again, three times
+/// in all, and then ops read that it is Tenir's own trouble. What it cost
+/// counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_without_a_result_is_tenir_s_trouble() {
+    let mut world = World::of(&alone());
+    world.says().await;
+    world.on.fails(Kind::Late, "the load generator was held up");
+    let mut said = vec![world.says().await];
+    world.on.ends(None);
+    said.push(world.says().await);
+    world.starts_again();
+    world.on.fails(Kind::Late, "the load generator was held up");
+    world.goes_on_alone(3).await;
+    let tries = ["chat-1", "chat-2", "chat-3"].map(|part| format!("answers: {part}"));
+    assert_eq!(parts(&world), tries);
+    assert!(world.is_stopped().await);
+    let asked = world.decisions().await;
+    assert_eq!(asked.values().next().unwrap().owner.to_string(), "ops");
+    said.push(world.says().await);
+    let (id, entry) = world.proofs().await.remove(0);
+    said.push(format!("{id}\n{entry}"));
+    insta::assert_snapshot!(steady(&said.join("\n\n")));
+}
+
+/// A proof that has no room in the week waits, and ops are asked once. The
+/// team's other model is proven meanwhile, if it fits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_without_room_in_the_week_asks_ops_once() {
+    let little = |charter: String| charter.replace("gpuHoursPerWeek: 40", "gpuHoursPerWeek: 1");
+    let mut world = World::of(&starting(&[("answers", CHAT)], little));
+    world.hold("decisions/", Gate::Pending);
+    world.says().await;
+    let mut said = vec![world.says().await];
+    world.starts_again();
+    world.goes_on_alone(1).await;
+    assert_eq!(world.open().await.len(), 1);
+    world.lets_go();
+    world.goes_on_alone(2).await;
+    said.push(world.says().await);
+    world.starts_again();
+    assert_eq!(&world.says().await, said.last().unwrap());
+    assert!(parts(&world).is_empty());
+    let asked = world.decisions().await;
+    let [(id, question)] = &asked.iter().collect::<Vec<_>>()[..] else {
+        panic!("one question: {asked:#?}");
+    };
+    assert_eq!(question.owner.to_string(), "ops");
+    said.push(question.question.clone());
+    for option in &question.options {
+        said.push(format!("{}: {} {}", option.id, option.summary, option.cost));
+    }
+    world.answers(id, "spend").await;
+    world.goes_on_alone(1).await;
+    assert_eq!(parts(&world), ["answers: chat-1"]);
+    world.on.measures(100);
+    world.goes_on_alone(3).await;
+    let placed = world.placed("answers").await.unwrap();
+    assert_eq!(placed.versions[0].phase, ModelPhase::Serving);
+    insta::assert_snapshot!(steady(&said.join("\n\n")));
+}
+
+/// The team changes what it calls while its proof runs. What was measured no
+/// longer counts, what it cost does, and the next proof is of what the file
+/// says now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_file_is_proven_again() {
+    let mut world = World::of(&alone());
+    world.says().await;
+    world.on.measures(100);
+    let shorter = CHAT.replace("sharedPrefix: 1500", "sharedPrefix: 1000");
+    world.commit(&text(MODEL, model("answers", &shorter)), "Other calls");
+    world.hold("changelog/", Gate::Pending);
+    world.says().await;
+    let mut said = vec![world.says().await];
+    world.starts_again();
+    world.lets_go();
+    world.goes_on_alone(3).await;
+    assert_eq!(world.on.runs().unwrap().1.number, 2);
+    let (id, entry) = world.proofs().await.remove(0);
+    said.push(format!("{id}\n{entry}"));
+    let placed = world.placed("answers").await.unwrap();
+    assert_eq!(placed.versions[0].phase, ModelPhase::Proving);
+
+    // The file goes while the next one runs: the model leaves, and the entry
+    // of that proof comes with the change that takes it off.
+    world.commit(&Files::from([(MODEL.to_owned(), None)]), "Withdraw it");
+    world.goes_on(3).await;
+    assert!(world.placed("answers").await.is_none());
+    let (id, entry) = world.proofs().await.remove(1);
+    said.push(format!("{id}\n{}", entry.lines().next().unwrap()));
+    insta::assert_snapshot!(steady(&said.join("\n\n")));
+}
+
+/// Two models of a team are proven one after the other, and one whose server
+/// is not ready holds up nobody.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_s_models_are_proven_one_after_the_other() {
+    let models = [("answers", CHAT), ("drafts", CHAT)];
+    let world = World::of(&starting(&models, |charter| charter));
+    world.on.has().gone = vec!["drafts".into()];
+    world.says().await;
+    assert_eq!(parts(&world), ["answers: chat-1"]);
+    world.on.has().gone.clear();
+    let (_, waits) = world.tick("drafts").await;
+    insta::assert_snapshot!(waits, @"");
+    assert_eq!(world.on.started().len(), 1);
+    // The first waits for its merge, and the second begins.
+    world.hold("changelog/", Gate::Pending);
+    world.on.measures(100);
+    world.goes_on_alone(1).await;
+    assert_eq!(parts(&world), ["answers: chat-1", "drafts: chat-1"]);
+}
