@@ -7,31 +7,69 @@
 //! change with it: `AGENTS_NEED` in `materialise.rs`, what an agent waits for
 //! before it is placed, and `pool` in `trial.rs`, what a task's trial runs in.
 
+use tenir_charter::models::SERVED;
 use tenir_record::charter::WorkloadType;
 
-use crate::index::WORKER_POOL;
+use crate::index::{Index, WORKER_POOL};
 
 pub const ARGO_CD: &str = "argo-cd";
 pub const AGENT_SUBSTRATE: &str = "agent-substrate";
 pub const AX: &str = "ax";
 pub const DOOR: &str = "door";
 pub const TENIR: &str = "tenir";
+pub const CERT_MANAGER: &str = "cert-manager";
+pub const KSERVE: &str = "kserve";
+pub const MODEL_DOOR: &str = "model-door";
+pub const PROMETHEUS: &str = "prometheus";
 
 /// The packs that workloads of one type need besides Argo CD and Tenir,
-/// which every type needs, in the order they install.
+/// which every type needs, in the order they install. A model needs none
+/// until this build serves models ([`SERVED`]).
 pub fn of(kind: WorkloadType) -> &'static [&'static str] {
+    match kind {
+        WorkloadType::Model if !SERVED => &[],
+        WorkloadType::Task | WorkloadType::Agent | WorkloadType::Model => {
+            as_if_models_were_served(kind)
+        }
+    }
+}
+
+/// The packs that [`of`] will give once this build serves models. A charter
+/// that names a Prometheus of the cluster needs no [`PROMETHEUS`], and what
+/// the cluster already has of the others is used: the planner says which.
+#[doc(hidden)]
+pub fn as_if_models_were_served(kind: WorkloadType) -> &'static [&'static str] {
     match kind {
         WorkloadType::Task => &[AGENT_SUBSTRATE, WORKER_POOL, AX],
         WorkloadType::Agent => &[AGENT_SUBSTRATE, WORKER_POOL, DOOR],
-        // No pack of this release serves a model yet. The packs that do are
-        // named here when they come.
-        WorkloadType::Model => &[],
+        WorkloadType::Model => &[CERT_MANAGER, KSERVE, MODEL_DOOR, PROMETHEUS],
     }
 }
 
 /// The packs that leave the platform once no workload needs them, in the
 /// order they leave. Argo CD and Tenir stay: they apply the record.
-pub const REMOVED: &[&str] = &[AX, DOOR, WORKER_POOL, AGENT_SUBSTRATE];
+pub const REMOVED: &[&str] = &[
+    AX,
+    DOOR,
+    WORKER_POOL,
+    AGENT_SUBSTRATE,
+    PROMETHEUS,
+    MODEL_DOOR,
+    KSERVE,
+    CERT_MANAGER,
+];
+
+/// The packs of `index` that only models need: a cluster, or a registry, of
+/// a charter that allows none has no use for them.
+pub fn only_for_models(index: &Index) -> Vec<&'static str> {
+    let others = [WorkloadType::Task, WorkloadType::Agent].map(as_if_models_were_served);
+    as_if_models_were_served(WorkloadType::Model)
+        .iter()
+        .copied()
+        .filter(|pack| index.get(pack).is_some())
+        .filter(|pack| !others.iter().any(|packs| packs.contains(pack)))
+        .collect()
+}
 
 /// What several types need together: Argo CD, then each type's packs in the
 /// order of its list, each once, then Tenir. Nothing when there is no type.
@@ -64,6 +102,12 @@ impl Needs {
             packs.push(TENIR);
         }
         Self(packs)
+    }
+
+    /// These needs without `pack`, which the cluster has already.
+    pub fn but(mut self, pack: &str) -> Self {
+        self.0.retain(|p| *p != pack);
+        self
     }
 
     /// Whether some type needs `pack`.
@@ -99,11 +143,46 @@ mod tests {
             Needs::of([WorkloadType::Agent]).packs(),
             [ARGO_CD, AGENT_SUBSTRATE, WORKER_POOL, DOOR, TENIR]
         );
-        assert_eq!(Needs::of([WorkloadType::Model]).packs(), [ARGO_CD, TENIR]);
         assert_eq!(
-            Needs::of(TYPES).packs(),
-            [ARGO_CD, AGENT_SUBSTRATE, WORKER_POOL, AX, DOOR, TENIR]
+            Needs::by(as_if_models_were_served, [WorkloadType::Model]).packs(),
+            [ARGO_CD, CERT_MANAGER, KSERVE, MODEL_DOOR, PROMETHEUS, TENIR]
         );
+        assert_eq!(
+            Needs::by(as_if_models_were_served, TYPES).packs(),
+            [
+                ARGO_CD,
+                AGENT_SUBSTRATE,
+                WORKER_POOL,
+                AX,
+                DOOR,
+                CERT_MANAGER,
+                KSERVE,
+                MODEL_DOOR,
+                PROMETHEUS,
+                TENIR
+            ]
+        );
+    }
+
+    /// The one switch: no release installs KServe for models that the gate
+    /// then refuses.
+    #[test]
+    fn a_model_needs_its_packs_only_in_a_build_that_serves_models() {
+        for kind in TYPES {
+            let expected = match kind {
+                WorkloadType::Model if !SERVED => &[],
+                _ => as_if_models_were_served(kind),
+            };
+            assert_eq!(of(kind), expected, "{kind}");
+        }
+    }
+
+    #[test]
+    fn what_only_models_need_is_what_no_other_type_does() {
+        let index = crate::Index::builtin().unwrap();
+        let only = only_for_models(&index);
+        assert_eq!(only, [CERT_MANAGER, KSERVE, MODEL_DOOR, PROMETHEUS]);
+        assert!(only_for_models(&index.without(&only)).is_empty());
     }
 
     #[test]
@@ -126,7 +205,7 @@ mod tests {
     fn every_pack_of_a_type_is_in_the_release_and_leaves_when_nothing_needs_it() {
         let index = crate::Index::builtin().unwrap();
         for kind in TYPES {
-            for pack in of(kind) {
+            for pack in as_if_models_were_served(kind) {
                 assert!(REMOVED.contains(pack), "{kind}: {pack}");
             }
         }
@@ -134,7 +213,8 @@ mod tests {
             assert!(index.get(pack).is_some(), "{pack}");
         }
         for pack in REMOVED {
-            assert!(TYPES.iter().any(|kind| of(*kind).contains(pack)), "{pack}");
+            let needed = |kind: &WorkloadType| as_if_models_were_served(*kind).contains(pack);
+            assert!(TYPES.iter().any(needed), "{pack}");
         }
     }
 }

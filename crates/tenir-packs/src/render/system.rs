@@ -24,6 +24,7 @@ use super::model_door::models_namespace;
 use super::waiting::Waiting;
 use super::{Generated, Marks, RenderError, patch, yaml};
 use crate::model::{Action, Pack, PlatformCheck, Shape, Step};
+use crate::needs::{KSERVE, MODEL_DOOR};
 use crate::{Index, mirror};
 
 /// The waves of one level of needs: a pack's needs apply before it.
@@ -142,6 +143,11 @@ pub(super) fn render(
         if pack.leaves_first(component) {
             // Its patches have no object left to change.
             matched.extend(its_patches());
+            // It has no file to render, whatever its version is: a release
+            // that pins another ends its removal all the same.
+            if component.version != pack.pin.version() {
+                continue;
+            }
         }
         let mut files = match component_files(
             &env, cluster, component, pack, registry, charted, &on, packs, committed,
@@ -341,22 +347,19 @@ fn component_files(
                 }
                 continue;
             }
-            let Some(text) = packs.file(pack.name.as_str(), &source) else {
+            let read = if source.starts_with("upstream/") {
+                packs.upstream(pack.name.as_str(), &source).cloned()
+            } else {
+                packs.file(pack.name.as_str(), &source).map(|text| {
+                    let text = env.render_named_str(&source_path, text, context.clone());
+                    yaml::documents(&text.map_err(|e| e.to_string())?)
+                })
+            };
+            let Some(read) = read else {
                 errors.push(RenderError::new(source_path, "is missing"));
                 continue;
             };
-            let text = if source.starts_with("upstream/") {
-                text.to_owned()
-            } else {
-                match env.render_named_str(&source_path, text, context.clone()) {
-                    Ok(text) => text,
-                    Err(e) => {
-                        errors.push(RenderError::new(source_path, e.to_string()));
-                        continue;
-                    }
-                }
-            };
-            let mut objects = match yaml::documents(&text) {
+            let mut objects = match read {
                 Ok(objects) => objects,
                 Err(message) => {
                     errors.push(RenderError::new(source_path, message));
@@ -552,6 +555,8 @@ pub(crate) fn rendering_version<'c>(component: &'c Component, pack: &Pack) -> &'
 pub(super) struct OnPlatform<'a> {
     /// The packs of the components whose install is done (`installed`).
     installed: Vec<&'a str>,
+    /// Whether the cluster can serve a model ([`serves_models`]).
+    serves_models: bool,
     /// The packs of every component on the platform, installed or not.
     packs: BTreeSet<&'a str>,
     /// While the cluster is empty or its first build is under way: the
@@ -581,6 +586,7 @@ impl<'a> OnPlatform<'a> {
             .collect();
         Self {
             installed: installed(platform, packs),
+            serves_models: serves_models(platform, packs),
             packs: on,
             building: platform.build.is_some() || tenir_charter::build::empty(Some(platform)),
             defined,
@@ -669,6 +675,19 @@ fn installed<'a>(platform: &'a Platform, packs: &Index) -> Vec<&'a str> {
         })
         .map(|c| c.pack.as_str())
         .collect()
+}
+
+/// Whether the platform can hold a model, so that Argo CD has the models'
+/// project and application and the keeper may read their kinds. Tenir's own
+/// KServe says so once it is installed. A KServe that the cluster had is no
+/// component, so there the door in front of models says it, from its install
+/// on: the check of that install reads what the application brings.
+fn serves_models(platform: &Platform, packs: &Index) -> bool {
+    installed(platform, packs).contains(&KSERVE)
+        || platform
+            .components
+            .iter()
+            .any(|c| c.pack.as_str() == MODEL_DOOR)
 }
 
 /// The release that `other`'s upgrades last rolled pods for: the version it
@@ -1104,6 +1123,7 @@ fn context(
         "images": images,
         "params": params,
         "installed": on.installed,
+        "servesModels": on.serves_models,
         "building": on.building,
         "keeperNamespace": on.keeper,
         "models": on.models(),

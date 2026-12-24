@@ -6,8 +6,11 @@
 
 use serde_json::{Map, Value};
 
+/// A Kubernetes object.
+pub(crate) type Object = Map<String, Value>;
+
 /// The objects of a multi-document text. Empty documents are skipped.
-pub(super) fn documents(text: &str) -> Result<Vec<Map<String, Value>>, String> {
+pub(crate) fn documents(text: &str) -> Result<Vec<Object>, String> {
     let documents: Vec<Value> = serde_saphyr::from_multiple(text).map_err(|e| e.to_string())?;
     let mut objects = Vec::new();
     for (i, document) in documents.into_iter().enumerate() {

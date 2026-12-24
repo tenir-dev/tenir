@@ -54,6 +54,14 @@ pub enum Error {
     Unpinned(String),
 }
 
+impl Error {
+    /// Whether the API server refused the request: the account lacks the
+    /// right.
+    pub fn refused(&self) -> bool {
+        matches!(self, Self::Kube(kube::Error::Api(status)) if status.code == 403)
+    }
+}
+
 /// A cluster client that can only read.
 #[derive(Clone)]
 pub struct Reader {
@@ -305,6 +313,16 @@ impl Reader {
         params: &ListParams,
     ) -> Result<ObjectList<DynamicObject>, Error> {
         Ok(self.dynamic(resource, namespace).list(params).await?)
+    }
+
+    /// The metadata of every object of a kind known only at run time, on the
+    /// whole cluster, never their bodies.
+    pub async fn list_metadata_dynamic(
+        &self,
+        resource: &ApiResource,
+        params: &ListParams,
+    ) -> Result<ObjectList<PartialObjectMeta<DynamicObject>>, Error> {
+        Ok(self.dynamic(resource, None).list_metadata(params).await?)
     }
 
     /// An object of a kind known only at run time, or `None` when it does not exist.
