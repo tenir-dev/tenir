@@ -124,6 +124,19 @@ async fn what_holds_a_fetch_is_read_only_while_no_pod_of_it_runs() {
     let found = on.fetches(&growth()).await.unwrap();
     assert_eq!(found.there.pods.len(), 1);
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+    // A try that ended says nothing of the next one, which waits.
+    let (server, on) = cluster().await;
+    fetches(
+        &server,
+        list("Job", &[job()]),
+        list("Pod", &[pod("Failed"), pod("Pending")]),
+    )
+    .await;
+    let event = json!({ "metadata": { "name": "e" }, "involvedObject": { "kind": "Pod" } });
+    gets(&server, &format!("{CORE}/events"), list("Event", &[event])).await;
+    let found = on.fetches(&growth()).await.unwrap();
+    assert_eq!(found.there.events.len(), 1);
 }
 
 /// A list that did not come is an error, never an empty one. The claims and
@@ -174,36 +187,104 @@ async fn a_node_that_is_gone_is_told_from_one_that_does_not_answer() {
     assert!(on.node_answers("unsaid").await.is_err());
 }
 
+/// The service, as KServe v0.21.0 reports it.
+async fn service(server: &MockServer, name: &str, ready: &str) {
+    let found = json!({
+        "kind": "LLMInferenceService", "apiVersion": "serving.kserve.io/v1alpha2",
+        "metadata": { "name": name },
+        "status": { "conditions": [{ "type": "Ready", "status": ready }] },
+    });
+    let answer = ResponseTemplate::new(200).set_body_json(found);
+    gets(server, &format!("{SERVERS}/{name}"), answer).await;
+}
+
+/// A pod of the server `name`, with KServe's labels, or of its router.
+fn of_server(name: &str, router: bool, ready: &str) -> Value {
+    let labels = if router {
+        json!({ "app.kubernetes.io/name": format!("{name}-router") })
+    } else {
+        json!({
+            "app.kubernetes.io/component": "llminferenceservice-workload",
+            "app.kubernetes.io/name": name,
+            "app.kubernetes.io/part-of": "llminferenceservice",
+            "kserve.io/component": "workload",
+        })
+    };
+    json!({
+        "metadata": { "name": name, "labels": labels },
+        "status": { "phase": "Running", "conditions": [
+            { "type": "PodScheduled", "status": "True" },
+            { "type": "Ready", "status": ready },
+        ] },
+    })
+}
+
+/// KServe calls a service with one copy ready before the copy has a pod. So
+/// the pods say it: as many of the server's as the entry asks for, and one of
+/// the router's.
 #[tokio::test]
-async fn a_server_is_ready_once_kserve_says_so() {
+async fn a_server_is_ready_once_its_own_pods_are() {
+    const NAME: &str = "qwen3-c285ef87";
+    let (up, down) = (
+        of_server(NAME, false, "True"),
+        of_server(NAME, false, "False"),
+    );
+    let router = of_server(NAME, true, "True");
+    let mut leaves = up.clone();
+    leaves["metadata"]["deletionTimestamp"] = json!("2026-12-24T11:11:51Z");
+    let starts = Ok(Server::Starting(None));
+    for (kserve, pods, copies, says) in [
+        // As it was on a cluster: the router was up, and the server had no pod.
+        ("True", vec![router.clone()], 1, starts.clone()),
+        ("True", vec![router.clone(), down], 1, starts.clone()),
+        ("True", vec![router.clone(), leaves], 1, starts.clone()),
+        ("True", vec![up.clone()], 1, starts.clone()),
+        ("True", vec![router.clone(), up.clone()], 2, starts.clone()),
+        ("False", vec![router.clone(), up.clone()], 1, starts.clone()),
+        (
+            "True",
+            vec![router.clone(), up.clone()],
+            1,
+            Ok(Server::Ready),
+        ),
+        ("True", vec![router, up.clone(), up], 2, Ok(Server::Ready)),
+    ] {
+        let (server, on) = cluster().await;
+        service(&server, NAME, kserve).await;
+        Mock::given(method("GET"))
+            .and(path(format!("{CORE}/pods")))
+            .and(query_param(
+                "labelSelector",
+                format!("app.kubernetes.io/name in ({NAME},{NAME}-router)"),
+            ))
+            .respond_with(list("Pod", &pods))
+            .mount(&server)
+            .await;
+        let found = on.server(&growth(), NAME, copies).await;
+        assert_eq!(found, says, "{kserve}, {copies}: {pods:?}");
+    }
+}
+
+/// A server that is not there yet starts. One that the cluster does not let
+/// the keeper see, or says nothing of, is neither ready nor starting.
+#[tokio::test]
+async fn a_server_that_cannot_be_seen_is_not_one_that_starts() {
     let (server, on) = cluster().await;
-    for (name, status) in [("ready", "True"), ("starting", "False")] {
-        let found = json!({
-            "kind": "LLMInferenceService", "apiVersion": "serving.kserve.io/v1alpha2",
-            "metadata": { "name": name },
-            "status": { "conditions": [{ "type": "Ready", "status": status }] },
-        });
-        let answer = ResponseTemplate::new(200).set_body_json(found);
-        gets(&server, &format!("{SERVERS}/{name}"), answer).await;
-    }
-    gets(
-        &server,
-        &format!("{SERVERS}/to-come"),
-        refused(404, "NotFound"),
-    )
-    .await;
-    gets(
-        &server,
-        &format!("{SERVERS}/unsaid"),
-        refused(403, "Forbidden"),
-    )
-    .await;
     let team = growth();
-    assert_eq!(on.server(&team, "ready").await, Ok(Server::Ready));
-    for name in ["starting", "to-come"] {
-        assert_eq!(on.server(&team, name).await, Ok(Server::Starting(None)));
-    }
-    assert!(on.server(&team, "unsaid").await.is_err());
+    let at = |name: &str| format!("{SERVERS}/{name}");
+    gets(&server, &at("to-come"), refused(404, "NotFound")).await;
+    gets(&server, &at("unseen"), refused(403, "Forbidden")).await;
+    gets(&server, &at("unsaid"), refused(500, "InternalError")).await;
+    let found = on.server(&team, "to-come", 1).await;
+    assert_eq!(found, Ok(Server::Starting(None)));
+    let found = on.server(&team, "unseen", 1).await;
+    assert!(matches!(found, Ok(Server::Refused(_))), "{found:?}");
+    assert!(on.server(&team, "unsaid", 1).await.is_err());
+    // Its pods are read too.
+    service(&server, "alone", "True").await;
+    gets(&server, &format!("{CORE}/pods"), refused(403, "Forbidden")).await;
+    let found = on.server(&team, "alone", 1).await;
+    assert!(matches!(found, Ok(Server::Refused(_))), "{found:?}");
 }
 
 /// The end of the log, a new Job, and a Job that goes with its pods.

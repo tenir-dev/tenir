@@ -12,7 +12,8 @@ use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{Event, Node, PersistentVolumeClaim, Pod};
 use kube::api::{ApiResource, GroupVersionKind, ListParams, LogParams};
 use tenir_cluster::{Reader, Writer};
-use tenir_packs::render::model_door::models_namespace;
+use tenir_packs::render::model::SERVER_POD_LABEL;
+use tenir_packs::render::model_door::{models_namespace, router_of};
 use tenir_packs::render::model_fetch::FETCH_JOB_LABEL;
 use tenir_record::Name;
 
@@ -31,9 +32,12 @@ pub struct Fetches {
 /// What the cluster says of the server of one version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Server {
+    /// Every copy that the entry asks for answers, and so does the router.
     Ready,
     /// Not yet, and what it waits for, where that is known.
     Starting(Option<String>),
+    /// The cluster does not let the keeper look, and what it says of that.
+    Refused(String),
 }
 
 /// The cluster, as far as models need it.
@@ -48,8 +52,9 @@ pub trait OnCluster: Send + Sync {
     fn delete<'a>(&'a self, team: &'a Name, job: &'a str) -> Answer<'a, ()>;
     /// Whether a node answers: nothing for one that is no longer there.
     fn node_answers<'a>(&'a self, node: &'a str) -> Answer<'a, Option<bool>>;
-    /// The server of the version that is called `name` there.
-    fn server<'a>(&'a self, team: &'a Name, name: &'a str) -> Answer<'a, Server>;
+    /// The server of the version that is called `name` there, which has to
+    /// have `copies`.
+    fn server<'a>(&'a self, team: &'a Name, name: &'a str, copies: u32) -> Answer<'a, Server>;
 }
 
 /// The API server. The keeper reads with its own account, and writes only
@@ -63,10 +68,28 @@ pub struct Cluster {
 /// seconds, and why it failed at the end.
 const LINES: i64 = 20;
 
-/// Whether a pod has started its container.
+/// The label with the name of the version, or of its router, on their pods.
+const POD_NAME_LABEL: &str = "app.kubernetes.io/name";
+
+/// Whether a pod runs now. One that has ended says nothing of the next.
 fn runs(pod: &Pod) -> bool {
     let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
-    phase.is_some_and(|phase| phase != "Pending")
+    phase == Some("Running")
+}
+
+/// Whether a pod answers, and is not on its way out.
+fn is_ready(pod: &Pod) -> bool {
+    let conditions = pod
+        .status
+        .iter()
+        .flat_map(|s| s.conditions.iter().flatten());
+    let mut ready = conditions.filter(|c| c.type_ == "Ready" && c.status == "True");
+    pod.metadata.deletion_timestamp.is_none() && ready.next().is_some()
+}
+
+fn label<'a>(pod: &'a Pod, key: &str) -> Option<&'a str> {
+    let labels = pod.metadata.labels.as_ref()?;
+    labels.get(key).map(String::as_str)
 }
 
 impl OnCluster for Cluster {
@@ -137,7 +160,10 @@ impl OnCluster for Cluster {
         })
     }
 
-    fn server<'a>(&'a self, team: &'a Name, name: &'a str) -> Answer<'a, Server> {
+    /// KServe's word alone is not enough. It calls a service ready once its
+    /// Deployment is available, and one with a single copy is that before it
+    /// has a pod. The router is Tenir's own, which KServe does not look at.
+    fn server<'a>(&'a self, team: &'a Name, name: &'a str, copies: u32) -> Answer<'a, Server> {
         Box::pin(async move {
             let kind = ApiResource::from_gvk(&GroupVersionKind::gvk(
                 "serving.kserve.io",
@@ -145,15 +171,37 @@ impl OnCluster for Cluster {
                 "LLMInferenceService",
             ));
             let namespace = models_namespace(team);
-            let found = self.reader.get_dynamic(&kind, Some(&namespace), name).await;
-            let found = found.map_err(|e| e.to_string())?;
-            let ready = found.is_some_and(|server| {
+            let found = match self.reader.get_dynamic(&kind, Some(&namespace), name).await {
+                Ok(found) => found,
+                Err(why) if why.refused() => return Ok(Server::Refused(why.to_string())),
+                Err(why) => return Err(why.to_string()),
+            };
+            let kserve_says_so = found.is_some_and(|server| {
                 let conditions = server.data["status"]["conditions"].as_array().cloned();
                 conditions
                     .iter()
                     .flatten()
                     .any(|c| c["type"] == "Ready" && c["status"] == "True")
             });
+            if !kserve_says_so {
+                return Ok(Server::Starting(None));
+            }
+            let router = router_of(name);
+            let both = format!("{POD_NAME_LABEL} in ({name},{router})");
+            let both = ListParams::default().labels(&both);
+            let pods = match self.reader.list_in::<Pod>(&namespace, &both).await {
+                Ok(pods) => pods.items,
+                Err(why) if why.refused() => return Ok(Server::Refused(why.to_string())),
+                Err(why) => return Err(why.to_string()),
+            };
+            let answer = |called: &str, also: Option<(&str, &str)>| {
+                let pods = pods.iter().filter(|p| is_ready(p));
+                pods.filter(|p| label(p, POD_NAME_LABEL) == Some(called))
+                    .filter(|p| also.is_none_or(|(key, value)| label(p, key) == Some(value)))
+                    .count()
+            };
+            let ready = answer(name, Some(SERVER_POD_LABEL)) >= copies.max(1) as usize
+                && answer(&router, None) > 0;
             Ok(if ready {
                 Server::Ready
             } else {

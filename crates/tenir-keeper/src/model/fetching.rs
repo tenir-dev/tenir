@@ -17,7 +17,7 @@
 //!   one of that model is deleted and its pods are gone.
 //! - A team's fetches run one after the other, since its quota holds one. One
 //!   that cannot start, such as for a Secret that is missing, gives its place
-//!   to the team's next model, and comes again after it.
+//!   to the team's next model that could, and comes again after it.
 //! - A Job is over once it has `FailureTarget`, and its pod may still be
 //!   there. Nothing else is fetched into that volume until the pod is gone.
 //! - A Job that failed is deleted only once its reason was read and the next
@@ -73,8 +73,10 @@ struct Memory {
     files: Reading,
     /// The last fetch had no token, and the files ask for one by now.
     signs_in: bool,
-    /// Since when the cluster refuses the Job.
-    refused: Option<Instant>,
+    /// Since when the cluster lacks what a sync of Argo CD's brings the model
+    /// next: the right to start its Job, its volume, the right to see its
+    /// server.
+    misses: Option<Instant>,
     /// Why its last fetch did not start.
     held: Option<String>,
     /// The nodes of the fetch's pods that had not ended when they were last
@@ -260,6 +262,17 @@ fn config_error(there: &Seen) -> Option<&str> {
         .as_deref()
 }
 
+/// Whether the scheduler says of a pod that the volume claim it needs is not
+/// there. The claim may have come since.
+fn has_no_claim(there: &Seen, claim: &str) -> bool {
+    let missing = format!("persistentvolumeclaim \"{claim}\" not found");
+    let states = there.pods.iter().filter_map(|pod| pod.status.as_ref());
+    states
+        .flat_map(|s| s.conditions.iter().flatten())
+        .filter_map(|c| c.message.as_deref())
+        .any(|message| message.contains(&missing))
+}
+
 /// The Secret, or the key of it, that `message` says is missing.
 fn lacks_a_key(
     message: &str,
@@ -336,18 +349,42 @@ impl Placing {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What the status says of a fetch that is not over. Why it cannot start is
-    /// kept, so that the status still says it while another one is made.
-    fn goes(&self, workload: &WorkloadRef, going: Going) -> String {
+    /// For how long the cluster has lacked what a sync of Argo CD's brings
+    /// `workload` next, now included.
+    pub(super) fn misses(&self, workload: &WorkloadRef) -> Duration {
         let mut memory = self.memory();
         let memory = memory.entry(workload.clone()).or_default();
-        memory.refused = None;
+        memory.misses.get_or_insert_with(Instant::now).elapsed()
+    }
+
+    /// The cluster has it.
+    pub(super) fn has_come(&self, workload: &WorkloadRef) {
+        if let Some(memory) = self.memory().get_mut(workload) {
+            memory.misses = None;
+        }
+    }
+
+    /// What the status says of a fetch that is not over. Why it cannot start is
+    /// kept, so that the status still says it while another one is made.
+    /// `within` is what a sync may take.
+    fn goes(&self, workload: &WorkloadRef, going: Going, within: Duration) -> String {
+        let going = match going {
+            Going::Lacks(why) if self.misses(workload) >= within => Going::Held(why),
+            Going::Lacks(_) => Going::Starts,
+            Going::Starts => Going::Starts,
+            going => {
+                self.has_come(workload);
+                going
+            }
+        };
+        let mut memory = self.memory();
+        let memory = memory.entry(workload.clone()).or_default();
         match going {
             Going::On(says) => {
                 memory.held = None;
                 says
             }
-            Going::Held(why) => held(memory.held.insert(why)),
+            Going::Held(why) | Going::Lacks(why) => held(memory.held.insert(why)),
             Going::Starts => memory
                 .held
                 .as_deref()
@@ -432,6 +469,29 @@ impl Placing {
     }
 }
 
+/// The node of `pod`, when it does not answer.
+async fn silent_node(on: &dyn OnCluster, pod: Option<&Pod>) -> Option<Stuck> {
+    let node = node(pod?)?;
+    let silent = matches!(on.node_answers(node).await, Ok(Some(false)));
+    silent.then(|| Stuck::Silent(node.to_owned()))
+}
+
+/// Whether a fetch that failed for `reason`, and said `kind`, can work when it
+/// is only tried again.
+fn passes(reason: &str, kind: Option<Kind>) -> bool {
+    kind.is_none_or(Kind::can_pass) || reason == "DeadlineExceeded"
+}
+
+/// How long after such a failure the next fetch starts. Tenir cannot see that
+/// a Secret, an access or a volume was mended, so it tries soon.
+fn pause(reason: &str, kind: Option<Kind>) -> Duration {
+    if passes(reason, kind) || kind.is_some_and(Kind::is_for_ops) {
+        DRAFT_AGAIN_AT_MOST
+    } else {
+        FRESH_FOR
+    }
+}
+
 /// One model of a team whose fetches a tick looks at.
 struct Of<'a> {
     on: &'a dyn OnCluster,
@@ -483,20 +543,37 @@ impl Of<'_> {
     async fn going(&self, job: &str) -> Going {
         let claim = checkpoints_claim(&self.model.name);
         let there = only(&self.seen.there, job, &claim);
-        let runs = there.pods.iter().find(|p| {
-            let phase = p.status.as_ref().and_then(|s| s.phase.as_deref());
-            phase == Some("Running")
-        });
-        if let Some(pod) = runs {
+        let at = |wanted: &str| {
+            there.pods.iter().find(|p| {
+                let phase = p.status.as_ref().and_then(|s| s.phase.as_deref());
+                phase == Some(wanted)
+            })
+        };
+        // A pod ends a moment before its Job does.
+        if let Some(pod) = at("Running").or_else(|| at("Succeeded")) {
             let log = self.on.log(&self.model.team, name(&pod.metadata)).await;
-            return Going::On(match log.ok().as_deref().and_then(Progress::read) {
-                Some(progress) => {
+            let unsure = log.is_err() || pod.metadata.deletion_timestamp.is_some();
+            if unsure
+                && !has_ended(pod)
+                && let Some(stuck) = silent_node(self.on, Some(pod)).await
+            {
+                let stuck = stuck.words();
+                return Going::On(format!("the fetch of its files does not go on: {stuck}"));
+            }
+            return Going::On(match log.as_deref().map(Progress::read) {
+                Ok(Some(progress)) => {
                     format!("its files are being fetched, {} so far", of_all(progress))
                 }
-                None => "its files are being fetched".to_owned(),
+                Ok(None) => "its files are being fetched".to_owned(),
+                Err(_) => HOW_FAR_UNSAID.to_owned(),
             });
         }
         let namespace = models_namespace(&self.model.team);
+        if has_no_claim(&there, &claim) {
+            return Going::Lacks(format!(
+                "the volume claim `{claim}` is not in the namespace `{namespace}`. Ops look at whether Argo CD has applied `tenir-models`, which brings it"
+            ));
+        }
         if let Some(why) = holds(&namespace, self.charter, &self.version.source, &there) {
             return Going::Held(why);
         }
@@ -521,6 +598,9 @@ enum Going {
     On(String),
     /// It cannot start, and why.
     Held(String),
+    /// It cannot start before a sync of Argo CD's, and what is wrong once
+    /// that has taken too long.
+    Lacks(String),
     Starts,
 }
 
@@ -535,6 +615,8 @@ fn after(team: &Name, other: &str) -> String {
 }
 
 const STARTS: &str = "the fetch of its files is starting";
+
+const HOW_FAR_UNSAID: &str = "its files are being fetched. The cluster does not say now how far that is, and Tenir asks again by itself";
 
 /// What comes after a fetch that failed.
 struct After {
@@ -592,10 +674,7 @@ where
                         files.busy.insert(model.workload());
                         files.unread.insert(model.workload());
                         if fetching(model).is_some() {
-                            said.insert(
-                                model.workload(),
-                                "its files are being fetched. The cluster does not say now how far that is, and Tenir asks again by itself".to_owned(),
-                            );
+                            said.insert(model.workload(), HOW_FAR_UNSAID.to_owned());
                         }
                     }
                     continue;
@@ -615,24 +694,37 @@ where
                         .map(|pod| of_model(&pod.metadata).to_owned()),
                 )
                 .collect();
-            // The models that would be fetched if none of the others were.
-            let waiting: BTreeSet<&str> = models
-                .iter()
-                .filter(|model| fetching(model).is_some())
-                .map(|model| model.name.as_str())
-                .filter(|name| !active.contains(*name))
-                .filter(|name| {
-                    let mut jobs = seen.jobs.iter();
-                    let job = jobs.find(|job| of_model(&job.metadata) == *name);
-                    match job.and_then(end) {
-                        None => true,
-                        Some(End::Done) => false,
-                        Some(End::Failed { at, .. }) => {
-                            at.is_none_or(|at| since(at) >= DRAFT_AGAIN_AT_MOST)
-                        }
+            // Whether a model would be fetched if the one under way gave its
+            // place. One that could not start itself is no reason to.
+            let mut one_waits = false;
+            for model in &models {
+                let known = active.contains(model.name.as_str());
+                let Some(version) = fetching(model).filter(|_| !known) else {
+                    continue;
+                };
+                if self.placing.held(&model.workload()).is_some() {
+                    continue;
+                }
+                let mut jobs = seen.jobs.iter();
+                let job = jobs.find(|job| of_model(&job.metadata) == model.name.as_str());
+                one_waits |= match job.map(|job| (job, end(job))) {
+                    None | Some((_, None)) => true,
+                    Some((_, Some(End::Done))) => false,
+                    Some((job, Some(End::Failed { reason, at }))) => {
+                        let one = Of {
+                            on,
+                            charter,
+                            model,
+                            version: &version,
+                            seen: &seen,
+                            image: &image,
+                        };
+                        let failed = one.why(name(&job.metadata)).await;
+                        let pause = pause(&reason, failed.map(|f| f.kind));
+                        at.is_none_or(|at| since(at) >= pause)
                     }
-                })
-                .collect();
+                };
+            }
             for job in &seen.jobs {
                 let of = of_model(&job.metadata);
                 if !models.iter().any(|m| m.name.as_str() == of) {
@@ -688,17 +780,14 @@ where
                         match end(job) {
                             None => {
                                 let going = one.going(job_name).await;
-                                let says = self.placing.goes(&workload, going);
+                                let within = self.apply_within;
+                                let says = self.placing.goes(&workload, going, within);
                                 let of_job = |p: &&Pod| label(&p.metadata, "job-name") == job_name;
                                 let mut tries = seen.there.pods.iter().filter(of_job);
                                 // One that waits alone is made again long
                                 // before its time runs out, which would take
                                 // its pod, and what that waits for, away.
-                                let within = if waiting.is_empty() {
-                                    FRESH_FOR
-                                } else {
-                                    STARTS_WITHIN
-                                };
+                                let within = if one_waits { STARTS_WITHIN } else { FRESH_FOR };
                                 if age(job) >= within && !tries.any(has_run) {
                                     self.delete_fetch(on, team, job).await;
                                     active.remove(model.name.as_str());
@@ -706,6 +795,7 @@ where
                                 says
                             }
                             Some(End::Done) => {
+                                self.placing.has_come(&workload);
                                 files.there.insert((workload, version.id.clone()));
                                 "its files are there, and its server starts next".to_owned()
                             }
@@ -738,7 +828,7 @@ where
                     continue;
                 }
                 if !old.is_empty() || !pods.is_empty() {
-                    let node = self.silent_node(on, pods.first().copied()).await;
+                    let node = silent_node(on, pods.first().copied()).await;
                     said.insert(
                         workload,
                         match node {
@@ -765,7 +855,7 @@ where
                     continue;
                 }
                 active.insert(model.name.to_string());
-                let says = self.placing.goes(&workload, Going::Starts);
+                let says = (self.placing).goes(&workload, Going::Starts, self.apply_within);
                 said.insert(workload, says);
             }
         }
@@ -784,13 +874,6 @@ where
                 models_namespace(team)
             ));
         }
-    }
-
-    /// The node of `pod`, when it does not answer.
-    async fn silent_node(&self, on: &dyn OnCluster, pod: Option<&Pod>) -> Option<Stuck> {
-        let node = node(pod?)?;
-        let silent = matches!(on.node_answers(node).await, Ok(Some(false)));
-        silent.then(|| Stuck::Silent(node.to_owned()))
     }
 
     /// Starts the fetch of `one`, and says how that went.
@@ -828,19 +911,12 @@ where
             Err(why) => return why,
         };
         let Err(why) = one.on.start(&one.model.team, &job).await else {
-            let mut memory = self.placing.memory();
-            memory.entry(workload.clone()).or_default().refused = None;
             return STARTS.to_owned();
         };
         // The right to start it and the guard on that right come with a sync
         // of Argo CD's, a moment after the model is placed.
         self.say_once(format!("the fetch of {workload} was refused: {why}"));
-        let since = {
-            let mut memory = self.placing.memory();
-            let memory = memory.entry(workload.clone()).or_default();
-            *memory.refused.get_or_insert_with(Instant::now)
-        };
-        if since.elapsed() < self.apply_within {
+        if self.placing.misses(workload) < self.apply_within {
             return format!(
                 "the fetch of its files starts once Argo CD has applied Tenir's right to start it. If that takes longer than {}, something is wrong, and what ops look at is said here",
                 minutes(self.apply_within)
@@ -887,7 +963,7 @@ where
         };
         let says = |then: &str| format!("its files are not all there: {why}. {then}");
         if let Some(pod) = running {
-            let silent = self.silent_node(one.on, Some(pod)).await;
+            let silent = silent_node(one.on, Some(pod)).await;
             let then = match (silent, node(pod)) {
                 (Some(stuck), _) => {
                     format!("Nothing else is fetched for it yet: {}", stuck.words())
@@ -918,14 +994,7 @@ where
         let changed = one.job(signs_in(job)).is_ok_and(|wanted| {
             differs(job, &wanted, |c| serde_json::json!([c["image"], c["env"]]))
         });
-        let passes = kind.is_none_or(Kind::can_pass) || reason == "DeadlineExceeded";
-        // Tenir cannot see that a Secret, an access or a volume was mended, so
-        // it tries soon.
-        let pause = if passes || kind.is_some_and(Kind::is_for_ops) {
-            DRAFT_AGAIN_AT_MOST
-        } else {
-            FRESH_FOR
-        };
+        let (passes, pause) = (passes(reason, kind), pause(reason, kind));
         let waited = at.is_none_or(|at| since(at) >= pause);
         let then = if let Some(other) = other {
             format!("Tenir fetches again {}", after(&workload.team, other))

@@ -41,9 +41,10 @@ use super::on_cluster::{OnCluster, Server};
 use super::reads::{CannotRead, Cure, Wanted};
 use super::size::choose;
 use crate::branch::{self, Branch};
+use crate::checks::waits::quote;
 use crate::execute::{self, Checker};
 use crate::for_models::acted;
-use crate::in_turn::May;
+use crate::in_turn::{May, Unpassed};
 use crate::plan::{self, Part};
 use crate::{Error, Keeper, RecordSource, Status};
 
@@ -348,7 +349,7 @@ where
             (may, _) => may,
         };
         let done = self
-            .move_models(record, platform, &open, &may, &mut seen)
+            .move_models(record, head, platform, &open, &may, &mut seen)
             .await;
         let on_its_way = seen.on_its_way.take();
         let why = on_its_way.as_ref().and_then(|w| seen.said.get(w)).cloned();
@@ -754,25 +755,20 @@ where
         else {
             return of_the_entry(model, true, cluster);
         };
-        let server = on
-            .server(&model.team, &version_name(model, version))
-            .await
-            .unwrap_or_else(|why| {
-                self.say_once(format!(
-                    "the server of {} could not be read: {why}",
-                    model.workload()
-                ));
-                Server::Starting(None)
-            });
-        match server {
-            Server::Ready => {
-                format!(
+        let workload = model.workload();
+        let there = charter.fetches(&version.source);
+        let name = version_name(model, version);
+        let (refused, why) = match on.server(&model.team, &name, version.replicas).await {
+            Ok(Server::Ready) => {
+                self.placing.has_come(&workload);
+                return format!(
                     "placed on {cluster}: its server is ready, and nobody may call it before it is proven"
-                )
+                );
             }
-            Server::Starting(cause) => {
-                seen.on_its_way.get_or_insert_with(|| model.workload());
-                let files = if charter.fetches(&version.source) {
+            Ok(Server::Starting(cause)) => {
+                self.placing.has_come(&workload);
+                seen.on_its_way.get_or_insert(workload);
+                let files = if there {
                     "its files are there, and its server is starting"
                 } else if version.source.is_a_volume() {
                     "its server is starting"
@@ -780,9 +776,25 @@ where
                     "its server is starting, and fetches its files first"
                 };
                 let cause = cause.map_or_else(String::new, |why| format!(". It waits: {why}"));
-                format!("placed on {cluster}: {files}{cause}")
+                return format!("placed on {cluster}: {files}{cause}");
             }
-        }
+            Ok(Server::Refused(why)) => (true, why),
+            Err(why) => (false, why),
+        };
+        self.say_once(format!("the server of {workload} could not be read: {why}"));
+        // The right to look comes with a sync of Argo CD's.
+        let unseen = if refused && self.placing.misses(&workload) >= self.apply_within {
+            format!(
+                "Tenir cannot see its server, since the cluster does not let it. Ops look at whether Argo CD has applied `{}`, which brings that right. The cluster says: `{}`",
+                self.app.name,
+                quote(&why).unwrap_or_else(|| "nothing".to_owned())
+            )
+        } else {
+            "Tenir cannot see its server now, and asks again by itself".to_owned()
+        };
+        seen.on_its_way.get_or_insert(workload);
+        let files = if there { "its files are there. " } else { "" };
+        format!("placed on {cluster}: {files}{unseen}")
     }
 
     /// Holds Tenir's open changes of models to what the models lead to now,
@@ -791,6 +803,7 @@ where
     async fn move_models(
         &self,
         record: &Snapshot,
+        head: &Revision,
         platform: &Platform,
         open: &[ChangeStatus],
         may: &May,
@@ -833,34 +846,47 @@ where
                 (Gate::Pending | Gate::Passed, None) => lead.step.now(cluster, Some(&at)),
             };
             let later = matches!(lead.next, Next::Later);
-            if *may == May::Move && passed && !behind && !later {
-                seen.said.insert(lead.workload.clone(), says);
-                let revision = self.host.merge(&change.change).await?;
-                return Ok(Some(Status::Merged {
-                    change: change.change.number,
-                    revision: revision.0,
-                }));
-            }
+            let mut fits = !behind;
             if moves
                 && behind
                 && let Next::Now(next) = &lead.next
             {
                 match execute::platform_files(record, &self.cluster, &self.packs, next) {
                     Ok(files) => {
-                        let (title, again) = (lead.title.clone(), lead.change(files));
-                        seen.said.insert(lead.workload.clone(), says);
-                        self.host
-                            .rebuild_change(&change.change, &change.head, again)
-                            .await?;
-                        return Ok(Some(Status::Rebuilt {
-                            change: change.change.number,
-                            title,
-                        }));
+                        // One that passed, or that people have approved, stays
+                        // as it is while merging it gives the same. The gate
+                        // judges any other anew against main as it is.
+                        let keeps = passed
+                            || (!change.approvals.is_empty()
+                                && !matches!(self.unpassed(change).await, Unpassed::Refuses(_)));
+                        fits = keeps && self.fits(record, head, change, &files).await?;
+                        if !fits {
+                            let (title, again) = (lead.title.clone(), lead.change(files));
+                            seen.said.insert(lead.workload.clone(), says);
+                            self.host
+                                .rebuild_change(&change.change, &change.head, again)
+                                .await?;
+                            if keeps {
+                                self.say_built_again(change).await;
+                            }
+                            return Ok(Some(Status::Rebuilt {
+                                change: change.change.number,
+                                title,
+                            }));
+                        }
                     }
                     Err(why) => {
                         self.say_once(format!("{at} could not be built again: {why}"));
                     }
                 }
+            }
+            if *may == May::Move && passed && fits && !later {
+                seen.said.insert(lead.workload.clone(), says);
+                let revision = self.host.merge(&change.change).await?;
+                return Ok(Some(Status::Merged {
+                    change: change.change.number,
+                    revision: revision.0,
+                }));
             }
             // While it waits for something else, that is what is said.
             if !later {

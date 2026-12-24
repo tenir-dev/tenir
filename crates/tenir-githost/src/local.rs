@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tenir_record::RecordPath;
 use tenir_record::values::Timestamp;
 
-use crate::repo::{Identity, Workdir, merges, run};
+use crate::repo::{Identity, Workdir, run};
 use crate::{
     Brought, ChangeRef, ChangeStatus, Changed, Comment, Error, Files, Gate, GitHost, NewChange,
     Revision, State, is_under,
@@ -108,9 +108,6 @@ pub struct LocalHost {
     /// What a pull request's status says when the gate fails it, in place of
     /// the gate's report.
     title: Option<String>,
-    /// How many times the host was asked whether a pull request merges, and
-    /// whether it fails to say.
-    merges_asked: Mutex<(usize, bool)>,
 }
 
 /// A pull request as the gate sees it now.
@@ -195,7 +192,6 @@ impl LocalHost {
             unread: Mutex::new(std::collections::BTreeSet::new()),
             comments_read: Mutex::new(BTreeMap::new()),
             title: None,
-            merges_asked: Mutex::new((0, false)),
         })
     }
 
@@ -216,16 +212,6 @@ impl LocalHost {
     pub fn failing_as(mut self, title: &str) -> Self {
         self.title = Some(title.to_owned());
         self
-    }
-
-    /// How many times it was asked whether a pull request merges.
-    pub fn merges_asked(&self) -> usize {
-        self.merges_asked.lock().expect("the questions").0
-    }
-
-    /// Fails to say whether a pull request merges from now on.
-    pub fn refuse_to_say_what_merges(&self) {
-        self.merges_asked.lock().expect("the questions").1 = true;
     }
 
     /// The heads at which the gate was asked to run again on a pull
@@ -707,18 +693,6 @@ impl GitHost for LocalHost {
             Gate::Failed { summary } => Some(summary),
             Gate::Pending | Gate::Passed => None,
         })
-    }
-
-    async fn merges(&self, change: &ChangeStatus) -> Result<Option<bool>, Error> {
-        {
-            let mut asked = self.merges_asked.lock().expect("the questions");
-            asked.0 += 1;
-            if asked.1 {
-                return Err(Error::Host("the host does not answer now".into()));
-            }
-        }
-        let _held = self.lock.lock().expect("the lock");
-        merges(&self.bare, MAIN, &change.head.0).map(Some)
     }
 
     async fn find_change(&self, branch: &str) -> Result<Option<ChangeStatus>, Error> {
