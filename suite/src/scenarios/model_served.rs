@@ -725,7 +725,7 @@ async fn around_the_door(
             let (code, status) = caller.reach(url)?;
             let line = format!(
                 "{}/{} at {url}: curl ended with {code}, HTTP {status}",
-                caller.namespace, caller.account
+                caller.namespace, caller.name
             );
             trace.say(&line);
             // 28 is curl's own word for a try that ran out of time.
@@ -809,7 +809,8 @@ struct Caller<'a> {
     cluster: &'a Cluster,
     trace: &'a Trace,
     namespace: String,
-    account: String,
+    /// The pod's name, which is that of its service account.
+    name: String,
 }
 
 /// What a request through the door came to.
@@ -898,7 +899,7 @@ impl<'a> Caller<'a> {
             cluster,
             trace,
             namespace: namespace.to_owned(),
-            account: account.to_owned(),
+            name: account.to_owned(),
         })
     }
 
@@ -907,7 +908,7 @@ impl<'a> Caller<'a> {
             "-n",
             &self.namespace,
             "exec",
-            &self.account,
+            &self.name,
             "--",
             "sh",
             "-c",
@@ -945,17 +946,17 @@ rm -rf "$d"
         let out = self.sh(SCRIPT, &[&url, &class, &body])?;
         let (code, answer) = answer_of(&out);
         self.trace.write(
-            &format!("answers/{:03}-{}.txt", self.trace.next(), self.account),
+            &format!("answers/{:03}-{}.txt", self.trace.next(), self.name),
             &format!(
                 "{}/{} asked {url}\n{class}\n{body}\n\n{out}",
-                self.namespace, self.account
+                self.namespace, self.name
             ),
         );
         ensure!(
             code == 0,
             "{}/{} asked {url}, and curl ended with {code}: {}",
             self.namespace,
-            self.account,
+            self.name,
             answer.body.trim()
         );
         Ok(answer)
