@@ -356,6 +356,91 @@ fn proving(what: &str) -> String {
     )
 }
 
+/// The note of a retired model is Tenir's: it goes by itself, and a person who
+/// writes one, edits one or drops one reads who does. A caller added to it
+/// calls nothing, whoever adds it.
+#[test]
+fn the_note_of_a_retired_model_is_tenir_s() {
+    use tenir_record::agent::Caller;
+    let lab = Name::new("lab").unwrap();
+    let mut noted = models_tree("models-accepted");
+    let placed = models_tree("models-proving");
+    let note = |record: &mut Snapshot| {
+        let platform = record.platforms.get_mut(&lab).unwrap();
+        let mut off = platform.clone();
+        off.models.clear();
+        let day = tenir_record::values::Date::parse("2026-11-20").unwrap();
+        off.note_retired(platform, &day, &[]);
+        *platform = off;
+    };
+    noted.platforms = placed.platforms.clone();
+    note(&mut noted);
+    let mut plain = noted.clone();
+    plain
+        .platforms
+        .get_mut(&lab)
+        .unwrap()
+        .retired_models
+        .clear();
+    let mut more = noted.clone();
+    let slot = &mut more.platforms.get_mut(&lab).unwrap().retired_models[0];
+    slot.callers
+        .push(Caller::parse("pod:elsewhere/batch").unwrap());
+
+    let change = "note of the retired model growth/answers on lab";
+    for (base, head) in [(&noted, &more), (&plain, &noted), (&noted, &plain)] {
+        let told = asked(base, head, "avery", change);
+        assert!(
+            told[0].starts_with("refused: Tenir writes the note of a retired model"),
+            "{told:?}"
+        );
+    }
+    let faults = |base: &Snapshot, head: &Snapshot| -> Vec<String> {
+        let errors = tenir_charter::placements(base, head).into_iter();
+        errors
+            .map(|e| format!("{}: {}", e.field, e.message))
+            .collect()
+    };
+    assert_eq!(
+        faults(&noted, &more),
+        [
+            "retiredModels[0]: changes the note of growth/answers, which was retired: it stays as Tenir wrote it until Tenir drops it"
+        ]
+    );
+    assert_eq!(
+        faults(&plain, &noted),
+        [
+            "retiredModels[0]: notes growth/answers as retired, and no such model was on the platform: Tenir writes the note as it takes a model off"
+        ]
+    );
+
+    // Tenir drops it with its next change of a model, such as the one that
+    // places the name again.
+    assert_eq!(faults(&noted, &plain), Vec::<String>::new());
+    assert_eq!(faults(&noted, &placed), Vec::<String>::new());
+    let tenir = |change| asked(&noted, &placed, "tenir[bot]", change);
+    assert_eq!(tenir(change), Vec::<String>::new());
+    assert_eq!(
+        tenir("workload growth/answers placed"),
+        ["authority.team is ask"]
+    );
+}
+
+/// A build that serves no model refuses the note of one too.
+#[test]
+fn no_model_is_noted_before_models_are_served() {
+    let mut record = models_tree("models-accepted");
+    record.workloads.clear();
+    assert!(tenir_charter::models::refusals(&record).is_empty());
+    let retired = common::fixtures().join("records/platforms/valid/model-retired.yaml");
+    let text = std::fs::read_to_string(retired).unwrap();
+    let platform = tenir_record::from_yaml(&text).unwrap();
+    record.platforms.insert(Name::new("lab").unwrap(), platform);
+    let refused = tenir_charter::models::refusals(&record);
+    assert_eq!(refused.len(), 1, "{refused:#?}");
+    assert_eq!(refused[0].field, "retiredModels");
+}
+
 /// The approval of a proof that no budget pays for is asked beside the one
 /// that the placement needs, and no setting of the authority table takes it
 /// away.

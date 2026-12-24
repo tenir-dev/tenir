@@ -465,6 +465,7 @@ fn manifests_for(args: &Install, charter: Option<Charter>, models: bool) -> anyh
             workloads: Vec::new(),
             agents: Vec::new(),
             models: Vec::new(),
+            retired_models: Vec::new(),
         },
     );
     let registry = args

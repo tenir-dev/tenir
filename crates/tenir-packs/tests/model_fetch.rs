@@ -190,7 +190,7 @@ fn the_door_says_that_a_model_s_files_are_fetched() {
     let callers = |edit: &dyn Fn(&mut Platform, &mut Charter)| {
         let record = record(edit);
         let models = &record.platforms[&lab()].models;
-        model_door::config(&models[1..], "https://issuer.example").callers
+        model_door::config(&models[1..], &[], "https://issuer.example").callers
     };
     assert_eq!(callers(&|_, _| {}), ["support-apps", NAMESPACE]);
     assert_eq!(callers(&fetching), ["support-apps"]);
@@ -224,7 +224,7 @@ fn a_model_that_is_stopped_holds_no_gpu_and_keeps_its_files() {
     }
     let record = record(stopped);
     let models = &record.platforms[&lab()].models;
-    let config = model_door::config(&models[1..], "https://issuer.example");
+    let config = model_door::config(&models[1..], &[], "https://issuer.example");
     assert_eq!(config.callers, ["support-apps"]);
 }
 

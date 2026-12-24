@@ -38,7 +38,8 @@ pub(super) enum End {
     Other,
 }
 
-/// Why the fetch in a server's pod ended, as far as its log tells.
+/// Why the fetch in a server's pod ended, as far as its log tells, or how the
+/// cluster says that it ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Fetch {
     /// The model is open only to accounts that were given access.
@@ -53,6 +54,8 @@ pub(super) enum Fetch {
     Closed,
     /// The disk that the files go to is full.
     Disk,
+    /// It took more memory than it has, and was killed.
+    Memory,
     /// It did not get the files, and may the next time.
     Passes,
 }

@@ -23,8 +23,8 @@
 //!    namespace of the team's models. The volume keeps its files, since its
 //!    class says so, and what models run on is still there: Tenir opens a pull
 //!    request that begins to take it out, with Prometheus, and the scenario
-//!    ends there. Nobody approves it. What the model's caller reads then is
-//!    printed and not judged: the door does not let it in to tell it.
+//!    ends there. Nobody approves it. The model's caller reads at the door
+//!    that it was retired, when, and which team to ask.
 //!
 //! All the way, the scenario reads `tenir status` after each tick of the
 //! keeper and holds it to what the team should read ([`Words`]).
@@ -73,7 +73,7 @@ use tenir_keeper::state::Shared;
 use tenir_packs::render::model_door::models_namespace;
 use tenir_packs::render::model_fetch::{FETCH_JOB_LABEL, Fetch, fetch_guard, fetch_job};
 use tenir_packs::render::{door, model_door};
-use tenir_record::model::PlacedModel;
+use tenir_record::model::{PlacedModel, RetiredModel};
 use tenir_record::{Name, Snapshot};
 
 use super::common::{self, ArgoImages, SuiteKeeper, lab};
@@ -420,8 +420,10 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
         .context("the record has no platform.yaml")?;
     let routes = model_door::routes_version(&platform, &packs);
     model::door_holds(cluster, trace, &routes).await?;
-    let address = format!("{TEAM}/{MODEL}");
-    former_caller(trace, &callers.named, &address, &served)?;
+    let [note] = platform.retired_models.as_slice() else {
+        bail!("the record notes {:?} as retired", platform.retired_models);
+    };
+    former_caller(trace, &callers.named, &served, note)?;
     world.applied(&APPLICATIONS, minutes(5)).await?;
     trace.say(
         "CHECKED: with no model there again, every application of Argo CD is applied and healthy",
@@ -440,32 +442,33 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     Ok(())
 }
 
-/// What the model's caller gets once the model is gone: no answer of a model's.
-/// The door would say that it knows no model at this address. It lets in only
-/// the namespaces that call a model now, so a former caller does not reach it
-/// yet, and its call runs out of time.
+/// What the model's caller reads once the model is gone, at its address and at
+/// that of its version: that it was retired, when, and whom to ask. `note` is
+/// what the record keeps of the model for that.
 fn former_caller(
     trace: &Trace,
     caller: &Caller<'_>,
-    address: &str,
     served: &Served,
+    note: &RetiredModel,
 ) -> anyhow::Result<()> {
     let class = &served.priorities()[0].0;
-    let answer = caller.ask(address, &served.called(), class)?;
-    let who = format!("{}/{} at {address}", caller.namespace, caller.name);
-    if answer.status == 404 && answer.refusal() == "model_not_found" {
-        trace.say(format!("CHECKED: {who} reads that no model is there"));
-        return Ok(());
-    }
-    ensure!(
-        answer.status == 0,
-        "the model is gone, and {who} got: {}",
-        answer.told()
+    let of_the_model = format!("{TEAM}/{MODEL}");
+    let words = format!(
+        "The model {of_the_model} was retired on {}: ask the team {TEAM} which model takes its place.",
+        note.retired.as_str()
     );
-    trace.say(format!(
-        "NOT RIGHT YET: the model is gone, and {who} is not told so. Its call gets no answer: {}",
-        answer.told()
-    ));
+    for address in [&of_the_model, &served.address] {
+        let answer = caller.ask(address, &served.called(), class)?;
+        let who = format!("{}/{} at {address}", caller.namespace, caller.name);
+        ensure!(
+            answer.status == 404
+                && answer.refusal() == "model_retired"
+                && answer.body().contains(&words),
+            "the model is gone, and {who} got: {}",
+            answer.told()
+        );
+        trace.say(format!("CHECKED: {who} reads at once: {words}"));
+    }
     Ok(())
 }
 

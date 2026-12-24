@@ -42,8 +42,11 @@
 //! A node that runs out of disk or memory puts the pod out, and one whose
 //! plugin has no GPU to give refuses it. The cluster makes another pod then,
 //! and leaves the one that failed, which counts here as an end of its own. The
-//! same reason has to come three times and to last ten minutes, since a node
-//! may refuse ten pods in as many seconds while its plugin starts again.
+//! same reason has to come three times, with ten minutes from the first to the
+//! last, since a node may refuse ten pods in as many seconds while its plugin
+//! starts again. They count for nothing once a later pod got past what ended
+//! them: one that has its GPU, or one that has run for longer than each pod
+//! did that was put out.
 //!
 //! # A fetch in the server's pod
 //!
@@ -60,7 +63,7 @@ use k8s_openapi::api::core::v1::{
 };
 use tenir_packs::render::model::{
     FETCHER, FROZEN_GRACE_SECONDS, GPU, SERVER, SERVER_POD_LABEL, STARTUP_SECONDS, WAITER,
-    checkpoints_claim,
+    checkpoint_folder, checkpoints_claim,
 };
 use tenir_packs::render::model_door::{self, models_namespace, router_of, version_name};
 use tenir_packs::render::model_fetch::FETCH_DEADLINE_SECONDS;
@@ -97,7 +100,8 @@ const GETS_ON: Duration = Duration::from_secs(5 * 60);
 /// For how long a fetch may fail.
 const FETCH_FAILS_FOR: Duration = Duration::from_secs(60 * 60);
 
-/// Since when, at least, pods have to be put away for that to count.
+/// How long, at least, there has to be from the first pod that was put away to
+/// the last.
 const PUT_AWAY_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// How long something that takes seconds may take before ops look at it.
@@ -155,6 +159,23 @@ fn container<'a>(pod: &'a Pod, name: &str) -> Option<&'a ContainerStatus> {
 fn runs_since(container: &ContainerStatus) -> Option<jiff::Timestamp> {
     let running = container.state.as_ref()?.running.as_ref()?;
     at(running.started_at.as_ref()?)
+}
+
+/// Whether the node of `pod` has let it in, with its GPUs: the kubelet writes
+/// the state of its containers only then.
+fn is_taken(pod: &Pod) -> bool {
+    pod.status
+        .as_ref()
+        .is_some_and(|s| containers(s).next().is_some())
+}
+
+/// Since when `pod` runs: its first container began.
+fn has_run_since(pod: &Pod) -> Option<jiff::Timestamp> {
+    let began = containers(pod.status.as_ref()?).filter_map(|c| {
+        let ended = c.state.as_ref().and_then(|s| s.terminated.as_ref());
+        runs_since(c).or_else(|| at(ended?.started_at.as_ref()?))
+    });
+    began.min()
 }
 
 /// When `pod` was up last, before it was not ready: Kubernetes writes when that
@@ -279,7 +300,9 @@ pub(super) fn ended<'a>(pods: &'a [Pod], name: &str) -> Option<Ended<'a>> {
                 let how = now.or(before)?;
                 // One that did its work ends well, and a server never does.
                 let done = c.name != SERVER && now.is_some_and(|t| t.exit_code == 0);
-                if done || c.started == Some(true) {
+                // `started` tells of the server's own alone: the kubelet writes
+                // it on every container that runs and has no startup probe.
+                if done || (c.name == SERVER && c.started == Some(true)) {
                     return None;
                 }
                 let runs = state.is_some_and(|s| s.running.is_some());
@@ -403,12 +426,19 @@ enum Counts {
 
 /// A pod that failed, in the words of why.
 struct PutAway {
-    /// What happened, after `its pod did not last: `.
+    /// What happened, after `its last copy did not last: `.
     what: String,
     /// What ops look at, after `they `.
     ops: String,
     /// The reason, by which they are counted.
     reason: &'static str,
+}
+
+impl PutAway {
+    /// Whether its node never let it run.
+    fn was_refused(&self) -> bool {
+        matches!(self.reason, "gpu" | "refused")
+    }
 }
 
 const NOBODY: &str = "Nobody has to do anything";
@@ -589,12 +619,12 @@ impl Of<'_> {
                 ));
             }
             if container(pod, WAITER).is_some_and(|c| long(c, START)) {
-                let volume = self.volume();
+                let folder = self.folder();
                 return Some(Fails {
-                    ops: Some(format!("look at {volume} and put them back")),
+                    ops: Some(format!("look at {folder} and put them back")),
                     ..Fails::of(
                         Kind::Emptied,
-                        format!("its files are no longer in {volume}, where they were"),
+                        format!("its files are no longer in {folder}, where they were"),
                     )
                 });
             }
@@ -635,6 +665,34 @@ impl Of<'_> {
             "the volume `{}` in the namespace `{}`",
             self.claim().unwrap_or_default(),
             self.namespace()
+        )
+    }
+
+    /// The folder there that Tenir fetched them into.
+    fn folder(&self) -> String {
+        let folder = checkpoint_folder(&self.version.source);
+        folder.map_or_else(
+            || self.volume(),
+            |folder| format!("the folder `{folder}` of {}", self.volume()),
+        )
+    }
+
+    /// What ops do where the memory beside the GPUs is too little, after `they`.
+    fn more_memory(&self) -> String {
+        format!(
+            "give it more memory with `gpus.{}.memoryPerGpu` in `{}`",
+            self.version.gpu.kind,
+            self.charter_file()
+        )
+    }
+
+    /// `the memory of the node that ...`: what the charter gives it of that.
+    fn memory(&self) -> String {
+        let gpu = &self.version.gpu.kind;
+        let has = self.charter.gpus.get(gpu);
+        format!(
+            "the memory of the node that the charter gives it (`gpus.{gpu}.memoryPerGpu`{})",
+            has.map_or_else(String::new, |g| format!(", {}", g.memory_per_gpu))
         )
     }
 
@@ -690,7 +748,6 @@ impl Of<'_> {
         if !self.is_enough(kind, counts) {
             return None;
         }
-        let gpu = &self.version.gpu.kind;
         let holds = said.as_deref().and_then(last_words::holds);
         let mut ops = None;
         let why = match kind {
@@ -710,15 +767,8 @@ impl Of<'_> {
             ),
             Kind::Files => "a file of the model is missing or broken".to_owned(),
             Kind::Memory => {
-                ops = Some(format!(
-                    "give it more memory with `gpus.{gpu}.memoryPerGpu` in `{}`",
-                    self.charter_file()
-                ));
-                let has = self.charter.gpus.get(gpu);
-                format!(
-                    "it took more than the memory of the node that the charter gives it (`gpus.{gpu}.memoryPerGpu`{})",
-                    has.map_or_else(String::new, |g| format!(", {}", g.memory_per_gpu))
-                )
+                ops = Some(self.more_memory());
+                format!("it took more than {}", self.memory())
             }
             Kind::Driver => {
                 let node = node_of(ended.of);
@@ -751,7 +801,8 @@ impl Of<'_> {
 
     /// The pods of the server that failed before they came up, the last at the
     /// end, all for the reason of the last. The ones that the charter gave
-    /// something else, or that came before it was up, say nothing of it now.
+    /// something else, or that came before it was up, say nothing of it now,
+    /// and none does once a later pod got past what ended them.
     fn put_away<'p>(&self, all: &[&'p Pod]) -> Vec<(&'p Pod, PutAway)> {
         let hash = |pod: &&Pod| label(pod, "pod-template-hash").map(str::to_owned);
         let newest = all.iter().copied().max_by_key(|p| created(p));
@@ -775,6 +826,28 @@ impl Of<'_> {
             .collect();
         if let Some(reason) = failed.last().map(|(_, why)| why.reason) {
             failed.retain(|(_, why)| why.reason == reason);
+        }
+        let last = failed.last().and_then(|(p, _)| created(p));
+        let later: Vec<&Pod> = all
+            .iter()
+            .copied()
+            .filter(|p| !leaves(p) && !has_ended(p) && created(p) >= last)
+            .collect();
+        // The cluster makes the next pod as soon as one failed.
+        let lasted = |p: &Pod| {
+            let next = all.iter().filter_map(|n| created(n));
+            let next = next.filter(|n| Some(*n) > created(p)).min()?;
+            Duration::try_from(next.duration_since(created(p)?)).ok()
+        };
+        let is_past = if failed.iter().any(|(_, why)| why.was_refused()) {
+            later.iter().any(|p| is_taken(p))
+        } else {
+            let longest = failed.iter().filter_map(|(p, _)| lasted(p)).max();
+            let runs = later.iter().filter_map(|p| has_run_since(p)).min();
+            runs.is_some_and(|since| !within(Some(since), longest.unwrap_or_default(), self.now))
+        };
+        if is_past {
+            failed.clear();
         }
         failed
     }
@@ -848,7 +921,7 @@ impl Of<'_> {
             n => format!(", {} by now", times(n)),
         };
         format!(
-            "Its last pod did not last{count}: {}. The cluster makes the next one by itself, and ops {}. If it goes on so, Tenir takes the server down and asks {} how it goes on{}",
+            "Its last copy did not last{count}: {}. The cluster makes the next one by itself, and ops {}. If it goes on so, Tenir takes the server down and asks {} how it goes on{}",
             why.what,
             why.ops,
             self.model.team,
@@ -859,13 +932,13 @@ impl Of<'_> {
     fn fails_by_its_pods(&self, put_away: &[(&Pod, PutAway)]) -> Option<Fails> {
         let (first, _) = put_away.first()?;
         let (last, why) = put_away.last()?;
-        let lasts = !within(created(first), PUT_AWAY_FOR, self.now);
+        let lasts = !within(created(first), PUT_AWAY_FOR, created(last)?);
         (put_away.len() >= enough(Kind::PutAway) as usize && lasts).then(|| Fails {
             ops: Some(why.ops.clone()),
             ..Fails::of(
                 Kind::PutAway,
                 format!(
-                    "{} of its pods did not last, the last because {}{}",
+                    "{} copies of it did not last, one after the other, the last because {}{}",
                     put_away.len(),
                     why.what,
                     Self::says_of(last)
@@ -882,9 +955,11 @@ impl Of<'_> {
         let mut logs = logs.into_iter().flatten();
         let killed = ended.how.reason.as_deref() == Some("OOMKilled");
         if ended.container == FETCHER {
+            if killed {
+                return (Kind::Fetch(Fetch::Memory), None);
+            }
             let (why, line) = logs.find_map(last_words::of_a_fetch).unzip();
             let line = line.as_deref().and_then(quote);
-            let line = line.or_else(|| killed.then(|| "OOMKilled".to_owned()));
             return (Kind::Fetch(why.unwrap_or(Fetch::Passes)), line);
         }
         if killed {
@@ -948,6 +1023,11 @@ impl Of<'_> {
             Fetch::Disk => (
                 format!("the disk of {} has no room for its files", node_of(pod)),
                 Some(format!("make room on the disk of {}", node_of(pod))),
+                None,
+            ),
+            Fetch::Memory => (
+                format!("the fetch of its files took more than {}", self.memory()),
+                Some(self.more_memory()),
                 None,
             ),
             Fetch::Passes => (
@@ -1150,8 +1230,8 @@ impl Of<'_> {
         let since = container(pod, WAITER).and_then(runs_since)?;
         (!within(Some(since), SEEN_WITHIN, self.now)).then(|| {
             format!(
-                "{} does not hold its files, and they were there. Ops look at that volume",
-                self.volume()
+                "{} does not hold its files, and they were there. Ops look at that folder",
+                self.folder()
             )
         })
     }
@@ -1199,6 +1279,12 @@ impl Of<'_> {
             );
         }
         match self.counts(ended) {
+            Counts::CameUp if ended.times >= enough(Kind::Unknown) => format!(
+                "the server comes up and ends again, and has ended {} by now. The cluster starts it again by itself, and ops look at the pod `{}` in the namespace `{}`{said}",
+                times(ended.times as usize),
+                ended.pod,
+                self.namespace()
+            ),
             Counts::CameUp => format!(
                 "the server had come up, and ended after that. The cluster starts it again by itself{said}"
             ),

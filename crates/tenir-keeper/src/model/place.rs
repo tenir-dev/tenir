@@ -17,7 +17,7 @@
 //! 4. A version whose server is ready is proven, and what comes of that opens
 //!    it to its callers or stops it ([`super::proving`]).
 //! 5. A model that the record no longer accepts leaves, once no fetch of it
-//!    is on the cluster.
+//!    is on the cluster. A note of it stays, for its callers to read.
 //!
 //! On each tick the keeper works out from the record and the cluster what
 //! each model leads to now, and holds its open pull requests to that: one is
@@ -33,10 +33,10 @@ use tenir_packs::needs::MODEL_DOOR;
 use tenir_packs::render::model;
 use tenir_packs::render::model_door::{models_namespace, version_name};
 use tenir_record::charter::{Charter, WorkloadType};
-use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, Router};
+use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, RetiredModel, Router};
 use tenir_record::platform::{Phase, Platform};
 use tenir_record::snapshot::WorkloadDir;
-use tenir_record::values::{Quantity, WorkloadRef};
+use tenir_record::values::{Date, Quantity, WorkloadRef};
 use tenir_record::workload::Workload;
 use tenir_record::{ChangelogEntry, Decision, Id, Name, RecordPath, Snapshot};
 
@@ -257,6 +257,8 @@ pub(super) enum Step {
     Starts,
     Stops,
     StartsAgain,
+    /// Its server stays stopped, and its callers change.
+    Follows,
     TakesOff,
     Proof(proving::Does),
 }
@@ -270,6 +272,7 @@ impl Step {
             Self::Starts => format!("placed on {cluster}: its files are there, and "),
             Self::Stops => format!("placed on {cluster}: its server does not come up, and "),
             Self::StartsAgain => format!("placed on {cluster}: its server was stopped, and "),
+            Self::Follows => format!("placed on {cluster}: its server stays stopped, and "),
             Self::TakesOff => "no longer accepted: ".to_owned(),
             Self::Proof(does) => format!("placed on {cluster}: {}", does.before()),
         }
@@ -283,6 +286,7 @@ impl Step {
             Self::Starts => "starts its server".to_owned(),
             Self::Stops => "takes it down and asks its team".to_owned(),
             Self::StartsAgain => "starts it again".to_owned(),
+            Self::Follows => "writes what changed in its file into the platform".to_owned(),
             Self::TakesOff => format!("takes it off {cluster}"),
             Self::Proof(does) => does.does().to_owned(),
         }
@@ -293,7 +297,9 @@ impl Step {
         let does = match self {
             Self::Places => format!("is placing it on {cluster}"),
             Self::PlacesAgain => format!("is placing it on {cluster} again"),
-            Self::Starts | Self::Stops | Self::StartsAgain | Self::Proof(_) => self.does(cluster),
+            Self::Starts | Self::Stops | Self::StartsAgain | Self::Follows | Self::Proof(_) => {
+                self.does(cluster)
+            }
             Self::TakesOff => format!("is taking it off {cluster}"),
         };
         let at = at.map_or_else(String::new, |at| format!(" in {at}"));
@@ -397,6 +403,7 @@ where
         let mut seen = self
             .see_models(on.as_ref(), record, charter, head, platform, &may, runs_on)
             .await;
+        self.note_retired(platform, &open, &mut seen).await;
         let under_change = platform
             .components
             .iter()
@@ -423,6 +430,37 @@ where
                 why: why?,
             })
         }))
+    }
+
+    /// Has each change that a model leads to leave a note of the model that it
+    /// takes off, and drop the notes that are over. No change is made for that
+    /// alone, and one that is open keeps the notes it was made with.
+    async fn note_retired(&self, platform: &Platform, open: &[ChangeStatus], seen: &mut Seen) {
+        let Ok(today) = Date::parse(&jiff::Timestamp::now().strftime("%Y-%m-%d").to_string())
+        else {
+            return;
+        };
+        for lead in &mut seen.leads {
+            let Next::Now(next) = &mut lead.next else {
+                continue;
+            };
+            let written = match open.iter().find(|c| c.change.branch == lead.branch) {
+                Some(change) => self.notes_in(&change.head).await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            next.note_retired(platform, &today, &written);
+        }
+    }
+
+    /// The notes of retired models that the head of an open change has.
+    async fn notes_in(&self, head: &Revision) -> Option<Vec<RetiredModel>> {
+        let history = self.source.history().await.ok()?;
+        let cluster = self.cluster.clone();
+        let path = RecordPath::Platform { cluster };
+        let file = format!("{}:{path}", head.0);
+        let text = tenir_githost::repo::run(&history, &["show", &file]).ok()?;
+        let platform: Platform = tenir_record::from_yaml(&text).ok()?;
+        Some(platform.retired_models)
     }
 
     /// What each model leads to, with the fetches carried one step on.
@@ -843,7 +881,7 @@ where
                 model.team
             ),
             next: Next::Now(Box::new(next)),
-            step: Step::PlacesAgain,
+            step: Step::Follows,
             why: None,
             decisions: Vec::new(),
             entry: None,
@@ -1111,7 +1149,7 @@ where
             branch: branch_off(&self.branch_prefix, model),
             title: format!("Take {workload} off {cluster}"),
             body: format!(
-                "`{workload}` is no longer accepted, so Tenir takes it off the platform: its server and its router, the volume with its files, and its address at the door."
+                "`{workload}` is no longer accepted, so Tenir takes it off the platform: its server and its router, and the volume with its files. For 30 days, or until the door itself goes, its callers read there that it was retired."
             ),
             next: if busy {
                 Next::Later
