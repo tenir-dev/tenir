@@ -6849,9 +6849,11 @@ fn everything_of_tenir_s() -> Vec<String> {
     vec![
         format!("{argo}/applications/tenir-system"),
         format!("{argo}/applications/tenir-apps"),
+        format!("{argo}/applications/tenir-serving"),
         format!("{argo}/applications/tenir-models"),
         format!("{argo}/appprojects/tenir-system"),
         format!("{argo}/appprojects/tenir-apps"),
+        format!("{argo}/appprojects/tenir-serving"),
         format!("{argo}/appprojects/tenir-models"),
         RECORD_KEY.to_owned(),
         format!("{rbac}/namespaces/argocd/rolebindings/tenir-keeper-pin"),
@@ -7051,6 +7053,7 @@ async fn down_takes_off_an_install_that_stopped_part_way() {
         s.key = None;
         s.missing = vec![
             "tenir-apps",
+            "tenir-serving",
             "tenir-models",
             "tenir-keeper-pin",
             "tenir-reader",
@@ -7249,14 +7252,19 @@ async fn down_that_is_refused_part_way_says_what_went() {
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     let text = both(&output);
     assert!(
-        text.contains("Tenir is only partly removed: Application argocd/tenir-system, Application argocd/tenir-apps, Application argocd/tenir-models, AppProject argocd/tenir-system, AppProject argocd/tenir-apps, AppProject argocd/tenir-models, Secret argocd/tenir-record-repository went. Once the cause is fixed, run tenir onboard down again")
+        text.contains("Tenir is only partly removed: Application argocd/tenir-system, Application argocd/tenir-apps, Application argocd/tenir-serving, Application argocd/tenir-models, AppProject argocd/tenir-system, AppProject argocd/tenir-apps, AppProject argocd/tenir-serving, AppProject argocd/tenir-models, Secret argocd/tenir-record-repository went. Once the cause is fixed, run tenir onboard down again")
             && !text.contains("Tenir is off lab"),
         "{text}"
     );
     assert!(sample.state()["done"].get("install").is_some());
     stood.change(|s| {
         s.refused = None;
-        s.missing = vec!["tenir-system", "tenir-apps", "tenir-models"];
+        s.missing = vec![
+            "tenir-system",
+            "tenir-apps",
+            "tenir-serving",
+            "tenir-models",
+        ];
     });
     let said = sample.taken_down();
     assert!(
@@ -7353,7 +7361,12 @@ async fn a_secret_of_the_record_left_behind_is_said() {
     assert!(!stood.deleted().contains(&TENIR_NAMESPACE.to_owned()));
     stood.change(|s| {
         s.refused = None;
-        s.missing = vec!["tenir-system", "tenir-apps", "tenir-models"];
+        s.missing = vec![
+            "tenir-system",
+            "tenir-apps",
+            "tenir-serving",
+            "tenir-models",
+        ];
     });
     let said = sample.taken_down();
     assert!(

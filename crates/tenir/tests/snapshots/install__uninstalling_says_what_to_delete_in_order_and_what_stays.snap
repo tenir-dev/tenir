@@ -8,8 +8,8 @@ expression: text
 
 # 1. Argo CD stops applying the record. Its applications carry no finalizer,
 #    so the objects they applied stay as they are.
-kubectl -n argocd delete application tenir-system tenir-apps tenir-models --ignore-not-found
-kubectl -n argocd delete appproject tenir-system tenir-apps tenir-models --ignore-not-found
+kubectl -n argocd delete application tenir-system tenir-apps tenir-serving tenir-models --ignore-not-found
+kubectl -n argocd delete appproject tenir-system tenir-apps tenir-serving tenir-models --ignore-not-found
 # The Secret Argo CD read the record with, which holds the private key of the
 # GitHub App: it goes only when it is for this record.
 # Put your record in place of <owner>/<record>, or give --repository.
