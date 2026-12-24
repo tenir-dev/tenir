@@ -27,6 +27,7 @@ use tenir_cluster::gitops::GitOpsEngine;
 use tenir_githost::drafted::{self, Answers, Draft, File, Newest};
 use tenir_githost::{COMMENT_CHARS_MAX, ChangeStatus, Comment, GitHost, Revision};
 use tenir_record::charter::{Charter, WorkloadType};
+use tenir_record::model::PlacedModel;
 use tenir_record::snapshot::WorkloadDir;
 use tenir_record::values::WorkloadRef;
 use tenir_record::workload::{Completeness, ModelWorkload};
@@ -342,14 +343,15 @@ fn workload_of(folder: &str) -> Option<WorkloadRef> {
 
 /// What a refusal rests on that was made of what Hugging Face said, in a few
 /// letters: the source, how it is read, and all that the choice of the GPUs
-/// is made by.
-fn rests_on(wanted: &Wanted, model: &ModelWorkload, charter: &Charter) -> String {
+/// is made by. `closed` says that the charter can name no place for files now.
+fn rests_on(wanted: &Wanted, model: &ModelWorkload, charter: &Charter, closed: bool) -> String {
     in_a_few_letters(&format!(
-        "{wanted:?} {:?} {:?} {:?} {:?}",
+        "{wanted:?} {:?} {:?} {:?} {:?}{}",
         model.gpus,
         Longest::of(&model.traffic),
         charter.gpus,
         charter.checkpoints,
+        if closed { " closed" } else { "" },
     ))
 }
 
@@ -815,7 +817,17 @@ where
                 .map(ToString::to_string),
         };
         let number = status.change.number;
-        let on = rests_on(&wanted, model, charter);
+        // The gate lets no class come under models whose copies downloaded
+        // their own files.
+        let keeps = charter.checkpoint_class().is_some();
+        let placed = main.platforms.get(&self.cluster).map(|p| &p.models);
+        let others = placed.is_some_and(|m| m.iter().any(PlacedModel::has_files_to_keep));
+        let on = rests_on(
+            &wanted,
+            model,
+            charter,
+            !keeps && wanted.secret.is_some() && others,
+        );
         let read = self
             .declared
             .checkpoint(reads, status, wanted, self.draft_again_after, left)
@@ -830,10 +842,10 @@ where
             }
             Some(Ok(found)) => found,
         };
-        if found.signed_in && checkpoints.is_none_or(|c| c.storage_class.is_none()) {
+        if found.signed_in && !keeps {
             return Ok(Answer::cannot_by(
                 &on,
-                Cannot::nowhere_to_keep(&found, charter),
+                Cannot::nowhere_to_keep(&found, charter, others),
             ));
         }
 

@@ -320,7 +320,9 @@ impl Judge<'_> {
                 .flatten();
             // Nor does the cluster change the volumes of the models' files.
             let volumes = crate::model::volumes_broken(self.base, self.head, cluster);
-            let why: Vec<String> = broken.into_iter().chain(volumes).collect();
+            // Nor has a copy room for more than its memory.
+            let tiers = crate::model::tiers_broken(self.base, self.head, cluster);
+            let why: Vec<String> = broken.into_iter().chain(volumes).chain(tiers).collect();
             if !why.is_empty() {
                 return refused(why.join(". "));
             }
@@ -456,6 +458,13 @@ impl Judge<'_> {
             return refused(format!(
                 "an agent's name is at most {AGENT_NAME_MAX} characters, so that its template and actors, named <agent>-<hash> and <agent>--<hash>, stay within the 63 that a Kubernetes name allows ({w} has {})",
                 w.name.as_str().len()
+            ));
+        }
+        // Before what it still needs: files that would not stay there.
+        let source = workload.model.as_ref().map(|m| &m.source);
+        if let Some(why) = source.and_then(crate::model::from_a_volume_of_tenir) {
+            return refused(format!(
+                "model.source {why}. Its team writes the hf:// or s3:// source that they came from in workloads/{w}/workload.yaml instead, or keeps files of its own in a volume with another name"
             ));
         }
         let missing = workload.missing(dir.scenarios.len());

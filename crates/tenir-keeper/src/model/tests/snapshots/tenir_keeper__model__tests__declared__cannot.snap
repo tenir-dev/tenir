@@ -90,7 +90,7 @@ Tenir looks again by itself once that is done: there is nothing to push here.
 status: Tenir cannot serve it as #1 declares it: `Qwen/Qwen3.6-27B-FP8` is open only to accounts that were given access, and the account of Tenir's Hugging Face token is not one of them; ask for access on the model's page with that account, or ask ops to give Tenir a token of an account that has it
 
 
-## gated, and no place to keep it
+## gated, no place to keep it, and no model placed
 
 The files of `Qwen/Qwen3.6-27B-FP8` ask for a sign-in, and Tenir needs a place in the cluster to keep them: ask ops to name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/lab.yaml`.
 
@@ -99,6 +99,17 @@ Tenir looks again by itself once that is done: there is nothing to push here.
 <!-- tenir:model cannot -->
 
 status: Tenir cannot serve it as #1 declares it: the files of `Qwen/Qwen3.6-27B-FP8` ask for a sign-in, and Tenir needs a place in the cluster to keep them: ask ops to name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/lab.yaml`
+
+
+## gated, no place to keep it, and a model placed
+
+The files of `Qwen/Qwen3.6-27B-FP8` ask for a sign-in, and Tenir has no place in the cluster to keep them: choose a model whose files are open, or wait until their teams have retired the models placed on lab and Tenir has taken them off. Only then can ops name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/lab.yaml`.
+
+Tenir looks again by itself once one of these is done.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: the files of `Qwen/Qwen3.6-27B-FP8` ask for a sign-in, and Tenir has no place in the cluster to keep them: choose a model whose files are open, or wait until their teams have retired the models placed on lab and Tenir has taken them off. Only then can ops name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/lab.yaml`
 
 
 ## too long a prompt

@@ -40,6 +40,12 @@
 //! charter moves it after that. A version that comes may raise it to what the
 //! charter gives then, and it never gets smaller.
 //!
+//! **A copy keeps room for what it holds in memory.** A charter that gives a
+//! GPU less memory than the CPU tier of a placed version needs is refused.
+//!
+//! **Tenir's own volumes hold only what Tenir fetches.** No model is served
+//! from a volume that another model's fetch clears.
+//!
 //! **A model leaves the platform** once the record no longer accepts it, and
 //! not before.
 
@@ -47,7 +53,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tenir_record::agent::Caller;
 use tenir_record::charter::{Authority, AuthorityClass, Charter, WorkloadType};
-use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, Router};
+use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, Router, claimed_from};
 use tenir_record::scenario::Check;
 use tenir_record::snapshot::{RecordError, Snapshot, WorkloadDir};
 use tenir_record::values::{ModelSource, Quantity, WorkloadRef};
@@ -102,6 +108,16 @@ pub(crate) fn misplaced(charter: &Charter, head: &Snapshot, dir: &WorkloadDir) -
             "scenario {name} has the task {task} put its questions to the model, and {lacks}: the task comes first. Have {task} accepted, then accept the model, or write messages in the scenario instead of check.task"
         ))
     })
+}
+
+/// Why no model has this source, if it names a volume that Tenir makes for
+/// the files of a model: each fetch into one removes the folders that the
+/// model's own versions do not have.
+pub(crate) fn from_a_volume_of_tenir(source: &ModelSource) -> Option<String> {
+    let other = claimed_from(source)?;
+    Some(format!(
+        "{source} is in {other}-checkpoints, the volume that Tenir makes for a model named {other}, and a later fetch for {other} can remove these files"
+    ))
 }
 
 /// What a model that is not complete lacks, as a team writes it: the words
@@ -440,11 +456,7 @@ pub(crate) fn volumes_broken(base: &Snapshot, head: &Snapshot, cluster: &Name) -
     }
     let one = models.len() == 1;
     let names = models.join(", ");
-    let retire = if one {
-        "make this change once its team has retired the model and Tenir has taken it off"
-    } else {
-        "make this change once their teams have retired these models and Tenir has taken them off"
-    };
+    let retire = once_off(one);
     // What stands still when the cluster refuses one file of the models.
     const STUCK: &str =
         "the cluster would refuse the change, and Argo CD would apply no team's models any more";
@@ -463,6 +475,63 @@ pub(crate) fn volumes_broken(base: &Snapshot, head: &Snapshot, cluster: &Name) -
         )),
         (Some(_), Some(_)) => None,
     }
+}
+
+/// The way out that is left where the charter cannot change under one placed
+/// model, or several.
+fn once_off(one: bool) -> &'static str {
+    if one {
+        "make this change once its team has retired the model and Tenir has taken it off"
+    } else {
+        "make this change once their teams have retired these models and Tenir has taken them off"
+    }
+}
+
+/// Why a change of the charter of `cluster` is refused for the CPU tiers of
+/// the placed versions: with less memory for each GPU, a copy has no room for
+/// its tier, and Tenir writes no server for it. A version whose files are
+/// fetched counts too, since its server comes next. A tier that had no room
+/// before is not this change's doing.
+pub(crate) fn tiers_broken(base: &Snapshot, head: &Snapshot, cluster: &Name) -> Option<String> {
+    let (was, now) = (base.charters.get(cluster)?, head.charters.get(cluster)?);
+    let placed = placed_models(head, cluster);
+    let mut said = Vec::new();
+    for (gpu, new) in &now.gpus {
+        let Some(old) = was.gpus.get(gpu) else {
+            continue;
+        };
+        let (had, has) = (old.memory_per_gpu.whole_mi(), new.memory_per_gpu.whole_mi());
+        let holds = |v: &ModelVersion, each: u64| {
+            let copy = each.saturating_mul(v.gpu.count.into());
+            v.cpu_tier_mi()
+                .is_none_or(|tier| tier <= v.cpu_tier_most_mi(copy))
+        };
+        let (mut versions, mut models, mut least) = (Vec::new(), BTreeSet::new(), 0);
+        for m in placed {
+            let on = m.versions.iter().filter(|v| v.gpu.kind == *gpu);
+            for v in on.filter(|v| holds(v, had) && !holds(v, has)) {
+                versions.push(format!("version {} of {}", v.id, m.workload()));
+                models.insert(m.workload());
+                least = v.memory_per_gpu_least_mi().unwrap_or_default().max(least);
+            }
+        }
+        if versions.is_empty() {
+            continue;
+        }
+        // What the charter gives now is enough, whatever the whole Gi above.
+        let least = if least < had {
+            Quantity::of_mi(least)
+        } else {
+            old.memory_per_gpu.clone()
+        };
+        said.push(format!(
+            "gpus.{gpu}.memoryPerGpu would become {}, and that leaves a copy of {} no room for its cpuTier beside the engine. Ops can give {least} or more there, or {}",
+            new.memory_per_gpu,
+            versions.join(", or of "),
+            once_off(models.len() == 1)
+        ));
+    }
+    (!said.is_empty()).then(|| said.join(". "))
 }
 
 /// What a change of the charter of `cluster` does to the placed models that
@@ -612,7 +681,7 @@ fn may_wait(placed: &[PlacedModel], less: &[String], gpu: &Name) -> Option<Strin
 fn with_files(models: &[PlacedModel]) -> Vec<String> {
     models
         .iter()
-        .filter(|m| m.versions.iter().any(|v| !v.source.is_a_volume()))
+        .filter(|m| m.has_files_to_keep())
         .map(|m| m.workload().to_string())
         .collect()
 }
@@ -985,14 +1054,23 @@ fn first_faults(entry: &PlacedModel, charter: Option<&Charter>) -> Vec<String> {
 }
 
 /// A version that comes is proven first, and its files are fetched before
-/// that where the charter keeps them in a volume.
+/// that where the charter keeps them in a volume. They are in no volume that
+/// Tenir makes for a model.
 fn comes_faults<'a>(
     w: &WorkloadRef,
     charter: Option<&Charter>,
     versions: impl IntoIterator<Item = &'a ModelVersion>,
 ) -> Vec<String> {
+    let versions: Vec<&ModelVersion> = versions.into_iter().collect();
+    let cleared = versions.iter().filter_map(|v| {
+        let why = from_a_volume_of_tenir(&v.source)?;
+        Some(format!(
+            "brings version {} of {w}, whose source {why}: its team changes model.source in workloads/{w}/workload.yaml first",
+            v.id
+        ))
+    });
     versions
-        .into_iter()
+        .iter()
         .filter_map(|v| {
             let brings = format!("brings version {} of {w} as {}", v.id, v.phase.as_str());
             let fetches = charter.is_some_and(|c| c.fetches(&v.source));
@@ -1015,6 +1093,7 @@ fn comes_faults<'a>(
                 )),
             }
         })
+        .chain(cleared)
         .collect()
 }
 
@@ -2505,6 +2584,77 @@ mod tests {
                 "The volumes with the files of growth/answers, growth/notes have the class a"
             ) && said.contains("or make this change once their teams have retired these models and Tenir has taken them off"),
             "{said}"
+        );
+    }
+
+    /// A placed version keeps the room for its CPU tier, on trial and while
+    /// its files are fetched too, and ops read the least that leaves it.
+    #[test]
+    fn a_charter_leaves_a_cpu_tier_its_room() {
+        let h100 = gpu(H100);
+        let memory = |each: &'static str| {
+            let h100 = h100.clone();
+            move |charter: &mut Charter| {
+                charter.gpus.get_mut(&h100).unwrap().memory_per_gpu = quantity(each);
+            }
+        };
+        let judged = |from, to, record: &Snapshot| {
+            let (base, head) = charters(memory(from), memory(to), record);
+            tiers_broken(&base, &head, &lab())
+        };
+        let mut record = tree("models-beside");
+        assert_eq!(judged("200Gi", "1Gi", &record), None, "there is no tier");
+        entry(&mut record).versions[1].cpu_tier = Some(quantity("60Gi"));
+        assert_eq!(judged("200Gi", "78Gi", &record), None);
+        let said = "gpus.nvidia-h100-80gb.memoryPerGpu would become 77Gi, and that leaves a copy of version 34942485 of growth/answers no room for its cpuTier beside the engine. Ops can give 78Gi or more there, or make this change once its team has retired the model and Tenir has taken it off";
+        assert_eq!(judged("200Gi", "77Gi", &record).unwrap(), said);
+        entry(&mut record).versions[1].phase = ModelPhase::Fetching;
+        assert_eq!(judged("200Gi", "77Gi", &record).unwrap(), said);
+        // The memory that the charter gives now is never too little to name.
+        let said = judged("79300Mi", "77Gi", &record).unwrap();
+        assert!(said.contains("Ops can give 79300Mi or more"), "{said}");
+        // What had no room before is not this change's doing.
+        assert_eq!(judged("70Gi", "60Gi", &record), None);
+        assert_eq!(judged("70Gi", "77Gi", &record), None);
+
+        // Two models are told together, with what is enough for both.
+        let mut other = entry(&mut record).clone();
+        other.name = Name::new("notes").unwrap();
+        other.versions[1].cpu_tier = Some(quantity("100Gi"));
+        let models = &mut record.platforms.get_mut(&lab()).unwrap().models;
+        models.push(other);
+        let said = judged("200Gi", "50Gi", &record).unwrap();
+        assert!(
+            said.contains("a copy of version 34942485 of growth/answers, or of version 34942485 of growth/notes no room")
+                && said.contains("Ops can give 118Gi or more there, or make this change once their teams have retired these models"),
+            "{said}"
+        );
+        // One of another GPU has the memory of its own.
+        for model in &mut record.platforms.get_mut(&lab()).unwrap().models {
+            model.versions[1].gpu.kind = gpu(L4);
+        }
+        assert_eq!(judged("200Gi", "50Gi", &record), None);
+    }
+
+    /// No model is served from a volume whose folders another model's fetch
+    /// removes, whoever wrote its file.
+    #[test]
+    fn a_version_comes_from_no_volume_of_tenir() {
+        let base = tree("models-accepted");
+        let comes = |source: &str| {
+            let (mut base, mut head) = (base.clone(), tree("models-proving"));
+            let source = ModelSource::parse(source).unwrap();
+            accepted(&mut base).source = source.clone();
+            accepted(&mut head).source = source.clone();
+            entry(&mut head).versions[0].source = source;
+            faults(&base, &head)
+        };
+        assert_eq!(comes("pvc://acme-models/qwen3-8b"), Vec::<String>::new());
+        let said = comes("pvc://notes-checkpoints/9c925d64d727");
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(
+            said[0].ends_with("of growth/answers, whose source pvc://notes-checkpoints/9c925d64d727 is in notes-checkpoints, the volume that Tenir makes for a model named notes, and a later fetch for notes can remove these files: its team changes model.source in workloads/growth/answers/workload.yaml first"),
+            "{said:#?}"
         );
     }
 
