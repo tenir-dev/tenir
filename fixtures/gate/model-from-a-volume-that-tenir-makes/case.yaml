@@ -1,0 +1,8 @@
+# Tenir removes from a model's volume what that model no longer needs. The team reads it with the declaration, before what the file lacks.
+base: models
+modelsServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers declared", outcome: refused, why: "model.source pvc://notes-checkpoints/9c925d64d727 is in notes-checkpoints, the volume that Tenir makes for a model named notes, and a later fetch for notes can remove these files. Its team writes the hf:// source that they came from in workloads/growth/answers/workload.yaml instead" }

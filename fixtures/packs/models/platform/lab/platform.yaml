@@ -13,7 +13,7 @@ components:
     reason: Models run under KServe.
   - name: model-door
     pack: model-door
-    version: v1.38.1
+    version: v1.38.9
     reason: Models are served through the door.
 models:
   - team: support

@@ -435,17 +435,48 @@ async fn the_log_says_that_the_application_of_what_models_run_on_is_gone() {
     assert!(!said(false, true).await);
 }
 
-/// Once the record holds a model, an application that is gone is an error,
-/// as it is for the other two: nothing would apply the model.
+/// An application that is gone holds models alone, also once the record
+/// holds one: the other two are pinned, and the keeper goes on with its plan.
 #[tokio::test]
-async fn a_missing_models_application_is_an_error_once_the_record_holds_a_model() {
+async fn a_models_application_that_is_gone_holds_up_nothing_else() {
     let mut files = tree(&fixtures().join("records/trees/lab"));
     let model = "platform/lab/models/support/assistant/version.yaml";
     files.insert(model.into(), Some(b"kind: LLMInferenceService\n".to_vec()));
+    let setup = of_files(
+        &files,
+        |_| Argo::pinned_to("main"),
+        Box::new(|_| Gate::Passed),
+    );
+    let status = setup.keeper.tick().await;
+    assert!(matches!(status, Status::Opened { .. }), "{status:?}");
+    assert_eq!(
+        setup.argo.pins(),
+        [
+            ("tenir-system".to_owned(), setup.first.clone()),
+            ("tenir-apps".to_owned(), setup.first.clone()),
+        ]
+    );
+}
+
+/// Where the record itself brings the application, Argo CD makes it once it
+/// applies the commit: waiting for it first would hold that very commit.
+#[tokio::test]
+async fn an_application_that_the_record_brings_does_not_hold_the_commit_that_brings_it() {
+    let mut files = tree(&fixtures().join("records/trees/lab"));
+    let model = "platform/lab/models/support/assistant/version.yaml";
+    files.insert(model.into(), Some(b"kind: LLMInferenceService\n".to_vec()));
+    let applications = "platform/lab/system/argo-cd/applications.yaml";
+    let mut text = files
+        .get(applications)
+        .cloned()
+        .flatten()
+        .unwrap_or_default();
+    text.extend_from_slice(b"---\nkind: Application\nmetadata:\n  name: tenir-models\n");
+    files.insert(applications.into(), Some(text));
     let setup = of_files(&files, Argo::pinned_to, Box::new(|_| Gate::Passed));
     let status = setup.keeper.tick().await;
     assert!(
-        matches!(&status, Status::Failed { error, .. } if error.contains("argocd/tenir-models")),
+        !matches!(&status, Status::Failed { error, .. } if error.contains("tenir-models")),
         "{status:?}"
     );
 }

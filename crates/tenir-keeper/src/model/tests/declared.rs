@@ -348,9 +348,12 @@ impl Desk {
             files: [(path.to_owned(), Some(text.as_bytes().to_vec()))].into(),
         };
         let host = &self.keeper.host;
-        // What the charter says is for ops to change.
+        // What the charter says is for ops to change, and what is placed is
+        // for Tenir.
         let who = if path.starts_with("charter/") {
             "avery"
+        } else if path.starts_with("platform/") {
+            "tenir[bot]"
         } else {
             "sam"
         };
@@ -565,6 +568,15 @@ fn charter(changes: &[(&str, &str)]) -> String {
         })
 }
 
+/// [`files`] with no model on the platform.
+fn unplaced(charter: &str) -> Files {
+    let mut record = files(charter);
+    let (none_placed, _) = PLATFORM.split_once("models:").unwrap();
+    let path = "platform/lab/platform.yaml".to_owned();
+    record.insert(path, Some(none_placed.into()));
+    record
+}
+
 const SHARE: &str = "gpus: { nvidia-h100-80gb: 6, nvidia-l4: 1 }";
 const NO_SHARE: (&str, &str) = (
     ", gpus: { nvidia-h100-80gb: 6, nvidia-l4: 1 }, proofs: { gpuHoursPerWeek: 12 }",
@@ -596,6 +608,10 @@ async fn a_model_that_cannot_be_served_gets_one_sentence() {
         qwen_27b(),
     )]);
     *nowhere.token.lock().unwrap() = Ok("hf_x".into());
+    let no_class = charter(&[(
+        "authority:",
+        "checkpoints: { readSecret: hf-token }\nauthority:",
+    )]);
     let small = charter(&[
         (SHARE, "gpus: { nvidia-l4: 1 }"),
         ("memory: 80Gi", "memory: 24Gi"),
@@ -658,11 +674,15 @@ async fn a_model_that_cannot_be_served_gets_one_sentence() {
             TRAFFIC,
         ),
         (
-            "gated, and no place to keep it",
-            charter(&[(
-                "authority:",
-                "checkpoints: { readSecret: hf-token }\nauthority:",
-            )]),
+            "gated, no place to keep it, and no model placed",
+            no_class.clone(),
+            nowhere.clone(),
+            QWEN,
+            TRAFFIC,
+        ),
+        (
+            "gated, no place to keep it, and a model placed",
+            no_class,
             nowhere,
             QWEN,
             TRAFFIC,
@@ -703,7 +723,12 @@ async fn a_model_that_cannot_be_served_gets_one_sentence() {
     ];
     let mut all = String::new();
     for (case, charter, fake, source, traffic) in cases {
-        let mut desk = Desk::new(&charter, fake);
+        let record = if case.contains("no model placed") {
+            unplaced(&charter)
+        } else {
+            files(&charter)
+        };
+        let mut desk = Desk::on(&record, fake);
         let change = desk.declare(source, &CALLERS, traffic);
         let status = desk.tick().await;
         let said = desk.only(&change).await;
@@ -846,12 +871,11 @@ async fn what_ops_must_give_is_on_the_card() {
         ),
     ];
     for (case, charter) in cases {
-        let mut record = files(&charter);
-        if case.contains("first model") {
-            let (none_placed, _) = PLATFORM.split_once("models:").unwrap();
-            let path = "platform/lab/platform.yaml".to_owned();
-            record.insert(path, Some(none_placed.into()));
-        }
+        let record = if case.contains("first model") {
+            unplaced(&charter)
+        } else {
+            files(&charter)
+        };
         let desk = Desk::on(&record, Fake::qwen());
         let change = desk.assistant();
         let status = desk.tick().await;
@@ -860,6 +884,42 @@ async fn what_ops_must_give_is_on_the_card() {
         let _ = write!(all, "## {case}\n\n{}\n\n\n", above_the_file(&card));
     }
     insta::assert_snapshot!("cards_for_ops", all);
+}
+
+/// The cluster had its own cert-manager and KServe, so Tenir's platform lists
+/// neither. The charter may name its Prometheus too.
+#[tokio::test]
+async fn ops_are_not_asked_for_an_install_that_is_done() {
+    let own = "mustReuse:\n  prometheus: http://prometheus.monitoring.svc:9090";
+    let own = charter(&[("mustReuse:", own)]);
+    for (charter, packs, asked) in [
+        (CHARTER, &["model-door", "prometheus"][..], false),
+        (CHARTER, &["model-door"][..], true),
+        (&own, &["model-door"][..], false),
+        (&own, &[][..], true),
+    ] {
+        let mut components = "components:\n".to_owned();
+        for pack in packs {
+            let _ = writeln!(
+                components,
+                "  - {{ name: {pack}, pack: {pack}, version: v1, reason: Models need it. }}"
+            );
+        }
+        if packs.is_empty() {
+            components = "components: []\n".to_owned();
+        }
+        let mut record = files(charter);
+        record.insert(
+            "platform/lab/platform.yaml".to_owned(),
+            Some(PLATFORM.replace("components: []\n", &components).into()),
+        );
+        let desk = Desk::on(&record, Fake::qwen());
+        let change = desk.assistant();
+        desk.tick().await;
+        let card = desk.only(&change).await;
+        let says = card.contains("approve the install of what serves models");
+        assert_eq!(says, asked, "{packs:?}\n{card}");
+    }
 }
 
 #[tokio::test]

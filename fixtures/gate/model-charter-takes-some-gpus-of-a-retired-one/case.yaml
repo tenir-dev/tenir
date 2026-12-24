@@ -1,0 +1,8 @@
+# What is left is enough for the team's other model, and the cluster's files can still be written.
+base: models-retired
+modelsServed: true
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: allocations", outcome: allowed, why: "avery is the author" }

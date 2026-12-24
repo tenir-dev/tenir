@@ -2,19 +2,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Models are not ready: the record can say what a model is, and nothing
-//! serves one yet. This file, and the one call of [`refusals`], go once
+//! serves one yet. [`SERVED`] is the one switch for them, and turns on once
 //! something does.
 
 use tenir_record::charter::WorkloadType;
 use tenir_record::{RecordError, RecordPath, Snapshot};
 
+/// Whether this build serves models. While it does not, the gate refuses
+/// every model ([`refusals`]), and a charter that allows models plans none of
+/// the packs they run on, nor copies their images: no release installs what
+/// it then refuses to use. `tenir_packs::needs` reads it for all of these.
+pub const SERVED: bool = false;
+
 /// What Tenir says of a model until it serves one.
 pub const NOT_READY: &str =
     "models are not ready in this build of Tenir: leave it out of this change";
 
-/// One error for each file of `head` that asks for a model: a workload that
-/// is one, and a platform that places one.
+/// One error for each file of `head` that asks for a model, a workload that
+/// is one and a platform that places one, unless models are [`SERVED`].
 pub fn refusals(head: &Snapshot) -> Vec<RecordError> {
+    if SERVED {
+        return Vec::new();
+    }
     let workloads = head
         .workloads
         .iter()

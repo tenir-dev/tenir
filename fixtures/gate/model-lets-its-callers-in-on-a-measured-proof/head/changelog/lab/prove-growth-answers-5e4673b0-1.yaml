@@ -1,0 +1,78 @@
+kind: ChangelogEntry
+version: v1alpha1
+summary: Prove growth/answers
+reason: >-
+  growth/answers@5e4673b0 keeps what growth/answers promises to every class, at
+  the lowest load of each
+class: workload-same-version
+undo: none
+rule:
+  field: authority.workload-same-version
+  authority: alone
+workloads:
+- growth/answers
+openedAt: "2026-11-21T06:00:00Z"
+steps:
+- id: chat
+  summary: "chat: keeps its promise up to 3.7 a minute"
+  startedAt: "2026-11-21T06:00:00Z"
+  finishedAt: "2026-11-21T06:39:53Z"
+  result: passed
+  checks:
+  - name: stage 1
+    result: passed
+    at: "2026-11-21T06:39:53Z"
+    evidence: "3.7 a minute: 100 sent, 100 answered, 99 within its times (99%); first token after 204.9, 208 and 229.1 ms, each next after 21.7, 21.8 and 21.9 ms, at p50, p90 and p99; 99% promised"
+  - name: stage 2
+    result: passed
+    at: "2026-11-21T06:39:53Z"
+    evidence: "7.5 a minute: 100 sent, 100 answered, 95 within its times (95%); first token after 204.7, 209.6 and 1207.5 ms, each next after 21.7, 21.8 and 22 ms, at p50, p90 and p99; 99% promised: more than it bears"
+  - name: gpu-time
+    result: passed
+    at: "2026-11-21T06:39:53Z"
+    evidence: 2393 GPU-seconds, 0.67 GPU-hours
+  - name: raw-reports
+    result: passed
+    at: "2026-11-21T06:39:53Z"
+    evidence: sha256:669121b0c52ab17a4e972f17b820bccb2a3ea7ae9ba3b613447f41389b4f59f2
+- id: batch
+  summary: "batch: measured, and it promises nothing"
+  startedAt: "2026-11-21T06:39:53Z"
+  finishedAt: "2026-11-21T07:09:53Z"
+  result: passed
+  checks:
+  - name: stage 1
+    result: passed
+    at: "2026-11-21T07:09:53Z"
+    evidence: "3.3 a minute: 100 sent, 100 answered; first token after 220.7, 232.6 and 244.9 ms, each next after 21.7, 21.8 and 22.3 ms, at p50, p90 and p99"
+  - name: gpu-time
+    result: passed
+    at: "2026-11-21T07:09:53Z"
+    evidence: 1800 GPU-seconds, 0.50 GPU-hours
+  - name: raw-reports
+    result: passed
+    at: "2026-11-21T07:09:53Z"
+    evidence: sha256:7d8da874f8b4cae9f3dcafe7d45b58fc49917764ced65150ce6052c495fbd53b
+- id: all-classes-at-the-same-time
+  summary: every class keeps its promise while all are sent
+  startedAt: "2026-11-21T07:09:53Z"
+  finishedAt: "2026-11-21T07:40:11Z"
+  result: passed
+  checks:
+  - name: chat
+    result: passed
+    at: "2026-11-21T07:40:11Z"
+    evidence: "3.7 a minute: 113 sent, 113 answered, 112 within its times (99.11%); first token after 205.4, 210 and 220 ms, each next after 21.7, 21.8 and 22.3 ms, at p50, p90 and p99; 99% promised"
+  - name: batch
+    result: passed
+    at: "2026-11-21T07:40:11Z"
+    evidence: "3.3 a minute: 101 sent, 101 answered; first token after 223.8, 234.3 and 254.4 ms, each next after 21.7, 21.8 and 22.1 ms, at p50, p90 and p99"
+  - name: gpu-time
+    result: passed
+    at: "2026-11-21T07:40:11Z"
+    evidence: 1818 GPU-seconds, 0.51 GPU-hours
+  - name: raw-reports
+    result: passed
+    at: "2026-11-21T07:40:11Z"
+    evidence: sha256:56b74382851a0ff85db9c9088e6aa97287b29d297cb129993a0b3092f48c4d15
+outcome: done

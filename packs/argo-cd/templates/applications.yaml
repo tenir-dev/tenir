@@ -123,10 +123,10 @@ spec:
       - ApplyOutOfSyncOnly=true
 ---
 {%- endif %}
-{%- if "kserve" in installed %}
+{%- if servesModels %}
 {#- The models' application is apart from tenir-apps, so that a model that is
     slow to start holds up no task. As the project does, it comes and goes with
-    KServe. It has no finalizer, so what it applied stays when it goes. It
+    what serves models. It has no finalizer, so what it applied stays when it goes. It
     starts at the record's branch, and the keeper pins it at its next tick, as
     it does the others: until then it applies what is on the branch, judged or
     not, within what its project admits. #}
@@ -178,7 +178,7 @@ metadata:
 rules:
   - apiGroups: [argoproj.io]
     resources: [applications]
-    resourceNames: [tenir-system, tenir-apps{% if serving %}, tenir-serving{% endif %}{% if "kserve" in installed %}, tenir-models{% endif %}]
+    resourceNames: [tenir-system, tenir-apps{% if serving %}, tenir-serving{% endif %}{% if servesModels %}, tenir-models{% endif %}]
     verbs: [patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

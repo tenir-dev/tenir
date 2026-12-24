@@ -321,6 +321,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
                 .collect(),
             registry_read: args.registry_read.is_some(),
             issuer: Default::default(),
+            for_models: None,
         };
         let checks = PlatformChecks::new(KubeProbe {
             reader: reader.clone(),
@@ -396,6 +397,15 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
         keeper.apps.namespace = args.argocd_namespace.clone();
         keeper.models.namespace = args.argocd_namespace.clone();
         keeper.serving_app.namespace = args.argocd_namespace.clone();
+        // What models run on is planned only by a build that serves them.
+        if tenir_charter::models::SERVED {
+            keeper.for_models = Some(std::sync::Arc::new(
+                tenir_keeper::for_models::ClusterForModels {
+                    reader: reader.clone(),
+                    asked: tenir_keeper::for_models::asked(&keeper.packs, &args.argocd_namespace),
+                },
+            ));
+        }
         keeper.releases = Some(std::sync::Arc::new(releases(
             args,
             &keeper.inputs.keeper_image,

@@ -11,7 +11,7 @@
 use std::fmt::Write as _;
 
 use tenir_githost::drafted::{MODEL, UNTYPED};
-use tenir_packs::index::MODELS;
+use tenir_packs::needs::{MODEL_DOOR, PROMETHEUS};
 use tenir_packs::render::model_door::AUDIENCE as DOOR;
 use tenir_record::Name;
 use tenir_record::agent::Caller;
@@ -370,8 +370,19 @@ impl Cannot {
     }
 
     /// Its files ask for a sign-in, and nothing on the cluster can keep them.
-    pub fn nowhere_to_keep(found: &Found, charter: &Charter) -> Self {
+    /// While `others` are placed that each copy downloads for itself, the
+    /// gate lets ops name no place either.
+    pub fn nowhere_to_keep(found: &Found, charter: &Charter, others: bool) -> Self {
         let cluster = &charter.cluster;
+        if others {
+            return Self::new(
+                format!(
+                    "the files of {} ask for a sign-in, and Tenir has no place in the cluster to keep them: choose a model whose files are open, or wait until the models on {cluster} that download their own files are retired and taken off. Only then can ops name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/{cluster}.yaml`",
+                    shown(&found.checkpoint.model)
+                ),
+                Cure::Either,
+            );
+        }
         Self::new(
             format!(
                 "the files of {} ask for a sign-in, and Tenir needs a place in the cluster to keep them: ask ops to name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/{cluster}.yaml`",
@@ -819,7 +830,10 @@ impl Card<'_> {
             self.platform
                 .is_some_and(|p| p.components.iter().any(|c| c.pack.as_str() == pack))
         };
-        if !MODELS.iter().all(|pack| there(pack)) {
+        // The door is Tenir's own on every cluster and goes in after KServe,
+        // which may be the cluster's, as cert-manager and Prometheus may.
+        let numbers = there(PROMETHEUS) || self.charter.must_reuse.prometheus.is_some();
+        if !(there(MODEL_DOOR) && numbers) {
             match self.charter.authority(AuthorityClass::PlatformInstall) {
                 Authority::Alone => {}
                 Authority::Ask => lines.push(
