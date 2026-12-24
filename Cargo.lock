@@ -4095,6 +4095,7 @@ dependencies = [
  "regex",
  "reqwest",
  "ring",
+ "rustix",
  "rustls",
  "serde",
  "serde-saphyr 3.1.0",

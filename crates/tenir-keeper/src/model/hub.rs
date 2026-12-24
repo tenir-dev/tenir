@@ -8,7 +8,8 @@
 //! host and to no other.
 
 use std::fmt;
-use std::time::Duration;
+use std::future::Future;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{
     ACCEPT_ENCODING, AUTHORIZATION, CONTENT_RANGE, HeaderValue, LINK, LOCATION, RANGE,
@@ -28,6 +29,9 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 const TRIES: u32 = 3;
 /// The wait before the second try. It doubles for the third.
 const PAUSE: Duration = Duration::from_secs(1);
+/// How long the body of a whole file may take. What bounds it is that no part
+/// of it may take longer than [`ANSWER_WITHIN`].
+const FILE_WITHIN: Duration = Duration::from_secs(24 * 3_600);
 const REDIRECTS_MAX: usize = 5;
 
 /// The most of an answer about a revision, or of one page of a list.
@@ -51,6 +55,90 @@ pub enum NotUsable {
     Client(String),
 }
 
+/// How a hub that gives no usable answer is asked again.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Patience {
+    /// How often a request is sent, in all.
+    tries: u32,
+    /// The wait before the next try. It doubles each time, up to `longest`.
+    pause: Duration,
+    longest: Duration,
+    /// When the hub says how long to wait, Tenir waits that long until this
+    /// time, and such a try is not counted. With none, it never does.
+    until: Option<Instant>,
+}
+
+impl Patience {
+    /// While a person waits for the answer.
+    const SHORT: Self = Self {
+        tries: TRIES,
+        pause: PAUSE,
+        longest: Duration::MAX,
+        until: None,
+    };
+
+    /// While nobody waits: about a quarter of an hour, and as long as the hub
+    /// asks for until `until`.
+    pub(super) fn long(until: Instant) -> Self {
+        Self {
+            tries: 20,
+            pause: PAUSE,
+            longest: Duration::from_secs(60),
+            until: Some(until),
+        }
+    }
+
+    /// How long to wait before the request that ended with `lost` is sent
+    /// again. None when it is not worth it.
+    fn after(&mut self, lost: &Lost) -> Option<Duration> {
+        if !matches!(
+            lost.error,
+            SourceError::NoAnswer(_) | SourceError::SlowDown(_)
+        ) {
+            return None;
+        }
+        if let (Some(until), Some(wait)) = (self.until, lost.wait)
+            && wait > self.pause
+        {
+            let then = Instant::now().checked_add(wait);
+            return then.is_some_and(|then| then <= until).then_some(wait);
+        }
+        self.tries = self.tries.saturating_sub(1);
+        if self.tries == 0 {
+            return None;
+        }
+        let pause = self.pause;
+        self.pause = pause.saturating_mul(2).min(self.longest);
+        Some(pause)
+    }
+
+    /// Waits before the next try, or gives back why there is none.
+    pub(super) async fn wait(&mut self, lost: impl Into<Lost>) -> Result<(), SourceError> {
+        let lost = lost.into();
+        match self.after(&lost) {
+            Some(pause) => {
+                tokio::time::sleep(pause).await;
+                Ok(())
+            }
+            None => Err(lost.error),
+        }
+    }
+}
+
+/// A request that got no usable answer.
+#[derive(Debug)]
+pub(super) struct Lost {
+    error: SourceError,
+    /// How long the answer asks Tenir to wait.
+    wait: Option<Duration>,
+}
+
+impl From<SourceError> for Lost {
+    fn from(error: SourceError) -> Self {
+        Self { error, wait: None }
+    }
+}
+
 /// One repository on the hub.
 #[derive(Clone)]
 pub struct Hub {
@@ -60,7 +148,7 @@ pub struct Hub {
     model: String,
     name: String,
     token: Option<HeaderValue>,
-    pause: Duration,
+    patience: Patience,
 }
 
 /// It shows that there is a token, and never the token.
@@ -117,15 +205,26 @@ impl Hub {
             model: model.into(),
             name: name.into(),
             token,
-            pause: PAUSE,
+            patience: Patience::SHORT,
         })
+    }
+
+    /// The same repository, asked again as `patience` says.
+    pub(super) fn patient(mut self, patience: Patience) -> Self {
+        self.patience = patience;
+        self
+    }
+
+    pub(super) fn patience(&self) -> Patience {
+        self.patience
     }
 
     /// A stand-in for the hub, asked again without a wait.
     #[cfg(test)]
-    fn at(mut self, hub: &str) -> Self {
+    pub(super) fn at(mut self, hub: &str) -> Self {
         self.hub = Url::parse(hub).unwrap();
-        self.pause = Duration::ZERO;
+        self.patience.pause = Duration::ZERO;
+        self.patience.longest = Duration::ZERO;
         self
     }
 
@@ -148,37 +247,63 @@ impl Hub {
         self.url(&[], &after)
     }
 
-    /// Sends a request until it gets an answer that can be used, at most
-    /// [`TRIES`] times.
+    /// Sends a request until it gets an answer that can be used, for as long
+    /// as this hub's [`Patience`] lasts.
     async fn get(
         &self,
         url: Url,
         range: Option<(u64, u64)>,
         at_most: u64,
     ) -> Result<Answer, SourceError> {
-        let mut pause = self.pause;
-        for _ in 1..TRIES {
-            match self.once(url.clone(), range, at_most).await {
-                Err(SourceError::NoAnswer(_)) => tokio::time::sleep(pause).await,
-                answered => return answered,
+        let mut patience = self.patience;
+        loop {
+            let answer = match self.ask(url.clone(), range, ANSWER_WITHIN).await {
+                Ok(answer) => Answer::of(answer, at_most).await.map_err(Lost::from),
+                Err(lost) => Err(lost),
+            };
+            match answer {
+                Ok(answer) => return Ok(answer),
+                Err(lost) => patience.wait(lost).await?,
             }
-            pause *= 2;
         }
-        self.once(url, range, at_most).await
     }
 
-    async fn once(
+    /// The `len` bytes of a file from byte `start`, as they come. The hub is
+    /// asked for them as [`Self::get`] asks. What is lost after that is for
+    /// the caller to ask for again.
+    pub(super) async fn open(
+        &self,
+        commit: &str,
+        path: &str,
+        start: u64,
+        len: u64,
+    ) -> Result<Body, SourceError> {
+        let url = self.file(commit, path);
+        let range = (start > 0).then_some((start, len));
+        let mut patience = self.patience;
+        loop {
+            match self.ask(url.clone(), range, FILE_WITHIN).await {
+                Ok(answer) => return Ok(Body(answer)),
+                Err(lost) => patience.wait(lost).await.map_err(on_a_file)?,
+            }
+        }
+    }
+
+    /// Sends one request, and follows it to the answer. All of the answer has
+    /// to come `within`.
+    async fn ask(
         &self,
         mut url: Url,
         range: Option<(u64, u64)>,
-        at_most: u64,
-    ) -> Result<Answer, SourceError> {
+        within: Duration,
+    ) -> Result<Response, Lost> {
         for _ in 0..=REDIRECTS_MAX {
             let on_hub = url.origin() == self.hub.origin();
             // An answer that is compressed would not have the range asked for.
             let mut ask = self
                 .client
                 .get(url.clone())
+                .timeout(within)
                 .header(ACCEPT_ENCODING, "identity");
             if let (true, Some(token)) = (on_hub, &self.token) {
                 ask = ask.header(AUTHORIZATION, token.clone());
@@ -187,7 +312,7 @@ impl Hub {
                 let last = start.saturating_add(len).saturating_sub(1);
                 ask = ask.header(RANGE, format!("bytes={start}-{last}"));
             }
-            let answer = ask.send().await.map_err(lost)?;
+            let answer = in_time(ask.send()).await?;
             let status = answer.status();
             if status.is_redirection() {
                 url = self.redirected(&url, answer.headers().get(LOCATION))?;
@@ -197,11 +322,13 @@ impl Hub {
                 // Another host's refusal says nothing of the repository: a
                 // link the hub signed can have expired, and the next try
                 // gets a new one.
-                return Err(if on_hub {
+                let error = if on_hub {
                     refused(&answer)
                 } else {
-                    no_answer(format!("the files' host answered {}", status.as_u16()))
-                });
+                    no_use("the files' host", status)
+                };
+                let wait = asks_to_wait(&answer);
+                return Err(Lost { error, wait });
             }
             if let Some((start, _)) = range {
                 let from = format!("bytes {start}-");
@@ -209,12 +336,12 @@ impl Hub {
                 if status != StatusCode::PARTIAL_CONTENT
                     || !given.is_some_and(|given| given.as_bytes().starts_with(from.as_bytes()))
                 {
-                    return Err(no_answer("not the part of the file that was asked for"));
+                    return Err(no_answer("not the part of the file that was asked for").into());
                 }
             }
-            return Answer::of(answer, at_most).await;
+            return Ok(answer);
         }
-        Err(no_answer("too many redirects"))
+        Err(no_answer("too many redirects").into())
     }
 
     /// Where an answer from `from` sends Tenir on to.
@@ -276,6 +403,37 @@ impl Answer {
     }
 }
 
+/// The content of a file, as it comes.
+pub(super) struct Body(Response);
+
+impl Body {
+    /// How many bytes the answer says that it has.
+    pub(super) fn len(&self) -> Option<u64> {
+        self.0.content_length()
+    }
+
+    /// Adds the next bytes to `to`. It is false at the end.
+    pub(super) async fn next(&mut self, to: &mut Vec<u8>) -> Result<bool, SourceError> {
+        let chunk = in_time(self.0.chunk()).await?;
+        if let Some(chunk) = &chunk {
+            to.extend_from_slice(chunk);
+        }
+        Ok(chunk.is_some())
+    }
+}
+
+/// What the network gives within [`ANSWER_WITHIN`].
+async fn in_time<T>(
+    asked: impl Future<Output = Result<T, reqwest::Error>>,
+) -> Result<T, SourceError> {
+    match tokio::time::timeout(ANSWER_WITHIN, asked).await {
+        Ok(answer) => answer.map_err(lost),
+        Err(_) => Err(no_answer(LATE)),
+    }
+}
+
+const LATE: &str = "no answer in time";
+
 fn no_answer(why: impl Into<String>) -> SourceError {
     SourceError::NoAnswer(why.into())
 }
@@ -284,10 +442,36 @@ fn no_answer(why: impl Into<String>) -> SourceError {
 /// link to a file is signed, and whoever has it can read the file.
 fn lost(e: reqwest::Error) -> SourceError {
     no_answer(if e.is_timeout() {
-        "no answer in time".to_owned()
+        LATE.to_owned()
     } else {
         e.without_url().to_string()
     })
+}
+
+/// An answer that says nothing of the file or the repository.
+fn no_use(who: &str, status: StatusCode) -> SourceError {
+    let said = format!("{who} answered {}", status.as_u16());
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        SourceError::SlowDown(said)
+    } else {
+        SourceError::NoAnswer(said)
+    }
+}
+
+/// How long an answer asks to wait: in `Retry-After`, or as the hub says it
+/// when it was asked too often, such as `RateLimit: "resolvers";r=0;t=127`.
+fn asks_to_wait(answer: &Response) -> Option<Duration> {
+    let header = |name: &str| answer.headers().get(name)?.to_str().ok();
+    let seconds = |text: &str| text.trim().parse::<u32>().ok();
+    let limit = || {
+        let limit = (answer.status() == StatusCode::TOO_MANY_REQUESTS)
+            .then(|| header("ratelimit"))
+            .flatten()?;
+        let resets = limit.split([';', ',']).map(str::trim);
+        resets.filter_map(|p| seconds(p.strip_prefix("t=")?)).max()
+    };
+    let wait = header("retry-after").and_then(seconds).or_else(limit)?;
+    Some(Duration::from_secs(wait.into()))
 }
 
 /// What the hub's refusal means. It names the reason in a header. For a
@@ -310,7 +494,7 @@ fn refused(answer: &Response) -> SourceError {
             SourceError::CredentialRefused
         }
         (401 | 403 | 404, _) => SourceError::NoRepository,
-        (status, _) => no_answer(format!("the hub answered {status}")),
+        _ => no_use("the hub", answer.status()),
     }
 }
 
@@ -695,7 +879,7 @@ mod tests {
             .mount(&busy)
             .await;
         let e = at(&busy, None).commit("main").await.unwrap_err();
-        assert_eq!(e, no_answer("the hub answered 429"));
+        assert_eq!(e, SourceError::SlowDown("the hub answered 429".into()));
         assert_eq!(tokens(&busy).await.len(), TRIES as usize);
     }
 

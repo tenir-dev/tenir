@@ -133,19 +133,32 @@ pub struct Fetch<'a> {
 /// It runs `tenir model-fetch --source <source> --into <folder> --keep
 /// <folder>...`, which has to do this, in this order:
 ///
-/// 1. It refuses an `--into` that is not `/checkpoints/` and one of the
-///    `--keep` folders, and a `--keep` that [`is_checkpoint_folder`] does not
-///    know, before it touches anything.
+/// 1. It refuses, before it touches anything: an `--into` that is not
+///    `/checkpoints/` and the folder of the source ([`checkpoint_folder`]), or
+///    that no `--keep` names; a `--keep` that [`is_checkpoint_folder`] does
+///    not know; and a source that it cannot fetch. So far it fetches from
+///    Hugging Face alone, at a full commit.
 /// 2. It removes the files of versions that are gone, so that the volume has
 ///    room: each folder of the volume that [`is_checkpoint_folder`] knows and
 ///    no `--keep` names. It takes [`super::model::FETCH_DONE`] out of a folder
 ///    first, so that one half removed never passes for whole. It removes
 ///    nothing else, at any depth: `lost+found`, a file, a link and a folder
-///    with any other name are not Tenir's, and stay.
-/// 3. When the `--into` folder has [`super::model::FETCH_DONE`], it ends.
+///    with any other name are not Tenir's, and stay. A folder that it cannot
+///    remove is said in its log, and does not end it.
+/// 3. When the `--into` folder has [`super::model::FETCH_DONE`], it ends, and
+///    asks the source nothing.
 /// 4. It fetches [`super::model::FETCHED_FILES`] of the source into that
-///    folder, so that another user can read them, and writes
-///    [`super::model::FETCH_DONE`] last.
+///    folder, so that another user can read them. Of the weights it takes only
+///    the files that the inspection of the model chose, since a repository may
+///    hold them twice, and the volume and the GPUs were judged by one of them.
+///    A file has its name there only once its size and its hash are those that
+///    the source lists; what a try leaves unfinished is in a folder of its
+///    own, and the next one goes on with it. It writes
+///    [`super::model::FETCH_DONE`] last, once the files are on the disk.
+///
+/// Its log says how far it is, and its last line and termination message why
+/// it failed. It ends with 0 only when every file is there: a fetch that was
+/// told to stop ends with 143.
 pub fn fetch_job(fetch: &Fetch<'_>) -> Result<Job, String> {
     let Fetch {
         model,

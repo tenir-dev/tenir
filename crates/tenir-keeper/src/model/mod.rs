@@ -8,9 +8,12 @@
 //!
 //! A checkpoint that cannot be served ends in a [`Refusal`], whose text is
 //! for the team that declared the model.
+//!
+//! [`fetch`] is what brings the files themselves into a volume.
 
 mod cache;
 mod config;
+pub mod fetch;
 pub mod hub;
 #[cfg(test)]
 mod in_memory;

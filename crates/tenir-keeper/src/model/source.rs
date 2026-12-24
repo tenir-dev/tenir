@@ -47,6 +47,9 @@ pub enum SourceError {
     /// The text is for a log: it holds no address and no credential.
     #[error("no usable answer: {0}")]
     NoAnswer(String),
+    /// The source was asked too often. Asking again later works.
+    #[error("asked too often: {0}")]
+    SlowDown(String),
 }
 
 /// One checkpoint's repository, at any revision.

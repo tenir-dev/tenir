@@ -18,7 +18,7 @@ const CONFIG: &str = "config.json";
 /// Where older quantized checkpoints say how they are quantized.
 const QUANTIZATION: &str = "hf_quant_config.json";
 const TOKENIZER: &str = "tokenizer_config.json";
-const INDEX: &str = "model.safetensors.index.json";
+pub(super) const INDEX: &str = "model.safetensors.index.json";
 
 /// How long reading one checkpoint may take, every request together. It is a
 /// matter of seconds when the hub answers.
@@ -34,7 +34,7 @@ const TOKENIZER_BYTES_MAX: u64 = 4 << 20;
 /// The most of an index that Tenir reads. It names each tensor and its file,
 /// and the longest of some 240 real ones is 32.2 MB: a model of 290,000
 /// tensors. It is held once, as it came, and its names are not kept.
-const INDEX_BYTES_MAX: u64 = 64 << 20;
+pub(super) const INDEX_BYTES_MAX: u64 = 64 << 20;
 
 /// The most files whose header is read for the weights that a server may
 /// leave out. A file past them counts as one that it leaves out whole.
@@ -136,14 +136,16 @@ pub struct Fit {
 }
 
 /// A source's error as the team reads it, about the file it was asked for.
-fn refusal(source: &impl Source, file: &str, e: SourceError) -> Refusal {
+pub(super) fn refusal(source: &impl Source, file: &str, e: SourceError) -> Refusal {
     let model = source.name().to_owned();
     let has_token = source.has_credential();
     match e {
         SourceError::NoRepository => Refusal::NoRepository { model, has_token },
         SourceError::Gated => Refusal::Gated { model, has_token },
         SourceError::CredentialRefused => Refusal::TokenRefused { model },
-        SourceError::NoAnswer(detail) => Refusal::NoAnswer { model, detail },
+        SourceError::NoAnswer(detail) | SourceError::SlowDown(detail) => {
+            Refusal::NoAnswer { model, detail }
+        }
         // The commit was there a moment ago: ask again.
         SourceError::NoRevision => Refusal::NoAnswer {
             model,
@@ -156,8 +158,12 @@ fn refusal(source: &impl Source, file: &str, e: SourceError) -> Refusal {
 }
 
 fn unreadable(source: &impl Source, file: &str, why: impl Into<String>) -> Refusal {
+    unusable(source.name(), file, why)
+}
+
+fn unusable(model: &str, file: &str, why: impl Into<String>) -> Refusal {
     Refusal::Unreadable {
-        model: source.name().to_owned(),
+        model: model.to_owned(),
         file: file.to_owned(),
         why: why.into(),
     }
@@ -175,6 +181,10 @@ fn other_weights(path: &str) -> bool {
                 "bin" | "pt" | "pth" | "ckpt" | "h5" | "msgpack" | "gguf" | "onnx"
             )
         })
+}
+
+fn others(files: &[File]) -> impl Iterator<Item = &File> {
+    files.iter().filter(|f| other_weights(&f.path))
 }
 
 /// Reads the checkpoint at `revision`: its commit, its files, and what they
@@ -211,17 +221,9 @@ async fn read_all(source: &impl Source, revision: &str) -> Result<Checkpoint, Re
         .await
         .map_err(|e| refusal(source, "list of files", e))?;
     let by_path: HashMap<&str, &File> = files.iter().map(|f| (f.path.as_str(), f)).collect();
-    let others: Vec<String> = files
-        .iter()
-        .filter(|f| other_weights(&f.path))
-        .map(|f| f.path.clone())
-        .collect();
-    let whole = whole_weights(&files);
-    if !by_path.contains_key(INDEX) && whole.is_empty() {
-        return Err(Refusal::NotSafetensors {
-            model: model(),
-            found: others,
-        });
+    if !by_path.contains_key(INDEX) {
+        // Without any, nothing more is asked for.
+        chosen_weights(source.name(), &files, None)?;
     }
 
     if !by_path.contains_key(CONFIG) {
@@ -259,13 +261,14 @@ async fn read_all(source: &impl Source, revision: &str) -> Result<Checkpoint, Re
         },
     })?;
 
-    let weights = weigh(source, &commit, &by_path, &whole, &config).await?;
+    let weights = weigh(source, &commit, &files, &config).await?;
+    let only_safetensors = others(&files).next().is_none();
 
     Ok(Checkpoint {
         model: model(),
         commit,
         weight_files: weights.files,
-        only_safetensors: others.is_empty(),
+        only_safetensors,
         weights_bytes: weights.tensors.loaded,
         least_weights_bytes: weights.tensors.loaded.saturating_sub(weights.tensors.spare),
         stored_bytes: weights.tensors.stored,
@@ -314,46 +317,82 @@ struct Weights {
     tensors: weights::Tensors,
 }
 
-/// The weights that the index names, or those of the files `whole` when there
-/// is no index.
+/// The files that a checkpoint's weights are served from.
+pub(super) struct Chosen<'a> {
+    /// Each file, and what the index says is in it when there is one.
+    pub files: Vec<(&'a File, Option<weights::Named>)>,
+    /// The size of every tensor together, when the index says it.
+    total: Option<u64>,
+}
+
+/// Chooses them among a checkpoint's `files`: those that its `index` names,
+/// or the ones at its root when it has none. A repository may hold its
+/// weights twice, so this choice is the one that is judged and fetched.
+pub(super) fn chosen_weights<'a>(
+    model: &str,
+    files: &'a [File],
+    index: Option<&[u8]>,
+) -> Result<Chosen<'a>, Refusal> {
+    let not_safetensors = |found| Refusal::NotSafetensors {
+        model: model.to_owned(),
+        found,
+    };
+    let Some(json) = index else {
+        let whole = whole_weights(files);
+        if whole.is_empty() {
+            let found = others(files).map(|f| f.path.clone()).collect();
+            return Err(not_safetensors(found));
+        }
+        return Ok(Chosen {
+            files: whole.into_iter().map(|f| (f, None)).collect(),
+            total: None,
+        });
+    };
+    let index = weights::index(json).map_err(|why| unusable(model, INDEX, why))?;
+    let pickled = |f: &&String| !f.ends_with(".safetensors");
+    let pickled: Vec<String> = index.files.keys().filter(pickled).cloned().collect();
+    if !pickled.is_empty() {
+        return Err(not_safetensors(pickled));
+    }
+    let by_path: HashMap<&str, &File> = files.iter().map(|f| (f.path.as_str(), f)).collect();
+    let mut chosen = Vec::new();
+    for (path, named) in index.files {
+        let file = by_path
+            .get(path.as_str())
+            .ok_or_else(|| unusable(model, &path, "the weights need it and it is not there"))?;
+        chosen.push((*file, Some(named)));
+    }
+    Ok(Chosen {
+        files: chosen,
+        total: index.total,
+    })
+}
+
+/// How large the weights of [`chosen_weights`] are.
 async fn weigh(
     source: &impl Source,
     commit: &str,
-    by_path: &HashMap<&str, &File>,
-    whole: &[&File],
+    files: &[File],
     config: &Config,
 ) -> Result<Weights, Refusal> {
     let reading = weights::Reading {
         quantized: config.quantization.is_some(),
         layers: (config.mtp_layers > 0).then_some(config.kv.of_layers),
     };
-    // Each file, and whether it may hold weights that a server leaves out.
-    let mut files: Vec<(&File, bool)> = Vec::new();
-    let mut total = None;
-    if by_path.contains_key(INDEX) {
-        let json = source
-            .read(commit, INDEX, INDEX_BYTES_MAX)
-            .await
-            .map_err(|e| refusal(source, INDEX, e))?;
-        let index = weights::index(&json).map_err(|why| unreadable(source, INDEX, why))?;
-        let pickled = |f: &&String| !f.ends_with(".safetensors");
-        let pickled: Vec<String> = index.files.keys().filter(pickled).cloned().collect();
-        if !pickled.is_empty() {
-            return Err(Refusal::NotSafetensors {
-                model: source.name().to_owned(),
-                found: pickled,
-            });
-        }
-        for (path, named) in &index.files {
-            let file = by_path.get(path.as_str()).ok_or_else(|| {
-                unreadable(source, path, "the weights need it and it is not there")
-            })?;
-            files.push((file, named.spare(reading.layers)));
-        }
-        total = index.total;
+    let index = if files.iter().any(|f| f.path == INDEX) {
+        let json = source.read(commit, INDEX, INDEX_BYTES_MAX).await;
+        Some(json.map_err(|e| refusal(source, INDEX, e))?)
     } else {
-        files.extend(whole.iter().map(|f| (*f, reading.layers.is_some())));
-    }
+        None
+    };
+    let Chosen { files, total } = chosen_weights(source.name(), files, index.as_deref())?;
+    drop(index);
+    // Each file, and whether it may hold weights that a server leaves out.
+    let spare = |named: Option<weights::Named>| match named {
+        Some(named) => named.spare(reading.layers),
+        None => reading.layers.is_some(),
+    };
+    let files: Vec<(&File, bool)> = files.iter().map(|(f, named)| (*f, spare(*named))).collect();
 
     // The configuration does not always say how the numbers are stored. The
     // largest file does, for all of them.

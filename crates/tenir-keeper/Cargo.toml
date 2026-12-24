@@ -22,6 +22,7 @@ kube.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 ring.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
@@ -38,7 +39,7 @@ tenir-record.workspace = true
 tenir-secrets.workspace = true
 tenir-substrate.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
 base64.workspace = true
