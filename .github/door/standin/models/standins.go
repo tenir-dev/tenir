@@ -142,6 +142,9 @@ type router struct {
 	stopping bool
 	reclass  string
 	asked    []question
+	// Every stream that the door opened, whatever it then sent on it, and
+	// those on which it said how the answer began.
+	streams, heard atomic.Int64
 }
 
 func newRouter(address, health string, cert tls.Certificate) (*router, error) {
@@ -185,6 +188,7 @@ func (r *router) Check(_ context.Context, q *grpc_health_v1.HealthCheckRequest) 
 }
 
 func (r *router) Process(stream extproc.ExternalProcessor_ProcessServer) error {
+	r.streams.Add(1)
 	headers := map[string]string{}
 	var body []byte
 	answer := func() error {
@@ -259,6 +263,7 @@ func (r *router) Process(stream extproc.ExternalProcessor_ProcessServer) error {
 		case *extproc.ProcessingRequest_RequestTrailers:
 			out = &extproc.ProcessingResponse{Response: &extproc.ProcessingResponse_RequestTrailers{RequestTrailers: &extproc.TrailersResponse{}}}
 		case *extproc.ProcessingRequest_ResponseHeaders:
+			r.heard.Add(1)
 			out = &extproc.ProcessingResponse{Response: &extproc.ProcessingResponse_ResponseHeaders{ResponseHeaders: &extproc.HeadersResponse{Response: &extproc.CommonResponse{
 				HeaderMutation: &extproc.HeaderMutation{SetHeaders: []*core.HeaderValueOption{{
 					Header: &core.HeaderValue{Key: "x-went-into-resp-headers", RawValue: []byte("true")},

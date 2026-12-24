@@ -574,7 +574,6 @@ fn as_stored(mut job: Value) -> Value {
     spec["completionMode"] = json!("NonIndexed");
     spec["suspend"] = json!(false);
     spec["manualSelector"] = json!(false);
-    spec["podReplacementPolicy"] = json!("TerminatingOrFailed");
     spec["selector"] = json!({ "matchLabels": { "batch.kubernetes.io/controller-uid": "u" } });
     let name = job["metadata"]["name"].clone();
     let labels = &mut job["spec"]["template"]["metadata"]["labels"];
@@ -715,6 +714,8 @@ fn the_guard_refuses_every_other_job() {
     let container = "the fetch's Job runs one container";
     let user = "the fetch's Job runs as user 10001";
     let once = "the fetch's Job runs one pod at a time";
+    let after = "the fetch's Job starts a pod once the one before it has ended";
+    let failure = "/spec/podFailurePolicy/rules";
     let pod = "the fetch's Job has no other container";
     let volume = "the fetch's Job mounts one volume";
     let labels = "the fetch's Job and its pod carry the labels";
@@ -886,9 +887,51 @@ fn the_guard_refuses_every_other_job() {
         ("/spec/suspend".into(), json!(true), once),
         ("/spec/managedBy".into(), json!("someone"), once),
         (
-            "/spec/podFailurePolicy".into(),
-            json!({ "rules": [] }),
-            once,
+            "/spec/podReplacementPolicy".into(),
+            json!("TerminatingOrFailed"),
+            after,
+        ),
+        ("/spec/podReplacementPolicy".into(), Value::Null, after),
+        ("/spec/podFailurePolicy".into(), Value::Null, after),
+        (failure.into(), json!([]), after),
+        (
+            format!("{failure}/2"),
+            json!({ "action": "Ignore", "onExitCodes": { "operator": "NotIn", "values": [0] } }),
+            after,
+        ),
+        (format!("{failure}/0/action"), json!("Ignore"), after),
+        (format!("{failure}/0/onExitCodes"), Value::Null, after),
+        (
+            format!("{failure}/0/onExitCodes/containerName"),
+            Value::Null,
+            after,
+        ),
+        (
+            format!("{failure}/0/onExitCodes/operator"),
+            json!("NotIn"),
+            after,
+        ),
+        (
+            format!("{failure}/0/onExitCodes/values/1"),
+            json!(75),
+            after,
+        ),
+        (format!("{failure}/1/action"), json!("Count"), after),
+        (format!("{failure}/1/onPodConditions"), Value::Null, after),
+        (
+            format!("{failure}/1/onPodConditions/0/type"),
+            json!("PodScheduled"),
+            after,
+        ),
+        (
+            format!("{failure}/1/onPodConditions/0/status"),
+            json!("False"),
+            after,
+        ),
+        (
+            format!("{failure}/1/onPodConditions/1"),
+            json!({ "type": "Ready", "status": "False" }),
+            after,
         ),
         ("/spec/successPolicy".into(), json!({ "rules": [] }), once),
         ("/spec/backoffLimitPerIndex".into(), json!(9), once),
@@ -1224,7 +1267,6 @@ fn the_guard_knows_every_field_of_a_job() {
                     "it counts with backoffLimitPerIndex alone",
                     &["maxFailedIndexes"],
                 ),
-                ("one pod at a time in either way", &["podReplacementPolicy"]),
                 (
                     "without manualSelector the API server writes it",
                     &["selector"],

@@ -91,7 +91,7 @@ The policy admits the fetch of a version that the record places, and no other Jo
 - the account `tenir-fetch`, with no token mounted, and nothing in its environment but the keys of the Secret that `checkpoints.readSecret` names, by their names;
 - no other volume, and no node, toleration, priority, host access or time to stop of its own;
 - user 10001, with the restricted level's settings;
-- one pod at a time, three more tries at most, 12 hours in all;
+- one pod at a time, each after the one before it has ended, three more tries at most, none after a failure that a new try cannot mend, 12 hours in all;
 - only the labels that Tenir gives it, so its pods never pass for a model's, and no finalizer and no owner.
 
 The keeper may delete only a fetch's Job. The policy is applied in a sync wave before the Role, as for a trial.

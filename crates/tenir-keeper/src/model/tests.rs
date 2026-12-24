@@ -752,7 +752,7 @@ impl Source for Silent {
     async fn files(&self, _: &str) -> Result<Vec<File>, SourceError> {
         std::future::pending().await
     }
-    async fn read(&self, _: &str, _: &str, _: u64) -> Result<Vec<u8>, SourceError> {
+    async fn read(&self, _: &str, _: &File, _: u64) -> Result<Vec<u8>, SourceError> {
         std::future::pending().await
     }
     async fn range(&self, _: &str, _: &str, _: u64, _: u64) -> Result<Vec<u8>, SourceError> {
