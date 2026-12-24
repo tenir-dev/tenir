@@ -180,7 +180,7 @@ fn description(cluster: &str) -> String {
 /// repository's name and Tenir's description. Tenir's own files come in one
 /// commit, so before it there is nothing else of Tenir's.
 pub async fn holds_only_the_initial_commit(
-    github: &GitHub,
+    github: &GitHub<'_>,
     full: &str,
     branch: &str,
     cluster: &str,
@@ -222,7 +222,7 @@ pub async fn holds_only_the_initial_commit(
 /// The repository, made or found, with its first commit. `slot` holds what
 /// is made from the moment the repository is there.
 pub async fn make(
-    github: &GitHub,
+    github: &GitHub<'_>,
     inputs: &Inputs<'_>,
     slot: &mut Option<Made>,
 ) -> anyhow::Result<String> {
@@ -474,7 +474,7 @@ pub fn without_environment(workflow: &str) -> String {
 
 /// Whether the record may have a ruleset: its plan allows one on a private
 /// repository. `Ok(false)` with GitHub's 403 "Upgrade to GitHub Pro".
-pub async fn rulesets_allowed(github: &GitHub, made: &Made) -> anyhow::Result<bool> {
+pub async fn rulesets_allowed(github: &GitHub<'_>, made: &Made) -> anyhow::Result<bool> {
     let answer = github
         .get(&format!(
             "/repos/{}/rules/branches/{}",

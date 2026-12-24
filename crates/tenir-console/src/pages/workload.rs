@@ -668,16 +668,19 @@ pub async fn page(
                 .and_then(|c| c.rsplit_once('#'))
                 .and_then(|(_, n)| n.parse::<u64>().ok())
                 .and_then(|n| status.changes.iter().find(|c| c.number == n))
-                .map(|c| (c.number, c.gate.clone()));
+                .map(|c| (c.number, c.gate.clone(), c.not_judged()));
             Changing {
                 summary: entry.summary.clone(),
                 class: entry.class.to_string(),
                 waits: match gate {
-                    Some((n, gate)) if gate == "pending" => format!("#{n} waits for its checks"),
-                    Some((n, gate)) if gate == "passed" => {
+                    Some((_, _, Some(why))) => why.trim_end_matches('.').to_owned(),
+                    Some((n, gate, None)) if gate == "pending" => {
+                        format!("#{n} waits for its checks")
+                    }
+                    Some((n, gate, None)) if gate == "passed" => {
                         format!("#{n} passed the gate and waits to merge")
                     }
-                    Some((n, gate)) => format!("#{n}: {gate}"),
+                    Some((n, gate, None)) => format!("#{n}: {gate}"),
                     None => "being applied".to_owned(),
                 },
                 href: format!("/changelog/{id}"),

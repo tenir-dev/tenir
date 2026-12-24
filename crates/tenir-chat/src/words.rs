@@ -201,6 +201,39 @@ pub fn waiting(waiting: &Waiting) -> Vec<String> {
     lines
 }
 
+/// What a change waits for that the gate has not judged yet: whether it needs
+/// an approval, and whose, is what the gate says.
+pub const THE_VERDICT: &str = "the gate's verdict";
+
+/// That no verdict is coming for these pull requests as things are, with
+/// `why`, the keeper's words for it. `again` for one that was judged, and
+/// approved since: the gate has yet to judge it once more.
+pub fn not_judged(numbers: &[u64], again: bool, why: &str) -> String {
+    let named: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
+    let (who, are) = match named.as_slice() {
+        [] => return String::new(),
+        [one] => (one.clone(), "is"),
+        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "are"),
+    };
+    let so = if again {
+        "approved, and not judged again yet"
+    } else {
+        "not judged yet"
+    };
+    format!("{who} {are} {so}: {}.", why.trim_end_matches('.'))
+}
+
+/// How the keeper begins, of a pull request whose run came to nothing and
+/// whose next one is under way. Nobody has anything to do about that one.
+pub const ASKED_AGAIN: &str = "its run before gave no verdict, so Tenir asked for another at ";
+
+/// `said` for a line beside the one that gives `why` already: "its proof
+/// waits in #12, and `why`" as "its proof waits in #12, which is not judged
+/// yet".
+pub fn without_why(said: &str, why: &str) -> String {
+    said.replace(&format!(", and {why}"), ", which is not judged yet")
+}
+
 /// Whose approval a change waits for, in the gate's words without the
 /// reasons that name the charter's keys: from "approval from ops (avery):
 /// authority.team is ask", "approval from ops (avery)".
@@ -262,6 +295,23 @@ pub fn ended(matter: &Matter) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_without_a_verdict_is_named_with_why() {
+        let why = "the gate's run was cancelled";
+        assert_eq!(
+            not_judged(&[12], false, why),
+            "#12 is not judged yet: the gate's run was cancelled."
+        );
+        assert_eq!(
+            not_judged(&[12, 14, 15], true, why),
+            "#12, #14 and #15 are approved, and not judged again yet: the gate's run was cancelled."
+        );
+        assert_eq!(
+            without_why(&format!("its proof waits in #12, and {why}"), why),
+            "its proof waits in #12, which is not judged yet"
+        );
+    }
     use crate::{Choice, Ended, Given};
 
     fn unmet() -> Matter {

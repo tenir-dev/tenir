@@ -106,6 +106,59 @@ pub struct Named {
     heads: BTreeSet<(u64, String)>,
     /// By number, with the title: what the run leaves waiting.
     pub left: BTreeMap<u64, String>,
+    unjudged: Unjudged,
+}
+
+/// The pull requests that wait for the gate's verdict: since when this run
+/// sees each, when it last read how the gate's run stands, and what it said
+/// of it.
+#[derive(Debug, Default)]
+struct Unjudged {
+    since: BTreeMap<(u64, String), (Instant, Option<Instant>)>,
+    said: BTreeSet<String>,
+}
+
+/// How long a verdict may take before the gate's run is read, and how long
+/// between two readings: a run that never starts ends within seconds.
+const VERDICT_IS_LATE: Duration = Duration::from_secs(60);
+
+impl Unjudged {
+    /// Whether it is time to read how the gate's run on `pull` stands.
+    fn is_due(&mut self, pull: &Pull, now: Instant) -> bool {
+        let (since, read) = self
+            .since
+            .entry((pull.number, pull.head.clone()))
+            .or_insert((now, None));
+        let due = now.duration_since(read.unwrap_or(*since)) >= VERDICT_IS_LATE;
+        if due {
+            *read = Some(now);
+        }
+        due
+    }
+
+    /// Says, once, that no verdict is coming on `pull` as things are, and
+    /// what follows. The keeper asks the gate again by itself.
+    async fn look(&mut self, ctx: &Ctx<'_>, env: &Env<'_>, pull: &Pull) {
+        if !self.is_due(pull, Instant::now()) {
+            return;
+        }
+        let record = &ctx.record;
+        let Some(run) = record
+            .github
+            .gate_run(&record.repository, pull.number, &pull.head)
+            .await
+        else {
+            return;
+        };
+        if !run.is_worth_a_word(tenir_record::values::Timestamp::now()) {
+            return;
+        }
+        let why = format!("{}. {}", run.words(), run.next(None));
+        let line = tenir_chat::words::not_judged(&[pull.number], false, &why);
+        if self.said.insert(line.clone()) {
+            (env.tell)(&line);
+        }
+    }
 }
 
 impl Named {
@@ -202,8 +255,8 @@ impl Watch {
 }
 
 /// What the steps to "kept" read and act with.
-pub struct Ctx {
-    pub record: Record,
+pub struct Ctx<'a> {
+    pub record: Record<'a>,
     /// Tenir's bot: the login of Tenir's app.
     pub bot: String,
     pub team: String,
@@ -214,13 +267,16 @@ pub struct Ctx {
     pub keeper: Option<login::Keeper>,
 }
 
-impl Ctx {
-    /// From what the state holds, with the person's own sign-in.
+impl<'a> Ctx<'a> {
+    /// From what the state holds, with the person's own sign-in. `waits` is
+    /// given by a step that only waits, and hears when GitHub cannot be
+    /// read for a while.
     pub async fn of(
         state: &super::state::State,
         api: &str,
         cluster: &str,
         team: &str,
+        waits: Option<&'a (dyn Fn(&str) + Sync)>,
     ) -> anyhow::Result<Self> {
         let (Some(record), Some(verify), Some(tenir)) =
             (&state.record, &state.apps.verify, &state.apps.tenir)
@@ -228,9 +284,13 @@ impl Ctx {
             anyhow::bail!("the record repository and the two apps are not made yet");
         };
         let sign_in = crate::cmd::login::identity().await?;
+        let github = super::gh::GitHub::signed_in(api, &sign_in).await?;
         Ok(Self {
             record: Record {
-                github: super::gh::GitHub::signed_in(api, &sign_in).await?,
+                github: match waits {
+                    Some(tell) => github.patiently(tell),
+                    None => github,
+                },
                 repository: record.repository.clone(),
                 login: sign_in.login,
                 verify_app: verify.id,
@@ -257,7 +317,7 @@ impl Ctx {
 
 /// The step `build`: approves the first build when asked, and waits until
 /// the build has ended done.
-pub async fn build(ctx: &Ctx, env: &Env<'_>, named: &mut Named) -> anyhow::Result<Outcome> {
+pub async fn build(ctx: &Ctx<'_>, env: &Env<'_>, named: &mut Named) -> anyhow::Result<Outcome> {
     let started = Instant::now();
     let cluster = ctx.record.cluster.clone();
     let mut said = Said::default();
@@ -270,7 +330,9 @@ pub async fn build(ctx: &Ctx, env: &Env<'_>, named: &mut Named) -> anyhow::Resul
                 kind(pull, &ctx.bot, &cluster, &ctx.team)
             {
                 ours.insert(pull.number);
-                if let Some(why) = judge(ctx, env, pull, kind, &mut said).await? {
+                if let Some(why) =
+                    judge(ctx, env, pull, kind, &mut said, &mut named.unjudged).await?
+                {
                     return Ok(Outcome::Waits(why));
                 }
             }
@@ -345,7 +407,7 @@ pub async fn build(ctx: &Ctx, env: &Env<'_>, named: &mut Named) -> anyhow::Resul
 
 /// The step `placement`: approves the sample task's placement when asked,
 /// and waits until `platform.yaml` places it.
-pub async fn placement(ctx: &Ctx, env: &Env<'_>, named: &mut Named) -> anyhow::Result<Outcome> {
+pub async fn placement(ctx: &Ctx<'_>, env: &Env<'_>, named: &mut Named) -> anyhow::Result<Outcome> {
     let started = Instant::now();
     let cluster = ctx.record.cluster.clone();
     let workload = ctx.workload()?;
@@ -356,7 +418,16 @@ pub async fn placement(ctx: &Ctx, env: &Env<'_>, named: &mut Named) -> anyhow::R
         for pull in &pulls {
             if kind(pull, &ctx.bot, &cluster, &ctx.team) == Some(Kind::Placement) {
                 ours.insert(pull.number);
-                if let Some(why) = judge(ctx, env, pull, Kind::Placement, &mut said).await? {
+                if let Some(why) = judge(
+                    ctx,
+                    env,
+                    pull,
+                    Kind::Placement,
+                    &mut said,
+                    &mut named.unjudged,
+                )
+                .await?
+                {
                     return Ok(Outcome::Waits(why));
                 }
             }
@@ -410,17 +481,22 @@ pub fn latest_build<'a>(
 /// without the person, approved now or before, `Some(why)` when it waits
 /// on them.
 async fn judge(
-    ctx: &Ctx,
+    ctx: &Ctx<'_>,
     env: &Env<'_>,
     pull: &Pull,
     kind: Kind,
     said: &mut Said,
+    unjudged: &mut Unjudged,
 ) -> anyhow::Result<Option<String>> {
     let cluster = &ctx.record.cluster;
     let named = format!("#{} \"{}\"", pull.number, pull.title);
     let waiting = match ctx.record.verdict(&pull.head).await? {
         Verdict::Pending => {
-            said.once(env.say, format!("{named} is open, and the gate judges it"));
+            said.once(
+                env.say,
+                format!("{named} is open, and waits for the gate's verdict"),
+            );
+            unjudged.look(ctx, env, pull).await;
             return Ok(None);
         }
         Verdict::Passed => {
@@ -544,7 +620,7 @@ fn covers(waiting: &[String]) -> String {
 /// Names, once for each head, every open pull request other than `ours`
 /// that waits for ops.
 pub async fn name_others(
-    ctx: &Ctx,
+    ctx: &Ctx<'_>,
     env: &Env<'_>,
     pulls: &[Pull],
     ours: &BTreeSet<u64>,
@@ -554,7 +630,13 @@ pub async fn name_others(
         if ours.contains(&pull.number) || named.heads.contains(&(pull.number, pull.head.clone())) {
             continue;
         }
-        if let Verdict::WaitsForOps { .. } = ctx.record.verdict(&pull.head).await? {
+        let verdict = ctx.record.verdict(&pull.head).await?;
+        // Onboarding waits for what Tenir's own changes bring, such as the
+        // sample's proof.
+        if verdict == Verdict::Pending && pull.author.eq_ignore_ascii_case(&ctx.bot) {
+            named.unjudged.look(ctx, env, pull).await;
+        }
+        if let Verdict::WaitsForOps { .. } = verdict {
             named.heads.insert((pull.number, pull.head.clone()));
             named.left.insert(pull.number, pull.title.clone());
             (env.tell)(&format!(

@@ -280,6 +280,112 @@ fn proving(dir: &TempDir) -> (Keeper<LocalHost, GitDir, Applies, NoChecks>, Arc<
     (keeper, stand)
 }
 
+/// The minutes of the record's workflows run out while a proof waits, and a
+/// person's change with it. What the keeper reports of both is why, in
+/// GitHub's words, and never that they wait for the gate; the proof merges
+/// once the gate runs again.
+#[tokio::test]
+async fn a_proof_the_gate_does_not_judge_says_why_until_it_does() {
+    let dir = TempDir::new().unwrap();
+    let identity = Identity {
+        name: "tenir[bot]".into(),
+        email: "tenir@example.test".into(),
+    };
+    let host = LocalHost::create(dir.path(), &base(), "tenir[bot]", identity, gate())
+        .unwrap()
+        .judging_on_runs();
+    let source = GitDir(host.repository().to_owned());
+    let keeper = Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        source,
+        Index::builtin().unwrap(),
+    );
+    let inputs = keeper.inputs.clone();
+    let keeper = keeper
+        .with(Applies, NoChecks, inputs)
+        .with_scenarios(Arc::new(Stand::default()));
+    let why = "The job was not started because your spending limit needs to be increased";
+    keeper
+        .host
+        .gate_stands_still(Some(tenir_githost::gate_run::GateRun::NeverStarted {
+            why: Some(why.into()),
+            url: "https://github.com/acme/record/actions/runs/1".into(),
+        }));
+    let opened = keeper.tick().await;
+    let Status::Opened { change, .. } = opened else {
+        panic!("{opened:?}");
+    };
+    let person_s = keeper
+        .host
+        .open_change_as(
+            tenir_githost::NewChange {
+                branch: "decide/x/alice".into(),
+                title: "Decide x: keep".into(),
+                body: String::new(),
+                files: [("notes.md".to_owned(), Some(b"kept".to_vec()))].into(),
+            },
+            "alice",
+        )
+        .unwrap();
+    let waiting = keeper.tick().await;
+    assert!(matches!(waiting, Status::Waiting { .. }), "{waiting:?}");
+    let views = keeper.last_views().unwrap();
+    for number in [change, person_s.number] {
+        let line = views.changes.iter().find(|c| c.number == number).unwrap();
+        let said = line.gate_run.as_deref().expect("why no verdict comes");
+        assert!(
+            said.starts_with(&format!(
+                "the gate's run never started. GitHub says: \"{}\". That is to be put right on GitHub, not in Tenir. Tenir asks for another run by itself, next at ",
+                why
+            )),
+            "{said}"
+        );
+    }
+    let notes = |views: &tenir_keeper::state::Views| {
+        views
+            .workloads
+            .iter()
+            .find(|w| w.workload == "growth/notes")
+            .unwrap()
+            .because
+            .clone()
+    };
+    let because = notes(&views);
+    assert!(
+        because.contains(&format!(
+            "and its proof waits in #{change}, and the gate's run never started"
+        )),
+        "{because}"
+    );
+    assert!(!because.contains("for the gate"), "{because}");
+    // Nobody's approval would move them.
+    assert!(views.decisions.is_empty(), "{:?}", views.decisions);
+
+    keeper.host.gate_stands_still(None);
+    keeper
+        .host
+        .run_gate(&tenir_githost::ChangeRef {
+            number: change,
+            branch: String::new(),
+        })
+        .await
+        .unwrap();
+    let merged = keeper.tick().await;
+    assert!(
+        matches!(&merged, Status::Merged { change: c, .. } if *c == change),
+        "{merged:?}"
+    );
+    keeper.tick().await;
+    let views = keeper.last_views().unwrap();
+    assert!(views.changes.iter().all(|c| c.gate_run.is_none()));
+    assert!(
+        notes(&views).starts_with("its scenarios failed"),
+        "{}",
+        notes(&views)
+    );
+}
+
 /// Passes each scenario once it may: until then its runs go on.
 #[derive(Default)]
 struct Slow {
@@ -345,6 +451,57 @@ async fn a_long_proof_runs_beside_the_ticks() {
         *slow.stand.ran.lock().unwrap(),
         ["exits-three", "writes-notes"],
         "each scenario ran once"
+    );
+}
+
+/// A pull request waits for its verdict also while a proof runs: how the
+/// gate's run on it stands is read, said and asked for all the same.
+#[tokio::test]
+async fn a_long_proof_does_not_hide_that_the_gate_judges_nothing() {
+    let dir = TempDir::new().unwrap();
+    let identity = Identity {
+        name: "tenir[bot]".into(),
+        email: "tenir@example.test".into(),
+    };
+    let host = LocalHost::create(dir.path(), &base(), "tenir[bot]", identity, gate())
+        .unwrap()
+        .judging_on_runs();
+    let source = GitDir(host.repository().to_owned());
+    let keeper = Keeper::new(
+        Name::new("lab").unwrap(),
+        host,
+        source,
+        Index::builtin().unwrap(),
+    );
+    let inputs = keeper.inputs.clone();
+    let mut keeper = keeper
+        .with(Applies, NoChecks, inputs)
+        .with_scenarios(Arc::new(Slow::default()));
+    keeper.proofs.wait = std::time::Duration::from_millis(50);
+    assert!(matches!(keeper.tick().await, Status::Proving { .. }));
+    keeper
+        .host
+        .gate_stands_still(Some(tenir_githost::gate_run::GateRun::NoRun));
+    let opened = keeper
+        .host
+        .open_change_as(
+            tenir_githost::NewChange {
+                branch: "decide/x/alice".into(),
+                title: "Decide x: keep".into(),
+                body: String::new(),
+                files: [("notes.md".to_owned(), Some(b"kept".to_vec()))].into(),
+            },
+            "alice",
+        )
+        .unwrap();
+    assert!(matches!(keeper.tick().await, Status::Proving { .. }));
+    let changes = keeper.last_changes().expect("the pull requests were read");
+    let line = changes.iter().find(|c| c.number == opened.number).unwrap();
+    assert!(
+        line.gate_run
+            .as_deref()
+            .is_some_and(|said| said.starts_with("GitHub started no run of the gate for it")),
+        "{line:?}"
     );
 }
 

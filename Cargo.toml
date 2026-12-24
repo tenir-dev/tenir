@@ -86,6 +86,19 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+# The tests of the keeper and of the gate render the record again and again,
+# through a YAML reader, a hash and a template engine. Without optimisations
+# that is most of the time the tests take. These crates and the dependencies
+# are built with a few; the debug assertions and overflow checks stay.
+[profile.dev.package."*"]
+opt-level = 1
+[profile.dev.package.tenir-record]
+opt-level = 1
+[profile.dev.package.tenir-charter]
+opt-level = 1
+[profile.dev.package.tenir-packs]
+opt-level = 1
+
 # The suite's scenarios run the keeper in the suite's own process. Without
 # optimisations its ticks take several times as long, the gate's renders of
 # the record most of all, and the suite waits on them at every pull request.
@@ -95,3 +108,13 @@ strip = true
 inherits = "dev"
 opt-level = 2
 debug = "line-tables-only"
+
+# What the dev profile says of single crates would stand above this profile.
+[profile.suite.package."*"]
+opt-level = 2
+[profile.suite.package.tenir-record]
+opt-level = 2
+[profile.suite.package.tenir-charter]
+opt-level = 2
+[profile.suite.package.tenir-packs]
+opt-level = 2

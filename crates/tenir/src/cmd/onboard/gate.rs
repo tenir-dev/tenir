@@ -23,6 +23,7 @@ use base64::engine::general_purpose::STANDARD;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tenir_githost::gate_run::{self, GateRun};
 
 use super::exec::{self, Change};
 use super::gh::GitHub;
@@ -104,7 +105,7 @@ pub fn ruleset(app_id: u64) -> Value {
 
 /// A variable of the repository, made or changed.
 async fn variable(
-    github: &GitHub,
+    github: &GitHub<'_>,
     repository: &str,
     name: &str,
     value: &str,
@@ -141,7 +142,7 @@ async fn variable(
 /// from, when it was told another one, or onboarding did not keep which: the
 /// gate judges with the image the cluster runs.
 pub async fn name_image_repository(
-    github: &GitHub,
+    github: &GitHub<'_>,
     record: &record::Made,
     image_repository: &str,
     made: &mut Made,
@@ -159,13 +160,13 @@ pub struct Inputs<'a> {
     /// The registry Tenir pushes wrapped images to, which the gate reads
     /// the declared images from.
     pub registry: &'a str,
-    pub say: &'a dyn Fn(&str),
+    pub say: &'a (dyn Fn(&str) + Sync),
 }
 
 /// The gate set up on the record, then checked. `slot` holds the ruleset
 /// once it is made, and the test pull request once it is checked.
 pub async fn make(
-    github: &GitHub,
+    github: &GitHub<'_>,
     inputs: &Inputs<'_>,
     slot: &mut Option<Made>,
 ) -> anyhow::Result<String> {
@@ -303,7 +304,7 @@ async fn asks_sign_in(repository: &str, image: Option<String>) -> bool {
 /// configuration with read rights alone. `None` when it is set or not
 /// needed.
 async fn sign_in_waits(
-    github: &GitHub,
+    github: &GitHub<'_>,
     inputs: &Inputs<'_>,
     environments: bool,
 ) -> anyhow::Result<Option<String>> {
@@ -345,7 +346,7 @@ async fn sign_in_waits(
 }
 
 /// Step 3: the environment, for the default branch alone, with the key.
-async fn environment(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<()> {
+async fn environment(github: &GitHub<'_>, inputs: &Inputs<'_>) -> anyhow::Result<()> {
     let repository = &inputs.record.repository;
     let branch = &inputs.record.default_branch;
     let app = inputs.verify;
@@ -404,7 +405,7 @@ async fn environment(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<()>
 }
 
 /// The ruleset `tenir-gate` on the record, found or made: its ID.
-async fn ruleset_made(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<u64> {
+async fn ruleset_made(github: &GitHub<'_>, inputs: &Inputs<'_>) -> anyhow::Result<u64> {
     let repository = &inputs.record.repository;
     let rulesets = github
         .expect(
@@ -441,7 +442,7 @@ async fn ruleset_made(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<u6
 /// The test pull request, or the one a run before left open: its check must
 /// come from the `tenir-verify` app and pass. It is closed, and its branch
 /// deleted, once the check is posted.
-async fn check(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<u64> {
+async fn check(github: &GitHub<'_>, inputs: &Inputs<'_>) -> anyhow::Result<u64> {
     let repository = &inputs.record.repository;
     let owner = repository.split('/').next().unwrap_or_default();
     let open = github
@@ -482,7 +483,9 @@ async fn check(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<u64> {
         "Waiting for the gate's check on pull request {number}, which runs on GitHub's runners."
     ));
     let deadline = tokio::time::Instant::now() + CHECK_LIMIT;
+    let waiting = github.patiently(inputs.say);
     let found = loop {
+        let github = &waiting;
         if let Some(run) = completed_check(github, repository, &sha).await? {
             break run;
         }
@@ -500,11 +503,24 @@ async fn check(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<u64> {
                 );
             }
             anyhow::bail!(
-                "the gate's workflow run {url} ended {} without posting tenir/verify on pull request {number}: its log says why. The pull request stays open; run tenir onboard again to try the gate again",
-                run["conclusion"].as_str().unwrap_or("without a conclusion")
+                "{}. The pull request stays open; run tenir onboard again to try the gate again",
+                match came_to(github, repository, &run).await {
+                    Some(run) => unjudged(number, &run),
+                    None => format!(
+                        "the gate's workflow run {url} ended {} without posting tenir/verify on pull request {number}: its page says why",
+                        run["conclusion"].as_str().unwrap_or("without a conclusion")
+                    ),
+                }
             );
         }
         if tokio::time::Instant::now() >= deadline {
+            if let Some(run) = github.gate_run(repository, number, &sha).await {
+                anyhow::bail!(
+                    "{}. It was waited for during {} minutes. The pull request stays open, and tenir onboard checks it again",
+                    unjudged(number, &run),
+                    CHECK_LIMIT.as_secs() / 60
+                );
+            }
             anyhow::bail!(
                 "no check tenir/verify on pull request {number} within {} minutes: did the workflow run on GitHub's runners? It stays open, and tenir onboard checks it again",
                 CHECK_LIMIT.as_secs() / 60
@@ -542,7 +558,7 @@ async fn check(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<u64> {
 
 /// The check `tenir/verify` on the commit `sha`, once completed.
 async fn completed_check(
-    github: &GitHub,
+    github: &GitHub<'_>,
     repository: &str,
     sha: &str,
 ) -> anyhow::Result<Option<Value>> {
@@ -565,7 +581,7 @@ async fn completed_check(
 /// A run of the gate's workflow on a pull request, since `opened`, that
 /// ended without success: it posted no check.
 async fn ended_without_check(
-    github: &GitHub,
+    github: &GitHub<'_>,
     repository: &str,
     opened: &str,
 ) -> anyhow::Result<Option<Value>> {
@@ -590,9 +606,42 @@ async fn ended_without_check(
         .cloned())
 }
 
+/// That the gate said nothing on the test pull request, why, and what there
+/// is to do about it. No full stop at the end.
+fn unjudged(number: u64, run: &GateRun) -> String {
+    let to_do = run
+        .to_do()
+        .map(|what| format!(". {what}"))
+        .unwrap_or_default();
+    format!(
+        "the gate posted no tenir/verify on pull request {number}: {}{to_do}",
+        run.words()
+    )
+}
+
+/// What became of a run that ended without the check, as its job and
+/// GitHub's notes on it say; `None` when GitHub does not say.
+async fn came_to(github: &GitHub<'_>, repository: &str, run: &Value) -> Option<GateRun> {
+    let id = run["id"].as_u64()?;
+    let read = async |at: String| {
+        github
+            .get(&at)
+            .await
+            .ok()
+            .filter(|answer| answer.status == 200)
+            .map(|answer| answer.body)
+    };
+    let jobs = read(format!("/repos/{repository}/actions/runs/{id}/jobs")).await?;
+    let notes = match gate_run::failed_job_id(&jobs) {
+        Some(job) => read(format!("/repos/{repository}/check-runs/{job}/annotations")).await,
+        None => None,
+    };
+    gate_run::read(run, &jobs, &notes.unwrap_or(Value::Null))
+}
+
 /// Whether the run's step that pulls Tenir's image failed, as the run's
 /// jobs say; not when GitHub does not say.
-async fn image_not_pulled(github: &GitHub, repository: &str, run: &Value) -> bool {
+async fn image_not_pulled(github: &GitHub<'_>, repository: &str, run: &Value) -> bool {
     let Some(id) = run["id"].as_u64() else {
         return false;
     };
@@ -636,7 +685,7 @@ async fn image_missing(inputs: &Inputs<'_>, image: &str) -> bool {
 }
 
 /// The test pull request, closed.
-async fn close(github: &GitHub, repository: &str, number: u64) -> anyhow::Result<()> {
+async fn close(github: &GitHub<'_>, repository: &str, number: u64) -> anyhow::Result<()> {
     github
         .expect(
             Method::PATCH,
@@ -650,7 +699,10 @@ async fn close(github: &GitHub, repository: &str, number: u64) -> anyhow::Result
 
 /// The branch from the default branch's head, a line added to the README,
 /// and the pull request: its number, its head, and when it was opened.
-async fn open_pull(github: &GitHub, inputs: &Inputs<'_>) -> anyhow::Result<(u64, String, String)> {
+async fn open_pull(
+    github: &GitHub<'_>,
+    inputs: &Inputs<'_>,
+) -> anyhow::Result<(u64, String, String)> {
     let repository = &inputs.record.repository;
     let branch = &inputs.record.default_branch;
     let head = github

@@ -488,3 +488,50 @@ fn an_agent_is_not_described_as_a_task() {
         task.card
     );
 }
+
+/// A tick that ends early, as while a proof runs, reads only the pull
+/// requests: what a workload's words say of the gate's run follows them.
+#[tokio::test]
+async fn a_workload_s_words_follow_its_pull_request_s_gate() {
+    use tenir_keeper::state::{ChangeLine, Shared, Views, WorkloadState, WorkloadView};
+    let line = |run: Option<&str>| {
+        vec![ChangeLine {
+            number: 197,
+            title: "Prove growth/notes".into(),
+            author: "tenir[bot]".into(),
+            gate: "pending".into(),
+            gate_run: run.map(str::to_owned),
+        }]
+    };
+    let views = Views {
+        matters: Vec::new(),
+        slack: None,
+        console: None,
+        workloads: vec![WorkloadView {
+            workload: "growth/notes".into(),
+            state: WorkloadState::Unmet,
+            because: "its proof waits in #197, and the gate's run never started".into(),
+            card: Vec::new(),
+            change: None,
+            decisions: Vec::new(),
+        }],
+        components: Vec::new(),
+        moves: Vec::new(),
+        decisions: Vec::new(),
+        blocked: Vec::new(),
+        changes: line(Some("the gate's run never started")),
+        changelog: Vec::new(),
+    };
+    let shared = Shared::new("lab");
+    shared.record_views(views).await;
+    for (run, because) in [
+        (None, "its proof waits in #197 for the gate"),
+        (
+            Some("the gate's run was cancelled"),
+            "its proof waits in #197, and the gate's run was cancelled",
+        ),
+    ] {
+        shared.record_changes(line(run)).await;
+        assert_eq!(shared.0.read().await.workloads[0].because, because);
+    }
+}
