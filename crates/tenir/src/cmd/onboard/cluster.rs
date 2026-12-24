@@ -257,6 +257,7 @@ pub async fn read_preflight(
             volume,
             pool: Some(&pool),
             needs: Some(&super::record::needs()),
+            charter: None,
         };
         preflight::judge(observed, judging).map_err(|e| format!("{e:#}"))
     };

@@ -876,13 +876,16 @@ fn platform_changes(
                 }
                 // Opening a change at a step, moving to the next, or running
                 // the step under way again, which takes its Jobs out of the
-                // tree and brings them back, is judged by that step; the
-                // marker's other fields stay notes.
+                // tree and brings them back, is judged by that step. So is
+                // going on to another version, or in another change, at the
+                // same step. The marker's other fields stay notes.
                 let stepped = h.change.as_ref().filter(|now| {
                     b.change.as_ref().is_none_or(|before| {
                         before.step != now.step
                             || before.phase != now.phase
                             || before.rerun != now.rerun
+                            || before.target != now.target
+                            || before.entry != now.entry
                     })
                 });
                 if let Some(now) = stepped {
@@ -900,6 +903,8 @@ fn platform_changes(
                         moved.step = now.step.clone();
                         moved.phase = now.phase;
                         moved.rerun = now.rerun;
+                        moved.target = now.target.clone();
+                        moved.entry = now.entry.clone();
                         &moved == now
                     }
                     // A marker that opens is the step's change.

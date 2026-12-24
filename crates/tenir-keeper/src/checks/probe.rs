@@ -1016,6 +1016,13 @@ impl Probe for KubeProbe {
         })
     }
 
+    async fn for_models(
+        &self,
+        asked: &tenir_cluster::for_models::Asked,
+    ) -> Result<tenir_cluster::for_models::Seen, String> {
+        tenir_cluster::for_models::read(&self.reader, asked).await
+    }
+
     async fn missing_crds(&self, names: &[String]) -> Result<Vec<String>, String> {
         let mut missing = Vec::new();
         for name in names {

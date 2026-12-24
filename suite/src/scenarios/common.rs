@@ -108,6 +108,7 @@ pub fn inputs() -> anyhow::Result<Inputs> {
         registry_endpoints: Vec::new(),
         registry_read: false,
         issuer: Default::default(),
+        for_models: None,
     })
 }
 
@@ -476,7 +477,9 @@ pub fn prepare_from(
         .and_then(|c| c.registry())
         .and_then(|registry| registry.mirror())
     {
-        images::copy_all(&tenir_packs::mirror::release_copies(&packs, registry))?;
+        images::copy_all(&tenir_packs::mirror::release_copies(
+            &packs, registry, false,
+        ))?;
     } else {
         images::copy_all(&planned.copies)?;
     }

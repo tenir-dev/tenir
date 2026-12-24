@@ -5,7 +5,8 @@
     them, without the empty status it writes: InferencePool, of the Gateway API
     Inference Extension, and llm-d's InferenceObjective. A cluster may bring
     one of its own, as GKE does with InferencePool: `crdsInCluster` names it,
-    and Tenir leaves it alone. -#}
+    and Tenir leaves it alone. The label says that a kind is Tenir's own, since
+    Argo CD marks no custom resource definition as one it applied. -#}
 {%- set in_cluster = params.crdsInCluster | split(",") %}
 {%- if "inferencepools.inference.networking.k8s.io" not in in_cluster %}
 ---
@@ -15,6 +16,8 @@ metadata:
   annotations:
     api-approved.kubernetes.io: https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/1173
     inference.networking.k8s.io/bundle-version: v1.5.0-rc.2
+  labels:
+    app.kubernetes.io/managed-by: tenir
   name: inferencepools.inference.networking.k8s.io
 spec:
   group: inference.networking.k8s.io
@@ -384,6 +387,8 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     llm-d.ai/bundle-version: v0.10.0
+  labels:
+    app.kubernetes.io/managed-by: tenir
   name: inferenceobjectives.llm-d.ai
 spec:
   group: llm-d.ai

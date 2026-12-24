@@ -12,7 +12,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use serde_json::Value;
+use tenir_cluster::for_models::{Asked, Seen, There};
 use tenir_packs::model::{PlatformCheck, PlatformCheckKind, Step, WorkloadKind};
+use tenir_packs::needs;
 use tenir_packs::render::door;
 use tenir_packs::{Index, Pack, render};
 use tenir_record::changelog::{CheckRecord, CheckResult};
@@ -471,6 +473,8 @@ pub trait Probe {
         namespace: &str,
         name: &str,
     ) -> impl Future<Output = Result<Option<Workload>, String>> + Send;
+    /// What the cluster has of what models run on.
+    fn for_models(&self, asked: &Asked) -> impl Future<Output = Result<Seen, String>> + Send;
     /// The custom resource definitions among these that do not exist.
     fn missing_crds(
         &self,
@@ -991,62 +995,61 @@ enum PullRead {
 }
 
 impl<P: Probe + Sync> PlatformChecks<P> {
-    /// What of KServe's kinds the cluster has from someone else.
-    async fn kserve_there(&self, component: &Component) -> Found {
-        const OWN: [&str; 4] = [
-            "clusterstoragecontainers.serving.kserve.io",
-            "inferenceservices.serving.kserve.io",
-            "llminferenceserviceconfigs.serving.kserve.io",
-            "llminferenceservices.serving.kserve.io",
-        ];
-        // Those of a model's router, which a cluster may bring without KServe,
-        // as GKE does.
-        const ROUTER: [&str; 2] = [
-            "inferenceobjectives.llm-d.ai",
-            "inferencepools.inference.networking.k8s.io",
-        ];
-        let there = match self.kinds_there(&[&OWN[..], &ROUTER[..]].concat()).await {
-            Ok(there) => there,
+    /// Whether `pack`, one of those that only models need, may still be
+    /// installed: a last look just before the install opens, by the same reading as the plan's.
+    async fn still_none(&self, component: &Component, pack: &Pack, what: &str) -> Found {
+        let asked = Asked {
+            kserve: pack.pin.version().to_owned(),
+            applications: Vec::new(),
+        };
+        let seen = match self.probe.for_models(&asked).await {
+            Ok(seen) => seen,
             Err(e) => {
                 return Found::Foreign {
-                    difference: format!("whether the cluster has a KServe could not be read: {e}"),
+                    difference: format!("whether the cluster has a {what} could not be read: {e}"),
                 };
             }
         };
-        let (router, own): (Vec<String>, Vec<String>) = there
-            .into_iter()
-            .partition(|kind| ROUTER.contains(&kind.as_str()));
-        if !own.is_empty() {
+        if let Some(namespace) = crate::plan::has_its_namespace(pack.name.as_str(), &seen) {
             return Found::Foreign {
-                difference: format!(
-                    "the cluster already has KServe's kinds {}, and Tenir installs no KServe over another: it would replace that one's settings. If they are only what a removed KServe left, this one of Tenir's included, delete their objects and then the kinds, and this goes on. An object that stays in deletion waits for a finalizer that KServe no longer takes off: remove it by hand",
-                    own.join(", ")
-                ),
+                difference: crate::plan::taken_namespace(pack.name.as_str(), namespace),
             };
         }
-        let named: Vec<&str> = match component.parameters.get("crdsInCluster") {
-            Some(Parameter::Text(names)) => names.split(',').collect(),
-            _ => Vec::new(),
+        let kserve = pack.name.as_str() == needs::KSERVE;
+        let there = match pack.name.as_str() {
+            needs::KSERVE => seen.kserve,
+            needs::CERT_MANAGER => seen.cert_manager,
+            _ => There::Nothing,
         };
-        if router.iter().all(|kind| named.contains(&kind.as_str())) {
-            return Found::Nothing;
-        }
-        Found::Foreign {
-            difference: format!(
-                "the cluster already has the kinds {}, which are not Tenir's, and this release installs no KServe beside them",
-                router.join(", "),
+        let difference = match there {
+            There::Nothing if kserve => {
+                let named: Vec<&str> = match component.parameters.get("crdsInCluster") {
+                    Some(Parameter::Text(names)) => names.split(',').collect(),
+                    _ => Vec::new(),
+                };
+                let unnamed: Vec<String> = seen
+                    .router_kinds
+                    .into_iter()
+                    .filter(|kind| !named.contains(&kind.as_str()))
+                    .collect();
+                if unnamed.is_empty() {
+                    return Found::Nothing;
+                }
+                format!(
+                    "the cluster has the kinds {}, which are not Tenir's and came since this was planned. Tenir plans again and uses them as they are",
+                    unnamed.join(", ")
+                )
+            }
+            There::Nothing => return Found::Nothing,
+            There::Usable { version, namespace } => format!(
+                "the cluster has {what} {version}, in namespace {namespace}, which came since this was planned. Tenir plans again and uses it"
             ),
-        }
-    }
-
-    /// Which of these custom resource definitions the cluster has.
-    async fn kinds_there(&self, names: &[&str]) -> Result<Vec<String>, String> {
-        let names: Vec<String> = names.iter().map(ToString::to_string).collect();
-        let missing = self.probe.missing_crds(&names).await?;
-        Ok(names
-            .into_iter()
-            .filter(|name| !missing.contains(name))
-            .collect())
+            There::Unusable(why) => why,
+            There::Tenirs => format!(
+                "Tenir's own {what}, which the record no longer has, is still on the cluster. Argo CD deletes it, and Tenir goes on once it is gone"
+            ),
+        };
+        Found::Foreign { difference }
     }
 
     /// Why a team's session driver has no replica that leads, or nothing
@@ -2741,35 +2744,12 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
                     _ => Found::Nothing,
                 }
             }
-            // Its kinds are cluster-wide, so a cluster has room for one of
-            // each, wherever its pods run. The survey comes before the
-            // install's first step, so what is there is another's, or what
-            // a removal or an install that was undone left.
-            "cert-manager" => match self
-                .kinds_there(&[
-                    "certificaterequests.cert-manager.io",
-                    "certificates.cert-manager.io",
-                    "challenges.acme.cert-manager.io",
-                    "clusterissuers.cert-manager.io",
-                    "issuers.cert-manager.io",
-                    "orders.acme.cert-manager.io",
-                ])
-                .await
-            {
-                Ok(there) if there.is_empty() => Found::Nothing,
-                Ok(there) => Found::Foreign {
-                    difference: format!(
-                        "the cluster already has cert-manager's kinds {}, and Tenir installs no cert-manager over another. This release cannot use one that is there. If they are only what a removed cert-manager left, one of Tenir's included, delete them and this goes on: every certificate and issuer goes with them",
-                        there.join(", ")
-                    ),
-                },
-                Err(e) => Found::Foreign {
-                    difference: format!(
-                        "whether the cluster has a cert-manager could not be read: {e}"
-                    ),
-                },
-            },
-            "kserve" => self.kserve_there(component).await,
+            needs::CERT_MANAGER => self.still_none(component, pack, "cert-manager").await,
+            needs::KSERVE => self.still_none(component, pack, "KServe").await,
+            needs::MODEL_DOOR | needs::PROMETHEUS => {
+                self.still_none(component, pack, "namespace of its name")
+                    .await
+            }
             _ => Found::Nothing,
         }
     }
