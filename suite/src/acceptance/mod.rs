@@ -23,6 +23,7 @@ mod run;
 mod story;
 mod table;
 
+pub use run::goes_on_from;
 pub use story::cause;
 
 use std::path::{Path, PathBuf};
@@ -91,7 +92,7 @@ struct Plan {
     groups: Vec<Group>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Group {
     name: String,

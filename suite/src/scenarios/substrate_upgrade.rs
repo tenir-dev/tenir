@@ -118,14 +118,7 @@ pub(super) async fn take_substrate_away(cluster: &Cluster) -> anyhow::Result<()>
     {
         return Ok(());
     }
-    cluster.kubectl(&[
-        "delete",
-        "namespace",
-        "ax-system",
-        "tenir-workers",
-        "--ignore-not-found",
-        "--timeout=10m",
-    ])?;
+    common::delete_namespaces(cluster, &["ax-system", "tenir-workers"])?;
     let tree = common::substrate_alone()?;
     let install = tree
         .files

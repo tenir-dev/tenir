@@ -8,7 +8,7 @@
 //! stayed inside its limits. It picks its turn: first a
 //! call to `get_evidence`, then the answer.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::State;
@@ -17,11 +17,12 @@ use axum::routing::post;
 use serde_json::{Value, json};
 use tenir_engine::Engine;
 
-/// The engine the scenarios' keepers get, when the engine's acceptance runs.
-static ENGINE: OnceLock<Arc<dyn Engine>> = OnceLock::new();
+/// The engine the scenarios' keepers get, when the engine's acceptance runs:
+/// the one started last, so that each scenario reads its own requests.
+static ENGINE: Mutex<Option<Arc<dyn Engine>>> = Mutex::new(None);
 
 pub fn engine() -> Option<Arc<dyn Engine>> {
-    ENGINE.get().cloned()
+    ENGINE.lock().expect("the engine").clone()
 }
 
 #[derive(Clone, Default)]
@@ -121,7 +122,20 @@ pub async fn start() -> anyhow::Result<Requests> {
     tokio::spawn(async move { axum::serve(listener, app).await });
     let engine = tenir_engine::adk::Adk::openai("sk-dummy-tenir", &url, "standin-model")
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let _ = ENGINE.set(Arc::new(engine));
+    *ENGINE.lock().expect("the engine") = Some(Arc::new(engine));
     println!("  the engine runs on a stand-in at {url}");
     Ok(requests)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_keepers_get_the_engine_started_last() {
+        start().await.unwrap();
+        let first = engine().unwrap();
+        start().await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &engine().unwrap()));
+    }
 }
