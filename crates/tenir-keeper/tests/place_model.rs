@@ -689,8 +689,8 @@ impl World {
     }
 
     async fn comment(&self, path: &str) {
-        let text = String::from_utf8(self.main().await.files[path].clone()).unwrap();
-        self.commit(&text(path, format!("# Aside.\n{text}")), "Aside");
+        let now = String::from_utf8(self.main().await.files[path].clone()).unwrap();
+        self.commit(&text(path, format!("# Aside.\n{now}")), "Aside");
     }
 
     /// `n` ticks, with every approval that a change waits for.
@@ -1599,6 +1599,68 @@ async fn a_model_s_change_that_does_not_fit_any_more_is_built_again() {
     let comments = world.keeper.host.comments(&again.change).await.unwrap();
     assert_eq!(comments.len(), 1, "{comments:?}");
     assert!(comments[0].body.contains("has to be given again"));
+}
+
+/// A pull request that passed, whose title begins with `title`, merges only on
+/// what the gate says under main's own charter: it is built again once ops are
+/// someone else, and waits for them.
+async fn is_judged_by_main_s_charter(world: &World, part: &'static str, title: &str) {
+    world.says().await;
+    world.says().await;
+    let was = world.opened(title).await;
+    for who in ["alice", "avery"] {
+        world.approve_as(&was, who);
+    }
+    let passed = world.keeper.host.change(&was.change).await.unwrap();
+    assert_eq!(passed.gate, Gate::Passed);
+    let charter = String::from_utf8(world.main().await.files[CHARTER].clone()).unwrap();
+    let others = charter.replace("ops: [avery]", "ops: [morgan]");
+    assert_ne!(others, charter);
+    world.commit(&text(CHARTER, others), "Ops are someone else");
+
+    // On GitHub it still counts as passed, by the charter it was opened under.
+    world.hold(part, Gate::Passed);
+    let (status, _) = world.tick("answers").await;
+    let number = was.change.number;
+    assert!(
+        matches!(status, Status::Rebuilt { change: c, .. } if c == number),
+        "{status:?}"
+    );
+    let comments = world.keeper.host.comments(&was.change).await.unwrap();
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    assert!(comments[0].body.contains("built it again on main"));
+
+    world.lets_go();
+    let again = world.keeper.host.change(&was.change).await.unwrap();
+    assert_ne!(again.head, was.head);
+    for who in ["alice", "avery"] {
+        world.approve_as(&again, who);
+    }
+    for _ in 0..2 {
+        world.says().await;
+    }
+    let waits = world.keeper.host.change(&was.change).await.unwrap();
+    assert_eq!((waits.state, &waits.head), (State::Open, &again.head));
+    world.approve_as(&again, "morgan");
+    for _ in 0..2 {
+        world.says().await;
+    }
+    let merged = world.keeper.host.change(&was.change).await.unwrap();
+    assert_eq!((merged.state, merged.head), (State::Merged, again.head));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_s_change_that_passed_is_judged_again_under_a_new_charter() {
+    let world = World::of(&smallest());
+    let title = "Place growth/answers on lab";
+    is_judged_by_main_s_charter(&world, "platform/lab/models/", title).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placement_that_passed_is_judged_again_under_a_new_charter() {
+    let world = World::of(&ready(&record(true, |charter| charter)));
+    let title = "Place growth/answers-eval";
+    is_judged_by_main_s_charter(&world, "platform/lab/apps/", title).await;
 }
 
 /// A task's placement that the gate refuses holds no model, though someone

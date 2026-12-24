@@ -8,18 +8,21 @@
 //! A placement of a task or an agent and a model's own change write next to
 //! each other in `platform.yaml`, and main may move past either while it is
 //! open. One rule holds for both (`Keeper::fits`): it stays as it is, with
-//! its approvals, while merging it gives what Tenir would write now. Where it
-//! does not, it is built again on the same pull request, and an approval given
-//! before counts for it no more. So no model's change merges while a
-//! placement has one approval and still lacks another.
+//! its approvals, while merging it gives what Tenir would write now and the
+//! gate would still judge it by the same charter. The gate judges by the
+//! charter of the main that the pull request was last pushed on, also when it
+//! runs again. Otherwise it is built again on the same pull request, where the
+//! gate judges it anew, and an approval given before counts for it no more. So
+//! no model's change merges while a placement has one approval and still lacks
+//! another.
 
 use std::collections::BTreeSet;
 
 use tenir_cluster::gitops::GitOpsEngine;
 use tenir_githost::{ChangeStatus, Files, Gate, GitHost, NewChange, Revision};
-use tenir_record::Snapshot;
 use tenir_record::platform::Platform;
 use tenir_record::values::WorkloadRef;
+use tenir_record::{RecordPath, Snapshot};
 
 use crate::execute::{self, Checker};
 use crate::plan::{self, Part};
@@ -315,10 +318,42 @@ where
         None
     }
 
-    /// Whether merging `change` into main, which is `record` at `head`, gives
-    /// what Tenir would write there now: main with `files`. Not where the two
-    /// conflict. A file of main's that is out of date by itself, such as after
-    /// ops changed the charter, is none of `change`'s.
+    /// Whether the gate judged `change` by what main, which is `record` at
+    /// `head`, has now: the charter with its people, the gate's workflow, and
+    /// the release that the gate follows. Not where that cannot be read. It
+    /// judged against main as of the last push to `change`.
+    async fn judged_by_the_same(
+        &self,
+        record: &Snapshot,
+        head: &Revision,
+        change: &ChangeStatus,
+    ) -> bool {
+        let was = async {
+            let mut base = change.base.clone();
+            if base.0.is_empty() {
+                let history = self.source.history().await?;
+                let made_on = ["merge-base", &head.0, &change.head.0];
+                base.0 = tenir_githost::repo::run(&history, &made_on)?
+                    .trim()
+                    .to_owned();
+            }
+            self.source.record(&base).await
+        };
+        let Ok((was, _)) = was.await else {
+            return false;
+        };
+        let workflow = RecordPath::GateWorkflow.to_string();
+        let release = |of: &Snapshot| of.platforms.get(&self.cluster).map(|p| p.release.clone());
+        was.charters == record.charters
+            && was.files.get(&workflow) == record.files.get(&workflow)
+            && release(&was) == release(record)
+    }
+
+    /// Whether `change` can stay as it is, though main moved past it: the gate
+    /// would judge it by the same today, and merging it into main, which is
+    /// `record` at `head`, gives what Tenir would write there now: main with
+    /// `files`. Not where the two conflict. A file of main's that is out of
+    /// date by itself is none of `change`'s.
     pub(crate) async fn fits(
         &self,
         record: &Snapshot,
@@ -326,6 +361,9 @@ where
         change: &ChangeStatus,
         files: &Files,
     ) -> Result<bool, Error> {
+        if !self.judged_by_the_same(record, head, change).await {
+            return Ok(false);
+        }
         let history = self.source.history().await?;
         let Some(tree) = tenir_githost::repo::merged(&history, &head.0, &change.head.0)? else {
             return Ok(false);
@@ -375,24 +413,29 @@ where
     /// Builds `change`, a placement of a task or an agent, again on main where
     /// main moved past it and it does not fit any more. The pull request stays
     /// the same one, and says why. Where it cannot be told, or cannot be done,
-    /// nothing changes, so that a placement that passed still merges.
+    /// nothing changes, so that a placement that passed still merges, but
+    /// never on what the gate said under another charter.
     pub(crate) async fn built_again(
         &self,
         record: &Snapshot,
         head: &Revision,
         change: &ChangeStatus,
-    ) -> Option<Status> {
+    ) -> Result<Option<Status>, Error> {
         if !self.places_a_workload(change) || !self.has_models(record) {
-            return None;
+            return Ok(None);
         }
-        let again = self.on_main_again(record, head, change).await;
-        again.unwrap_or_else(|why| {
-            self.say_once(format!(
-                "#{} was not built again on main: {why}",
-                change.change.number
-            ));
-            None
-        })
+        let why = match self.on_main_again(record, head, change).await {
+            Ok(again) => return Ok(again),
+            Err(why) => why,
+        };
+        let number = change.change.number;
+        if change.gate == Gate::Passed && !self.judged_by_the_same(record, head, change).await {
+            return Err(Error::Change(format!(
+                "#{number} passed before the charter or the gate changed, and could not be built again on main: {why}. Where this lasts, close it, and Tenir opens what is due now"
+            )));
+        }
+        self.say_once(format!("#{number} was not built again on main: {why}"));
+        Ok(None)
     }
 
     async fn on_main_again(

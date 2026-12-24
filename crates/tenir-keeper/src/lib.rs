@@ -3362,7 +3362,7 @@ where
             // first.
             if self.let_in_behind(change).await? || self.switch_unproven(&record, change).await? {
                 // Closed: this tick goes on as if it were not open.
-            } else if let Some(again) = Box::pin(self.built_again(&record, &head, change)).await {
+            } else if let Some(again) = Box::pin(self.built_again(&record, &head, change)).await? {
                 return Ok(again);
             } else if change.gate == Gate::Passed {
                 let revision = self.host.merge(&change.change).await?;
