@@ -95,7 +95,7 @@ impl GitOpsEngine for FailsAtAccessPolicy {
                 })
                 .cloned()
                 .collect(),
-            finished: false,
+            ..ObjectsApplied::default()
         })
     }
 }

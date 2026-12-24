@@ -22,6 +22,7 @@ const MODEL: &str = r#"models:
   - team: support
     name: assistant
     servedName: assistant
+    volumeSize: 192Gi
     callers: ["pod:helpdesk/portal"]
     classes:
       - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
@@ -366,7 +367,7 @@ fn every_application_is_admitted_by_its_project() {
     shapes.push(("an install undone".into(), rendered(undone)));
     // The records that the other tests have.
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
-    let mut without_a_tree = Vec::new();
+    let mut without_a_tree: Vec<String> = Vec::new();
     for folder in ["records/trees", "packs"] {
         for found in std::fs::read_dir(fixtures.join(folder)).unwrap() {
             let root = found.unwrap().path();
@@ -383,9 +384,8 @@ fn every_application_is_admitted_by_its_project() {
             }
         }
     }
-    // These hold a mistake on purpose, for the tests of what the gate says.
-    without_a_tree.sort();
-    assert_eq!(without_a_tree, ["TO LEARN"]);
+    // It holds mistakes on purpose.
+    assert_eq!(without_a_tree, ["records/trees/unrenderable"]);
     let mut looked_at: BTreeMap<String, usize> = BTreeMap::new();
     for (shape, tree) in &shapes {
         let objects = under(tree, "platform/");
