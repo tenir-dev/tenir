@@ -1295,10 +1295,7 @@ async fn a_task_is_not_accepted_on_the_card_of_another() {
 async fn a_question_is_asked_again_of_another_file_or_model() {
     let desk = Desk::new(
         CHARTER,
-        Fake::with(&[
-            (NAME, qwen_27b(), qwen_27b()),
-            (SMALL, smollm(), smollm()),
-        ]),
+        Fake::with(&[(NAME, qwen_27b(), qwen_27b()), (SMALL, smollm(), smollm())]),
     );
     let (change, file) = desk.bare().await;
     desk.tick().await;
@@ -1330,7 +1327,11 @@ async fn a_question_is_asked_again_of_another_file_or_model() {
         desk.tick().await;
         let said = desk.said(&change).await;
         assert_eq!(said.len(), 5, "{said:#?}");
-        assert!(said[4].starts_with(&format!("Tenir read `{SMALL}`")), "{}", said[4]);
+        assert!(
+            said[4].starts_with(&format!("Tenir read `{SMALL}`")),
+            "{}",
+            said[4]
+        );
     }
     // The first one again is not what Tenir asked last.
     desk.push(&change, to, &file);
