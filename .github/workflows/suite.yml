@@ -296,27 +296,36 @@ jobs:
           path: suite/.tmp/agent-called-by-task
           retention-days: 30
           if-no-files-found: error
-      # model-served keeps what it saw under suite/.tmp/model-served: its own
-      # lines, every pod's logs, every object and Event of the cluster but the
-      # Secrets, the record it rendered, each answer, and what the node used.
-      # Masked and checked the same way, and kept as the artifact
-      # model-served only when nothing is left.
-      - name: The traces of model-served, checked for secrets
-        id: model-served-traces
-        if: always() && matrix.name == 'models' && hashFiles('suite/.tmp/model-served/summary.txt') != ''
+      # Each scenario of models keeps what it saw in the folder of its name
+      # under suite/.tmp: its own lines, every pod's logs, every object and
+      # Event of the cluster but the Secrets, the record of each step, each
+      # answer, Prometheus' view, and what the node used. Masked and checked
+      # the same way, and kept as the artifact models, a folder for each
+      # scenario, only when nothing is left. The artifact is taken from a
+      # folder that is not hidden: a path below a hidden one that has a
+      # wildcard finds nothing.
+      - name: The traces of the scenarios of models, checked for secrets
+        id: models-traces
+        if: always() && matrix.name == 'models' && hashFiles('suite/.tmp/model-*/summary.txt') != ''
+        env:
+          KEPT: ${{ runner.temp }}/models
         run: |
           target="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)"
-          "${target}/suite/tenir-suite" --mask-traces suite/.tmp/model-served
-          "${target}/suite/tenir-suite" --check-traces suite/.tmp/model-served
-          if grep -rlE 'PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}' suite/.tmp/model-served; then
-            echo "::error title=model-served::a token or a key in the traces; nothing is kept"
-            exit 1
-          fi
+          for traces in suite/.tmp/model-*/; do
+            "${target}/suite/tenir-suite" --mask-traces "${traces}"
+            "${target}/suite/tenir-suite" --check-traces "${traces}"
+            if grep -rlE 'PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}' "${traces}"; then
+              echo "::error title=${traces}::a token or a key in the traces; nothing is kept"
+              exit 1
+            fi
+          done
+          mkdir -p "${KEPT}"
+          mv suite/.tmp/model-*/ "${KEPT}/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && steps.model-served-traces.outcome == 'success'
+        if: always() && steps.models-traces.outcome == 'success'
         with:
-          name: model-served
-          path: suite/.tmp/model-served
+          name: models
+          path: ${{ runner.temp }}/models
           retention-days: 30
           if-no-files-found: error
       # A job that reaches its time limit is cancelled, and says no less.

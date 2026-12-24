@@ -12,8 +12,4 @@ COPY --from=simulator /app/llm-d-inference-sim /app/llm-d-inference-sim
 # The file is executable here, and COPY keeps its mode.
 COPY vllm /usr/local/bin/vllm
 
-# The image it stands in for, which its log names.
-ARG SERVER
-ENV STANDS_IN_FOR=${SERVER}
-
 USER 65532:65532

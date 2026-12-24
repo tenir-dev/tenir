@@ -20,6 +20,7 @@ mod fault_worker;
 mod first_task;
 mod hold;
 mod killed_driver;
+mod model;
 mod model_served;
 mod reach_widened;
 mod rebuild_from_record;

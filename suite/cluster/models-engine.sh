@@ -6,7 +6,8 @@
 # the kind registry under the name and tag that the kserve pack gives the
 # server's image. The suite then puts its digest where the pack pins the
 # server's (suite/src/packs.rs, `simulated_engine`). Prints the image's
-# reference, pinned by digest.
+# reference, pinned by digest. Stops when the pack pins another server than the
+# one the simulator answers for.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,7 +17,12 @@ if [[ -z "${server}" ]]; then
   echo "packs/kserve/pack.yaml pins no image named server" >&2
   exit 1
 fi
+known="$(sed -n 's/^server=//p' "${here}/models-engine/vllm")"
+if [[ "${server}" != "${known}" ]]; then
+  echo "packs/kserve/pack.yaml pins ${server}, and suite/cluster/models-engine/vllm answers for ${known:-no server}: put the new one there, with the version of vLLM in it, and look at the arguments it takes" >&2
+  exit 1
+fi
 image="localhost:${KIND_REGISTRY_PORT:-5001}/tenir/${server##*/}"
-docker build --quiet --build-arg "SERVER=${server}" -t "${image}" "${here}/models-engine" >&2
+docker build --quiet -t "${image}" "${here}/models-engine" >&2
 docker push --quiet "${image}" >&2
 echo "${image%:*}@$(crane digest "${image}")"
