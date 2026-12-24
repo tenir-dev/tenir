@@ -37,6 +37,12 @@ impl InMemory {
         self
     }
 
+    /// With this tag on its commit.
+    pub fn tagged(mut self, tag: &str) -> Self {
+        self.revisions.push(tag.into());
+        self
+    }
+
     /// Read with a credential.
     pub fn with_credential(mut self) -> Self {
         self.credential = true;

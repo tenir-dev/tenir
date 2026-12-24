@@ -1,0 +1,41 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared/answers.rs
+expression: all
+---
+## enough
+
+Nothing stops `Qwen/Qwen3.6-27B-FP8` now, and it waits only for what Tenir asked above: who calls it, what its calls look like, and what they are promised.
+
+<!-- tenir:model reads -->
+
+
+## enough, and only ops can give more
+
+Nothing stops `Qwen/Qwen3.6-27B-FP8` now, and it waits only for what Tenir asked above: who calls it, what its calls look like, and what they are promised.
+
+<!-- tenir:model reads -->
+
+
+## no share, and ops can approve it
+
+Nothing stops `Qwen/Qwen3.6-27B-FP8` now, and it waits only for what Tenir asked above: who calls it, what its calls look like, and what they are promised.
+
+<!-- tenir:model reads -->
+
+
+## no share
+
+Tenir read `Qwen/Qwen3.6-27B-FP8`. The charter gives support no `nvidia-h100-80gb`: only ops can change that, under `allocations.support.gpus` in the charter.
+
+It waits for that, and for what Tenir asked above: who calls it, what its calls look like, and what they are promised.
+
+<!-- tenir:model reads -->
+
+
+## none left
+
+Tenir read `Qwen/Qwen3.6-27B-FP8`. Of support's 1 `nvidia-h100-80gb`, its other models leave none: only ops can change that, under `allocations.support.gpus` in the charter.
+
+It waits for that, and for what Tenir asked above: who calls it, what its calls look like, and what they are promised.
+
+<!-- tenir:model reads -->

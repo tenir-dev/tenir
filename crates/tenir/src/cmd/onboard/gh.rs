@@ -470,7 +470,7 @@ mod tests {
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(
             said[0].starts_with("GitHub cannot be read right now (")
-                && said[0].ends_with("gives up after 10 minutes."),
+                && said[0].ends_with("gives up after 10 minutes at most."),
             "{said:?}"
         );
     }

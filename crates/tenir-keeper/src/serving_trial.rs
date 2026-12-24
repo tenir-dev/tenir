@@ -1894,12 +1894,9 @@ mod tests {
     #[test]
     fn a_refusal_dated_after_now_is_not_taken() {
         let now = Timestamp::parse("2026-12-15T12:00:00Z").unwrap();
-        let comment = |author: &str, at: &str, hash: &str| tenir_githost::Comment {
-            author: author.into(),
-            body: format!(
-                "refused\n\nwhy at {at}\n\n{}",
-                refused_mark(hash, &Timestamp::parse(at).unwrap())
-            ),
+        let comment = |author: &str, at: &str, hash: &str| {
+            let mark = refused_mark(hash, &Timestamp::parse(at).unwrap());
+            tenir_githost::Comment::new(author, format!("refused\n\nwhy at {at}\n\n{mark}"))
         };
         let bot = |author: &str| author == "tenir[bot]";
         let early = comment("tenir[bot]", "2026-12-15T09:00:00Z", "abc");

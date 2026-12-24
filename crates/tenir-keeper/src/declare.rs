@@ -67,8 +67,9 @@ pub fn answered(comments: &[Comment], charter: &Charter) -> bool {
     marked(comments, charter, DRAFTING) || marked(comments, charter, REFUSED)
 }
 
-/// Whether Tenir drafts a declaration of this type. It drafts no model yet:
-/// the gate says why on the pull request, and the keeper adds nothing.
+/// Whether Tenir drafts a declaration of this type from its image. A model
+/// has none, and [`crate::model::declared`] answers for it. Until models are
+/// ready it adds nothing, and the gate says why on the pull request.
 pub fn drafts(kind: WorkloadType) -> bool {
     match kind {
         WorkloadType::Task | WorkloadType::Agent => true,
@@ -150,7 +151,7 @@ where
             if !drafts(dir.workload.workload_type) {
                 continue;
             }
-            // Only a model names no image, and Tenir drafts none.
+            // Only a model names no image, and it is answered elsewhere.
             let Some(image) = dir.workload.image.as_ref().map(ToString::to_string) else {
                 continue;
             };

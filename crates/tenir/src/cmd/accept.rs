@@ -133,7 +133,13 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
                 // workloads so that the card no longer says the truth,
                 // Tenir posts a new card, and the person accepts that one.
                 let main = host.head().await?;
-                let card = tenir_githost::drafted::latest(&comments, &bot);
+                let (at_head, _) =
+                    tenir_record::Snapshot::from_git(host.repository(), &found.head.0)?;
+                let answers = tenir_githost::drafted::Answers {
+                    comments: &comments,
+                    bot: &bot,
+                };
+                let card = answers.card(&folder, at_head.files.get(&path).map(Vec::as_slice));
                 if let Some((card, card_main)) = card
                     .and_then(|c| Some((c, tenir_githost::drafted::card_main(&c.body)?)))
                     .filter(|(_, card_main)| *card_main != main)
@@ -153,8 +159,6 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
                     if !paths.is_empty() {
                         let (on_main, _) =
                             tenir_record::Snapshot::from_git(host.repository(), &main.0)?;
-                        let (at_head, _) =
-                            tenir_record::Snapshot::from_git(host.repository(), &found.head.0)?;
                         holds(&tenir_githost::drafted::CardOnMain {
                             card: &card.body,
                             main: &on_main.files,
@@ -175,7 +179,7 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
                 )?;
                 if !lacking.is_empty() {
                     let paths: Vec<&str> = lacking.keys().map(String::as_str).collect();
-                    host.push_to_change_as(&found.change, lacking.clone(), login)?;
+                    host.push_to_change_on(&found.change, lacking.clone(), login, &found.head)?;
                     println!(
                         "committed Tenir's draft to pull request #{number} in your name: {}",
                         paths.join(", ")
@@ -199,6 +203,15 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
                         bail!("pull request #{number} is approved, and waits on the gate: {gate:?}")
                     }
                 }
+                // Tenir may have answered again since the draft was read.
+                tenir_api::host::still_accepted(
+                    host.repository(),
+                    &comments,
+                    &host.comments(&found.change).await?,
+                    &bot,
+                    &status.head,
+                    &path,
+                )?;
                 host.merge(&found.change).await?;
                 Ok(Accepted::Merged(number))
             })

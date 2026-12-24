@@ -138,6 +138,35 @@ fn three() -> ChangeRef {
     }
 }
 
+/// A file that moved is under its new path, as everything else that reads the
+/// paths takes it, and where it was is beside that.
+#[tokio::test]
+async fn a_file_that_moved_is_under_its_new_path() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let host = github(&server, &dir)
+        .await
+        .expect("openssl makes the app's key");
+    pull_request(&server, "success").await;
+    let (new, old) = (
+        "workloads/growth/notes/workload.yaml",
+        "workloads/growth/memo/workload.yaml",
+    );
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/pulls/3/files")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "filename": new, "previous_filename": old, "status": "renamed" },
+            { "filename": "README.md", "previous_filename": "docs/README.md",
+              "status": "copied" } ])))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let status = host.change(&three()).await.unwrap();
+    assert_eq!(status.paths, [new, "README.md"]);
+    assert_eq!(status.moved_from, [old]);
+    let folders = ["workloads/growth/memo", "workloads/growth/notes"];
+    assert_eq!(status.folders().into_iter().collect::<Vec<_>>(), folders);
+}
+
 #[tokio::test]
 async fn reads_a_change_with_its_gate_and_approvals() {
     let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
@@ -1025,12 +1054,310 @@ async fn declared(server: &MockServer) {
         .await;
 }
 
+/// What becomes of the branch of #7 once Tenir's draft is committed.
+#[derive(Clone, Copy, PartialEq)]
+enum Then {
+    /// It moves to the commit.
+    Lands,
+    /// It moves, and the pull request only after GitHub showed the old head
+    /// twice, with failed reads in between.
+    LandsSlowly,
+    /// It moves, and GitHub's answer to it is lost.
+    LandsUnsaid,
+    /// Somebody pushed before the commit was made.
+    PushedBefore,
+    /// Somebody pushed as it was about to move.
+    PushedMeanwhile,
+    /// GitHub fails, and the branch stays where it is.
+    Fails,
+    /// GitHub fails from then on.
+    Gone,
+}
+
+/// What #7's branch is at.
+#[derive(Clone)]
+struct Branch(std::sync::Arc<std::sync::Mutex<&'static str>>, Then);
+
+/// What a read of #7 meets, one after another, once its branch moved slowly:
+/// the old head, one failure with each of the client's own tries, and the old
+/// head again.
+const SLOWLY: [&str; 6] = ["slow", "bad 1", "bad 2", "bad 3", "bad 4", "slow again"];
+
+impl wiremock::Respond for Branch {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let mut head = self.0.lock().unwrap();
+        let bad = || ResponseTemplate::new(502).set_body_string("<html>Bad Gateway</html>");
+        if request.method.as_str() == "GET" {
+            let shown = *head;
+            if let Some(at) = SLOWLY.iter().position(|step| *step == shown) {
+                *head = SLOWLY.get(at + 1).copied().unwrap_or("accepted1");
+            }
+            let shown = match shown {
+                shown if shown.is_empty() || shown.starts_with("bad") => return bad(),
+                shown if shown.starts_with("slow") => "draft123",
+                shown => shown,
+            };
+            return ResponseTemplate::new(200)
+                .set_body_json(json!({ "number": 7, "state": "open", "head": { "sha": shown } }));
+        }
+        match self.1 {
+            Then::Lands => {
+                *head = "accepted1";
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+            Then::LandsSlowly => {
+                *head = SLOWLY[0];
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+            Then::LandsUnsaid => {
+                *head = "accepted1";
+                bad()
+            }
+            Then::PushedBefore | Then::PushedMeanwhile => {
+                *head = "pushed1";
+                ResponseTemplate::new(422)
+                    .set_body_json(json!({ "message": "Update is not a fast forward" }))
+            }
+            Then::Fails => bad(),
+            Then::Gone => {
+                *head = "";
+                bad()
+            }
+        }
+    }
+}
+
+/// GitHub takes `files` as one commit, `accepted1`, in alice's name on the
+/// head `draft123` and nothing else, and moves the branch only on from there.
+async fn takes_a_draft(server: &MockServer, files: &[(&str, &str)], then: Then) {
+    let token = || header("authorization", "Bearer person-token-dummy");
+    let made = |sha: &str| ResponseTemplate::new(201).set_body_json(json!({ "sha": sha }));
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/git/commits/draft123")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "tree": { "sha": "tree-of-head" } })),
+        )
+        .mount(server)
+        .await;
+    let tree: Vec<_> = files
+        .iter()
+        .map(|(path, text)| {
+            json!({ "path": path, "mode": "100644", "type": "blob", "content": text })
+        })
+        .collect();
+    let mut tree = tree;
+    tree.sort_by_key(|file| file["path"].as_str().map(str::to_owned));
+    Mock::given(method("POST"))
+        .and(path(format!("{REPO}/git/trees")))
+        .and(token())
+        .and(wiremock::matchers::body_json(
+            json!({ "base_tree": "tree-of-head", "tree": tree }),
+        ))
+        .respond_with(made("tree-of-draft"))
+        .expect(1)
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{REPO}/git/commits")))
+        .and(token())
+        .and(wiremock::matchers::body_json(json!({
+            "message": "Tenir's draft of workloads/growth/notes, accepted with tenir accept",
+            "tree": "tree-of-draft", "parents": ["draft123"],
+            "author": alice(), "committer": alice() })))
+        .respond_with(made("accepted1"))
+        .expect(1)
+        .mount(server)
+        .await;
+    let head = if then == Then::PushedBefore {
+        "pushed1"
+    } else {
+        "draft123"
+    };
+    let branch = Branch(std::sync::Arc::new(std::sync::Mutex::new(head)), then);
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/pulls/7")))
+        .respond_with(branch.clone())
+        .with_priority(1)
+        .mount(server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(format!("{REPO}/git/refs/heads/declare/growth/notes")))
+        .and(token())
+        .and(wiremock::matchers::body_json(
+            json!({ "sha": "accepted1", "force": false }),
+        ))
+        .respond_with(branch)
+        // What fails is asked for again.
+        .expect(if then == Then::PushedBefore {
+            0..=0
+        } else {
+            1..=4
+        })
+        .named("moving the branch")
+        .mount(server)
+        .await;
+}
+
+/// No draft is committed.
+async fn no_commit(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path(format!("{REPO}/git/commits")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "sha": "x" })))
+        .expect(0)
+        .named("committing a draft")
+        .mount(server)
+        .await;
+}
+
+/// The draft is committed on the head that was read and checked, or not at
+/// all: a push in between stops `tenir accept`, for a task too.
+#[tokio::test]
+async fn accept_commits_the_draft_only_on_the_head_that_it_read() {
+    let files = [
+        (NOTES, "kind: Workload\nteam: growth\n# drafted\n"),
+        (SAYS, "goal: Say it\n"),
+    ];
+    for then in [
+        Then::PushedBefore,
+        Then::PushedMeanwhile,
+        Then::LandsUnsaid,
+        Then::Fails,
+        Then::Gone,
+    ] {
+        let server = MockServer::start().await;
+        declarations(&server, json!([])).await;
+        declared(&server).await;
+        let comments = json!([card("tenir-dev[bot]", false)]);
+        Mock::given(method("GET"))
+            .and(path(format!("{REPO}/issues/7/comments")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comments))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        takes_a_draft(&server, &files, then).await;
+        Mock::given(method("GET"))
+            .and(path(format!("{REPO}/commits/accepted1/check-runs")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "check_runs": [] })))
+            .mount(&server)
+            .await;
+        no_merge(&server, "PR_seven", "merging pull request #7").await;
+        let said = accept(&server, &notes(Some(424242))).await.unwrap_err();
+        let words = match then {
+            Then::Lands | Then::LandsSlowly => unreachable!(),
+            Then::PushedBefore | Then::PushedMeanwhile => {
+                "pull request #7 changed while it was being accepted, so nothing is merged: read what changed there and what Tenir says of it now, then accept again"
+            }
+            // It landed all the same.
+            Then::LandsUnsaid => {
+                "pull request #7 cannot be merged: Tenir's draft is committed to it in your name, it is approved, and waits on the gate: run tenir accept again once the gate has passed"
+            }
+            Then::Fails => {
+                "GitHub answered 502 Bad Gateway. Nothing is committed, approved or merged: accept again, and it goes on from there"
+            }
+            Then::Gone => {
+                "GitHub answered 502 Bad Gateway, so whether Tenir's draft is committed to pull request #7 is not known: accept again, and it goes on from there"
+            }
+        };
+        assert_eq!(said.to_string(), words);
+    }
+}
+
+/// The approval names the head that was read. Where somebody pushed since,
+/// GitHub refuses it or keeps it on that commit, and `tenir accept` stops.
+#[tokio::test]
+async fn accept_approves_only_the_head_that_it_read() {
+    for answer in [
+        ResponseTemplate::new(422).set_body_json(json!({ "message": "Unprocessable Entity",
+            "errors": ["Commit is not part of the pull request"] })),
+        ResponseTemplate::new(200).set_body_json(json!({ "commit_id": "draft123" })),
+    ] {
+        let server = MockServer::start().await;
+        let passed = json!([{ "status": "completed", "conclusion": "success",
+            "app": { "id": 424242, "slug": "tenir-verify" } }]);
+        declarations(&server, passed).await;
+        Mock::given(method("POST"))
+            .and(path(format!("{REPO}/pulls/7/reviews")))
+            .and(body_partial_json(
+                json!({ "commit_id": "draft123", "event": "APPROVE" }),
+            ))
+            .respond_with(answer)
+            .with_priority(1)
+            .expect(1)
+            .named("approving the head that was read")
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{REPO}/pulls/7")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "number": 7, "state": "open", "head": { "sha": "pushed1" } })))
+            .mount(&server)
+            .await;
+        no_merge(&server, "PR_seven", "merging pull request #7").await;
+        let said = accept(&server, &notes(Some(424242))).await.unwrap_err();
+        assert!(
+            said.to_string()
+                .starts_with("pull request #7 changed while it was being accepted"),
+            "{said}"
+        );
+    }
+}
+
+/// A card of another workload says nothing of this one: nothing is committed
+/// nor approved on it, where the folder of a carded task got another name and
+/// where the pull request holds two tasks.
+#[tokio::test]
+async fn accept_takes_no_card_of_another_workload() {
+    let (new, other) = (
+        "workloads/growth/notes/workload.yaml",
+        "workloads/growth/memo/workload.yaml",
+    );
+    let file = "kind: Workload\nteam: growth\ntype: task\n";
+    for changed in [
+        json!([{ "filename": new, "previous_filename": other, "status": "renamed" }]),
+        json!([{ "filename": other }, { "filename": new }]),
+    ] {
+        let server = MockServer::start().await;
+        declarations(&server, json!([])).await;
+        declared(&server).await;
+        let draft = tenir_githost::drafted::Draft {
+            on: Revision("a".repeat(40)),
+            files: [(other.to_owned(), file.into())].into(),
+        };
+        let body = format!("The card.\n\n{}", draft.section().unwrap());
+        let card = comment(1, "tenir-dev[bot]", &body, false);
+        for (at, answer) in [
+            ("/issues/7/comments", json!([card])),
+            ("/pulls/7/files", changed),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("{REPO}{at}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+        no_commit(&server).await;
+        Mock::given(method("POST"))
+            .and(path(format!("{REPO}/pulls/7/reviews")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .with_priority(1)
+            .expect(0)
+            .named("approving pull request #7")
+            .mount(&server)
+            .await;
+        let said = accept(&server, &notes(Some(424242))).await.unwrap_err();
+        assert_eq!(
+            said.to_string(),
+            "Tenir's card on pull request #7 is of another workload, not of `growth/notes` with the folder and the type that it has now, and nothing is accepted on it. Tenir posts a card for one workload of a pull request: wait for the one of this, read it, then accept again, or give this one a pull request of its own"
+        );
+    }
+}
+
 /// `tenir accept` commits Tenir's draft, in alice's name, onto her own
 /// pull request, from the latest card that the charter's bot wrote and
 /// nobody edited; then the new head waits on the gate.
 #[tokio::test]
 async fn accept_commits_tenir_s_draft_in_the_person_s_name() {
-    use base64::Engine as _;
     let server = MockServer::start().await;
     declarations(&server, json!([])).await;
     declared(&server).await;
@@ -1046,35 +1373,11 @@ async fn accept_commits_tenir_s_draft_in_the_person_s_name() {
         .with_priority(1)
         .mount(&server)
         .await;
-    let encode = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
-    Mock::given(method("PUT"))
-        .and(path(format!(
-            "{REPO}/contents/workloads/growth/notes/scenarios/says/scenario.yaml"
-        )))
-        .and(header("authorization", "Bearer person-token-dummy"))
-        .and(body_partial_json(json!({
-            "branch": "declare/growth/notes", "content": encode("goal: Say it\n"),
-            "author": alice(), "committer": alice() })))
-        .respond_with(
-            ResponseTemplate::new(201).set_body_json(json!({ "commit": { "sha": "scenario1" } })),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("PUT"))
-        .and(path(format!(
-            "{REPO}/contents/workloads/growth/notes/workload.yaml"
-        )))
-        .and(body_partial_json(json!({
-            "branch": "declare/growth/notes", "sha": "declared-blob",
-            "content": encode("kind: Workload\nteam: growth\n# drafted\n"),
-            "author": alice() })))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({ "commit": { "sha": "accepted1" } })),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
+    let files = [
+        (NOTES, "kind: Workload\nteam: growth\n# drafted\n"),
+        (SAYS, "goal: Say it\n"),
+    ];
+    takes_a_draft(&server, &files, Then::Lands).await;
     Mock::given(method("GET"))
         .and(path(format!("{REPO}/commits/accepted1/check-runs")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "check_runs": [] })))
@@ -1136,12 +1439,7 @@ async fn accept_stops_when_the_image_at_the_head_is_not_the_card_s() {
         .with_priority(1)
         .mount(&server)
         .await;
-    Mock::given(method("PUT"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-        .expect(0)
-        .named("committing a draft")
-        .mount(&server)
-        .await;
+    no_commit(&server).await;
     no_merge(&server, "PR_seven", "merging pull request #7").await;
     let error = accept(&server, &notes(Some(424242)))
         .await
@@ -1158,6 +1456,336 @@ async fn accept_stops_when_the_image_at_the_head_is_not_the_card_s() {
         error.contains("Tenir posts a new card for the image at the head"),
         "{error}"
     );
+}
+
+const NOTES: &str = "workloads/growth/notes/workload.yaml";
+const SAYS: &str = "workloads/growth/notes/scenarios/says/scenario.yaml";
+const HELPER: &str = "workloads/growth/helper/workload.yaml";
+const TASK: &str =
+    "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/helper:1.0\n";
+
+/// A model's file whose longest prompt has so many tokens.
+fn model(prompt: u32) -> String {
+    format!(
+        "kind: Workload\nversion: v1alpha1\ntype: model\nteam: growth\nmodel:\n  source: hf://x/y\nserve:\n  callers: [growth/triage]\ntraffic:\n  chat:\n    shape: {{ prompt: {prompt}, output: 300 }}\n    slo: {{ ttft: 1s, tpot: 50ms, goodput: 99% }}\n"
+    )
+}
+
+fn scenario(says: &str) -> String {
+    format!(
+        "kind: Scenario\nversion: v1alpha1\nmessages:\n  - {{ role: user, content: \"{says}\" }}\ncheck: {{ output: \"(?i)token\" }}\n"
+    )
+}
+
+/// A comment of `by`, edited since or not.
+fn comment(id: u64, by: &str, body: &str, edited: bool) -> serde_json::Value {
+    let at = "2026-11-21T09:00:00Z";
+    json!({ "id": id, "user": { "login": by }, "body": body, "created_at": at,
+        "updated_at": if edited { "2026-11-21T10:00:00Z" } else { at } })
+}
+
+/// Tenir's card of `file`, made from the head `aaaa…`.
+fn model_card(id: u64, file: &str) -> serde_json::Value {
+    let draft = tenir_githost::drafted::Draft {
+        on: Revision("a".repeat(40)),
+        files: [(NOTES.to_owned(), file.as_bytes().to_vec())].into(),
+    };
+    let body = format!("The card.\n\n{}", draft.section().unwrap());
+    comment(id, "tenir-dev[bot]", &body, false)
+}
+
+/// alice's pull request #7 with a model, whose gate has passed.
+struct Declares {
+    /// The comments as `tenir accept` first reads them, and then again.
+    comments: serde_json::Value,
+    again: Option<serde_json::Value>,
+    /// The files that it changes, as GitHub lists them.
+    changed: Vec<serde_json::Value>,
+    /// What each revision holds.
+    draft_on: Vec<(&'static str, String)>,
+    head: Vec<(&'static str, String)>,
+    main: Vec<(&'static str, String)>,
+    /// The head as it is read right before the merge.
+    head_then: &'static str,
+}
+
+impl Declares {
+    /// With `comments`, the file that the card drafted, and one scenario.
+    fn new(comments: serde_json::Value) -> Self {
+        let files = |prompt| vec![(NOTES, model(prompt)), (SAYS, scenario("Reset it"))];
+        Self {
+            comments,
+            again: None,
+            changed: vec![json!({ "filename": NOTES }), json!({ "filename": SAYS })],
+            draft_on: files(1000),
+            head: files(2000),
+            main: Vec::new(),
+            head_then: "draft123",
+        }
+    }
+
+    async fn mount(&self, server: &MockServer) {
+        use base64::Engine as _;
+        declarations(
+            server,
+            json!([{ "status": "completed", "conclusion": "success",
+                "app": { "id": 424242, "slug": "tenir-verify" } }]),
+        )
+        .await;
+        let comments = |comments: &serde_json::Value| {
+            Mock::given(method("GET"))
+                .and(path(format!("{REPO}/issues/7/comments")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(comments))
+        };
+        if let Some(again) = &self.again {
+            let first = comments(&self.comments).with_priority(1);
+            first.up_to_n_times(1).mount(server).await;
+            comments(again).with_priority(2).mount(server).await;
+        } else {
+            let all = comments(&self.comments).with_priority(1);
+            all.mount(server).await;
+        }
+        // In pages of a hundred.
+        for (n, page) in self.changed.chunks(100).enumerate() {
+            Mock::given(method("GET"))
+                .and(path(format!("{REPO}/pulls/7/files")))
+                .and(query_param("page", (n + 1).to_string()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                .with_priority(1)
+                .mount(server)
+                .await;
+        }
+        // At the approval, and then before the merge.
+        for (head, times) in [("draft123", 1), (self.head_then, u64::MAX)] {
+            Mock::given(method("GET"))
+                .and(path(format!("{REPO}/pulls/7")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "number": 7, "state": "open", "head": { "sha": head } })))
+                .up_to_n_times(times)
+                .mount(server)
+                .await;
+        }
+        for (at, files) in [
+            ("a".repeat(40), &self.draft_on),
+            ("draft123".to_owned(), &self.head),
+            ("main".to_owned(), &self.main),
+        ] {
+            let tree: Vec<_> = files
+                .iter()
+                .map(|(path, text)| json!({ "path": path, "type": "blob", "size": text.len() }))
+                .collect();
+            Mock::given(method("GET"))
+                .and(path(format!("{REPO}/git/trees/{at}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "tree": tree })))
+                .mount(server)
+                .await;
+            for (file, text) in files {
+                Mock::given(method("GET"))
+                    .and(path(format!("{REPO}/contents/{file}")))
+                    .and(query_param("ref", at.as_str()))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "content": base64::engine::general_purpose::STANDARD.encode(text),
+                        "sha": "blob" })))
+                    .mount(server)
+                    .await;
+            }
+        }
+        no_commit(server).await;
+    }
+
+    async fn is_accepted(&self) {
+        let server = MockServer::start().await;
+        self.mount(&server).await;
+        merge_at(&server, "draft123").await;
+        assert_eq!(accept(&server, &notes(Some(424242))).await.unwrap(), 7);
+        let said = std::sync::Mutex::new(Vec::new());
+        let server = MockServer::start().await;
+        self.mount(&server).await;
+        merge_at(&server, "draft123").await;
+        accept_waiting(&server, &said, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+
+    /// It commits nothing and merges nothing, though the gate has passed,
+    /// whether or not it waits for the gate, and says `why`.
+    async fn is_refused(&self, why: &str) {
+        for waits in [false, true] {
+            let server = MockServer::start().await;
+            self.mount(&server).await;
+            no_merge(&server, "PR_seven", "merging pull request #7").await;
+            let refused = if waits {
+                let said = std::sync::Mutex::new(Vec::new());
+                accept_waiting(&server, &said, std::time::Duration::from_secs(5))
+                    .await
+                    .unwrap_err()
+            } else {
+                accept(&server, &notes(Some(424242))).await.unwrap_err()
+            };
+            assert!(refused.to_string().contains(why), "{refused}");
+        }
+    }
+}
+
+const TENIR: &str = "tenir-dev[bot]";
+const CANNOT: &str = "It does not fit.\n\n<!-- tenir:model cannot -->";
+
+/// A model is accepted only on Tenir's newest answer, which is a card that
+/// nobody edited.
+#[tokio::test]
+async fn accept_takes_a_model_only_on_the_newest_answer() {
+    let card = model_card(1, &model(2000));
+    Declares::new(json!([card])).is_accepted().await;
+    // What anyone else says of it stops nothing.
+    Declares::new(json!([card, comment(2, "mallory", CANNOT, false)]))
+        .is_accepted()
+        .await;
+
+    let asks = "Only your team can say the rest.\n\n<!-- tenir:model asks traffic -->";
+    let not_a_card = "Tenir's newest answer on pull request #7 is not a card";
+    for answer in [CANNOT, asks] {
+        let answer = comment(2, TENIR, answer, false);
+        let after = Declares::new(json!([card, answer]));
+        after.is_refused(not_a_card).await;
+        Declares::new(json!([answer])).is_refused(not_a_card).await;
+    }
+    Declares::new(json!([]))
+        .is_refused("Tenir has posted no card on pull request #7 yet")
+        .await;
+
+    // Whatever somebody made of the refusal after the card, its marks too.
+    let edited = "Tenir's newest answer on pull request #7 was edited after Tenir posted it";
+    for body in [CANNOT, "All fine."] {
+        Declares::new(json!([card, comment(2, TENIR, body, true)]))
+            .is_refused(edited)
+            .await;
+    }
+    let mut touched = card.clone();
+    touched["updated_at"] = json!("2026-11-21T10:00:00Z");
+    Declares::new(json!([touched])).is_refused(edited).await;
+    // An older one that was edited says nothing of the card after it.
+    let after = model_card(2, &model(2000));
+    Declares::new(json!([comment(1, TENIR, CANNOT, true), after]))
+        .is_accepted()
+        .await;
+
+    // A card whose draft cannot be read back holds nothing to accept.
+    let none = "The card.\n\n<!-- tenir:declaration drafted -->\n";
+    Declares::new(json!([comment(1, TENIR, none, false)]))
+        .is_refused("Tenir's card on pull request #7 holds no draft that can be read back")
+        .await;
+}
+
+/// The card is of every file in the model's folder.
+#[tokio::test]
+async fn accept_takes_a_model_only_with_the_files_of_its_card() {
+    let declares = || Declares::new(json!([model_card(1, &model(2000))]));
+    let changed = |path: &str| format!("{path} changed after the card. Wait for Tenir's answer");
+
+    let mut other = declares();
+    other.head[0].1 = model(300_000);
+    other.is_refused(&changed(NOTES)).await;
+    let mut other = declares();
+    other.head[1].1 = scenario("Something else");
+    other.is_refused(&changed(SAYS)).await;
+    let mut added = declares();
+    added.draft_on.pop();
+    added.is_refused(&changed(SAYS)).await;
+    let mut removed = declares();
+    removed.head.pop();
+    removed.is_refused(&changed(SAYS)).await;
+
+    // One that cannot be read promises no answer.
+    let mut broken = declares();
+    broken.head[0].1 = model(2000).replace("prompt: 2000", "prompt: many");
+    broken
+        .is_refused("a file on pull request #7 does not read: workloads/growth/notes/workload.yaml: traffic.chat.shape.prompt:")
+        .await;
+    // By its line `type: model`, or by what Tenir said of it before.
+    for text in ["type: model\n: [\n", "type model\n: [\n"] {
+        broken.head[0].1 = text.to_owned();
+        broken
+            .is_refused("Tenir makes none while one does not read: mend it in the pull request")
+            .await;
+    }
+}
+
+/// A model comes alone, whichever workload is named and whatever Tenir said
+/// of it.
+#[tokio::test]
+async fn accept_takes_a_model_only_by_itself() {
+    let card = json!([model_card(1, &model(2000))]);
+    let words = "pull request #7 changes `growth/notes` and `growth/helper`, and a model is answered and accepted by itself, on a card of its own: give each of them its own pull request";
+    let beside = |text: &str| {
+        let mut two = Declares::new(card.clone());
+        two.head.push((HELPER, text.to_owned()));
+        two.changed.push(json!({ "filename": HELPER }));
+        two
+    };
+    beside(TASK).is_refused(words).await;
+    // The model is the other one.
+    let mut two = beside(&model(2000));
+    two.head[0].1 = TASK.to_owned();
+    let words = "pull request #7 changes `growth/helper` and `growth/notes`, and a model";
+    two.is_refused(words).await;
+    // It is taken out, or it moved out of its folder.
+    let mut gone = Declares::new(json!([]));
+    gone.head[0].1 = TASK.to_owned();
+    gone.main = vec![(HELPER, model(2000))];
+    gone.changed.push(json!({ "filename": HELPER }));
+    gone.is_refused(words).await;
+    gone.changed.pop();
+    gone.changed[0] = json!({ "filename": NOTES, "previous_filename": HELPER });
+    gone.is_refused(words).await;
+    // It is on the second page of what the pull request changes.
+    let mut far = beside(&model(2000));
+    far.head[0].1 = TASK.to_owned();
+    let docs = (0..150).map(|n| json!({ "filename": format!("docs/{n}.md") }));
+    far.changed.splice(1..1, docs);
+    far.is_refused(words).await;
+
+    // GitHub lists no more than three thousand of them.
+    let docs = (0..2999).map(|n| json!({ "filename": format!("docs/{n}.md") }));
+    let mut many = Declares::new(card.clone());
+    many.changed.splice(1.., docs);
+    many.is_refused("pull request #7 changes 3000 files or more, more than GitHub lists")
+        .await;
+
+    // Two tasks are none of this.
+    let mut tasks = Declares::new(json!([]));
+    tasks.head[0].1 = TASK.to_owned();
+    tasks.head.push((HELPER, TASK.to_owned()));
+    tasks.changed.push(json!({ "filename": HELPER }));
+    tasks.is_accepted().await;
+}
+
+/// While the gate judged it, Tenir found that it cannot be served, or
+/// somebody pushed: nothing is merged.
+#[tokio::test]
+async fn accept_reads_the_newest_answer_and_the_head_again_before_it_merges() {
+    let card = model_card(1, &model(2000));
+    let again =
+        "Tenir answered again on pull request #7 while it was being accepted, so nothing is merged";
+    let mut edited = card.clone();
+    edited["updated_at"] = json!("2026-11-21T10:00:00Z");
+    for now in [
+        json!([card, comment(2, TENIR, CANNOT, false)]),
+        json!([card, model_card(2, &model(3000))]),
+        json!([edited]),
+    ] {
+        let mut answered = Declares::new(json!([card]));
+        answered.again = Some(now);
+        answered.is_refused(again).await;
+    }
+    // The same card once more says nothing new.
+    let mut same = Declares::new(json!([card]));
+    same.again = Some(json!([card, model_card(2, &model(2000))]));
+    same.is_accepted().await;
+    let mut pushed = Declares::new(json!([card]));
+    pushed.head_then = "pushed1";
+    pushed
+        .is_refused("pull request #7 changed while it was being accepted, so nothing is merged")
+        .await;
 }
 
 /// A card that only someone other than the charter's bot wrote gives
@@ -1183,12 +1811,7 @@ async fn accept_takes_no_draft_from_anyone_else_s_comment_or_an_edited_card() {
             .with_priority(1)
             .mount(&server)
             .await;
-        Mock::given(method("PUT"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-            .expect(0)
-            .named("committing a draft")
-            .mount(&server)
-            .await;
+        no_commit(&server).await;
         no_merge(&server, "PR_seven", "merging pull request #7").await;
         let error = accept(&server, &notes(Some(424242))).await.unwrap_err();
         if refused {
@@ -1316,6 +1939,9 @@ async fn comments_say_who_wrote_them_as_they_stand() {
             ("tenir-dev[bot]", "Tenir wrote this."),
         ]
     );
+    let posted: Vec<_> = comments.iter().map(|c| c.posted_by.as_deref()).collect();
+    let bot = Some("tenir-dev[bot]");
+    assert_eq!(posted, [None, None, None, None, bot, bot, Some("avery")]);
 }
 
 /// Every page of comments is read, one request for each hundred: 250
@@ -1608,7 +2234,11 @@ async fn accept_waiting(
 /// name: the new head is `accepted1`, whose checks are `runs` in turn, the
 /// last of them from then on.
 async fn drafted(server: &MockServer, runs: &[serde_json::Value]) {
-    use base64::Engine as _;
+    drafted_and(server, runs, Then::Lands).await;
+}
+
+/// [`drafted`], with what becomes of the branch then.
+async fn drafted_and(server: &MockServer, runs: &[serde_json::Value], then: Then) {
     declarations(server, json!([])).await;
     declared(server).await;
     Mock::given(method("GET"))
@@ -1619,33 +2249,11 @@ async fn drafted(server: &MockServer, runs: &[serde_json::Value]) {
         .with_priority(1)
         .mount(server)
         .await;
-    let encode = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
-    for (file, content, commit) in [
-        (
-            "scenarios/says/scenario.yaml",
-            "goal: Say it\n",
-            "scenario1",
-        ),
-        (
-            "workload.yaml",
-            "kind: Workload\nteam: growth\n# drafted\n",
-            "accepted1",
-        ),
-    ] {
-        Mock::given(method("PUT"))
-            .and(path(format!(
-                "{REPO}/contents/workloads/growth/notes/{file}"
-            )))
-            .and(body_partial_json(
-                json!({ "branch": "declare/growth/notes", "content": encode(content) }),
-            ))
-            .respond_with(
-                ResponseTemplate::new(201).set_body_json(json!({ "commit": { "sha": commit } })),
-            )
-            .expect(1)
-            .mount(server)
-            .await;
-    }
+    let files = [
+        (NOTES, "kind: Workload\nteam: growth\n# drafted\n"),
+        (SAYS, "goal: Say it\n"),
+    ];
+    takes_a_draft(server, &files, then).await;
     checks_in_turn(server, "accepted1", runs).await;
 }
 
@@ -2036,6 +2644,7 @@ fn made(base: &str) -> tenir_githost::ChangeStatus {
         gate: Gate::Pending,
         approvals: Vec::new(),
         paths: Vec::new(),
+        moved_from: Vec::new(),
         merged_at: None,
     }
 }
@@ -2466,4 +3075,329 @@ async fn accept_stops_when_main_moved_in_the_charter_or_in_what_the_card_says() 
             assert_eq!(accepted.unwrap(), 7, "{moved}");
         }
     }
+}
+
+/// A name in the record goes into a URL part by part, as it is written.
+#[tokio::test]
+async fn a_path_is_read_whatever_is_in_its_name() {
+    for name in ["le café", "a b", "c#", "why?", "50%", "a%20b", "a&b=c+d"] {
+        let server = MockServer::start().await;
+        whoami(&server).await;
+        let file = format!("workloads/growth/notes/scenarios/{name}/scenario.yaml");
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "content": base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD, name), "sha": "blob" })),
+            )
+            .mount(&server)
+            .await;
+        let api = server.uri();
+        let read = tenir_githost::github::read_as_person(
+            &api,
+            "acme",
+            "record",
+            "person-token-dummy",
+            &file,
+        );
+        assert_eq!(read.await.unwrap(), Some(name.into()));
+        let asked = server.received_requests().await.unwrap();
+        let url = &asked[0].url;
+        assert_eq!(url.query(), Some("ref=main"), "{url}");
+        assert_eq!(url.fragment(), None, "{url}");
+        let parts: Vec<_> = url.path_segments().unwrap().collect();
+        assert_eq!(parts.len(), 10, "{url}");
+        let mut encoded = String::new();
+        for byte in name.bytes() {
+            if byte.is_ascii_alphanumeric() {
+                encoded.push(char::from(byte));
+            } else {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        assert_eq!(parts[8], encoded);
+    }
+}
+
+/// An error of GitHub's in the middle of accepting says what is done already
+/// and what to do, and quotes no page of a server's.
+#[tokio::test]
+async fn accept_says_what_is_done_when_github_fails() {
+    let page = "<html>\n<h1>Bad Gateway</h1>\n</html>";
+    let bad = || ResponseTemplate::new(502).set_body_string(page);
+    let forbids = || {
+        ResponseTemplate::new(403)
+            .set_body_json(json!({ "message": "Resource not accessible by personal access token" }))
+    };
+    let none = "Nothing is committed, approved or merged";
+    let committed = "On pull request #7, Tenir's draft is committed to it in your name";
+    let again = "accept again, and it goes on from there";
+    let first = "GitHub refuses it as it is, so put that right first, then accept again";
+    let no = "GitHub answered 403 Forbidden: Resource not accessible by personal access token";
+    let gone = "GitHub answered 502 Bad Gateway";
+    let checks = "/commits/accepted1/check-runs";
+    for (fails, answer, approved, words) in [
+        (
+            "/issues/7/comments",
+            bad(),
+            false,
+            format!("{gone}. {none}: {again}"),
+        ),
+        (
+            "/issues/7/comments",
+            forbids(),
+            false,
+            format!("{no}. {none}: {first}"),
+        ),
+        (
+            "/pulls/7/reviews",
+            bad(),
+            false,
+            format!(
+                "{gone}. {committed}, whether your approval is given is not known, and nothing is merged: {again}"
+            ),
+        ),
+        (
+            "/pulls/7/reviews",
+            forbids(),
+            false,
+            format!("{no}. {committed}, and nothing is merged: {first}"),
+        ),
+        (
+            checks,
+            bad(),
+            true,
+            format!("{gone}. {committed}, your approval is given, and nothing is merged: {again}"),
+        ),
+    ] {
+        for waits in [false, true] {
+            let server = MockServer::start().await;
+            drafted_but(&server, fails).await;
+            if approved {
+                Mock::given(method("POST"))
+                    .and(path(format!("{REPO}/pulls/7/reviews")))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+                    .with_priority(1)
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(path(format!("{REPO}{fails}")))
+                .respond_with(answer.clone())
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let refused = if waits {
+                let said = std::sync::Mutex::new(Vec::new());
+                accept_waiting(&server, &said, std::time::Duration::from_secs(5))
+                    .await
+                    .unwrap_err()
+            } else {
+                accept(&server, &notes(Some(424242))).await.unwrap_err()
+            };
+            assert_eq!(refused.to_string(), words);
+        }
+    }
+    // The gate's app is read before anything is committed.
+    let server = MockServer::start().await;
+    declarations(&server, json!([])).await;
+    Mock::given(path(format!(
+        "{REPO}/actions/variables/TENIR_VERIFY_APP_ID"
+    )))
+    .respond_with(bad())
+    .mount(&server)
+    .await;
+    let said = accept(&server, &notes(None)).await.unwrap_err();
+    assert_eq!(said.to_string(), format!("{gone}. {none}: {again}"));
+
+    // Main is brought in already.
+    let server = MockServer::start().await;
+    declarations(&server, json!([])).await;
+    behind(&server, 2).await;
+    let brought = json!({ "number": 7, "state": "open", "head": { "sha": "merged456" } });
+    for (asked, at, answer) in [
+        ("PUT", "/pulls/7/update-branch", json!({})),
+        ("GET", "/pulls/7", brought),
+        ("POST", "/issues/7/comments", json!({})),
+    ] {
+        Mock::given(method(asked))
+            .and(path(format!("{REPO}{at}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/issues/7/comments")))
+        .respond_with(bad())
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let said = accept(&server, &notes(Some(424242))).await.unwrap_err();
+    assert_eq!(
+        said.to_string(),
+        format!(
+            "{gone}. On pull request #7, main is brought into it, and nothing is merged: {again}"
+        )
+    );
+
+    // GitHub took it on, and fails before it shows it.
+    let server = MockServer::start().await;
+    declarations(&server, json!([])).await;
+    behind(&server, 2).await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{REPO}/pulls/7/update-branch")))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/pulls/7")))
+        .respond_with(bad())
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let said = accept(&server, &notes(Some(424242))).await.unwrap_err();
+    assert_eq!(
+        said.to_string(),
+        format!(
+            "{gone}. On pull request #7, whether main is brought into it is not known, and nothing is merged: {again}"
+        )
+    );
+
+    // The answer to that was lost.
+    let server = MockServer::start().await;
+    declarations(&server, json!([])).await;
+    behind(&server, 2).await;
+    Mock::given(path(format!("{REPO}/pulls/7/update-branch")))
+        .respond_with(bad())
+        .mount(&server)
+        .await;
+    let said = accept(&server, &notes(Some(424242))).await.unwrap_err();
+    assert_eq!(
+        said.to_string(),
+        format!("{gone}, so whether main is brought into pull request #7 is not known: {again}")
+    );
+
+    // GitHub's own commands never answer.
+    let acceptance = notes(Some(424242));
+    let gone = tenir_githost::github::accept_as_person(
+        "http://127.0.0.1:1",
+        "acme",
+        "record",
+        "person-token-dummy",
+        &acceptance,
+    );
+    let said = gone.await.unwrap_err().to_string();
+    assert!(said.starts_with("GitHub gave no answer: "), "{said}");
+    assert!(said.ends_with(&format!(". {none}: {again}")), "{said}");
+}
+
+/// The approval waits until the pull request shows the draft's commit: a read
+/// that fails before that does not stand for it.
+#[tokio::test]
+async fn the_approval_waits_for_the_draft_on_the_pull_request() {
+    let server = MockServer::start().await;
+    drafted_and(&server, &[json!([])], Then::LandsSlowly).await;
+    let refused = accept(&server, &notes(Some(424242))).await.unwrap_err();
+    assert!(refused.to_string().contains("it is approved"), "{refused}");
+    let asked = server.received_requests().await.unwrap();
+    let at = |verb: &str, end: &str| {
+        let is = |r: &wiremock::Request| r.method.as_str() == verb && r.url.path().ends_with(end);
+        asked.iter().position(is).unwrap()
+    };
+    let (committed, approved) = (
+        at("PATCH", "/heads/declare/growth/notes"),
+        at("POST", "/pulls/7/reviews"),
+    );
+    let reads = asked[committed..approved]
+        .iter()
+        .filter(|r| r.url.path().ends_with("/pulls/7"))
+        .count();
+    assert_eq!(reads, SLOWLY.len() + 1);
+}
+
+/// [`drafted`], where `path` is left for the test to answer.
+async fn drafted_but(server: &MockServer, path_of_the_test: &str) {
+    let checks = path_of_the_test.ends_with("/check-runs");
+    let runs = if checks { vec![] } else { vec![json!([])] };
+    drafted(server, &runs).await;
+    if path_of_the_test == "/issues/7/comments" {
+        // Nothing gets as far as a commit.
+        server.reset().await;
+        declarations(server, json!([])).await;
+    }
+}
+
+/// A merge that GitHub gave no answer to may have been made.
+#[tokio::test]
+async fn accept_does_not_say_that_nothing_is_merged_when_it_cannot_know() {
+    let passed = json!([{ "status": "completed", "conclusion": "success",
+        "app": { "id": 424242, "slug": "tenir-verify" } }]);
+    let server = MockServer::start().await;
+    declarations(&server, passed.clone()).await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(504).set_body_string("<html></html>"))
+        .mount(&server)
+        .await;
+    let said = accept(&server, &notes(Some(424242))).await.unwrap_err();
+    assert_eq!(
+        said.to_string(),
+        "GitHub answered 504 Gateway Timeout, so whether pull request #7 is merged is not known: look at it there, and accept again if it is still open"
+    );
+
+    // Where it was made, it is accepted.
+    let server = MockServer::start().await;
+    declarations(&server, passed.clone()).await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/pulls/7")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 7, "state": "closed", "merged": true, "head": { "sha": "draft123" } })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(504).set_body_string("<html></html>"))
+        .mount(&server)
+        .await;
+    accept(&server, &notes(Some(424242))).await.unwrap();
+
+    // One that it refuses since the head moved says so, for a task too.
+    let server = MockServer::start().await;
+    declarations(&server, passed).await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/pulls/7")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "number": 7, "state": "open", "head": { "sha": "pushed1" } })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "mergePullRequest": null },
+            "errors": [{ "message": "Head branch was modified. Review and try the merge again." }] })))
+        .mount(&server)
+        .await;
+    let said = accept(&server, &notes(Some(424242))).await.unwrap_err();
+    assert!(
+        said.to_string()
+            .contains("pull request #7 changed while it was being accepted"),
+        "{said}"
+    );
+}
+
+/// A model that became a task in the same pull request is accepted as any
+/// task: the card of the model that it was holds nothing of it.
+#[tokio::test]
+async fn accept_takes_a_task_that_was_a_model_on_its_own_card() {
+    let other = "Tenir's card on pull request #7 is of another workload, not of `growth/notes`";
+    let refusal = comment(2, TENIR, CANNOT, false);
+    let mut was = Declares::new(json!([model_card(1, &model(2000)), refusal]));
+    was.head[0].1 = TASK.to_owned();
+    was.is_refused(other).await;
+    was.comments = json!([model_card(1, &model(2000)), refusal, model_card(3, TASK)]);
+    was.is_accepted().await;
+    // And a model is not accepted on the card of the task that it was.
+    let mut was = Declares::new(json!([model_card(1, TASK)]));
+    was.head[0].1 = model(2000);
+    was.is_refused("Tenir has posted no card on pull request #7 yet")
+        .await;
 }

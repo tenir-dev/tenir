@@ -71,7 +71,7 @@ impl Outage {
         let line = (!self.told && lasted + after >= WORTH_A_LINE).then(|| {
             self.told = true;
             format!(
-                "GitHub cannot be read right now ({why}). Nothing is lost: this goes on once it can be, and gives up after {} minutes.",
+                "GitHub cannot be read right now ({why}). Nothing is lost: this goes on once it can be, and gives up after {} minutes at most.",
                 NO_ANSWER_FOR.as_secs() / 60
             )
         });
@@ -120,7 +120,7 @@ mod tests {
         assert_eq!(
             said,
             [
-                "GitHub cannot be read right now (no route to host). Nothing is lost: this goes on once it can be, and gives up after 10 minutes."
+                "GitHub cannot be read right now (no route to host). Nothing is lost: this goes on once it can be, and gives up after 10 minutes at most."
             ]
         );
     }

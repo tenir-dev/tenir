@@ -22,15 +22,15 @@ use tenir_record::RecordPath;
 use tenir_record::values::Timestamp;
 use tokio::sync::Mutex;
 
-use crate::drafted;
+use crate::drafted::{self, Answers, Draft, File, Newest, Touched};
 use crate::gate_look::{FRESH, Look, Seen};
 use crate::gate_run::{AskedRun, GateRun};
 use crate::patience::{Missed, Outage, why_unanswered};
 use crate::person_branch::{self, Start};
 use crate::repo::{Identity, Workdir};
 use crate::{
-    Brought, ChangeRef, ChangeStatus, Comment, Error, Files, Gate, GitHost, NewChange, Revision,
-    State, is_under,
+    Brought, ChangeRef, ChangeStatus, Changed, Comment, Error, Files, Gate, GitHost, NewChange,
+    Revision, State, is_under,
 };
 
 const MAIN: &str = "main";
@@ -312,22 +312,16 @@ impl GitHub {
             .every_page(&format!("{base}/pulls/{number}/reviews"))
             .await?;
         let approvals = approvals(&reviews);
-        let mut paths = Vec::new();
+        let mut changed = Changed::default();
         for page in 1.. {
             let files = self
                 .get(format!(
                     "{base}/pulls/{number}/files?per_page=100&page={page}"
                 ))
                 .await?;
-            let names: Vec<String> = files
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|f| f["filename"].as_str().map(str::to_owned))
-                .collect();
-            let full = names.len() == 100;
-            paths.extend(names);
-            if !full {
+            let files = files.as_array().map(Vec::as_slice).unwrap_or_default();
+            changed.add(files);
+            if files.len() < 100 {
                 break;
             }
         }
@@ -346,11 +340,26 @@ impl GitHub {
             base: Revision(pull["base"]["sha"].as_str().unwrap_or_default().to_owned()),
             gate,
             approvals,
-            paths,
+            paths: changed.paths,
+            moved_from: changed.moved_from,
             merged_at: pull["merged_at"]
                 .as_str()
                 .and_then(|at| Timestamp::parse(at).ok()),
         })
+    }
+}
+
+impl Changed {
+    /// The changed files of a page, as GitHub's REST API lists them.
+    fn add(&mut self, files: &[Value]) {
+        for file in files {
+            let named = |field: &str| file[field].as_str().map(str::to_owned);
+            self.paths.extend(named("filename"));
+            // One that was copied is still where it was.
+            if file["status"] != "copied" {
+                self.moved_from.extend(named("previous_filename"));
+            }
+        }
     }
 }
 
@@ -737,25 +746,9 @@ pub async fn read_as_person(
         .personal_token(token.to_owned())
         .build()
         .map_err(host)?;
-    let found = client
-        .repos(owner, repo)
-        .get_content()
-        .path(path)
-        .r#ref("main")
-        .send()
-        .await;
-    match found {
-        Ok(mut items) => Ok(items
-            .take_items()
-            .into_iter()
-            .next()
-            .and_then(|item| item.decoded_content())
-            .map(String::into_bytes)),
-        Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 404 => {
-            Ok(None)
-        }
-        Err(e) => Err(host(e)),
-    }
+    let base = format!("/repos/{owner}/{repo}");
+    let found = read_at(&client, &base, path, MAIN).await?;
+    Ok(found.map(|(bytes, _)| bytes))
 }
 
 /// The files under `dir` on the main branch, read with a person's own
@@ -830,30 +823,40 @@ fn signed(mut body: Value, signature: Option<&Value>) -> Value {
     body
 }
 
-/// Tenir's latest card among comments of GitHub's REST API: the last
-/// comment with Tenir's mark that the charter's bot wrote and nobody edited
-/// since, the card the keeper reads.
-fn tenir_card<'a>(comments: &'a [Value], bot: &str) -> Option<&'a Value> {
-    comments
-        .iter()
-        .rev()
-        .find(|c| bot_card(c, bot) && !edited(c))
+/// Every comment of a pull request, oldest first, from GitHub's REST API.
+async fn comments_of(client: &Octocrab, base: &str, number: u64) -> Result<Vec<Comment>, Error> {
+    let mut comments = Vec::new();
+    for page in 1.. {
+        let found: Value = client
+            .get(
+                format!("{base}/issues/{number}/comments?per_page=100&page={page}"),
+                None::<&()>,
+            )
+            .await
+            .map_err(host)?;
+        let found = found.as_array().map(Vec::as_slice).unwrap_or_default();
+        comments.extend(found.iter().map(rest_comment));
+        if found.len() < 100 {
+            break;
+        }
+    }
+    Ok(comments)
 }
 
-/// Whether a comment of GitHub's REST API is a card that `bot` posted,
-/// edited since or not.
-fn bot_card(comment: &Value, bot: &str) -> bool {
-    comment["user"]["login"]
-        .as_str()
-        .is_some_and(|login| login.eq_ignore_ascii_case(bot))
-        && comment["body"].as_str().is_some_and(drafted::is_card)
-}
-
-/// Whether a comment of GitHub's REST API was edited after it was posted.
-/// REST names no editor, so where it is read, as by `tenir accept` with
-/// the person's own sign-in, any edit counts.
-fn edited(comment: &Value) -> bool {
-    comment["updated_at"] != comment["created_at"]
+/// A comment of GitHub's REST API. REST names no editor, so where it is read,
+/// as by `tenir accept` with the person's own sign-in, any edit makes the body
+/// nobody's.
+fn rest_comment(comment: &Value) -> Comment {
+    let by = comment["user"]["login"].as_str().unwrap_or_default();
+    let body = comment["body"].as_str().unwrap_or_default();
+    if comment["updated_at"] == comment["created_at"] {
+        return Comment::new(by, body);
+    }
+    Comment {
+        author: String::new(),
+        body: body.to_owned(),
+        posted_by: Some(by.to_owned()),
+    }
 }
 
 /// The GraphQL query for a page of a pull request's comments, oldest
@@ -880,9 +883,11 @@ fn comments_page(data: &Value, number: u64) -> Result<CommentsPage, Error> {
     let comments = nodes
         .iter()
         .filter_map(|c| {
+            let (by, posted_by) = (written_by(c), rest_login(&c["author"]));
             Some(Comment {
-                author: written_by(c),
                 body: c["body"].as_str()?.to_owned(),
+                posted_by: posted_by.filter(|posted_by| *posted_by != by),
+                author: by,
             })
         })
         .collect();
@@ -996,7 +1001,11 @@ pub async fn open_as_person(
         // A file that is there already is changed or deleted by its sha.
         let sha = client
             .get::<Value, _, _>(
-                format!("{base}/contents/{path}?ref={}", change.branch),
+                format!(
+                    "{base}/contents/{}?ref={}",
+                    url_path(path),
+                    url_encoded(&change.branch)
+                ),
                 None::<&()>,
             )
             .await
@@ -1024,7 +1033,7 @@ pub async fn open_as_person(
                     body["sha"] = json!(sha);
                 }
                 let _: Value = once
-                    .put(format!("{base}/contents/{path}"), Some(&body))
+                    .put(format!("{base}/contents/{}", url_path(path)), Some(&body))
                     .await
                     .map_err(host)?;
             }
@@ -1034,7 +1043,7 @@ pub async fn open_as_person(
                 };
                 let _: Value = once
                     .delete(
-                        format!("{base}/contents/{path}"),
+                        format!("{base}/contents/{}", url_path(path)),
                         Some(&signed(
                             json!({
                                 "message": change.title,
@@ -1138,6 +1147,22 @@ fn person_s_client_with(api: &str, token: &str, again: RetryConfig) -> Result<Oc
         .add_retry_config(again)
         .build()
         .map_err(host)
+}
+
+/// A person's two clients: one for what only reads, and one for what changes
+/// something.
+struct Person {
+    reads: Octocrab,
+    once: Octocrab,
+}
+
+impl Person {
+    fn new(api: &str, token: &str) -> Result<Self, Error> {
+        Ok(Self {
+            reads: person_s_client(api, token)?,
+            once: person_s_client_once(api, token)?,
+        })
+    }
 }
 
 /// A pull request that waits for its verdict.
@@ -1320,14 +1345,26 @@ pub async fn accept_as_person(
     token: &str,
     acceptance: &Acceptance<'_>,
 ) -> Result<u64, Error> {
-    let client = person_s_client(api, token)?;
-    let once = person_s_client_once(api, token)?;
-    let signature = signature(&client).await;
+    let person = Person::new(api, token)?;
+    let mut done = Done::default();
+    let accepted = accept_now(&person, owner, repo, acceptance, &mut done).await;
+    accepted.map_err(|e| done.so_far(e))
+}
+
+async fn accept_now(
+    person: &Person,
+    owner: &str,
+    repo: &str,
+    acceptance: &Acceptance<'_>,
+    done: &mut Done,
+) -> Result<u64, Error> {
+    let client = &person.reads;
+    let signature = signature(client).await;
     let base = format!("/repos/{owner}/{repo}");
-    let prepared = prepare(&client, &once, &base, owner, acceptance, signature.as_ref()).await?;
+    let prepared = prepare(person, &base, owner, acceptance, signature.as_ref(), done).await?;
     let number = prepared.number;
     let checks = check_runs(
-        &client,
+        client,
         &base,
         &prepared.head,
         acceptance.check,
@@ -1353,7 +1390,7 @@ pub async fn accept_as_person(
             });
         }
     }
-    merge_prepared(&once, &prepared, signature.as_ref()).await?;
+    merge_prepared(person, &base, &prepared, acceptance, signature.as_ref()).await?;
     Ok(number)
 }
 
@@ -1399,11 +1436,27 @@ pub async fn accept_as_person_waiting(
     acceptance: &Acceptance<'_>,
     wait: &Wait<'_>,
 ) -> Result<Accepted, Error> {
-    let client = person_s_client(api, token)?;
-    let once = person_s_client_once(api, token)?;
-    let signature = signature(&client).await;
+    let person = Person::new(api, token)?;
+    let mut done = Done::default();
+    let accepted = accept_waiting(&person, owner, repo, acceptance, wait, &mut done).await;
+    accepted.map_err(|e| done.so_far(e))
+}
+
+async fn accept_waiting(
+    person: &Person,
+    owner: &str,
+    repo: &str,
+    acceptance: &Acceptance<'_>,
+    wait: &Wait<'_>,
+    done: &mut Done,
+) -> Result<Accepted, Error> {
+    let Person {
+        reads: client,
+        once,
+    } = person;
+    let signature = signature(client).await;
     let base = format!("/repos/{owner}/{repo}");
-    let prepared = prepare(&client, &once, &base, owner, acceptance, signature.as_ref()).await?;
+    let prepared = prepare(person, &base, owner, acceptance, signature.as_ref(), done).await?;
     let number = prepared.number;
     if prepared.committed {
         (wait.say)(&format!(
@@ -1420,7 +1473,7 @@ pub async fn accept_as_person_waiting(
     let mut outage = Outage::default();
     let mut runs = Seen::default();
     let look = Look {
-        client: &client,
+        client,
         base: &base,
         workflow: wait.workflow,
         fresh: wait.every * 3,
@@ -1431,7 +1484,7 @@ pub async fn accept_as_person_waiting(
     loop {
         let began = tokio::time::Instant::now();
         let read = check_runs(
-            &client,
+            client,
             &base,
             &prepared.head,
             acceptance.check,
@@ -1444,8 +1497,12 @@ pub async fn accept_as_person_waiting(
                 checks
             }
             // A drop of the network is no answer of GitHub's: the pull
-            // request is approved, and this only reads.
-            Err(e) if went_unanswered(&e) => match outage.missed(began, &why_unanswered(&e)) {
+            // request is approved, and this only reads, for as long as the
+            // person was told that it waits.
+            Err(e) if went_unanswered(&e) => match outage.missed(began, &unanswered(&e)) {
+                Missed::Again { after, .. } if tokio::time::Instant::now() + after > until => {
+                    return Err(host(e));
+                }
                 Missed::Again { after, line } => {
                     if let Some(line) = line {
                         (wait.say)(&line);
@@ -1453,15 +1510,7 @@ pub async fn accept_as_person_waiting(
                     tokio::time::sleep(after).await;
                     continue;
                 }
-                Missed::GiveUp(why) => {
-                    return Err(Error::NotMergeable {
-                        number,
-                        why: format!(
-                            "{}it is approved, and its verdict cannot be read. {why}. Run tenir accept again once GitHub answers",
-                            committed(&prepared)
-                        ),
-                    });
-                }
+                Missed::GiveUp(why) => return Err(Error::GitHub { why, again: true }),
             },
             Err(e) => return Err(host(e)),
         };
@@ -1470,14 +1519,15 @@ pub async fn accept_as_person_waiting(
         {
             match verdict(run) {
                 Gate::Passed => {
-                    merge_prepared(&once, &prepared, signature.as_ref()).await?;
+                    merge_prepared(person, &base, &prepared, acceptance, signature.as_ref())
+                        .await?;
                     return Ok(Accepted::Merged(number));
                 }
                 Gate::Failed { .. } if prepared.approved && stale.is_none() => {
                     (wait.say)(
                         "the gate's verdict may be from before your approval, so the gate is asked to judge the pull request again",
                     );
-                    match run_workflow(&once, &base, wait.workflow, Some(number)).await {
+                    match run_workflow(once, &base, wait.workflow, Some(number)).await {
                         Ok(asked) => runs.asked(Some(number), asked),
                         Err(e) => {
                             return Ok(Accepted::Failed {
@@ -1512,7 +1562,7 @@ pub async fn accept_as_person_waiting(
                     "{}. The gate is asked for another run",
                     run.words()
                 ));
-                if let Ok(asked) = run_workflow(&once, &base, wait.workflow, Some(number)).await {
+                if let Ok(asked) = run_workflow(once, &base, wait.workflow, Some(number)).await {
                     runs.asked(Some(number), asked);
                 }
                 again = true;
@@ -1559,12 +1609,79 @@ fn went_unanswered(error: &octocrab::Error) -> bool {
     }
 }
 
+/// Why, in a few words: GitHub's own where it answered.
+fn unanswered(error: &octocrab::Error) -> String {
+    match error {
+        octocrab::Error::GitHub { .. } => said(error),
+        _ => why_unanswered(error),
+    }
+}
+
 /// A wait, in words: in minutes from two minutes on, else in seconds.
 fn spoken(wait: Duration) -> String {
     match wait.as_secs() {
         seconds @ 120.. => format!("{} minutes", seconds.div_ceil(60)),
         0 | 1 => "1 second".to_owned(),
         seconds => format!("{seconds} seconds"),
+    }
+}
+
+/// What accepting a pull request has done to it so far.
+#[derive(Default)]
+struct Done {
+    number: Option<u64>,
+    /// Whether main was brought into it.
+    main: bool,
+    /// Whether GitHub took on to bring main into it, and was not seen to.
+    updating: bool,
+    committed: bool,
+    approved: bool,
+    /// Whether GitHub's answer to the approval was lost.
+    approving: bool,
+}
+
+impl Done {
+    /// An error of GitHub's in the middle of accepting, with what is done
+    /// already and what to do now. Any other error says so itself.
+    fn so_far(&self, error: Error) -> Error {
+        let Error::GitHub { why, again } = error else {
+            return error;
+        };
+        let done: Vec<&str> = [
+            (self.main, "main is brought into it"),
+            (
+                self.updating && !self.main,
+                "whether main is brought into it is not known",
+            ),
+            (
+                self.committed,
+                "Tenir's draft is committed to it in your name",
+            ),
+            (self.approved, "your approval is given"),
+            (
+                self.approving,
+                "whether your approval is given is not known",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(done, words)| done.then_some(words))
+        .collect();
+        let done = match (self.number, done.as_slice()) {
+            (Some(number), [.., _]) => format!(
+                "On pull request #{number}, {}, and nothing is merged",
+                done.join(", ")
+            ),
+            _ => "Nothing is committed, approved or merged".to_owned(),
+        };
+        let next = if again {
+            "accept again, and it goes on from there"
+        } else {
+            "GitHub refuses it as it is, so put that right first, then accept again"
+        };
+        Error::GitHub {
+            why: format!("{why}. {done}: {next}"),
+            again,
+        }
     }
 }
 
@@ -1575,6 +1692,10 @@ struct Prepared {
     number: u64,
     /// The head it leaves: the draft's commit, or the head as it was.
     head: String,
+    /// The card that a model is accepted on.
+    model: Option<String>,
+    /// The workload's file at the head, before the draft.
+    file: Option<Vec<u8>>,
     /// Whether it committed the draft, which starts a run of the gate.
     committed: bool,
     /// Whether GitHub took the approval. It takes none on a person's own
@@ -1597,13 +1718,17 @@ fn committed(prepared: &Prepared) -> &'static str {
 /// Finds the declaration's pull request, commits to it what Tenir's draft
 /// holds and its head lacks, approves it, and names the gate's app.
 async fn prepare(
-    client: &Octocrab,
-    once: &Octocrab,
+    person: &Person,
     base: &str,
     owner: &str,
     acceptance: &Acceptance<'_>,
     signature: Option<&Value>,
+    done: &mut Done,
 ) -> Result<Prepared, Error> {
+    let Person {
+        reads: client,
+        once,
+    } = person;
     let pull: Value = match acceptance.number {
         Some(number) => client
             .get(format!("{base}/pulls/{number}"), None::<&()>)
@@ -1634,6 +1759,7 @@ async fn prepare(
     let number = pull["number"]
         .as_u64()
         .ok_or_else(|| Error::Host("a pull request without a number".into()))?;
+    done.number = Some(number);
     if pull["state"].as_str().is_some_and(|state| state != "open") {
         return Err(Error::Host(format!("pull request #{number} is not open")));
     }
@@ -1647,18 +1773,30 @@ async fn prepare(
             "pull request #{number} was opened by {author:?}, who is not on the workload's team"
         )));
     }
-    let files: Value = client
-        .get(
-            format!("{base}/pulls/{number}/files?per_page=100"),
-            None::<&()>,
-        )
-        .await
-        .map_err(host)?;
-    let holds = files
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|f| f["filename"].as_str() == Some(acceptance.path));
+    let mut changed = Changed::default();
+    for page in 1.. {
+        let files: Value = client
+            .get(
+                format!("{base}/pulls/{number}/files?per_page=100&page={page}"),
+                None::<&()>,
+            )
+            .await
+            .map_err(host)?;
+        let files = files.as_array().map(Vec::as_slice).unwrap_or_default();
+        changed.add(files);
+        if files.len() < 100 {
+            break;
+        }
+    }
+    // GitHub lists no more of them than this: past it, tenir accept cannot
+    // tell which other workloads the pull request changes.
+    const CHANGED_FILES_MAX: usize = 3000;
+    if changed.paths.len() >= CHANGED_FILES_MAX {
+        return Err(Error::Host(format!(
+            "pull request #{number} changes {CHANGED_FILES_MAX} files or more, more than GitHub lists, so tenir accept cannot read it whole: split it"
+        )));
+    }
+    let holds = changed.paths.iter().any(|path| path == acceptance.path);
     if !holds {
         return Err(Error::Host(format!(
             "pull request #{number} does not hold {}",
@@ -1694,6 +1832,11 @@ async fn prepare(
             .await;
         if let Err(e) = updated {
             let why = said(&e);
+            if comes_back(&e) {
+                return Err(Error::Host(format!(
+                    "{why}, so whether main is brought into pull request #{number} is not known: accept again, and it goes on from there"
+                )));
+            }
             let from_fork = pull["head"]["repo"]["full_name"] != pull["base"]["repo"]["full_name"];
             return Err(Error::Host(
                 if why.to_ascii_lowercase().contains("conflict") {
@@ -1709,6 +1852,7 @@ async fn prepare(
                 },
             ));
         }
+        done.updating = true;
         let mut updated = None;
         for _ in 0..30 {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -1717,6 +1861,7 @@ async fn prepare(
                 .await
                 .map_err(host)?;
             if now["head"]["sha"].as_str().is_some_and(|sha| sha != head) {
+                done.main = true;
                 updated = Some(now);
                 break;
             }
@@ -1750,24 +1895,16 @@ async fn prepare(
     // since in what the card reads, Tenir posts a new card, and the person
     // accepts that one. The card is Tenir's latest that nobody edited, the
     // one the keeper reads and the draft is committed from.
-    let mut comments: Vec<Value> = Vec::new();
-    for page in 1.. {
-        let found: Value = client
-            .get(
-                format!("{base}/issues/{number}/comments?per_page=100&page={page}"),
-                None::<&()>,
-            )
-            .await
-            .map_err(host)?;
-        let found = found.as_array().cloned().unwrap_or_default();
-        let full = found.len() == 100;
-        comments.extend(found);
-        if !full {
-            break;
-        }
-    }
-    let card_main = tenir_card(&comments, acceptance.bot)
-        .and_then(|c| crate::drafted::card_main(c["body"].as_str().unwrap_or_default()));
+    let comments = comments_of(client, base, number).await?;
+    let answers = Answers {
+        comments: &comments,
+        bot: acceptance.bot,
+    };
+    let touched = touched(client, base, &pull, &head, &changed).await?;
+    let folder = drafted::folder_of(acceptance.path).unwrap_or(acceptance.path);
+    let file = touched.get(folder).and_then(File::now).map(<[u8]>::to_vec);
+    let card = answers.card(folder, file.as_deref());
+    let card_main = card.and_then(|c| crate::drafted::card_main(&c.body));
     if let Some(card_main) = card_main
         && !main.is_empty()
         && card_main.0 != main
@@ -1801,18 +1938,11 @@ async fn prepare(
             )));
         }
         if !paths.is_empty() {
-            let folder = acceptance
-                .path
-                .rsplit_once('/')
-                .map_or(acceptance.path, |(dir, _)| dir);
             let in_folder = |p: &str| p.starts_with(&format!("{folder}/"));
             let main_files = files_at(client, base, &main, record_part).await?;
             let head_files = files_at(client, base, &head, in_folder).await?;
-            let card = tenir_card(&comments, acceptance.bot)
-                .and_then(|c| c["body"].as_str())
-                .unwrap_or_default();
             (acceptance.card_holds)(&crate::drafted::CardOnMain {
-                card,
+                card: card.map(|c| c.body.as_str()).unwrap_or_default(),
                 main: &main_files,
                 head: &head_files,
                 folder,
@@ -1822,22 +1952,7 @@ async fn prepare(
             .map_err(|what| Error::Host(what.words(number, &paths)))?;
         }
     }
-    let committed = commit_draft(client, once, base, &pull, &head, acceptance, signature).await?;
-    if let Some(committed) = &committed {
-        head.clone_from(committed);
-    }
-    let approved: Result<Value, _> = once
-        .post(
-            format!("{base}/pulls/{number}/reviews"),
-            Some(&json!({ "event": "APPROVE", "body": "Accepted with tenir accept." })),
-        )
-        .await;
-    let approved = match approved {
-        Ok(_) => true,
-        // A person's own pull request.
-        Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 422 => false,
-        Err(e) => return Err(host(e)),
-    };
+    let model = accepts_a_model(client, base, number, &head, answers, &touched, folder).await?;
     let app = match acceptance.check_app {
         Some(app) => app,
         None => {
@@ -1848,8 +1963,12 @@ async fn prepare(
                 )
                 .await
                 .map_err(|e| {
+                    if comes_back(&e) {
+                        return host(e);
+                    }
                     Error::Host(format!(
-                        "the record repository's variable TENIR_VERIFY_APP_ID cannot be read ({e}): name the tenir-verify app's id with --verify-app"
+                        "the record repository's variable TENIR_VERIFY_APP_ID cannot be read ({}): name the tenir-verify app's id with --verify-app",
+                        said(&e)
                     ))
                 })?;
             variable["value"]
@@ -1858,10 +1977,86 @@ async fn prepare(
                 .ok_or_else(|| Error::Host("TENIR_VERIFY_APP_ID is not an app id".into()))?
         }
     };
+    let edited = card.is_none()
+        && comments
+            .iter()
+            .any(|c| c.is_edited_of(acceptance.bot) && drafted::is_card(&c.body));
+    // Every card of Tenir's was edited after it was posted: none holds, and
+    // the keeper posts a new one.
+    if edited {
+        return Err(Error::Host(format!(
+            "Tenir's card on pull request #{number} was edited after Tenir posted it, and anyone who may write to the repository may edit a comment, so it holds nothing and tenir accept commits nothing: Tenir posts a new card by itself; read it, then accept again"
+        )));
+    }
+    let at = format!("pull request #{number}");
+    if let Some(why) = answers.of_another(&at, folder, file.as_deref()) {
+        return Err(Error::Host(why));
+    }
+    let committed = match card {
+        Some(card) => commit_draft(person, base, &pull, &head, card, folder, signature).await?,
+        None => None,
+    };
+    done.committed = committed.is_some();
+    if let Some(committed) = &committed {
+        // GitHub moves the pull request a moment after its branch, and takes
+        // no approval of the commit before. A read that fails says nothing
+        // of that, and one after another means that GitHub is away.
+        const FAILED_READS_MAX: u32 = 5;
+        let mut failed = 0;
+        let mut moved = false;
+        for _ in 0..30 {
+            match head_of(client, base, number).await {
+                Ok(now) if now == head => failed = 0,
+                Ok(_) => {
+                    moved = true;
+                    break;
+                }
+                Err(e) => {
+                    failed += 1;
+                    if failed == FAILED_READS_MAX {
+                        return Err(e);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if !moved {
+            return Err(Error::Host(format!(
+                "Tenir's draft is committed to the branch of {at} in your name, and GitHub does not show it on the pull request yet, so nothing is approved or merged: accept again in a moment, and it goes on from there"
+            )));
+        }
+        head.clone_from(committed);
+    }
+    let approved: Result<Value, _> = once
+        .post(
+            format!("{base}/pulls/{number}/reviews"),
+            Some(&json!({ "commit_id": head, "event": "APPROVE",
+                "body": "Accepted with tenir accept." })),
+        )
+        .await;
+    done.approving = approved.as_ref().is_err_and(comes_back);
+    // Where somebody pushed since, GitHub refuses it, or keeps it on the
+    // commit that was read, where it counts for nothing.
+    if !done.approving
+        && head_of(client, base, number)
+            .await
+            .is_ok_and(|now| now != head)
+    {
+        return Err(Error::Host(drafted::head_moved_words(&at)));
+    }
+    let approved = match approved {
+        Ok(_) => true,
+        // A person's own pull request.
+        Err(octocrab::Error::GitHub { source, .. }) if source.status_code.as_u16() == 422 => false,
+        Err(e) => return Err(host(e)),
+    };
+    done.approved = approved;
     Ok(Prepared {
         pull,
         number,
         head,
+        model,
+        file,
         committed: committed.is_some(),
         approved,
         app,
@@ -1886,21 +2081,70 @@ async fn check_runs(
 
 /// Merges the prepared pull request, in the person's name, while its head
 /// is still the one the gate passed.
+///
+/// A model is merged only on the card that it was accepted on: while the
+/// gate judged it, Tenir may have found that it cannot be served.
 async fn merge_prepared(
-    client: &Octocrab,
+    person: &Person,
+    base: &str,
     prepared: &Prepared,
+    acceptance: &Acceptance<'_>,
     signature: Option<&Value>,
 ) -> Result<(), Error> {
+    let client = &person.reads;
     let number = prepared.number;
+    let at = format!("pull request #{number}");
+    let stops = |why| Err(Error::NotMergeable { number, why });
+    if let Some(card) = &prepared.model {
+        let comments = comments_of(client, base, number).await?;
+        let answers = Answers {
+            comments: &comments,
+            bot: acceptance.bot,
+        };
+        let folder = drafted::folder_of(acceptance.path).unwrap_or(acceptance.path);
+        if answers.newest(folder, prepared.file.as_deref()) != Newest::Said(card) {
+            return stops(drafted::answered_again_words(&at));
+        }
+        if head_of(client, base, number).await? != prepared.head {
+            return stops(drafted::head_moved_words(&at));
+        }
+    }
     let id = prepared.pull["node_id"]
         .as_str()
         .ok_or_else(|| Error::Host(format!("GitHub gave pull request #{number} no node id")))?;
-    merge_signed(client, id, "MERGE", signature, Some(&prepared.head))
-        .await
-        .map_err(|e| Error::NotMergeable {
-            number,
-            why: e.to_string(),
-        })
+    let Err(e) = merge_signed(&person.once, id, "MERGE", signature, Some(&prepared.head)).await
+    else {
+        return Ok(());
+    };
+    // An answer that was lost may be of a merge that was made.
+    let now = pull_now(client, base, number).await.ok();
+    let there = now.as_ref().and_then(|now| now["head"]["sha"].as_str());
+    let same = there == Some(&prepared.head);
+    if same && now.as_ref().is_some_and(|now| now["merged"] == true) {
+        return Ok(());
+    }
+    if comes_back(&e) {
+        return Err(Error::Host(format!(
+            "{}, so whether {at} is merged is not known: look at it there, and accept again if it is still open",
+            said(&e)
+        )));
+    }
+    if there.is_some() && !same {
+        return stops(drafted::head_moved_words(&at));
+    }
+    stops(said(&e))
+}
+
+/// A pull request as it is now.
+async fn pull_now(client: &Octocrab, base: &str, number: u64) -> Result<Value, Error> {
+    let pull = client.get(format!("{base}/pulls/{number}"), None::<&()>);
+    pull.await.map_err(host)
+}
+
+/// The commit that a pull request's branch is at now.
+async fn head_of(client: &Octocrab, base: &str, number: u64) -> Result<String, Error> {
+    let pull = pull_now(client, base, number).await?;
+    Ok(pull["head"]["sha"].as_str().unwrap_or_default().to_owned())
 }
 
 /// Starts the gate's workflow from the main branch, for one pull request or
@@ -1938,59 +2182,25 @@ async fn run_workflow(
     Ok(AskedRun { id, at })
 }
 
-/// Commits to the pull request, in the person's name, the files of Tenir's
-/// draft that its head lacks, and gives the new head when it made a commit.
-/// The draft is the one on Tenir's latest card that nobody edited
-/// ([`tenir_card`]). A comment from anyone else counts for nothing, and
-/// neither does a card edited after Tenir posted it, since anyone who may
-/// write to the repository may edit a comment: when every card was edited,
-/// nothing is committed and accepting stops. A file the person changed
-/// after the card is theirs.
+/// Commits to the pull request, in the person's name, the files of the draft
+/// on Tenir's `card` that its head lacks, and gives the new head when it made
+/// a commit. A file the person changed after the card is theirs.
 async fn commit_draft(
-    client: &Octocrab,
-    once: &Octocrab,
+    person: &Person,
     base: &str,
     pull: &Value,
     head: &str,
-    acceptance: &Acceptance<'_>,
+    card: &Comment,
+    dir: &str,
     signature: Option<&Value>,
 ) -> Result<Option<String>, Error> {
+    let client = &person.reads;
     let number = pull["number"].as_u64().unwrap_or_default();
-    let mut comments: Vec<Value> = Vec::new();
-    for page in 1.. {
-        let found: Value = client
-            .get(
-                format!("{base}/issues/{number}/comments?per_page=100&page={page}"),
-                None::<&()>,
-            )
-            .await
-            .map_err(host)?;
-        let found = found.as_array().cloned().unwrap_or_default();
-        let full = found.len() == 100;
-        comments.extend(found);
-        if !full {
-            break;
-        }
-    }
-    let Some(card) = tenir_card(&comments, acceptance.bot) else {
-        // Every card of Tenir's was edited after it was posted: none holds,
-        // and the keeper posts a new one.
-        if comments.iter().any(|c| bot_card(c, acceptance.bot)) {
-            return Err(Error::Host(format!(
-                "Tenir's card on pull request #{number} was edited after Tenir posted it, and anyone who may write to the repository may edit a comment, so it holds nothing and tenir accept commits nothing: Tenir posts a new card by itself; read it, then accept again"
-            )));
-        }
-        return Ok(None);
-    };
     // A card from before Tenir put its drafts in its cards holds none: the
     // draft is on the pull request already.
-    let Some(draft) = card["body"].as_str().and_then(drafted::Draft::read) else {
+    let Some(draft) = Draft::read(&card.body) else {
         return Ok(None);
     };
-    let dir = acceptance
-        .path
-        .rsplit_once('/')
-        .map_or(acceptance.path, |(dir, _)| dir);
     if !drafted::within(&draft, dir) {
         return Err(Error::Host(format!(
             "Tenir's card on pull request #{number} holds files outside {dir}/: nothing is committed"
@@ -1999,10 +2209,9 @@ async fn commit_draft(
     let mut lacking = Vec::new();
     for (path, bytes) in &draft.files {
         let now = read_at(client, base, path, head).await?;
-        if now.as_ref().is_some_and(|(b, _)| b == bytes) {
-            continue;
-        }
-        let then = if drafted::is_revision(&draft.on.0) {
+        let has = now.as_ref().map(|(b, _)| b.as_slice());
+        let same = has == Some(bytes.as_slice());
+        let then = if !same && drafted::is_revision(&draft.on.0) {
             read_at(client, base, path, &draft.on.0)
                 .await
                 .ok()
@@ -2010,9 +2219,11 @@ async fn commit_draft(
         } else {
             None
         };
-        let has = now.as_ref().map(|(b, _)| b.as_slice());
+        if same {
+            continue;
+        }
         if drafted::lacks(bytes, has, then.as_ref().map(Option::as_deref)) {
-            lacking.push((path, bytes, now.map(|(_, sha)| sha)));
+            lacking.push((path.as_str(), bytes.as_slice()));
         } else if let Some((now, tried)) = has.and_then(|has| drafted::image_differs(bytes, has)) {
             // What is accepted is what the card tried.
             return Err(Error::Host(drafted::image_differs_words(
@@ -2038,29 +2249,154 @@ async fn commit_draft(
             "pull request #{number} comes from a fork, where tenir accept does not commit: commit Tenir's draft to it yourself"
         )));
     }
-    let branch = pull["head"]["ref"].as_str().unwrap_or_default();
-    let mut committed = None;
-    for (path, bytes, sha) in lacking {
-        let mut body = signed(
-            json!({
-                "message": format!("Tenir's draft of {path}, accepted with tenir accept"),
-                "content": STANDARD.encode(bytes),
-                "branch": branch,
-            }),
-            signature,
-        );
-        if let Some(sha) = sha {
-            body["sha"] = json!(sha);
-        }
-        let put: Value = once
-            .put(format!("{base}/contents/{path}"), Some(&body))
-            .await
-            .map_err(host)?;
-        committed = put["commit"]["sha"].as_str().map(str::to_owned);
+    let commit = commit_on(person, base, head, &lacking, dir, signature).await?;
+    // The branch moves to it only from the head that was read: its parent is
+    // that head, and GitHub refuses a move that would leave out a commit.
+    // What was taken off the branch meanwhile would come back by it, so the
+    // head is read once more first.
+    let moved = || {
+        Err(Error::Host(drafted::head_moved_words(&format!(
+            "pull request #{number}"
+        ))))
+    };
+    if head_of(client, base, number).await? != head {
+        return moved();
     }
-    committed
-        .map(Some)
-        .ok_or_else(|| Error::Host("GitHub gave no commit for Tenir's draft".into()))
+    let branch = pull["head"]["ref"].as_str().unwrap_or_default();
+    let pushed: Result<Value, _> = person
+        .once
+        .patch(
+            format!("{base}/git/refs/heads/{}", url_path(branch)),
+            Some(&json!({ "sha": commit, "force": false })),
+        )
+        .await;
+    match pushed {
+        Ok(_) => Ok(Some(commit)),
+        // An answer that was lost may be of a move that was made.
+        Err(e) => match head_of(client, base, number).await {
+            Ok(now) if now == commit => Ok(Some(commit)),
+            Ok(now) if now != head => moved(),
+            Ok(_) => Err(host(e)),
+            Err(_) => Err(Error::Host(format!(
+                "{}, so whether Tenir's draft is committed to pull request #{number} is not known: accept again, and it goes on from there",
+                said(&e)
+            ))),
+        },
+    }
+}
+
+/// Makes a commit of `files` on the commit `head`, on no branch yet, and gives
+/// its id.
+async fn commit_on(
+    person: &Person,
+    base: &str,
+    head: &str,
+    files: &[(&str, &[u8])],
+    dir: &str,
+    signature: Option<&Value>,
+) -> Result<String, Error> {
+    let made = |made: &Value| {
+        let sha = made["sha"].as_str().map(str::to_owned);
+        sha.ok_or_else(|| Error::Host("GitHub gave no commit for Tenir's draft".into()))
+    };
+    let on: Value = person
+        .reads
+        .get(format!("{base}/git/commits/{head}"), None::<&()>)
+        .await
+        .map_err(host)?;
+    let files: Vec<Value> = files
+        .iter()
+        .map(|(path, bytes)| {
+            json!({ "path": path, "mode": "100644", "type": "blob",
+                "content": String::from_utf8_lossy(bytes) })
+        })
+        .collect();
+    let tree: Value = person
+        .once
+        .post(
+            format!("{base}/git/trees"),
+            Some(&json!({ "base_tree": on["tree"]["sha"], "tree": files })),
+        )
+        .await
+        .map_err(host)?;
+    let commit = json!({
+        "message": format!("Tenir's draft of {dir}, accepted with tenir accept"),
+        "tree": made(&tree)?,
+        "parents": [head],
+    });
+    let commit: Value = person
+        .once
+        .post(
+            format!("{base}/git/commits"),
+            Some(&signed(commit, signature)),
+        )
+        .await
+        .map_err(host)?;
+    made(&commit)
+}
+
+/// The workloads that a pull request touches, each by its folder.
+async fn touched(
+    client: &Octocrab,
+    base: &str,
+    pull: &Value,
+    head: &str,
+    changed: &Changed,
+) -> Result<Touched, Error> {
+    let main = pull["base"]["ref"].as_str().unwrap_or(MAIN);
+    let mut touched = Touched::new();
+    for folder in changed.folders() {
+        let path = format!("{folder}/workload.yaml");
+        let head = read_at(client, base, &path, head).await?;
+        let main = read_at(client, base, &path, main).await?;
+        let bytes = |found: Option<(Vec<u8>, String)>| found.map(|(bytes, _)| bytes);
+        let file = File {
+            head: bytes(head),
+            main: bytes(main),
+        };
+        touched.insert(folder, file);
+    }
+    Ok(touched)
+}
+
+/// The card that the workload of `folder` is accepted on, when it is a model
+/// that may be accepted now. `None` for a task and an agent, and an error that
+/// says why for a model that may not be.
+async fn accepts_a_model(
+    client: &Octocrab,
+    base: &str,
+    number: u64,
+    head: &str,
+    answers: Answers<'_>,
+    touched: &Touched,
+    folder: &str,
+) -> Result<Option<String>, Error> {
+    let at = format!("pull request #{number}");
+    if let Some(why) = drafted::together_words(&at, touched, answers) {
+        return Err(Error::Host(why));
+    }
+    if !drafted::models(touched, answers).contains(&folder) {
+        return Ok(None);
+    }
+    let newest = answers.newest(folder, touched.get(folder).and_then(File::now));
+    let own = |path: &str| drafted::folder_of(path) == Some(folder);
+    let now = files_at(client, base, head, own).await?;
+    let draft = newest.said().and_then(Draft::read);
+    let on = match draft.filter(|draft| drafted::is_revision(&draft.on.0)) {
+        Some(draft) => {
+            let on = files_at(client, base, &draft.on.0, own).await;
+            Some(on.map_err(|e| {
+                Error::Host(format!(
+                    "what Tenir's card on {at} was made from cannot be read, so nothing is accepted on it: {e}"
+                ))
+            })?)
+        }
+        None => None,
+    };
+    match drafted::model_waits(&at, folder, newest, &now, on.as_ref()) {
+        Some(why) => Err(Error::Host(why)),
+        None => Ok(newest.said().map(str::to_owned)),
+    }
 }
 
 /// Whether a path is of the record that the gate's dry run of a card reads:
@@ -2095,7 +2431,7 @@ async fn files_at(
 ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, Error> {
     let tree: Value = client
         .get(
-            format!("{base}/git/trees/{revision}?recursive=1"),
+            format!("{base}/git/trees/{}?recursive=1", url_encoded(revision)),
             None::<&()>,
         )
         .await
@@ -2144,7 +2480,11 @@ pub(crate) async fn read_at(
 ) -> Result<Option<(Vec<u8>, String)>, Error> {
     let found: Result<Value, _> = client
         .get(
-            format!("{base}/contents/{path}?ref={revision}"),
+            format!(
+                "{base}/contents/{}?ref={}",
+                url_path(path),
+                url_encoded(revision)
+            ),
             None::<&()>,
         )
         .await;
@@ -2274,6 +2614,12 @@ fn url_encoded(text: &str) -> String {
         .collect()
 }
 
+/// A path of the record, or a branch, as the parts of a URL.
+fn url_path(path: &str) -> String {
+    let parts: Vec<String> = path.split('/').map(url_encoded).collect();
+    parts.join("/")
+}
+
 /// The logins whose latest review approves.
 fn approvals(reviews: &Value) -> Vec<String> {
     let mut latest: BTreeMap<String, String> = BTreeMap::new();
@@ -2338,11 +2684,36 @@ fn key(pem: &str) -> Result<RsaKeyPair, Error> {
     parsed.map_err(|e| Error::Host(format!("the app's private key: {e}")))
 }
 
-/// A call to GitHub that failed, in words. Octocrab names an answer of
-/// GitHub's own only "GitHub", so its status, its message and the details
-/// it lists are added here: they say why nothing was done.
+/// A call to GitHub that failed, in words.
 pub(crate) fn host(error: octocrab::Error) -> Error {
-    Error::Host(said(&error))
+    Error::GitHub {
+        why: said(&error),
+        again: comes_back(&error),
+    }
+}
+
+/// Whether the same call may be answered the next time: GitHub gave no answer,
+/// or one of a server that fails or is asked too much.
+fn comes_back(error: &octocrab::Error) -> bool {
+    use octocrab::Error as E;
+    match error {
+        E::GitHub { source, .. } => {
+            let code = source.status_code;
+            code.is_server_error() || matches!(code.as_u16(), 408 | 429) || out_of_calls(source)
+        }
+        E::Http { .. }
+        | E::Service { .. }
+        | E::Hyper { .. }
+        | E::InvalidUtf8 { .. }
+        | E::Serde { .. }
+        | E::Json { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether GitHub refuses for its limit on how much is asked of it.
+fn out_of_calls(error: &octocrab::GitHubError) -> bool {
+    error.status_code.as_u16() == 403 && error.message.to_lowercase().contains("rate limit")
 }
 
 /// How the installation's requests are made again. Past GitHub's rate
@@ -2385,27 +2756,63 @@ impl RateLimitMetrics for SaysItWaits {
     }
 }
 
+/// What a call to GitHub that failed says: GitHub's status, its message and
+/// the details it lists, which say why nothing was done, and where GitHub gave
+/// no answer of its own, what happened.
 fn said(error: &octocrab::Error) -> String {
-    let octocrab::Error::GitHub { source, .. } = error else {
-        return error.to_string();
-    };
-    let mut words = format!("GitHub answered {}", source.status_code);
-    let message = source.message.trim();
-    if !message.is_empty() {
-        words.push_str(": ");
-        words.push_str(message);
-    }
-    for detail in source.errors.iter().flatten() {
-        let text = detail
-            .get("message")
-            .or_else(|| detail.get("code"))
-            .and_then(serde_json::Value::as_str);
-        if let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) {
-            words.push_str("; ");
-            words.push_str(text);
+    use octocrab::Error as E;
+    match error {
+        E::GitHub { source, .. } => {
+            let details = source.errors.iter().flatten().filter_map(|detail| {
+                let text = detail.get("message").or_else(|| detail.get("code"));
+                text.and_then(Value::as_str)
+            });
+            let details: Vec<&str> = std::iter::once(source.message.as_str())
+                .chain(details)
+                .filter_map(in_a_line)
+                .collect();
+            let status = source.status_code;
+            if details.is_empty() {
+                format!("GitHub answered {status}")
+            } else {
+                format!("GitHub answered {status}: {}", details.join("; "))
+            }
+        }
+        E::Graphql { source, .. } => {
+            let said: Vec<&str> = source
+                .0
+                .iter()
+                .filter_map(|e| in_a_line(&e.message))
+                .collect();
+            format!("GitHub refused it: {}", said.join("; "))
+        }
+        E::Uri { .. } | E::UriParse { .. } => {
+            "GitHub was not asked: its address, or the address of what is read there, is no URL"
+                .to_owned()
+        }
+        E::InvalidUtf8 { .. } | E::Serde { .. } | E::Json { .. } => {
+            "GitHub gave an answer that does not read".to_owned()
+        }
+        _ => {
+            let mut last: &dyn std::error::Error = error;
+            while let Some(source) = last.source() {
+                last = source;
+            }
+            match in_a_line(&last.to_string()) {
+                Some(why) => format!("GitHub gave no answer: {why}"),
+                None => "GitHub gave no answer".to_owned(),
+            }
         }
     }
-    words
+}
+
+/// A message as it stands in a sentence: `None` where it is no message, as the
+/// page that a server in front of GitHub answers with.
+fn in_a_line(message: &str) -> Option<&str> {
+    const LONGEST: usize = 300;
+    let line = message.trim();
+    let is_one = !line.starts_with(['<', '{', '[']) && !line.contains('\n');
+    (is_one && !line.is_empty() && line.len() <= LONGEST).then_some(line)
 }
 
 #[cfg(test)]
