@@ -13,7 +13,7 @@ serve:
                  # or the service account of a pod as pod:namespace/account
 ```
 
-<!-- tenir:model asks callers -->
+<!-- tenir:model asks callers of support/support-assistant -->
 
 ----
 Tenir waits in #1 for its team to say what its calls look like and what they are promised
@@ -38,4 +38,4 @@ A token is about four characters of English. Repeat `chat` for each kind of call
 - `sharedPrefix` in `shape`: how many tokens at the start of the prompt are the same in every call, such as instructions.
 - `turns` and `gap` in `shape`: the calls are a conversation of so many turns, with so long between them.
 
-<!-- tenir:model asks traffic -->
+<!-- tenir:model asks traffic of support/support-assistant -->

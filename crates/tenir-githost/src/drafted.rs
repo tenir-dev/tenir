@@ -460,6 +460,21 @@ impl<'a> Answers<'a> {
         })
     }
 
+    /// Why nothing is accepted for the workload of `folder`, whose file is
+    /// `file` now, when it has no card and another one has: that card says
+    /// nothing of it. `at` names the pull request.
+    pub fn of_another(self, at: &str, folder: &str, file: Option<&[u8]>) -> Option<String> {
+        let bot = |c: &&Comment| c.author.eq_ignore_ascii_case(self.bot);
+        let mut cards = self.comments.iter().filter(bot);
+        let has_one = cards.any(|c| is_card(&c.body));
+        (has_one && self.card(folder, file).is_none()).then(|| {
+            format!(
+                "Tenir's card on {at} is of another workload, not of {} with the folder and the type that it has now: wait for the card of this one, read it, then accept again",
+                named(folder)
+            )
+        })
+    }
+
     /// Tenir's newest answer to the workload of `folder`, whose file is `file`
     /// now.
     pub fn newest(self, folder: &str, file: Option<&[u8]>) -> Newest<'a> {
@@ -520,6 +535,19 @@ impl File {
     }
 }
 
+/// The model on Hugging Face, or elsewhere, that a workload's file names,
+/// whatever its revision.
+fn source_of(file: Option<&Vec<u8>>) -> Option<String> {
+    let text = String::from_utf8_lossy(file?);
+    let document = tenir_record::parse::yaml_value(&text).ok()?;
+    let source = document["model"]["source"].as_str()?;
+    let name = match source.rsplit_once(':') {
+        Some((name, revision)) if !revision.contains('/') => name,
+        _ => source,
+    };
+    Some(name.to_owned())
+}
+
 /// The workloads that a pull request touches, each by its folder.
 pub type Touched = BTreeMap<String, File>;
 
@@ -569,12 +597,14 @@ pub fn together_words(at: &str, touched: &Touched, answers: Answers<'_>) -> Opti
     if touched.len() < 2 || models.is_empty() {
         return None;
     }
-    // A model that got another name.
+    // A model that got another name: the same one, in another folder.
     let gone = models.iter().find(|(_, file)| file.head.is_none());
     let added = models.iter().find(|(_, file)| file.main.is_none());
-    if let (2, Some((gone, _)), Some((added, _))) = (models.len(), gone, added)
+    if let (2, Some((gone, was)), Some((added, is))) = (models.len(), gone, added)
         && others.is_empty()
         && gone != added
+        && let Some(source) = source_of(was.main.as_ref())
+        && source_of(is.head.as_ref()) == Some(source)
     {
         let (gone, added) = (named(gone), named(added));
         return Some(format!(
@@ -624,7 +654,7 @@ pub fn model_waits(
     let (_, errors) = tenir_record::Snapshot::from_files(head.clone());
     if let Some(why) = why_unread(&errors, folder) {
         return Some(format!(
-            "a file on {at} does not read: {why}. A model is accepted on the card of its files, and Tenir makes none while one does not read: mend it in the pull request first"
+            "a file on {at} does not read: {why}. A model is accepted on the card of its files, and Tenir makes none while one does not read: mend it in the pull request, and Tenir answers again by itself"
         ));
     }
     let said = match newest {
@@ -791,7 +821,7 @@ mod tests {
         let tasks = pull(&[("a/b", task, None), ("a/c", task, None)]);
         assert_eq!(words(&tasks, &said), None);
         // What a file does not say, Tenir's answer to the one before does.
-        for unread in [broken, Some("a: b\n"), Some("type: modle\n")] {
+        for unread in [broken, Some("a: b\n"), Some("type: llm\n")] {
             let unread = pull(&[("a/b", task, None), ("a/c", unread, None)]);
             assert_eq!(words(&unread, &[]), None);
             assert!(words(&unread, &said).is_some());
@@ -810,7 +840,15 @@ mod tests {
 
     #[test]
     fn another_name_for_a_model_takes_two_pull_requests() {
-        let model = Some("type: model\n");
+        let model = Some("type: model\nmodel: { source: \"hf://a/b\" }\n");
+        let later = Some("type: model\nmodel: { source: \"hf://a/b:v2\" }\n");
+        let another = Some("type: model\nmodel: { source: \"hf://a/c\" }\n");
+        let renamed = pull(&[("a/new", later, None), ("a/old", None, model)]);
+        assert!(
+            together_words("#7", &renamed, answers(&[]))
+                .unwrap()
+                .contains("two pull requests")
+        );
         let renamed = pull(&[("a/new", model, None), ("a/old", None, model)]);
         assert_eq!(
             together_words("#7", &renamed, answers(&[])).unwrap(),
@@ -819,6 +857,8 @@ mod tests {
         for other in [
             [("a/new", model, model), ("a/old", None, model)],
             [("a/new", model, None), ("a/old", model, model)],
+            // One model for another, and no new name for the same.
+            [("a/new", another, None), ("a/old", None, model)],
             [
                 ("a/new", Some("type: task\n"), None),
                 ("a/old", None, model),
@@ -852,10 +892,29 @@ mod tests {
             Newest::Said(&comments[3].body)
         );
         // A file that names no type may be of any.
-        for unnamed in [None, Some(&b"type: modle\n"[..]), Some(&b"a: [\n"[..])] {
+        for unnamed in [None, Some(&b"type: llm\n"[..]), Some(&b"a: [\n"[..])] {
             assert_eq!(said.card(NOTES, unnamed), Some(&comments[1]));
             assert_eq!(said.newest(NOTES, unnamed), Newest::Said(&comments[3].body));
         }
+    }
+
+    #[test]
+    fn a_card_of_another_workload_is_told_from_none() {
+        let task = Some(&b"type: task\n"[..]);
+        let other = card_of("workloads/growth/other", "type: task\n");
+        let model = card_of(NOTES, "type: model\n");
+        let own = card_of(NOTES, "type: task\n");
+        let theirs = Comment::new("mallory", other.body.clone());
+        let said = Comment::new(BOT, "Tenir is drafting.");
+        let of_another = |comments: &[Comment]| {
+            answers(comments)
+                .of_another("#7", NOTES, task)
+                .is_some_and(|why| why.contains("another workload, not of `growth/notes`"))
+        };
+        assert!(of_another(&[other.clone(), said.clone()]));
+        assert!(of_another(&[model]));
+        assert!(!of_another(&[own, other]));
+        assert!(!of_another(&[theirs, said]));
     }
 
     #[test]
@@ -887,14 +946,7 @@ mod tests {
             of("a: [\ntype: \"agent\" # it serves\n"),
             Some(WorkloadType::Agent)
         );
-        for none in [
-            "a: b\n",
-            "type: modle\n",
-            "type: 3\n",
-            "a: [\n",
-            "",
-            "- a\n",
-        ] {
+        for none in ["a: b\n", "type: llm\n", "type: 3\n", "a: [\n", "", "- a\n"] {
             assert_eq!(of(none), None, "{none}");
         }
     }

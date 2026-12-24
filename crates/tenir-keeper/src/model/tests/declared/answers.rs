@@ -13,6 +13,7 @@ use crate::model::declared::{FRESH_FOR, WAIT};
 use crate::model::size::choose;
 
 const NAME: &str = "Qwen/Qwen3.6-27B-FP8";
+const SMALL: &str = "HuggingFaceTB/SmolLM2-135M-Instruct";
 /// How long the keeper waits before it reads again, at first.
 const AGAIN: Duration = Duration::from_secs(30);
 /// What a team adds to the file of a model that Tenir asked it about.
@@ -873,6 +874,20 @@ async fn a_type_that_is_none_is_answered_with_the_types_there_are() {
     }
     insta::assert_snapshot!("without_a_type", all);
 
+    // That main has it accepted, or what is still blank, comes after that.
+    let blank = format!(
+        "{}serve: {{ callers: }}\n",
+        TASK.replace("type: task\n", "")
+    );
+    let accepted = SERVES.replace("type: model\n", "");
+    for (record, text) in [(&[][..], blank), (&[(TRIAGE, SERVES)], accepted)] {
+        let desk = Desk::with(record);
+        let change = desk.hand_written("by-hand", TRIAGE, &text);
+        desk.tick().await;
+        let said = desk.only(&change).await;
+        assert!(said.contains("missing field `type`"), "{said}");
+    }
+
     // Someone outside the team is not read, nor is a pull request of Tenir's.
     let desk = Desk::new(CHARTER, Fake::qwen());
     let theirs = desk.hand_written("by-hand", "workloads/growth/x/workload.yaml", "a: b\n");
@@ -918,7 +933,7 @@ async fn an_edited_answer_is_given_again() {
         }
         desk.tick().await;
         let first = desk.only(&change).await;
-        for round in 1..5 {
+        for round in 1..=3 {
             edit(&desk, &change, round - 1);
             if case != "beside a task" && case != "no type" && case != "unread" {
                 let why = desk.accept(&change, FILE).await.unwrap_err();
@@ -933,6 +948,10 @@ async fn an_edited_answer_is_given_again() {
                 assert!(again.starts_with(first), "{case} {round}: {again}");
             }
         }
+        // But not without end.
+        edit(&desk, &change, 3);
+        desk.tick().await;
+        assert!(desk.said(&change).await.is_empty(), "{case}");
     }
 }
 
@@ -1211,8 +1230,9 @@ async fn a_model_that_becomes_a_task_is_drafted_as_any() {
     let model = "support/support-assistant";
     let drafting = ("Tenir is drafting it in #1".to_owned(), 0);
     assert_eq!(desk.view(model).await, drafting);
-    // The model's draft is not committed over it.
-    assert!(desk.accept(&change, FILE).await.unwrap().is_empty());
+    // The model's card is none of its own.
+    let why = desk.accept(&change, FILE).await.unwrap_err();
+    assert!(why.contains(ANOTHER), "{why}");
 
     // Its card is there, and nothing of the model's is said of it.
     let on = desk.keeper.host.change(&change).await.unwrap().head;
@@ -1239,6 +1259,100 @@ async fn a_model_that_becomes_a_task_is_drafted_as_any() {
     let text = desk.accept(&change, FILE).await.unwrap();
     let text = String::from_utf8(text[FILE].clone().unwrap()).unwrap();
     assert!(text.contains("type: model"), "{text}");
+}
+
+const ANOTHER: &str = "is of another workload, not of `support/";
+
+/// Tenir's card of another workload is none of this one's, where the folder
+/// of a carded task got another name, and beside another task.
+#[tokio::test]
+async fn a_task_is_not_accepted_on_the_card_of_another() {
+    let other = "workloads/support/another/workload.yaml";
+    for renamed in [true, false] {
+        let desk = Desk::with(&[]);
+        let change = desk.hand_written("by-hand", TRIAGE, TASK);
+        let host = &desk.keeper.host;
+        let draft = tenir_githost::drafted::Draft {
+            on: host.change(&change).await.unwrap().head,
+            files: [(TRIAGE.to_owned(), TASK.into())].into(),
+        };
+        let card = format!("The card.\n\n{}", draft.section().unwrap());
+        host.comment_as(&change, "tenir[bot]", &card).unwrap();
+        assert!(desk.accept(&change, TRIAGE).await.unwrap().is_empty());
+        desk.push(&change, other, TASK);
+        if renamed {
+            let gone = [(TRIAGE.to_owned(), None)].into();
+            host.push_to_change_as(&change, gone, "sam").unwrap();
+        }
+        let why = desk.accept(&change, other).await.unwrap_err();
+        assert!(why.contains(ANOTHER), "{why}");
+    }
+}
+
+/// A question names the file to mend and the model that was read, so it is
+/// asked again once either is another, and not for what is pasted meanwhile.
+#[tokio::test]
+async fn a_question_is_asked_again_of_another_file_or_model() {
+    let desk = Desk::new(
+        CHARTER,
+        Fake::with(&[
+            (NAME, qwen_27b(), qwen_27b()),
+            (SMALL, smollm(), smollm()),
+        ]),
+    );
+    let (change, file) = desk.bare().await;
+    desk.tick().await;
+    let first = desk.only(&change).await;
+    // As it was marked before it named them.
+    let host = &desk.keeper.host;
+    let old = desk.said(&change).await[0].replace(" of support/support-assistant", "");
+    assert_ne!(old, first);
+    host.comment_as(&change, "tenir[bot]", &old).unwrap();
+    for _ in 0..2 {
+        desk.tick().await;
+        let said = desk.said(&change).await;
+        assert_eq!((said.len(), &said[2]), (3, &first));
+    }
+
+    let to = "workloads/support/helper/workload.yaml";
+    desk.push(&change, to, &file);
+    let gone = [(FILE.to_owned(), None)].into();
+    host.push_to_change_as(&change, gone, "sam").unwrap();
+    for _ in 0..2 {
+        desk.tick().await;
+        let said = desk.said(&change).await;
+        assert_eq!(said.len(), 4, "{said:#?}");
+        assert!(said[3].contains(&format!("to `{to}`")), "{}", said[3]);
+    }
+
+    desk.push(&change, to, &file.replace(NAME, SMALL));
+    for _ in 0..2 {
+        desk.tick().await;
+        let said = desk.said(&change).await;
+        assert_eq!(said.len(), 5, "{said:#?}");
+        assert!(said[4].starts_with(&format!("Tenir read `{SMALL}`")), "{}", said[4]);
+    }
+    // The first one again is not what Tenir asked last.
+    desk.push(&change, to, &file);
+    desk.tick().await;
+    let said = desk.said(&change).await;
+    assert_eq!((said.len(), &said[5]), (6, &said[3]));
+}
+
+/// An agent that becomes a task in the same pull request is shown as a task.
+#[tokio::test]
+async fn an_agent_that_becomes_a_task_is_shown_as_one() {
+    let desk = Desk::with(&[]);
+    let change = desk.hand_written("by-hand", TRIAGE, AGENT);
+    desk.keeper.tick().await;
+    let (status, _) = desk.view("support/triage").await;
+    assert!(
+        status.starts_with("Tenir is drafting the agent"),
+        "{status}"
+    );
+    desk.push(&change, TRIAGE, TASK);
+    let (status, _) = desk.view("support/triage").await;
+    assert_eq!(status, "Tenir is drafting it in #1");
 }
 
 /// A model on main that the pull request turns into something else counts as

@@ -1322,6 +1322,8 @@ struct Done {
     main: bool,
     committed: bool,
     approved: bool,
+    /// Whether GitHub's answer to the approval was lost.
+    approving: bool,
 }
 
 impl Done {
@@ -1338,6 +1340,10 @@ impl Done {
                 "Tenir's draft is committed to it in your name",
             ),
             (self.approved, "your approval is given"),
+            (
+                self.approving,
+                "whether your approval is given is not known",
+            ),
         ]
         .into_iter()
         .filter_map(|(done, words)| done.then_some(words))
@@ -1504,6 +1510,11 @@ async fn prepare(
             .await;
         if let Err(e) = updated {
             let why = said(&e);
+            if comes_back(&e) {
+                return Err(Error::Host(format!(
+                    "{why}, so whether main is brought into pull request #{number} is not known: accept again, and it goes on from there"
+                )));
+            }
             let from_fork = pull["head"]["repo"]["full_name"] != pull["base"]["repo"]["full_name"];
             return Err(Error::Host(
                 if why.to_ascii_lowercase().contains("conflict") {
@@ -1654,20 +1665,43 @@ async fn prepare(
             "Tenir's card on pull request #{number} was edited after Tenir posted it, and anyone who may write to the repository may edit a comment, so it holds nothing and tenir accept commits nothing: Tenir posts a new card by itself; read it, then accept again"
         )));
     }
+    let at = format!("pull request #{number}");
+    if let Some(why) = answers.of_another(&at, folder, file.as_deref()) {
+        return Err(Error::Host(why));
+    }
     let committed = match card {
         Some(card) => commit_draft(client, base, &pull, &head, card, folder, signature).await?,
         None => None,
     };
     done.committed = committed.is_some();
     if let Some(committed) = &committed {
+        // GitHub moves the pull request a moment after its branch.
+        for _ in 0..30 {
+            let now = head_of(client, base, number).await;
+            if now.is_ok_and(|now| now != head) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
         head.clone_from(committed);
     }
     let approved: Result<Value, _> = client
         .post(
             format!("{base}/pulls/{number}/reviews"),
-            Some(&json!({ "event": "APPROVE", "body": "Accepted with tenir accept." })),
+            Some(&json!({ "commit_id": head, "event": "APPROVE",
+                "body": "Accepted with tenir accept." })),
         )
         .await;
+    done.approving = approved.as_ref().is_err_and(comes_back);
+    // Where somebody pushed since, GitHub refuses it, or keeps it on the
+    // commit that was read, where it counts for nothing.
+    if !done.approving
+        && head_of(client, base, number)
+            .await
+            .is_ok_and(|now| now != head)
+    {
+        return Err(Error::Host(drafted::head_moved_words(&at)));
+    }
     let approved = match approved {
         Ok(_) => true,
         // A person's own pull request.

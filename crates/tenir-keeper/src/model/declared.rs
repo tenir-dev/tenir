@@ -36,7 +36,7 @@ use tokio::time::Instant;
 
 use super::blanks::blanks;
 use super::card::{
-    Cannot, Card, Longest, Unsaid, WAITS, asks, is_question, is_refusal, reads_now,
+    Cannot, Card, Longest, Unsaid, WAITS, asks, asks_for_it, is_question, is_refusal, reads_now,
     without_what_it_rests_on,
 };
 use super::complete::complete;
@@ -94,6 +94,9 @@ pub(super) struct Memory {
     /// How many comments it got on this head since its last card, but for
     /// that card and the question.
     comments: Option<(Revision, u32)>,
+    /// How many times it was answered again on this head since somebody edited
+    /// the answer.
+    edited: Option<(Revision, u32)>,
     wanted: Option<Wanted>,
     reading: Option<JoinHandle<Read>>,
     /// The last answer of a read. One that got none leaves it as it is.
@@ -185,6 +188,18 @@ impl Declared {
             .comments = Some((status.head.clone(), now));
     }
 
+    /// Counts one more answer in place of one that somebody edited, `None` when
+    /// there were enough on this head.
+    fn once_more(&self, status: &ChangeStatus) -> Option<()> {
+        let mut memory = self.memory();
+        let edited = &mut memory.entry(status.change.number).or_default().edited;
+        let so_far = edited
+            .as_ref()
+            .filter(|(on, _)| *on == status.head)
+            .map_or(0, |(_, n)| *n);
+        (so_far < HOLD_COMMENTS_MAX).then(|| *edited = Some((status.head.clone(), so_far + 1)))
+    }
+
     /// What the status says of the pull request `number` at `head`, once
     /// Tenir has answered for that head: nothing where its card is of it.
     pub fn said(&self, number: u64, head: &Revision) -> Option<Option<String>> {
@@ -218,6 +233,7 @@ impl Declared {
             memory = Memory {
                 said: memory.said,
                 comments: memory.comments,
+                edited: memory.edited,
                 wanted: Some(wanted.clone()),
                 ..Memory::default()
             };
@@ -323,13 +339,25 @@ fn workload_of(folder: &str) -> Option<WorkloadRef> {
 /// letters: the source, how it is read, and all that the choice of the GPUs
 /// is made by.
 fn rests_on(wanted: &Wanted, model: &ModelWorkload, charter: &Charter) -> String {
-    let on = format!(
+    in_a_few_letters(&format!(
         "{wanted:?} {:?} {:?} {:?} {:?}",
         model.gpus,
         Longest::of(&model.traffic),
         charter.gpus,
         charter.checkpoints,
-    );
+    ))
+}
+
+/// What the question rests on, but for what it asks for: the model that it
+/// names, and all that its GPUs are chosen by.
+fn asked_by(model: &ModelWorkload, charter: &Charter) -> String {
+    in_a_few_letters(&format!(
+        "{:?} {:?} {:?} {:?}",
+        model.source, model.gpus, charter.gpus, charter.checkpoints,
+    ))
+}
+
+fn in_a_few_letters(on: &str) -> String {
     let sum = Sha256::digest(on.as_bytes());
     sum.iter()
         .take(6)
@@ -632,8 +660,21 @@ where
         let unsaid = subject
             .dir
             .and_then(|dir| Unsaid::of(dir.workload.model.as_ref()?));
-        // The question that is still open, when Tenir asks one.
-        let asked = unsaid.filter(|_| last.is_some_and(is_question));
+        // The question that is still open, when Tenir asks one: the newest one,
+        // while it is of this model.
+        let asked_by = subject
+            .dir
+            .and_then(|dir| Some(asked_by(dir.workload.model.as_ref()?, charter)))
+            .unwrap_or_default();
+        let question = comments
+            .iter()
+            .rev()
+            .filter(|c| charter.bot.matches(&c.author))
+            .find(|c| c.body.contains(draft::DRAFTED) || asks_for_it(&c.body));
+        let is_asked = |unsaid: Unsaid| {
+            question.is_some_and(|c| unsaid.asked_in(&c.body, workload, &asked_by))
+        };
+        let asked = unsaid.filter(|u| last.is_some_and(is_question) && is_asked(*u));
         let (said, body, counts) = match answer {
             Answer::Reading => (
                 Some(format!("Tenir is reading the model's files in #{number}")),
@@ -658,19 +699,13 @@ where
                 model,
                 choice,
             } => {
-                let card = comments.iter().rposition(|c| {
-                    charter.bot.matches(&c.author) && c.body.contains(draft::DRAFTED)
-                });
-                let asked = comments
-                    .iter()
-                    .skip(card.map_or(0, |n| n + 1))
-                    .any(|c| charter.bot.matches(&c.author) && unsaid.asked_in(&c.body));
+                let asked = is_asked(unsaid);
                 let body = match last {
                     Some(body) if asked && is_question(body) => None,
                     Some(body) if asked && !body.contains(WAITS) => {
                         Some(reads_now(workload, unsaid, &model, &choice, charter))
                     }
-                    _ => Some(asks(workload, unsaid, &model, &choice, charter)),
+                    _ => Some(asks(workload, &asked_by, unsaid, &model, &choice, charter)),
                 };
                 (Some(unsaid.status(number)), body, Counts::No)
             }
@@ -694,7 +729,7 @@ where
 
     /// Posts `body` on a pull request, unless it is what Tenir said there
     /// last, or Tenir has said enough on this head. Where somebody edited what
-    /// it said last, it says it again in any case.
+    /// it said last, it says it again, but not without end.
     async fn post(
         &self,
         status: &ChangeStatus,
@@ -706,9 +741,16 @@ where
             return Ok(());
         }
         let number = status.change.number;
+        let edited = newest == Newest::Edited;
+        if edited && self.declared.once_more(status).is_none() {
+            self.say_once(format!(
+                "#{number}: what Tenir said was edited again and again, and it says it no more on this head"
+            ));
+            return Ok(());
+        }
         let commented = self.declared.commented(number, &status.head);
         if counts == Counts::Yes {
-            if commented >= HOLD_COMMENTS_MAX && newest != Newest::Edited {
+            if commented >= HOLD_COMMENTS_MAX && !edited {
                 self.say_once(format!(
                     "#{number} still waits, and Tenir says nothing more on this head"
                 ));

@@ -74,6 +74,9 @@ pub fn draft_lacking(
     let answers = drafted::Answers { comments, bot };
     let folder = drafted::folder_of(path).unwrap_or(path);
     let file = now.files.get(path).map(Vec::as_slice);
+    if let Some(why) = answers.of_another("the pull request", folder, file) {
+        bail!(why);
+    }
     let Some(draft) = answers
         .card(folder, file)
         .and_then(|c| drafted::Draft::read(&c.body))

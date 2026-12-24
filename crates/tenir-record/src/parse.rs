@@ -157,7 +157,12 @@ fn shape_words(error: &str) -> String {
         named if named.starts_with("struct ") => "a map of its fields",
         named => named,
     };
-    if found == "invalid type: null" {
+    if expected == "a whole number"
+        && let Some(number) = found.strip_prefix("invalid value: integer ")
+    {
+        let less = number.starts_with("`-");
+        format!("{number} is too {}", if less { "small" } else { "large" })
+    } else if found == "invalid type: null" {
         format!("it is empty, and needs {expected}")
     } else {
         format!("{found}, expected {expected}")
@@ -207,7 +212,8 @@ words: the file has no fields, and needs them, each as `name: value`
 a word where a map goes: reach: invalid type: string \"all\", expected a map of its fields
 a word where a list goes: reach.hosts: invalid type: string \"a.b\", expected a list
 a word where a number goes: allocation.atOnce: invalid type: string \"many\", expected a whole number
-less than none: allocation.atOnce: invalid value: integer `-1`, expected a whole number
+less than none: allocation.atOnce: `-1` is too small
+more than there can be: allocation.atOnce: `5000000000` is too large
 no type: type: missing field `type`: write `task`, `agent` or `model`
 an empty type: type: missing field `type`: write `task`, `agent` or `model`
 a type misspelt: type: unknown variant `tsak`, expected one of `task`, `agent`, `model`
@@ -254,6 +260,10 @@ a scenario: missing field `version`
             (
                 "less than none",
                 format!("{task}allocation: {{ cpu: 1, memory: 1Gi, atOnce: -1 }}\n"),
+            ),
+            (
+                "more than there can be",
+                format!("{task}allocation: {{ cpu: 1, memory: 1Gi, atOnce: 5000000000 }}\n"),
             ),
             ("no type", task.replace("type: task\n", "")),
             ("an empty type", task.replace("task", "")),

@@ -40,7 +40,8 @@ pub const WAITS: &str = "<!-- tenir:model waits -->";
 pub const BLANK: &str = "<!-- tenir:model blank -->";
 /// On the answer that what stopped it is gone, while a question is open.
 pub const READS: &str = "<!-- tenir:model reads -->";
-/// Before what the question asks for, one word each.
+/// Before what the question asks for, one word each. The folder that it is of
+/// and what it rests on follow.
 const ASKS: &str = "<!-- tenir:model asks";
 
 /// The end of a comment on what stops a model, which rests on `rests_on`.
@@ -57,15 +58,23 @@ pub fn is_refusal(comment: &str, rests_on: &str) -> bool {
     comment.contains(&cannot_mark(Some(rests_on)))
 }
 
-/// `comment` without what its refusal rests on, which nobody reads.
+/// `comment` without what its refusal or its question rests on, which nobody
+/// reads.
 pub fn without_what_it_rests_on(comment: &str) -> String {
-    let Some((before, rest)) = comment.rsplit_once(CANNOT) else {
-        return comment.to_owned();
+    let without = |mark: &str, from: &str| {
+        let (before, rest) = comment.rsplit_once(mark)?;
+        let (said, after) = rest.split_once(" -->")?;
+        let said = &said[..said.rfind(from)?];
+        Some(format!("{before}{mark}{said} -->{after}"))
     };
-    match rest.split_once("-->") {
-        Some((_, after)) => format!("{before}{}{after}", cannot_mark(None)),
-        None => comment.to_owned(),
-    }
+    without(CANNOT, " ")
+        .or_else(|| without(ASKS, " on "))
+        .unwrap_or_else(|| comment.to_owned())
+}
+
+/// Whether a comment is the question itself.
+pub fn asks_for_it(comment: &str) -> bool {
+    comment.contains(ASKS)
 }
 
 /// Whether a comment is a question, or says that one is still open.
@@ -89,18 +98,23 @@ impl Unsaid {
         (unsaid.callers || unsaid.traffic).then_some(unsaid)
     }
 
-    fn mark(self) -> String {
+    /// The mark of the question to `workload`, which rests on `rests_on`.
+    fn mark(self, workload: &WorkloadRef, rests_on: &str) -> String {
         let callers = if self.callers { " callers" } else { "" };
         let traffic = if self.traffic { " traffic" } else { "" };
-        format!("{ASKS}{callers}{traffic} -->")
+        format!("{ASKS}{callers}{traffic} of {workload} on {rests_on} -->")
     }
 
-    /// Whether `comment` asks for all of it.
-    pub fn asked_in(self, comment: &str) -> bool {
+    /// Whether `comment` asks `workload` for all of it, and rests on what is
+    /// there now.
+    pub fn asked_in(self, comment: &str, workload: &WorkloadRef, rests_on: &str) -> bool {
         let Some(asked) = comment
             .lines()
             .find_map(|l| l.trim().strip_prefix(ASKS)?.strip_suffix(" -->"))
         else {
+            return false;
+        };
+        let Some(asked) = asked.strip_suffix(&format!(" of {workload} on {rests_on}")) else {
             return false;
         };
         let asked = |word| asked.split(' ').any(|w| w == word);
@@ -531,6 +545,7 @@ fn lacks_share(team: &Name, choice: &Choice, charter: &Charter) -> Option<String
 /// number is in it: each of them is the team's.
 pub fn asks(
     workload: &WorkloadRef,
+    rests_on: &str,
     unsaid: Unsaid,
     model: &str,
     choice: &Choice,
@@ -580,7 +595,7 @@ A token is about four characters of English. Repeat `chat` for each kind of call
 ",
         );
     }
-    let _ = write!(out, "\n{}", unsaid.mark());
+    let _ = write!(out, "\n{}", unsaid.mark(workload, rests_on));
     out
 }
 
