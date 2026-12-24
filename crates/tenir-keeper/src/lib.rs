@@ -6584,6 +6584,7 @@ where
         };
         let id = &change.entry;
         let step = change.step.as_str();
+        let mut taken_back = false;
         if !change.rerun {
             let failed = execute::last_try_failed(&entry, step);
             let asked = execute::failed_decision_id(id, step, tries);
@@ -6596,10 +6597,12 @@ where
             });
             // It was over when Tenir took the question back, and is not any
             // more: it has its time again, and then ops are asked.
-            let over_no_more = self.left_to_the_engine(record, component, change)
+            taken_back = !retried
+                && self.left_to_the_engine(record, component, change)
                 && execute::taken_back(record, change, tries)
-                    .is_some_and(|at| past(at, self.apply_within, now()));
-            if !(failed && (retried || over_no_more)) {
+                    .is_some_and(|at| past(at, self.apply_within, now()))
+                && !self.applied_for(component, head).await?.synced;
+            if !(failed && (retried || taken_back)) {
                 return Ok(None);
             }
         }
@@ -6695,6 +6698,11 @@ where
         } else if pack_step.action == Some(Action::PauseRuns) {
             format!(
                 "Ops answered retry to the failed {step} step, whose undo lifted the pause. This pull request pauses every task's schedule again: the keeper waits for the runs in flight to end, and the upgrade goes on from there. The schedules resume at its end."
+            )
+        } else if taken_back {
+            format!(
+                "Tenir took back its question about the {step} step, since the removal of {} was over. Argo CD does not have it in sync now, so the step has its time again, and then Tenir asks again.",
+                component.name
             )
         } else {
             format!("Ops answered retry to the failed {step} step: its checks run again.")

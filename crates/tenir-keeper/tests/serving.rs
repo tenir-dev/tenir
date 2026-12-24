@@ -549,17 +549,26 @@ async fn a_question_about_a_removal_that_is_over_is_taken_back() {
     // Where it does not end after all, it is tried again, and so ops are
     // asked again.
     let long_ago = stuck("cert-manager", Some("taken back"));
-    let status = tick(&long_ago, behind("tenir-serving")).await;
+    let dir = TempDir::new().unwrap();
+    let engine = behind("tenir-serving");
+    let keeper = keeper(&long_ago, engine, Checks { pass: true }, dir.path());
+    let status = keeper.tick().await;
     assert!(
         matches!(&status, Status::Opened { title, .. } if title.ends_with("try 2")),
         "{status:?}"
     );
-    let (_, record) = seen(&files, behind("none")).await;
-    let tries = vec![Some(StepResult::Failed), Some(StepResult::Passed)];
-    assert_eq!(
-        ended(&record, "remove-cert-manager-v1"),
-        (Some(Outcome::Done), tries)
-    );
+    let opened = std::fs::read_to_string(dir.path().join("pulls/1.json")).unwrap();
+    let words = "Tenir took back its question about the cert-manager step, since the removal of cert-manager was over. Argo CD does not have it in sync now, so the step has its time again, and then Tenir asks again.";
+    assert!(opened.contains(words), "{opened}");
+    // Otherwise it ends, however long ago that was.
+    for files in [files, long_ago] {
+        let (_, record) = seen(&files, behind("none")).await;
+        let tries = vec![Some(StepResult::Failed), Some(StepResult::Passed)];
+        assert_eq!(
+            ended(&record, "remove-cert-manager-v1"),
+            (Some(Outcome::Done), tries)
+        );
+    }
 }
 
 /// All of a component is gone once its application is in sync: that another
