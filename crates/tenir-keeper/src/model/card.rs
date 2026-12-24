@@ -370,8 +370,19 @@ impl Cannot {
     }
 
     /// Its files ask for a sign-in, and nothing on the cluster can keep them.
-    pub fn nowhere_to_keep(found: &Found, charter: &Charter) -> Self {
+    /// While `others` are placed that each copy downloads for itself, the
+    /// gate lets ops name no place either.
+    pub fn nowhere_to_keep(found: &Found, charter: &Charter, others: bool) -> Self {
         let cluster = &charter.cluster;
+        if others {
+            return Self::new(
+                format!(
+                    "the files of {} ask for a sign-in, and Tenir has no place in the cluster to keep them: choose a model whose files are open, or wait until the models on {cluster} that download their own files are retired and taken off. Only then can ops name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/{cluster}.yaml`",
+                    shown(&found.checkpoint.model)
+                ),
+                Cure::Either,
+            );
+        }
         Self::new(
             format!(
                 "the files of {} ask for a sign-in, and Tenir needs a place in the cluster to keep them: ask ops to name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/{cluster}.yaml`",

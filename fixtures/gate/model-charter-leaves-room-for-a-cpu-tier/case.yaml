@@ -1,0 +1,8 @@
+# The least memory that the refusal names is enough.
+base: models-with-a-cpu-tier
+modelsServed: true
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: gpus", outcome: allowed, why: "gpus.nvidia-h100-80gb.memoryPerGpu changes, so every copy of growth/answers on nvidia-h100-80gb starts again" }
