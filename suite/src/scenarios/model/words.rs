@@ -22,12 +22,13 @@ pub enum State {
     ServerStarts,
     BeingProven,
     Leaving,
+    Gone,
 }
 
 /// Each state with the sentence that has to be read of it, then others that
 /// may be read of it too: a moment before, or for a reason that they give. A
 /// `*` stands for what differs from run to run.
-const WORDS: [(State, &str, &[&str]); 9] = [
+const WORDS: [(State, &str, &[&str]); 10] = [
     (
         State::Declared,
         "Tenir drafted it in #*; nobody has accepted it",
@@ -88,6 +89,7 @@ const WORDS: [(State, &str, &[&str]); 9] = [
             "no longer accepted: Tenir is taking it off lab, once the fetch of its files has stopped",
         ],
     ),
+    (State::Gone, "its file is gone from the record", &[]),
 ];
 
 /// Whether `line` is `words`, with anything at all but nothing where they
@@ -212,7 +214,7 @@ impl Words {
 mod tests {
     use super::*;
 
-    const WHOLE_WAY: [&str; 14] = [
+    const WHOLE_WAY: [&str; 15] = [
         "Tenir is reading the model's files in #1",
         "Tenir drafted it in #1; nobody has accepted it",
         "accepted: Tenir places it on lab once what models run on is there",
@@ -227,6 +229,7 @@ mod tests {
         "placed on lab: its files are there, and its server is starting",
         "placed on lab: its server is ready, and it is being proven before anybody may call it",
         "no longer accepted: Tenir is taking it off lab in #8",
+        "its file is gone from the record",
     ];
 
     fn read(lines: &[&str]) -> Words {
@@ -241,9 +244,9 @@ mod tests {
     fn the_whole_way_reads_as_it_should() {
         let words = read(&WHOLE_WAY);
         assert!(words.wrong().is_empty(), "{:#?}", words.wrong());
-        assert!(words.reached(State::Leaving));
+        assert!(words.reached(State::Gone));
         assert_eq!(words.told().len(), WHOLE_WAY.len());
-        assert_eq!(words.now(), WHOLE_WAY[13]);
+        assert_eq!(words.now(), WHOLE_WAY[14]);
     }
 
     #[test]

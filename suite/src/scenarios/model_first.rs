@@ -17,7 +17,9 @@
 //! 5. Declarations that Tenir cannot serve, and one that finds no GPU free,
 //!    each get one comment that says why and what to do next. Nothing opens on
 //!    the platform for them, and the placed model's pods stay as they are.
-//! 6. The model's file is taken out, and everything of it leaves.
+//! 6. The model's file is taken out, and everything of it leaves. What models
+//!    run on stays until ops let it go: Tenir opens a pull request that begins
+//!    to take it out, and the scenario ends there.
 //!
 //! All the way, the scenario reads `tenir status` after each tick of the
 //! keeper and holds it to what the team should read ([`Words`]).
@@ -71,7 +73,7 @@ use super::model::words::{State, Words};
 use super::model::{self, Callers, Served, minutes};
 use super::task::{endpoints, run as command, tenir};
 use crate::cluster::{Cluster, wait_until};
-use crate::keeper::tick_once;
+use crate::keeper::{tick_once, waited_for_ops};
 use crate::record::{self, Record};
 use crate::{images, packs as suite_packs};
 
@@ -345,6 +347,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     trace.say(
         "CHECKED: with no model there again, every application of Argo CD is applied and healthy",
     );
+    // Until here the keeper stood still, since it goes on to take out what
+    // models run on.
+    world.until(State::Gone, minutes(2)).await?;
 
     world.judged()?;
     load.told(
@@ -785,10 +790,6 @@ impl<'c> World<'c> {
                 self.words.now()
             );
         }
-        // And nothing more follows.
-        for _ in 0..3 {
-            self.tick().await?;
-        }
         Ok(())
     }
 
@@ -814,6 +815,10 @@ impl<'c> World<'c> {
         if !wrong.is_empty() {
             bail!("{}", wrong.join("; "));
         }
+        // Ops let in what the platform runs, and the team's first model with
+        // its namespace and its GPUs. The rest is Tenir's alone.
+        let [place, ..] = titles();
+        waited_for_ops(&|title| common::a_build_step_for_ops(title) || title == place)?;
         self.trace.say(format!(
             "CHECKED: the team read each state in its own words, in order; each change was opened once and the files were fetched once. The keeper opened: {}",
             self.opened.join("; ")
