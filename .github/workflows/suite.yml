@@ -183,6 +183,13 @@ jobs:
           curl -fsSL -o kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
           echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind" | sha256sum -c -
           sudo install kind /usr/local/bin/kind && rm kind
+      # model-first goes through Tenir's gate and its keeper, which refuse
+      # every model in what Tenir ships, and no setting changes that. So this
+      # job changes that one line in its own checkout, before anything is
+      # built, and says so; it fails when the line is not the one it knows.
+      - name: Models turned on, in this checkout alone
+        if: matrix.name == 'models' && contains(matrix.scenarios, 'model-first')
+        run: suite/cluster/models-on.sh
       # Go builds the kind that Agent Substrate's script pins; GOTOOLCHAIN
       # fetches the Go release its tools ask for.
       # On one node, a list that names an agent's scenario ends with it NOT

@@ -14,7 +14,11 @@
 # - the class of volumes suite-models, whose one volume is a folder of the
 #   node and is mounted ReadWriteMany, as a network file system would be. It
 #   holds the files of a model in the folder support-assistant: they have the
-#   names and the form of a checkpoint's and no weights.
+#   names and the form of a checkpoint's and no weights;
+# - the class suite-checkpoints, whose one volume is an empty folder of the
+#   node that is root's, as a new volume often is. Tenir fetches the files of
+#   a model into it. Its volume is of the kind `local`, since Kubernetes gives
+#   such a one to the group that a pod names, and a hostPath not.
 #
 # KIND_REGISTRY_PORT, KIND_EXPERIMENTAL_DOCKER_NETWORK, TENIR_SUITE_WORK and
 # TENIR_SUITE_CLUSTER are read as suite/cluster/up.sh reads them.
@@ -87,6 +91,8 @@ docker exec -i "${node}" bash -euc "
   chmod -R a+rX /var/lib/tenir-suite" <<'JSON'
 { "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "max_position_embeddings": 40960 }
 JSON
+checkpoints=/var/lib/tenir-suite/checkpoints
+docker exec "${node}" install -d -o root -g root -m 0755 "${checkpoints}"
 kubectl apply -f - <<YAML
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
@@ -103,6 +109,29 @@ spec:
   accessModes: [ReadWriteMany]
   persistentVolumeReclaimPolicy: Retain
   hostPath: { path: ${files}, type: Directory }
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: { name: suite-checkpoints }
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: Immediate
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata: { name: suite-checkpoints }
+spec:
+  storageClassName: suite-checkpoints
+  # What a claim may ask for, not what the folder has: Tenir asks for the
+  # room of the largest models that the GPUs could hold.
+  capacity: { storage: 200Gi }
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  local: { path: ${checkpoints} }
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - { key: kubernetes.io/hostname, operator: In, values: ["${node}"] }
 YAML
 
 if [[ ! -f "${work}/git-admin" ]]; then

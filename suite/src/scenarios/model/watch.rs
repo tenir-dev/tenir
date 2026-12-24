@@ -205,6 +205,26 @@ impl Trace {
     }
 }
 
+/// Runs a scenario of models under this name, and keeps what it saw whether it
+/// passes or not.
+pub async fn watched(
+    cluster: &Cluster,
+    name: &str,
+    scenario: impl AsyncFnOnce(&Trace, &Load) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let trace = Trace::start(cluster, name)?;
+    let load = Load::start(cluster);
+    let outcome = scenario(&trace, &load).await;
+    if let Err(e) = &outcome {
+        trace.say(format!("FAILED: {e:#}"));
+    }
+    trace.part("what is kept of the run");
+    load.told(&trace, "the whole scenario", Duration::ZERO);
+    trace.collect(cluster);
+    trace.times();
+    outcome
+}
+
 /// The lines of `kubectl describe nodes` that say what the pods of the node
 /// ask for, with the resources' names.
 fn requested(described: &str) -> Vec<String> {
