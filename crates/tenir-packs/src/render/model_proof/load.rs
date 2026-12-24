@@ -12,32 +12,37 @@
 //! answer that only just keeps it takes `ttft + (output - 1) * tpot`: the
 //! *longest answer* below. At one request in each such time, a version that
 //! keeps its promise has one request in flight on average. That is the lowest
-//! stage, and each stage after it doubles the load. For conversations, which
-//! are mostly pauses, it is the load of as few of them as have enough requests.
+//! stage, however long the answers are: the promise says nothing of how many
+//! at once, and the version's GPUs were chosen for one request of the longest
+//! length. Each stage after it doubles the load. For conversations, which are
+//! mostly pauses, the lowest is the load of as few of them as have enough
+//! requests, and of [`TALKS_IN_FLIGHT`] at most.
 //!
 //! - **How many requests make a stage worth judging.** A promise of 99% can be
 //!   told from a broken one only where a request may fail: with 100 requests,
-//!   one may. So a stage has `1 / (1 - goodput)` requests at least, and never
-//!   fewer than [`REQUESTS_LEAST`], as Tenir asks of a class before it judges
-//!   an hour of its live calls. Beyond [`REQUESTS_ENOUGH`] a stricter promise
-//!   asks for no more of them, and then no request may miss, which is stricter
-//!   than what was promised and never looser.
+//!   one may. So a stage asks for `1 / (1 - goodput)` requests at least, and
+//!   never for fewer than [`REQUESTS_LEAST`], as Tenir asks of a class before
+//!   it judges an hour of its live calls. Beyond [`REQUESTS_ENOUGH`] a
+//!   stricter promise asks for no more of them, and then no request may miss,
+//!   which is stricter than what was promised and never looser.
 //! - **How long a stage takes.** The time that those requests take at its
 //!   load, and [`STAGE_SECONDS_LEAST`] and [`ANSWERS_LONG`] longest answers at
 //!   least, so that its start and its end, when fewer requests are in flight,
-//!   weigh little. The lowest stage holds the version's GPUs the longest, so
-//!   it takes [`LOWEST_SECONDS`] at most: a class with long answers starts at
-//!   the load that has its requests answered within that time, which is a few
-//!   in flight and not one.
+//!   weigh little. It takes [`STAGE_SECONDS_MOST`] at most. Where the answers
+//!   are so long that fewer requests fit, or the prompts so long that one
+//!   process cannot hold more, the stage has those that fit
+//!   ([`Stage::enough`]). It is judged on them by the same rule: of 36
+//!   requests that are promised at 99%, none may miss.
 //! - **When it ends.** After the first stage in which the class misses its
 //!   promise, or after [`STAGES`], or before the stage that would need more
-//!   than one load generator ([`RATE_MOST`], [`REQUESTS_MOST`]) or more time
-//!   than one Job has ([`JOB_SECONDS_MOST`]). No stage is cut short for it: one
-//!   that ends before its requests pile up says that a version bears more than
-//!   it does.
+//!   than one load generator ([`RATE_MOST`], [`REQUESTS_MOST`], [`MEMORY`])
+//!   or more time than one Job has ([`JOB_SECONDS_MOST`]). No
+//!   stage above the lowest is cut short for it: one that ends before its
+//!   requests pile up says that a version bears more than it does.
 //! - **A class that promises nothing** has no longest answer of its own. It
 //!   gets the loosest promise of the model's other classes, for its load and
-//!   for nothing else, and one stage: it is measured, never judged.
+//!   for nothing else, and one stage: it is measured, never judged. One that
+//!   cannot be sent is left out ([`LeftOut`]) and stops nobody's proof.
 //! - **All classes together** are sent at the lowest load of each, for the
 //!   time of the longest of their lowest stages. One with short answers sends
 //!   [`REQUESTS_MOST`] at most in that time, and so at a lower load. A model
@@ -51,23 +56,39 @@
 //! - One process sends one class at one stage. Its stages of one run would
 //!   send the same prompts again, which the server has in its cache by then.
 //!   Every process has a seed of its own.
-//! - A stage of the type `constant` sends exactly its requests, at random
-//!   times of an even rate, whether or not earlier ones were answered. A slow
-//!   server gets no fewer of them.
+//! - A stage of the type `constant` sends its requests at random times of an
+//!   even rate, whether or not earlier ones were answered. A slow server gets
+//!   no fewer of them.
+//! - A turn of a conversation is the exception: it waits for the answer
+//!   before it, whose words it carries. So a slow server gets those requests
+//!   later than they were due, and that wait is in the generator's own
+//!   `schedule_delay` (`apis/user_session.py`: `get_context`, before
+//!   `client/modelserver/openai_client.py` starts the request's clock). It is
+//!   the version's delay and not the generator's. The first turns wait for
+//!   nobody, so they alone say whether the generator kept up, and for a
+//!   conversation it writes down when it sent each request
+//!   (`per_request_lifecycle_metrics.json`, without its text).
 //! - A conversation is the generator `shared_prefix` with
 //!   `enable_multi_turn_chat`, and not `conversation_replay`, which opens
-//!   every conversation in the same instant and sends the next request only
-//!   after an answer. The first would fail a version for a burst that no
-//!   caller makes, and the second would spare a slow one.
+//!   every conversation in the same instant and has no time at which a turn is
+//!   due. That would fail a version for a burst that no caller makes.
+//! - Every other class is `shared_prefix` too, since it makes its prompts
+//!   before the first is sent. `random` makes each one as it sends it, on the
+//!   one thread that also reads the answers: 25 ms for 2,000 tokens and two
+//!   seconds for 128,000, which would count as the version's.
 //! - The completions API, since the lengths of its prompts are exact: no
-//!   template adds to them.
+//!   template adds to them. With `return_token_ids`, which vLLM takes there, a
+//!   first token has its time when it has no text yet, as half a character
+//!   has none.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tenir_record::Name;
 use tenir_record::model::{ModelPhase, ModelVersion, PlacedModel};
-use tenir_record::traffic::{Conversation, Promise, Shape, Slo, Tokens, Traffic, TrafficClass};
+use tenir_record::traffic::{
+    Conversation, Promise, SLO_CLASSES_MAX, Shape, Slo, Tokens, Traffic, TrafficClass,
+};
 
 use super::super::model_door::{CLASS_HEADER, HOST};
 
@@ -75,21 +96,40 @@ use super::super::model_door::{CLASS_HEADER, HOST};
 pub const REQUESTS_LEAST: u64 = 100;
 /// The most that a strict promise asks for.
 pub const REQUESTS_ENOUGH: u64 = 1_000;
-/// The most that one process sends. It keeps every answer until it writes its
-/// report: about 100 KB for each, measured with prompts of 2,000 tokens.
+/// The most that one process sends.
 pub const REQUESTS_MOST: u64 = 3_000;
+/// The memory of the load generator's container, which the processes of a
+/// stage share.
+pub const MEMORY: u64 = 8 << 30;
+/// How many classes it has the memory to send at once: as many as may have a
+/// promise.
+pub const CLASSES_MOST: usize = SLO_CLASSES_MAX;
+/// The memory of one process before it sends anything.
+const PROCESS_BYTES: u64 = 600_000_000;
+/// What each token of a prompt and of an answer adds: a process keeps every
+/// request and every piece of its answer, some of them several times, until it
+/// has written its report.
+///
+/// These three were measured with v0.7.1 and the tokenizer of Qwen2.5, on
+/// macOS and not in its image: 578 MB of its own for one process with its
+/// worker, and beyond that 0.6 GB for 3,000 requests of 2,000 tokens with
+/// answers of 100, 1 GB for 100 of 128,000, and 0.8 GB for 400 with answers of
+/// 4,000. Conversations are reckoned by what each turn carries, and were not
+/// measured.
+const PROMPT_TOKEN_BYTES: u64 = 80;
+const OUTPUT_TOKEN_BYTES: u64 = 500;
 /// The most requests in a second that one process is asked for: with 50 of
 /// them it was 2 ms late at most and used a sixth of a processor, measured
-/// with prompts of 2,000 tokens and answers of one.
+/// with v0.7.1 on a MacBook Pro of 2023, with prompts of 2,000 tokens and
+/// answers of one. Longer ones were not measured at that rate: a process that does not
+/// keep up is told by its delay.
 pub const RATE_MOST: u64 = 50;
 /// The shortest stage.
 pub const STAGE_SECONDS_LEAST: u64 = 60;
 /// How many longest answers a stage lasts.
 pub const ANSWERS_LONG: u64 = 5;
-/// The longest that the lowest stage takes, where the answers allow it.
-pub const LOWEST_SECONDS: u64 = 1_800;
-/// The longest that any stage sends for. A class whose longest answer takes
-/// more has no proof.
+/// The longest that a stage sends for. A class whose longest answer takes more
+/// has no proof.
 pub const STAGE_SECONDS_MOST: u64 = 3_600;
 /// The most stages of a class: the last one is 128 times the first.
 pub const STAGES: usize = 8;
@@ -99,11 +139,19 @@ pub const STAGES: usize = 8;
 /// this, the time between two turns is longer than the class says.
 pub const TALKS_IN_FLIGHT: u64 = 4;
 
-/// What one process needs before its first request, and what Tenir reckons
-/// with: it reads the tokenizer and writes the prompts of its stage.
+/// What one process needs before its first request beside its prompts, and what
+/// Tenir reckons with.
 const START_SECONDS: u64 = 30;
 /// The most it may need before it counts as stuck.
 pub const START_SECONDS_MOST: u64 = 300;
+/// How many tokens of prompts one processor makes in a second, each prompt at
+/// its exact length: 60,000 to 88,000 for prompts of 2,000 to 128,000 tokens,
+/// measured with v0.7.1 and the tokenizer of Qwen2.5 (151,643 words) on a
+/// MacBook Pro of 2023. One of 32,000 words made twice as many. No processor of a
+/// cluster was measured.
+const MADE_A_SECOND: u64 = 60_000;
+/// The fewest before it counts as stuck: a sixth of that.
+const MADE_A_SECOND_LEAST: u64 = 10_000;
 /// The longest that one Job runs, whatever its classes are.
 pub const JOB_SECONDS_MOST: u64 = 12 * 3_600;
 /// What a Job needs beside its stages: its images, and its last words.
@@ -114,6 +162,16 @@ const JOB_SECONDS_BESIDE: u64 = 600;
 /// much.
 const WAIT_LEAST: u64 = 10;
 const WAIT_MOST: u64 = 600;
+
+/// The fewest tokens of a prompt. The generator makes one of an exact length
+/// from two tokens that all share and at least one of its own: a tokenizer
+/// that begins every text with a token of its own has no text of one token.
+const PROMPT_LEAST: u32 = 3;
+const SHARED_LEAST: u32 = 2;
+/// What the generator keeps free of a model's length in a conversation, as
+/// `PROMPT_TOKEN_BUFFER` in `apis/user_session.py`. It drops what was said
+/// first to keep it.
+const KEPT_BACK: u32 = 200;
 
 /// The percentiles that a report gives.
 pub const PERCENTILES: [u8; 3] = [50, 90, 99];
@@ -165,6 +223,14 @@ pub struct Stage {
     pub talks: Option<u64>,
     /// How long one request may take before it is given up, in seconds.
     pub within: u64,
+    /// How many requests are in flight on average while each takes the longest
+    /// answer that keeps the promise, in hundredths.
+    pub flight: u64,
+    /// How many requests the promise asks for, where fewer fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enough: Option<u64>,
+    /// How many tokens of prompts are made before the first request.
+    pub tokens: u64,
 }
 
 impl Stage {
@@ -180,9 +246,11 @@ impl Stage {
         rate
     }
 
-    /// The longest that the stage may take, from the start of its process.
-    pub fn most_seconds(&self) -> u64 {
-        START_SECONDS_MOST + self.seconds + self.within
+    /// The longest from its first request to the end of its last. The turns of
+    /// a conversation may be given up one after another.
+    fn most_seconds(&self) -> u64 {
+        let turns = self.talks.map_or(1, |talks| self.requests / talks.max(1));
+        self.seconds + self.within * turns
     }
 }
 
@@ -190,9 +258,13 @@ impl Stage {
 struct Sending {
     /// The longest answer that keeps the promise, in microseconds.
     answer: u64,
-    /// How many requests a stage has at least.
+    /// How many requests a stage asks for at least.
     enough: u64,
     talk: Option<Talk>,
+    /// The tokens of a prompt, on average, and the bytes that a request takes
+    /// of its process, also on average.
+    prompt: u64,
+    memory: u64,
 }
 
 /// A conversation: how many turns it has, and how long passes from one to the
@@ -222,11 +294,18 @@ impl Sending {
                         hours(answer.saturating_mul(turns) / MICROS)
                     ));
                 }
+                if turns > REQUESTS_MOST {
+                    return Err(format!(
+                        "a conversation of the class {name} has {turns} turns, and a proof sends none of more than {REQUESTS_MOST}"
+                    ));
+                }
                 let turn = answer.saturating_add(gap.seconds().saturating_mul(MICROS));
-                // A whole conversation fits into the lowest stage, with
-                // shorter pauses where it has to.
-                let turn = turn.min(LOWEST_SECONDS * MICROS / turns).max(answer);
-                Some(Talk { turns, turn })
+                // A whole conversation fits into a stage, with shorter pauses
+                // where it has to.
+                Some(Talk {
+                    turns,
+                    turn: turn.min(most / turns).max(answer),
+                })
             }
         };
         let missed = 10_000 - u64::from(slo.goodput.hundredths());
@@ -234,10 +313,21 @@ impl Sending {
             .checked_div(missed)
             .map_or(REQUESTS_ENOUGH, |n| n + u64::from(10_000 % missed != 0))
             .clamp(REQUESTS_LEAST, REQUESTS_ENOUGH);
+
+        let tokens = |t: &Tokens| u64::midpoint(t.shortest().into(), t.longest().into());
+        let (prompt, output) = (tokens(&shape.prompt), u64::from(shape.output));
+        // A later turn carries what was said before it.
+        let added = shape
+            .shared_prefix
+            .map_or(1, |s| prompt.saturating_sub(s.into()));
+        let before = talk.as_ref().map_or(0, |talk| talk.turns - 1);
+        let whole = prompt + before * (output + added) / 2;
         Ok(Self {
             answer,
             enough,
             talk,
+            prompt,
+            memory: whole * PROMPT_TOKEN_BYTES + output * OUTPUT_TOKEN_BYTES,
         })
     }
 
@@ -248,51 +338,65 @@ impl Sending {
 
     /// How many are in flight at the lowest stage, in millionths.
     fn lowest(&self) -> u64 {
-        // The requests answered within the time of a lowest stage.
-        let in_time = (self.enough * self.answer * ONE).div_ceil(LOWEST_SECONDS * MICROS);
         // As many conversations as have enough turns, each at its own pace.
-        let talking = self.talk.as_ref().map_or(ONE, |talk| {
+        let flight = self.talk.as_ref().map_or(ONE, |talk| {
             let talks = self.enough.div_ceil(talk.turns);
-            (talks * self.answer * ONE / talk.turn).min(TALKS_IN_FLIGHT * ONE)
+            (talks * self.answer * ONE)
+                .div_ceil(talk.turn)
+                .min(TALKS_IN_FLIGHT * ONE)
         });
-        in_time.max(talking).min(self.most()).max(1)
-    }
-
-    /// The most in flight for `seconds` that one process has the memory for.
-    fn for_long(&self, seconds: u64) -> u64 {
-        let all = u128::from(REQUESTS_MOST) * u128::from(self.answer) * u128::from(ONE);
-        let time = u128::from(seconds.max(1)) * u128::from(MICROS);
-        u64::try_from(all / time).unwrap_or(u64::MAX).max(1)
+        flight.min(self.most()).max(1)
     }
 
     /// The stage that has `flight` in flight, in millionths, for `seconds` at
-    /// least.
-    fn stage(&self, flight: u64, seconds: u64) -> Stage {
+    /// least, in a process that has `memory` bytes for its requests. Beside
+    /// it, whether it has: it has fewer in flight where one process cannot
+    /// send enough for that time.
+    fn stage(&self, flight: u64, seconds: u64, memory: u64) -> (Stage, bool) {
+        let answer = u128::from(self.answer) * u128::from(ONE);
+        let in_time = |micros: u64| u128::from(flight) * u128::from(micros);
+        let whole = |n: u128| u64::try_from(n).unwrap_or(u64::MAX);
+        let turns = self.talk.as_ref().map_or(1, |talk| talk.turns);
+
+        // A conversation has its pauses, so all of its turns take their time.
+        let talking = self.talk.as_ref().map_or(0, |t| t.turns * t.turn);
         let least = STAGE_SECONDS_LEAST
-            .max((ANSWERS_LONG * self.answer).div_ceil(MICROS))
+            .max((ANSWERS_LONG * self.answer).max(talking).div_ceil(MICROS))
             .min(STAGE_SECONDS_MOST)
             .max(seconds);
-        let over = |micros: u64| {
-            let all = u128::from(flight) * u128::from(micros);
-            let one = u128::from(self.answer) * u128::from(ONE);
-            u64::try_from(all.div_ceil(one)).unwrap_or(u64::MAX)
+        let asked = whole(in_time(least * MICROS) / answer).max(self.enough);
+        let most = whole(in_time(STAGE_SECONDS_MOST * MICROS) / answer)
+            .min(REQUESTS_MOST)
+            .min(memory / self.memory);
+        let talks = asked.div_ceil(turns).min((most / turns).max(1));
+        let requests = talks * turns;
+        let taken = whole((u128::from(requests) * answer).div_ceil(in_time(MICROS)));
+        // The last of the few that fit may end well before the hour does.
+        let seconds = if requests < self.enough {
+            taken.max(STAGE_SECONDS_LEAST).max(seconds)
+        } else {
+            taken.max(least)
         };
-        let mut requests = self.enough.max(over(least * MICROS));
-        let talks = self.talk.as_ref().map(|talk| {
-            let talks = requests.div_ceil(talk.turns).max(over(talk.turn));
-            requests = talks * talk.turns;
-            talks
-        });
-        let taken = u128::from(requests) * u128::from(self.answer) * u128::from(ONE);
-        let taken = taken.div_ceil(u128::from(flight) * u128::from(MICROS));
-        let answer = self.answer.div_ceil(MICROS);
-        Stage {
+
+        let flown = u128::from(requests) * u128::from(self.answer) * 100;
+        let within = self.answer.div_ceil(MICROS);
+        let stage = Stage {
             requests,
-            seconds: u64::try_from(taken).unwrap_or(u64::MAX).max(seconds),
-            talks,
-            within: answer + answer.clamp(WAIT_LEAST, WAIT_MOST),
-        }
+            seconds,
+            talks: self.talk.as_ref().map(|_| talks),
+            within: within + within.clamp(WAIT_LEAST, WAIT_MOST),
+            flight: whole(flown.div_ceil(u128::from(seconds) * u128::from(MICROS))),
+            enough: (requests < self.enough).then_some(self.enough),
+            tokens: talks * self.prompt,
+        };
+        (stage, taken >= least)
     }
+}
+
+/// The memory that each of so many processes has for its requests, in bytes.
+fn room(processes: usize) -> u64 {
+    let processes = u64::try_from(processes).unwrap_or(u64::MAX).max(1);
+    (MEMORY / processes).saturating_sub(PROCESS_BYTES)
 }
 
 /// The time of an answer of `output` tokens that only just keeps the promise,
@@ -414,10 +518,9 @@ impl Plan {
         let mut flight = sending.lowest();
         let mut seconds = JOB_SECONDS_BESIDE;
         while stages.is_empty() || (stages.len() < STAGES && flight <= sending.most()) {
-            let stage = sending.stage(flight, 0);
-            seconds += stage.most_seconds();
-            let too_much = seconds > JOB_SECONDS_MOST || stage.requests > REQUESTS_MOST;
-            if !stages.is_empty() && too_much {
+            let (stage, whole) = sending.stage(flight, 0, room(1));
+            seconds += most_seconds(&[&stage]);
+            if !stages.is_empty() && (seconds > JOB_SECONDS_MOST || !whole) {
                 break;
             }
             stages.push(stage);
@@ -438,22 +541,28 @@ impl Plan {
     }
 
     /// What proves all classes of a version together. None for a model with
-    /// one class.
+    /// one class. A class that promises nothing and cannot be sent is left
+    /// out ([`left_out`]).
     pub fn together(
         model: &PlacedModel,
         version: &ModelVersion,
         traffic: &Traffic,
         number: u32,
     ) -> Result<Option<Self>, String> {
-        let classes = placed(model, traffic)?;
+        let mut classes = placed(model, traffic)?;
         if classes.len() < 2 {
             return Ok(None);
         }
+        let without = left_out(model, traffic)?;
         let mut sendings = Vec::new();
         for (name, class) in &classes {
-            sendings.push(Sending::new(name, &class.shape, &paced(class, &classes)?)?);
+            if without.iter().all(|left| left.class != *name) {
+                sendings.push(Sending::new(name, &class.shape, &paced(class, &classes)?)?);
+            }
         }
-        let lowest = |s: &Sending| s.stage(s.lowest(), 0).seconds;
+        classes.retain(|(name, _)| without.iter().all(|left| left.class != *name));
+        let memory = room(sendings.len());
+        let lowest = |s: &Sending| s.stage(s.lowest(), 0, memory).0.seconds;
         let seconds = sendings.iter().map(lowest).max().unwrap_or(0);
         let classes = classes
             .into_iter()
@@ -461,9 +570,7 @@ impl Plan {
             .map(|((name, traffic), sending)| ClassPlan {
                 name,
                 traffic,
-                stages: vec![
-                    sending.stage(sending.lowest().min(sending.for_long(seconds)), seconds),
-                ],
+                stages: vec![sending.stage(sending.lowest(), seconds, memory).0],
             })
             .collect();
         Ok(Some(Self {
@@ -473,15 +580,19 @@ impl Plan {
     }
 
     /// Every Job of a version's proof, in the order they run: each class
-    /// alone, then all together.
+    /// alone, then all together. The classes of [`left_out`] have none.
     pub fn all(
         model: &PlacedModel,
         version: &ModelVersion,
         traffic: &Traffic,
         number: u32,
     ) -> Result<Vec<Self>, String> {
+        let without = left_out(model, traffic)?;
         let mut plans = Vec::new();
         for class in &model.classes {
+            if without.iter().any(|left| left.class == class.name) {
+                continue;
+            }
             plans.push(Self::alone(model, version, traffic, &class.name, number)?);
         }
         plans.extend(Self::together(model, version, traffic, number)?);
@@ -511,19 +622,25 @@ impl Plan {
             let answer = class.traffic.promise.slo().map_or(stage.within / 2, |slo| {
                 longest_answer(class.traffic.shape.output, slo).div_ceil(MICROS)
             });
-            START_SECONDS + stage.seconds + answer
+            stage.seconds + answer
         };
-        (0..self.stages())
-            .map(|stage| self.at(stage).map(taken).max().unwrap_or(0))
-            .sum()
+        let stage = |n: usize| {
+            let tokens: u64 = self.at(n).map(|(_, s)| s.tokens).sum();
+            START_SECONDS + tokens / MADE_A_SECOND + self.at(n).map(taken).max().unwrap_or(0)
+        };
+        (0..self.stages()).map(stage).sum()
+    }
+
+    /// The longest that a stage may take, in seconds: from the start of its
+    /// processes, which make their prompts first, to the end of the last.
+    pub fn stage_most_seconds(&self, stage: usize) -> u64 {
+        let stages: Vec<&Stage> = self.at(stage).map(|(_, stage)| stage).collect();
+        most_seconds(&stages)
     }
 
     /// The longest that its Job may take, in seconds.
     pub fn most_seconds(&self) -> u64 {
-        let stages = (0..self.stages()).map(|stage| {
-            let most = self.at(stage).map(|(_, stage)| stage.most_seconds());
-            most.max().unwrap_or(0)
-        });
+        let stages = (0..self.stages()).map(|n| self.stage_most_seconds(n));
         let all = JOB_SECONDS_BESIDE + stages.sum::<u64>();
         all.min(JOB_SECONDS_MOST)
     }
@@ -541,6 +658,50 @@ impl Plan {
         let digest = Sha256::digest(format!("{start}\n{run}\n{class}\n{stage}"));
         u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
     }
+}
+
+/// The longest that these stages take when they are sent at once. They make
+/// their prompts beside each other, on one processor, and none sends before
+/// all have made theirs.
+fn most_seconds(stages: &[&Stage]) -> u64 {
+    let tokens: u64 = stages.iter().map(|stage| stage.tokens).sum();
+    let sent = stages.iter().map(|stage| stage.most_seconds()).max();
+    START_SECONDS_MOST + tokens / MADE_A_SECOND_LEAST + sent.unwrap_or(0)
+}
+
+/// A class that a proof does not send, and why. It promises nothing: one that
+/// does and cannot be sent stops the proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeftOut {
+    pub class: Name,
+    /// One sentence for a person.
+    pub why: String,
+}
+
+/// The classes that promise nothing and that a proof does not send.
+pub fn left_out(model: &PlacedModel, traffic: &Traffic) -> Result<Vec<LeftOut>, String> {
+    let classes = placed(model, traffic)?;
+    let promised = |class: &TrafficClass| class.promise.slo().is_some();
+    let mut room = CLASSES_MOST.saturating_sub(classes.iter().filter(|(_, c)| promised(c)).count());
+    let mut left = Vec::new();
+    for (name, class) in classes.iter().filter(|(_, c)| !promised(c)) {
+        let why = match Sending::new(name, &class.shape, &paced(class, &classes)?) {
+            Err(why) => why,
+            Ok(_) if room == 0 => {
+                format!("one load generator has room for {CLASSES_MOST} classes at the same time")
+            }
+            Ok(_) => {
+                room -= 1;
+                continue;
+            }
+        };
+        left.push(LeftOut {
+            class: name.clone(),
+            why,
+        });
+    }
+    Ok(left)
 }
 
 /// The seconds of GPU time that a version's copies take in `seconds`.
@@ -584,6 +745,9 @@ pub fn configuration(plan: &Plan, class: &str, stage: usize, here: &Here<'_>) ->
             "type": "completion",
             "streaming": true,
             "headers": { CLASS_HEADER: sent.name },
+            // Each token of an answer has its time, and not each piece of its
+            // text. A server that does not know this leaves it out.
+            "return_token_ids": true,
         },
         "server": {
             "type": "vllm",
@@ -618,7 +782,15 @@ pub fn configuration(plan: &Plan, class: &str, stage: usize, here: &Here<'_>) ->
             "request_lifecycle": {
                 "summary": false,
                 "per_stage": true,
-                "per_request": false,
+                // When each request was due and sent, and nothing else of it.
+                "per_request": load.talks.is_some(),
+                "per_request_fields": {
+                    "request": false,
+                    "response": false,
+                    "info": false,
+                    "response_chunks": false,
+                    "computed_metrics": false,
+                },
                 "per_adapter": false,
                 "percentiles": PERCENTILES,
                 // The server's count of an answer's tokens, not one made by
@@ -634,55 +806,43 @@ pub fn configuration(plan: &Plan, class: &str, stage: usize, here: &Here<'_>) ->
     }))
 }
 
-/// What the prompts are made of, by the shape of the class.
+/// What the prompts are made of, by the shape of the class. All are made
+/// before the first is sent, and each has exactly the length it is told, as
+/// the model's own tokenizer counts it.
 fn data(plan: &Plan, shape: &Shape, load: &Stage, seed: u32) -> Value {
-    let shared = shape.shared_prefix.unwrap_or(0);
-    let own = |less: u32| lengths(&shape.prompt, less);
+    // What all prompts begin with.
+    let shared = shape.shared_prefix.unwrap_or(0).max(SHARED_LEAST);
     let mut prefix = json!({
         "num_groups": 1,
-        "num_prompts_per_group": load.requests,
+        "num_prompts_per_group": load.talks.unwrap_or(load.requests),
         "system_prompt_len": shared,
-        "question_len": own(shared),
+        "question_len": lengths(&shape.prompt, shared),
         "output_len": shape.output,
         "seed": seed,
     });
-    match (&load.talks, shape.shared_prefix) {
-        (None, None) => {
-            return json!({
-                "type": "random",
-                "input_distribution": own(0),
-                "output_distribution": lengths(&Tokens::Exactly(shape.output), 0),
-            });
-        }
-        (None, Some(_)) => {}
-        // Each conversation begins with what all share. Each turn adds as
-        // much of its own as the first.
-        (Some(talks), Some(_)) => {
-            prefix["num_prompts_per_group"] = json!(talks);
-            prefix["enable_multi_turn_chat"] = json!(true);
-            prefix["max_model_len"] = json!(plan.max_model_len);
-        }
-        // Each begins with a prompt of its own. A later turn adds one token,
-        // the fewest there are, to what was said before.
-        (Some(talks), None) => {
+    if let Some(talks) = load.talks {
+        prefix["enable_multi_turn_chat"] = json!(true);
+        prefix["max_model_len"] = json!(plan.max_model_len.saturating_add(KEPT_BACK));
+        // Each turn adds as much of its own as the first. Where the
+        // conversations share nothing, each begins with a prompt of its own,
+        // and a later turn adds one token, the fewest there are, to what was
+        // said before.
+        if shape.shared_prefix.is_none() {
             prefix["num_groups"] = json!(talks);
             prefix["num_prompts_per_group"] = json!(1);
-            prefix["system_prompt_len"] = own(1);
+            prefix["system_prompt_len"] = lengths(&shape.prompt, 1);
             prefix["question_len"] = json!(1);
-            prefix["enable_multi_turn_chat"] = json!(true);
-            prefix["max_model_len"] = json!(plan.max_model_len);
         }
     }
     json!({ "type": "shared_prefix", "shared_prefix": prefix })
 }
 
 /// A number of tokens with `less` taken off, as a distribution: every length
-/// of a range is as likely as any other.
+/// of a range is as likely as any other. A prompt has [`PROMPT_LEAST`] tokens
+/// and one more than what all share, or more.
 fn lengths(tokens: &Tokens, less: u32) -> Value {
-    let (min, max) = (
-        tokens.shortest().saturating_sub(less),
-        tokens.longest().saturating_sub(less),
-    );
+    let own = |n: u32| n.max(PROMPT_LEAST).saturating_sub(less).max(1);
+    let (min, max) = (own(tokens.shortest()), own(tokens.longest()));
     let kind = if min == max { "fixed" } else { "uniform" };
     json!({ "type": kind, "min": min, "max": max, "mean": f64::midpoint(min.into(), max.into()) })
 }

@@ -34,6 +34,11 @@ use crate::values::{Duration, Latency, Percent, scalar};
 /// class of a version is named `<model>-<id>-<class>`, inside Kubernetes's 63.
 pub const CLASS_NAME_MAX: usize = Name::MAX - model::NAME_MAX - model::ID_LEN - 2;
 
+/// The step of a model's proof in the changelog that says how all its classes
+/// did together. The steps of the classes have their names, and no class can
+/// have this one: it is longer than [`CLASS_NAME_MAX`].
+pub const CLASSES_TOGETHER: &str = "all-classes-at-the-same-time";
+
 /// The most classes with an SLO. Tenir gives them the priorities 100, 90 and
 /// so on down to 10, since 0 is a call's that names no class.
 pub const SLO_CLASSES_MAX: usize = 10;

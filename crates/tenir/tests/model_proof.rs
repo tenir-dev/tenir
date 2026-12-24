@@ -20,7 +20,7 @@ const PLAN: &str = r#"{
       "shape": { "prompt": 100, "output": 10 },
       "slo": { "ttft": "1s", "tpot": "50ms", "goodput": "99%" }
     },
-    "stages": [{ "requests": 100, "seconds": 60, "within": 10 }]
+    "stages": [{ "requests": 100, "seconds": 60, "within": 10,"flight": 100, "tokens": 10000 }]
   }]
 }"#;
 
@@ -71,13 +71,13 @@ fn a_plan_that_cannot_be_read_says_nothing_of_the_model() {
 fn a_proof_that_is_told_to_stop_has_no_result() {
     let folder = tempfile::tempdir().unwrap();
     let child = proof(folder.path(), PLAN).spawn().unwrap();
-    let go = folder.path().join("work/0/go");
+    let go = folder.path().join("work/1/_go");
     let began = Instant::now();
     while !go.exists() {
         assert!(began.elapsed() < Duration::from_secs(60), "no stage");
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(folder.path().join("work/0/chat.json").exists());
+    assert!(folder.path().join("work/1/chat.json").exists());
     let id = child.id().to_string();
     assert!(
         Command::new("kill")

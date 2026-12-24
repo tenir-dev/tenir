@@ -18,7 +18,7 @@ pub mod run;
 mod tests;
 pub mod verdict;
 
-pub use evidence::{Ran, entry, gpu_seconds_of};
+pub use evidence::{Proof, Ran, entry, entry_id, given_up, gpu_seconds_of};
 pub use report::{Done, Ended, Failed, Kind, Measured, Said};
 pub use run::{Asked, run};
 pub use verdict::{Verdict, verdict};

@@ -8,23 +8,25 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "headers": {
         "tenir-class": "batch"
       },
+      "return_token_ids": true,
       "streaming": true,
       "type": "completion"
     },
     "data": {
-      "input_distribution": {
-        "max": 30000,
-        "mean": 17000.0,
-        "min": 4000,
-        "type": "uniform"
+      "shared_prefix": {
+        "num_groups": 1,
+        "num_prompts_per_group": 100,
+        "output_len": 500,
+        "question_len": {
+          "max": 29998,
+          "mean": 16998.0,
+          "min": 3998,
+          "type": "uniform"
+        },
+        "seed": 3266734012,
+        "system_prompt_len": 2
       },
-      "output_distribution": {
-        "max": 500,
-        "mean": 500.0,
-        "min": 500,
-        "type": "fixed"
-      },
-      "type": "random"
+      "type": "shared_prefix"
     },
     "load": {
       "base_seed": 3266734012,
@@ -35,8 +37,8 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "stage_teardown_grace_seconds": 52,
       "stages": [
         {
-          "duration": 1800,
-          "rate": 0.05555555555555555
+          "duration": 2595,
+          "rate": 0.03853564547206166
         }
       ],
       "type": "constant",
@@ -52,6 +54,13 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
         "max_error_messages": 1,
         "per_adapter": false,
         "per_request": false,
+        "per_request_fields": {
+          "computed_metrics": false,
+          "info": false,
+          "request": false,
+          "response": false,
+          "response_chunks": false
+        },
         "per_stage": true,
         "percentiles": [
           50,
@@ -90,6 +99,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "headers": {
         "tenir-class": "chat"
       },
+      "return_token_ids": true,
       "streaming": true,
       "type": "completion"
     },
@@ -138,6 +148,13 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
         "max_error_messages": 1,
         "per_adapter": false,
         "per_request": false,
+        "per_request_fields": {
+          "computed_metrics": false,
+          "info": false,
+          "request": false,
+          "response": false,
+          "response_chunks": false
+        },
         "per_stage": true,
         "percentiles": [
           50,
@@ -176,6 +193,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "headers": {
         "tenir-class": "chat"
       },
+      "return_token_ids": true,
       "streaming": true,
       "type": "completion"
     },
@@ -224,6 +242,13 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
         "max_error_messages": 1,
         "per_adapter": false,
         "per_request": false,
+        "per_request_fields": {
+          "computed_metrics": false,
+          "info": false,
+          "request": false,
+          "response": false,
+          "response_chunks": false
+        },
         "per_stage": true,
         "percentiles": [
           50,
@@ -262,6 +287,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "headers": {
         "tenir-class": "chat"
       },
+      "return_token_ids": true,
       "streaming": true,
       "type": "completion"
     },
@@ -310,6 +336,109 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
         "max_error_messages": 1,
         "per_adapter": false,
         "per_request": false,
+        "per_request_fields": {
+          "computed_metrics": false,
+          "info": false,
+          "request": false,
+          "response": false,
+          "response_chunks": false
+        },
+        "per_stage": true,
+        "percentiles": [
+          50,
+          90,
+          99
+        ],
+        "summary": false,
+        "use_server_output_tokens": true
+      },
+      "session_lifecycle": {
+        "per_session": false,
+        "per_stage": false,
+        "summary": false
+      }
+    },
+    "server": {
+      "api_key": "the-token",
+      "base_url": "https://door.tenir-models.svc/growth/answers@5e4673b0",
+      "ignore_eos": true,
+      "model_name": "answers",
+      "type": "vllm",
+      "wait_for": "none"
+    },
+    "storage": {
+      "local_storage": {
+        "path": "/proof/reports"
+      }
+    },
+    "tokenizer": {
+      "pretrained_model_name_or_path": "/tokenizer",
+      "trust_remote_code": false
+    }
+  },
+  "talk": {
+    "api": {
+      "headers": {
+        "tenir-class": "talk"
+      },
+      "return_token_ids": true,
+      "streaming": true,
+      "type": "completion"
+    },
+    "data": {
+      "shared_prefix": {
+        "enable_multi_turn_chat": true,
+        "max_model_len": 131272,
+        "num_groups": 1,
+        "num_prompts_per_group": 10,
+        "output_len": 100,
+        "question_len": {
+          "max": 200,
+          "mean": 200.0,
+          "min": 200,
+          "type": "fixed"
+        },
+        "seed": 518163199,
+        "system_prompt_len": 400
+      },
+      "type": "shared_prefix"
+    },
+    "load": {
+      "base_seed": 518163199,
+      "interval": 0,
+      "num_workers": 1,
+      "request_retries": 0,
+      "request_timeout": 13,
+      "stage_teardown_grace_seconds": 13,
+      "stages": [
+        {
+          "duration": 80,
+          "rate": 1.25
+        }
+      ],
+      "type": "constant",
+      "worker_max_concurrency": 100,
+      "worker_max_tcp_connections": 100
+    },
+    "report": {
+      "goodput": {
+        "constraints": {
+          "tpot": 0.02,
+          "ttft": 1.0
+        }
+      },
+      "prometheus": null,
+      "request_lifecycle": {
+        "max_error_messages": 1,
+        "per_adapter": false,
+        "per_request": true,
+        "per_request_fields": {
+          "computed_metrics": false,
+          "info": false,
+          "request": false,
+          "response": false,
+          "response_chunks": false
+        },
         "per_stage": true,
         "percentiles": [
           50,
@@ -348,23 +477,25 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "headers": {
         "tenir-class": "batch"
       },
+      "return_token_ids": true,
       "streaming": true,
       "type": "completion"
     },
     "data": {
-      "input_distribution": {
-        "max": 30000,
-        "mean": 17000.0,
-        "min": 4000,
-        "type": "uniform"
+      "shared_prefix": {
+        "num_groups": 1,
+        "num_prompts_per_group": 100,
+        "output_len": 500,
+        "question_len": {
+          "max": 29998,
+          "mean": 16998.0,
+          "min": 3998,
+          "type": "uniform"
+        },
+        "seed": 2282637650,
+        "system_prompt_len": 2
       },
-      "output_distribution": {
-        "max": 500,
-        "mean": 500.0,
-        "min": 500,
-        "type": "fixed"
-      },
-      "type": "random"
+      "type": "shared_prefix"
     },
     "load": {
       "base_seed": 2282637650,
@@ -375,13 +506,13 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "stage_teardown_grace_seconds": 52,
       "stages": [
         {
-          "duration": 1818,
-          "rate": 0.05555555555555555
+          "duration": 2595,
+          "rate": 0.03853564547206166
         }
       ],
       "type": "constant",
-      "worker_max_concurrency": 101,
-      "worker_max_tcp_connections": 101
+      "worker_max_concurrency": 100,
+      "worker_max_tcp_connections": 100
     },
     "report": {
       "goodput": {
@@ -392,6 +523,13 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
         "max_error_messages": 1,
         "per_adapter": false,
         "per_request": false,
+        "per_request_fields": {
+          "computed_metrics": false,
+          "info": false,
+          "request": false,
+          "response": false,
+          "response_chunks": false
+        },
         "per_stage": true,
         "percentiles": [
           50,
@@ -430,13 +568,14 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "headers": {
         "tenir-class": "chat"
       },
+      "return_token_ids": true,
       "streaming": true,
       "type": "completion"
     },
     "data": {
       "shared_prefix": {
         "num_groups": 1,
-        "num_prompts_per_group": 113,
+        "num_prompts_per_group": 162,
         "output_len": 300,
         "question_len": {
           "max": 500,
@@ -458,13 +597,13 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "stage_teardown_grace_seconds": 32,
       "stages": [
         {
-          "duration": 1803,
-          "rate": 0.06267332224070993
+          "duration": 2595,
+          "rate": 0.06242774566473988
         }
       ],
       "type": "constant",
-      "worker_max_concurrency": 113,
-      "worker_max_tcp_connections": 113
+      "worker_max_concurrency": 162,
+      "worker_max_tcp_connections": 162
     },
     "report": {
       "goodput": {
@@ -478,6 +617,13 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
         "max_error_messages": 1,
         "per_adapter": false,
         "per_request": false,
+        "per_request_fields": {
+          "computed_metrics": false,
+          "info": false,
+          "request": false,
+          "response": false,
+          "response_chunks": false
+        },
         "per_stage": true,
         "percentiles": [
           50,

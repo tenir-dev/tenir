@@ -52,11 +52,7 @@ pub const PROOF_OF: &str = "tenir.dev/proof-of";
 /// generator beside it what to send, and reads its reports.
 pub const PROOF_COMMAND: &str = "model-proof";
 
-/// The step of a proof's entry in the changelog that says how all classes did
-/// together. The steps of the classes have their names, and no class can have
-/// this one: it is longer than a class's name may be
-/// ([`tenir_record::traffic::CLASS_NAME_MAX`]).
-pub const TOGETHER: &str = "all-classes-at-the-same-time";
+pub use tenir_record::traffic::CLASSES_TOGETHER as TOGETHER;
 
 /// The load generator's image in the pack `kserve`. It is there for amd64
 /// alone, so the pod asks for such a node.
@@ -80,29 +76,32 @@ pub const DOOR_CA: &str = "TENIR_DOOR_CA";
 pub const CA_FILE: &str = "ca.pem";
 
 /// The file in the folder of a stage that says that its configurations are
-/// there.
-pub const GO: &str = "go";
+/// there. No class can have its name, or the name of the folder that says that
+/// the stage was begun: a name has no `_`. The other files of a stage have a
+/// class's name and an ending, and the folder of its report the name alone.
+pub const GO: &str = "_go";
 
 /// The exit status of a proof without a result: the load generator failed, or
 /// the door was never reached. It says nothing of the model.
 pub const PROOF_NO_RESULT: u8 = 75;
 
-/// What the load generator does. Each stage has a folder, named 0, 1 and so
-/// on, and in it a configuration for each class. Once the file `go` is there,
-/// all of them run at once, and each leaves its exit status beside its
-/// configuration. When the container was killed in the middle of a stage and
-/// started again, what it was running is marked as killed, and not run again.
+/// What the load generator does. Each stage has a folder, named 1, 2 and so
+/// on, and in it a configuration for each class. Once the file [`GO`] is
+/// there, all of them run at once ([`AT_ONCE`]), and each leaves its exit
+/// status beside its configuration. When the container was killed in the
+/// middle of a stage and started again, what it was running is marked as
+/// killed, and not run again.
 const GENERATOR: &str = r#"trap 'exit 143' TERM
 cd "$1" || exit 1
 ended() { echo "$2" > "$1.part" && mv "$1.part" "$1.exit"; }
-n=0
+n=1
 while :; do
-  until [ -e "$n/go" ]; do sleep 1 & wait $!; done
-  if mkdir "$n/begun" 2>/dev/null; then
+  until [ -e "$n/_go" ]; do sleep 1 & wait $!; done
+  if mkdir "$n/_begun" 2>/dev/null; then
     for config in "$n"/*.json; do
       one=${config%.json}
       {
-        python /workspace/inference_perf/main.py --config_file "$config" > "$one.log" 2>&1
+        python -P -c "$2" --config_file "$config" > "$one.log" 2>&1
         ended "$one" $?
       } &
     done
@@ -117,11 +116,39 @@ while :; do
 done
 "#;
 
-/// What the load generator may use: a processor, which one process fills to a
-/// sixth at the highest rate it is asked for, and 600 MB for each class that is
-/// sent at the same time, for ten classes. Measured with v0.7.1.
+/// inference-perf v0.7.1 as its own `main.py` runs it, but for one thing: a
+/// process that has made its prompts waits until the others of its stage have
+/// made theirs, or have ended. Long prompts take minutes, and it has no
+/// setting for when to begin. Without this, a class with short ones would be
+/// done before one with long ones begins, and they would not be sent
+/// together.
+const AT_ONCE: &str = r#"import glob, os, sys, time
+from inference_perf import main
+
+config = sys.argv[-1]
+run = main.InferencePerfRunner.run
+
+
+def ready(config):
+    one = config.removesuffix(".json")
+    return os.path.exists(one + ".made") or os.path.exists(one + ".exit")
+
+
+def at_once(self):
+    open(config.removesuffix(".json") + ".made", "w").close()
+    while not all(map(ready, glob.glob(os.path.dirname(config) + "/*.json"))):
+        time.sleep(0.1)
+    run(self)
+
+
+main.InferencePerfRunner.run = at_once
+main.main_cli()
+"#;
+
+/// What the load generator may use: a processor, on which it makes its prompts,
+/// and the memory that [`load::MEMORY`] reckons with.
 const GENERATOR_CPU_M: u64 = 1_000;
-const GENERATOR_MEMORY_MI: u64 = 6 * 1_024;
+const GENERATOR_MEMORY_MI: u64 = load::MEMORY >> 20;
 /// And Tenir's container beside it, which mostly waits.
 const DRIVER_CPU_M: u64 = 100;
 const DRIVER_MEMORY_MI: u64 = 256;
@@ -261,13 +288,15 @@ fn small_files() -> String {
     json!(small).to_string()
 }
 
+/// The longest that the token for the door may last.
+const TOKEN_SECONDS_MOST: u64 = 24 * 3_600;
+
 /// How long the token for the door lasts. The kubelet writes a new one once
 /// four fifths of its time are over, and a stage keeps the one it began with:
 /// a fifth is longer than any stage.
 fn token_seconds(plan: &Plan) -> u64 {
-    let stages = (0..plan.stages()).flat_map(|n| plan.at(n));
-    let longest = stages.map(|(_, stage)| stage.most_seconds()).max();
-    (longest.unwrap_or(0) * 5).clamp(3_600, load::JOB_SECONDS_MOST)
+    let longest = (0..plan.stages()).map(|n| plan.stage_most_seconds(n)).max();
+    (longest.unwrap_or(0) * 5).clamp(3_600, TOKEN_SECONDS_MOST)
 }
 
 /// The environment of the load generator. It may write to the work folder
@@ -282,8 +311,8 @@ fn generator_env() -> Vec<(&'static str, String)> {
     ]
 }
 
-fn generator_command() -> [&'static str; 5] {
-    ["/bin/sh", "-c", GENERATOR, "load", WORK_DIR]
+fn generator_command() -> [&'static str; 6] {
+    ["/bin/sh", "-c", GENERATOR, "load", WORK_DIR, AT_ONCE]
 }
 
 /// The Job that proves one class of a version, or all of them together, in
@@ -305,9 +334,12 @@ fn generator_command() -> [&'static str; 5] {
 /// weights, as the server's pod does, and may reach port 443 for it.
 ///
 /// The Job runs once. A pod that a disruption took away, such as a node that
-/// is drained, is replaced and proves the class from its lowest stage. A
-/// proof that ends with [`PROOF_NO_RESULT`] is started again by whoever
-/// started it, or not at all.
+/// is drained, is replaced and proves the class from its lowest stage. Its
+/// time is the Job's: a pod that replaces another has only what is left of
+/// it, and Kubernetes ends the Job when that is over, without a word from the
+/// pod. Whoever started the Job then keeps what it cost, as of one that ends
+/// with [`PROOF_NO_RESULT`], and starts a new one, which has the whole time
+/// again.
 pub fn proof_job(proof: &Proof<'_>) -> Result<Job, String> {
     let Proof {
         model,
@@ -929,9 +961,8 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
         ),
         (
             create(format!(
-                "size({volumes}) == 3 && {volumes}[0].name == '{WORK_VOLUME}' && has({volumes}[0].emptyDir) && {volumes}[1].name == '{TOKEN_VOLUME}' && has({volumes}[1].projected) && size({source}) == 1 && has({token}) && has({token}.audience) && {token}.audience == {} && has({token}.expirationSeconds) && {token}.expirationSeconds <= {} && {volumes}[2].name == '{TOKENIZER_VOLUME}' && (has({volumes}[2].persistentVolumeClaim) || has({volumes}[2].emptyDir))",
+                "size({volumes}) == 3 && {volumes}[0].name == '{WORK_VOLUME}' && has({volumes}[0].emptyDir) && {volumes}[1].name == '{TOKEN_VOLUME}' && has({volumes}[1].projected) && size({source}) == 1 && has({token}) && has({token}.audience) && {token}.audience == {} && has({token}.expirationSeconds) && {token}.expirationSeconds <= {TOKEN_SECONDS_MOST} && {volumes}[2].name == '{TOKENIZER_VOLUME}' && (has({volumes}[2].persistentVolumeClaim) || has({volumes}[2].emptyDir))",
                 quoted(AUDIENCE),
-                load::JOB_SECONDS_MOST,
             )),
             "the proof's Job mounts a folder of its own, a token that only the models' door takes, and the files with its version's tokenizer".to_owned(),
         ),

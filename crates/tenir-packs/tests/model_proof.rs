@@ -17,7 +17,7 @@ use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
 use serde_json::{Value, json};
 use tenir_packs::Index;
 use tenir_packs::render::model_proof::{
-    self, Images, PROOF_CPU_M, PROOF_MEMORY_MI, Plan, Proof, called, proof_guard, proof_job,
+    self, GO, Images, PROOF_CPU_M, PROOF_MEMORY_MI, Plan, Proof, called, proof_guard, proof_job,
     proof_name,
 };
 use tenir_packs::render::{ArgoCd, Generated, model_fetch, render};
@@ -294,7 +294,7 @@ fn a_proof_holds_the_door_s_token_and_nothing_else() {
             assert_eq!(sources.len(), 1);
             let token = &sources[0]["serviceAccountToken"];
             assert_eq!(token["audience"], "https://door.tenir-models.svc");
-            assert!((3_600..=43_200).contains(&token["expirationSeconds"].as_u64().unwrap()));
+            assert!((3_600..=86_400).contains(&token["expirationSeconds"].as_u64().unwrap()));
             for container in containers(&job) {
                 let holds = container["volumeMounts"]
                     .as_array()
@@ -1058,7 +1058,7 @@ fn the_guard_refuses_every_other_job() {
         (format!("{POD}/nodeSelector/pool"), json!("gpus"), POD_RULE),
         (
             format!("{POD}/terminationGracePeriodSeconds"),
-            json!(86_400),
+            json!(86_401),
             POD_RULE,
         ),
         (format!("{POD}/dnsPolicy"), json!("None"), POD_RULE),
@@ -1384,7 +1384,7 @@ fn the_guard_holds_the_container_that_fetches_a_tokenizer() {
         let said = refusals(&policy, "CREATE", &changed(&good, &at, value.clone()));
         assert!(
             said.iter().any(|s| s.starts_with(rule)),
-            "{at} = {value} is refused by {said:#?}"
+            "{at} is refused by {said:#?}"
         );
     }
 }
@@ -1448,7 +1448,7 @@ mod generator {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use super::{POD, both, containers, jobs_of, record};
+    use super::{GO, POD, both, containers, jobs_of, record};
 
     /// Starts the command that the Job has, in `work` in place of its folder.
     /// The stand-in ends as the configuration's text says.
@@ -1464,16 +1464,17 @@ mod generator {
             .collect();
         let bin = work.join("bin");
         fs::create_dir_all(&bin).unwrap();
-        let python = "#!/bin/sh\n[ \"$1 $2\" = \"/workspace/inference_perf/main.py --config_file\" ] || exit 99\necho ran >> \"$3.ran\"\nexit \"$(cat \"$3\")\"\n";
+        let python = "#!/bin/sh\n[ \"$1 $2 $4\" = \"-P -c --config_file\" ] || exit 99\necho \"$3\" | grep -q '^main.main_cli()$' || exit 98\necho ran >> \"$5.ran\"\nexit \"$(cat \"$5\")\"\n";
         fs::write(bin.join("python"), python).unwrap();
         fs::set_permissions(bin.join("python"), fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("{}:/usr/bin:/bin", bin.display());
         let (program, args) = command.split_first().unwrap();
-        let (folder, args) = args.split_last().unwrap();
-        assert_eq!(*folder, "/proof");
+        let args = args.iter().map(|arg| match *arg {
+            "/proof" => work.as_os_str(),
+            arg => arg.as_ref(),
+        });
         Command::new(program)
             .args(args)
-            .arg(work)
             .env("PATH", path)
             .stdin(Stdio::null())
             .spawn()
@@ -1501,7 +1502,7 @@ mod generator {
         for (name, status) in configs {
             fs::write(folder.join(format!("{name}.json")), status).unwrap();
         }
-        fs::write(folder.join("go"), "").unwrap();
+        fs::write(folder.join(GO), "").unwrap();
     }
 
     /// It sends one stage after the other, each class in a process of its
@@ -1510,12 +1511,14 @@ mod generator {
     fn each_stage_runs_once_it_is_there() {
         let work = tempfile::tempdir().unwrap();
         let mut child = started(work.path());
-        stage(work.path(), 0, &[("chat", "0"), ("documents", "3")]);
-        assert_eq!(wait_for(&work.path().join("0/chat.exit")), "0");
-        assert_eq!(wait_for(&work.path().join("0/documents.exit")), "3");
-        stage(work.path(), 1, &[("chat", "0")]);
+        stage(work.path(), 1, &[("chat", "0"), ("documents", "3")]);
         assert_eq!(wait_for(&work.path().join("1/chat.exit")), "0");
-        assert_eq!(wait_for(&work.path().join("0/chat.json.ran")), "ran");
+        assert_eq!(wait_for(&work.path().join("1/documents.exit")), "3");
+        // A class may be called as a file of the proof's is.
+        stage(work.path(), 2, &[("go", "0"), ("begun", "0")]);
+        assert_eq!(wait_for(&work.path().join("2/go.exit")), "0");
+        assert_eq!(wait_for(&work.path().join("2/begun.exit")), "0");
+        assert_eq!(wait_for(&work.path().join("1/chat.json.ran")), "ran");
 
         let told = Instant::now();
         let kill = Command::new("kill").arg(child.id().to_string()).status();
@@ -1529,13 +1532,13 @@ mod generator {
     #[test]
     fn a_stage_that_was_cut_short_is_not_run_again() {
         let work = tempfile::tempdir().unwrap();
-        stage(work.path(), 0, &[("chat", "0"), ("documents", "0")]);
-        fs::create_dir(work.path().join("0/begun")).unwrap();
-        fs::write(work.path().join("0/documents.exit"), "0\n").unwrap();
+        stage(work.path(), 1, &[("chat", "0"), ("documents", "0")]);
+        fs::create_dir(work.path().join("1/_begun")).unwrap();
+        fs::write(work.path().join("1/documents.exit"), "0\n").unwrap();
         let mut child = started(work.path());
-        assert_eq!(wait_for(&work.path().join("0/chat.exit")), "137");
-        assert_eq!(wait_for(&work.path().join("0/documents.exit")), "0");
-        assert!(!work.path().join("0/chat.json.ran").exists());
+        assert_eq!(wait_for(&work.path().join("1/chat.exit")), "137");
+        assert_eq!(wait_for(&work.path().join("1/documents.exit")), "0");
+        assert!(!work.path().join("1/chat.json.ran").exists());
         child.kill().unwrap();
         child.wait().unwrap();
     }

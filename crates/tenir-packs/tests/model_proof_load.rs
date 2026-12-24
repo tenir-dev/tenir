@@ -11,8 +11,9 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use tenir_packs::render::model_proof::load::{
-    ANSWERS_LONG, Here, JOB_SECONDS_MOST, LOWEST_SECONDS, RATE_MOST, REQUESTS_ENOUGH,
-    REQUESTS_LEAST, REQUESTS_MOST, STAGE_SECONDS_LEAST, STAGES, configuration, micros, proven,
+    ANSWERS_LONG, CLASSES_MOST, Here, JOB_SECONDS_MOST, MEMORY, RATE_MOST, REQUESTS_ENOUGH,
+    REQUESTS_LEAST, REQUESTS_MOST, STAGE_SECONDS_LEAST, STAGE_SECONDS_MOST, STAGES,
+    TALKS_IN_FLIGHT, configuration, left_out, micros, proven,
 };
 use tenir_packs::render::model_proof::{Plan, TOGETHER};
 use tenir_record::model::{ModelPhase, ModelVersion, PlacedModel};
@@ -74,6 +75,10 @@ fn what_each_promise_is_sent_and_costs() {
             "{ a: { shape: { prompt: 8000, output: 1000 }, slo: { ttft: 10s, tpot: 50ms, goodput: 90% } } }",
         ),
         (
+            "an answer of forty minutes",
+            "{ a: { shape: { prompt: 8000, output: 24000 }, slo: { ttft: 10s, tpot: 100ms, goodput: 90% } } }",
+        ),
+        (
             "a thousand answers a minute",
             "{ a: { shape: { prompt: 200, output: 1 }, slo: { ttft: 60ms, tpot: 20ms, goodput: 99% } } }",
         ),
@@ -86,6 +91,10 @@ fn what_each_promise_is_sent_and_costs() {
             "{ a: { shape: { prompt: 500, output: 50 }, slo: { ttft: 300ms, tpot: 20ms, goodput: 100% } } }",
         ),
         (
+            "a strict promise on long prompts",
+            "{ a: { shape: { prompt: 128000, output: 50 }, slo: { ttft: 10s, tpot: 20ms, goodput: 99.9% } } }",
+        ),
+        (
             "a conversation with long pauses",
             "{ a: { shape: { prompt: 2300, output: 250, turns: 8, gap: 10m }, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } } }",
         ),
@@ -96,7 +105,7 @@ fn what_each_promise_is_sent_and_costs() {
         ("three classes", THREE),
     ];
     let mut table = String::from(
-        "class          stages  the lowest stage                        in flight  the last stage                          the whole time  GPU-hours\n",
+        "class          stages  the lowest stage                            in flight  the last stage                              in flight  ktokens the time  GPU-hours\n",
     );
     for (what, classes) in cases {
         table.push_str(&format!("{what}\n"));
@@ -105,37 +114,41 @@ fn what_each_promise_is_sent_and_costs() {
             assert!(plan.seconds() <= plan.most_seconds(), "{plan:#?}");
             assert!(plan.most_seconds() <= JOB_SECONDS_MOST);
             for class in &plan.classes {
-                assert!(class.stages.iter().all(|s| s.requests <= REQUESTS_MOST + 1));
+                assert!(class.stages.iter().all(|s| s.requests <= REQUESTS_MOST));
                 let (first, last) = (&class.stages[0], class.stages.last().unwrap());
                 let sent = |stage: &tenir_packs::render::model_proof::load::Stage| {
                     let talks = stage
                         .talks
                         .map_or(String::new(), |t| format!(" in {t} talks"));
                     let rate = stage.requests as f64 * 60.0 / stage.seconds as f64;
+                    let digits = if rate < 1.0 { 2 } else { 1 };
+                    let rate = format!("{rate:.digits$}");
+                    let of = stage
+                        .enough
+                        .map_or(String::new(), |enough| format!(" of {enough}"));
                     format!(
-                        "{} in {}s{talks}, {rate:.1}/min",
+                        "{}{of} in {}s{talks}, {rate}/min",
                         stage.requests, stage.seconds
                     )
                 };
-                let answer = class.traffic.promise.slo().map(|slo| {
-                    slo.ttft.micros()
-                        + u64::from(class.traffic.shape.output - 1) * slo.tpot.micros()
-                });
-                let flight = answer.map_or("-".to_owned(), |answer| {
-                    let all = first.requests as f64 * answer as f64 / 1e6;
-                    format!("{:.1}", all / first.seconds as f64)
-                });
+                let flight = |stage: &tenir_packs::render::model_proof::load::Stage| {
+                    format!("{}.{:02}", stage.flight / 100, stage.flight % 100)
+                };
                 let mix = plan.alone.is_none();
                 table.push_str(&format!(
-                    "{:<15}{:<8}{:<40}{flight:<11}{:<40}{:<16}{:.2}\n",
+                    "{:<15}{:<8}{:<44}{:<11}{:<44}{:<11}{:<8}{:<10}{:.2}\n",
                     format!("{}{}", if mix { "+ " } else { "  " }, class.name),
                     class.stages.len(),
                     sent(first),
+                    flight(first),
                     if class.stages.len() == 1 {
                         "the same".to_owned()
                     } else {
                         sent(last)
                     },
+                    flight(last),
+                    // The prompts of all its stages, in thousands of tokens.
+                    class.stages.iter().map(|s| s.tokens).sum::<u64>() / 1_000,
                     format!(
                         "{}h {:02}m",
                         plan.seconds() / 3_600,
@@ -150,8 +163,9 @@ fn what_each_promise_is_sent_and_costs() {
 }
 
 /// Every stage of every class has as many requests as its promise needs to be
-/// judged, lasts long enough, and sends twice the load of the one before. The
-/// first is the smallest, and no process is asked for more than it can send.
+/// judged, or says that no more fit into its hour. It lasts long enough, and
+/// sends twice the load of the one before. The first has one answer in flight,
+/// and no process is asked for more than it can send.
 #[test]
 fn every_stage_is_worth_judging() {
     for output in [1_u32, 2, 40, 300, 4_000, 20_000] {
@@ -176,18 +190,44 @@ fn every_stage_is_worth_judging() {
                         let answer = slo.ttft.micros() + u64::from(output - 1) * slo.tpot.micros();
                         assert!((1..=STAGES).contains(&sent.stages.len()), "{class}");
                         let misses = 10_000 - u64::from(slo.goodput.hundredths());
+                        let turns = sent.traffic.shape.conversation.as_ref();
+                        let turns = turns.map_or(1, |c| u64::from(c.turns));
+                        let lowest = sent.stages[0].flight;
+                        if turns > 1 {
+                            assert!(lowest <= TALKS_IN_FLIGHT * 100 + 1, "{class}: {lowest}");
+                        } else if RATE_MOST * answer >= 1_000_000 {
+                            // To a hundredth, or to the second that it ends in.
+                            assert!((98..=100).contains(&lowest), "{class}: {lowest}");
+                        }
                         for stage in &sent.stages {
-                            assert!(stage.requests >= REQUESTS_LEAST, "{class}");
-                            assert!(
-                                stage.requests * misses >= 10_000
-                                    || stage.requests >= REQUESTS_ENOUGH,
-                                "{class}: {stage:?}"
-                            );
+                            if let Some(enough) = stage.enough {
+                                assert!(stage.requests < enough, "{class}: {stage:?}");
+                                // One more would not fit into the hour, or
+                                // into the memory of the load generator.
+                                let more = stage.requests + turns;
+                                let time = more * answer * 100 / stage.flight;
+                                let output = u64::from(output);
+                                let each = output * 500 + (500 + (turns - 1) * output / 2) * 80;
+                                assert!(
+                                    time >= STAGE_SECONDS_MOST * 990_000
+                                        || more * each + 700_000_000 >= MEMORY,
+                                    "{class}: {stage:?}"
+                                );
+                            } else {
+                                assert!(stage.requests >= REQUESTS_LEAST, "{class}");
+                                assert!(
+                                    stage.requests * misses >= 10_000
+                                        || stage.requests >= REQUESTS_ENOUGH,
+                                    "{class}: {stage:?}"
+                                );
+                            }
+                            assert!(stage.seconds <= STAGE_SECONDS_MOST, "{class}: {stage:?}");
                             assert!(stage.requests <= REQUESTS_MOST, "{class}: {stage:?}");
                             assert!(stage.seconds >= STAGE_SECONDS_LEAST, "{class}");
                             assert!(
-                                stage.seconds * 1_000_000
-                                    >= (ANSWERS_LONG * answer).min(3_600_000_000),
+                                stage.enough.is_some()
+                                    || stage.seconds * 1_000_000
+                                        >= (ANSWERS_LONG * answer).min(3_600_000_000),
                                 "{class}: {stage:?}"
                             );
                             assert!(
@@ -220,25 +260,104 @@ fn every_stage_is_worth_judging() {
     }
 }
 
-/// The lowest stage takes half an hour at most, where the answers allow it: it
-/// is the one in which the version's GPUs do the least.
+/// The lowest stage has one answer in flight whatever its length, and takes an
+/// hour at most: with the longest answers, on as many requests as fit.
 #[test]
-fn the_lowest_stage_is_no_longer_than_it_has_to_be() {
+fn the_lowest_stage_takes_an_hour_at_most() {
     let lowest = |output: u32| {
         let class = format!(
             "{{ a: {{ shape: {{ prompt: 500, output: {output} }}, slo: {{ ttft: 1s, tpot: 100ms, goodput: 99% }} }} }}"
         );
         plans(&class).unwrap()[0].classes[0].stages[0]
     };
-    for output in [1, 100, 1_000, 3_000] {
-        assert!(
-            lowest(output).seconds <= LOWEST_SECONDS + 1,
-            "{output}: {:?}",
-            lowest(output)
+    let told = |output| {
+        let stage = lowest(output);
+        (stage.requests, stage.enough, stage.seconds, stage.flight)
+    };
+    assert_eq!(told(1), (100, None, 100, 100));
+    assert_eq!(told(91), (100, None, 1_000, 100));
+    assert_eq!(told(341), (100, None, 3_500, 100));
+    assert_eq!(told(991), (36, Some(100), 3_600, 100));
+    // An answer of an hour, of which one fits.
+    assert_eq!(told(35_991), (1, Some(100), 3_600, 100));
+    // One of 34 minutes: a second would end after the hour.
+    assert_eq!(told(20_001), (1, Some(100), 2_001, 100));
+}
+
+/// The turns of a conversation may be given up one after another, and the
+/// limit of the stage and of the Job has room for it.
+#[test]
+fn a_conversation_has_the_time_for_turns_that_never_end() {
+    let plan = plans(THREE).unwrap().remove(0);
+    let stage = plan.classes[0].stages[0];
+    let turns = stage.requests / stage.talks.unwrap();
+    assert_eq!(turns, 8);
+    assert!(plan.stage_most_seconds(0) >= stage.seconds + turns * stage.within);
+    assert!(plan.most_seconds() >= plan.stage_most_seconds(0));
+}
+
+/// Making long prompts takes its time, which is in what a proof takes and in
+/// what it may take at most.
+#[test]
+fn the_time_for_making_prompts_counts() {
+    let plan = |prompt: u32| {
+        let class = format!(
+            "{{ a: {{ shape: {{ prompt: {prompt}, output: 50 }}, slo: {{ ttft: 1s, tpot: 20ms, goodput: 99% }} }} }}"
         );
-    }
-    // An answer of ten minutes: five of them take longer than that.
-    assert_eq!(lowest(6_000).seconds, 3_006);
+        plans(&class).unwrap().remove(0)
+    };
+    let (short, long) = (plan(100), plan(30_000));
+    let stage = |plan: &Plan| plan.classes[0].stages[0];
+    assert_eq!(stage(&short).requests, stage(&long).requests);
+    assert_eq!(stage(&long).tokens, 3_000_000);
+    assert_eq!(
+        long.stage_most_seconds(0) - short.stage_most_seconds(0),
+        299
+    );
+    let mut one = long.clone();
+    one.classes[0].stages.truncate(1);
+    let mut other = short;
+    other.classes[0].stages.truncate(1);
+    assert_eq!(one.seconds() - other.seconds(), 50);
+    // All classes make theirs on one processor, and none sends before all
+    // have made theirs.
+    let together = plans(THREE).unwrap().remove(3);
+    let tokens: u64 = together.at(0).map(|(_, s)| s.tokens).sum();
+    assert!(together.stage_most_seconds(0) >= tokens / 10_000);
+}
+
+/// A class that promises nothing and cannot be sent is left out, with the
+/// reason, and the others are proven. One with a promise stops the proof.
+#[test]
+fn a_class_that_promises_nothing_stops_no_proof() {
+    let chat = "chat: { shape: { prompt: 500, output: 50 }, slo: { ttft: 1s, tpot: 100ms, goodput: 99% } }";
+    let long = "essay: { shape: { prompt: 500, output: 100000 }, sheddable: true }";
+    let classes = format!("{{ {chat}, {long} }}");
+    let names = |plans: &[Plan]| -> Vec<Vec<String>> {
+        let of = |p: &Plan| p.classes.iter().map(|c| c.name.to_string()).collect();
+        plans.iter().map(of).collect()
+    };
+    // The gate asks for the run of all classes of a model with two, so there
+    // is one.
+    assert_eq!(names(&plans(&classes).unwrap()), [["chat"], ["chat"]]);
+    let (placed, traffic) = model(&classes);
+    let left = left_out(&placed, &traffic).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].class.as_str(), "essay");
+    assert!(left[0].why.contains("more than an hour"), "{}", left[0].why);
+
+    // The load generator has the memory for as many classes at once as may
+    // have a promise. Those that have one come first.
+    let more: Vec<String> = (0..CLASSES_MOST + 2)
+        .map(|n| format!("a{n}: {{ shape: {{ prompt: 500, output: 50 }}, sheddable: true }}"))
+        .collect();
+    let (placed, traffic) = model(&format!("{{ {}, {chat} }}", more.join(", ")));
+    let left = left_out(&placed, &traffic).unwrap();
+    assert_eq!(left.len(), 3);
+    assert!(left.iter().all(|l| l.class.as_str() != "chat"));
+    let all = Plan::all(&placed, &placed.versions[0], &traffic, 1).unwrap();
+    assert_eq!(all.last().unwrap().classes.len(), CLASSES_MOST);
+    assert_eq!(all.len(), CLASSES_MOST + 1);
 }
 
 /// What cannot be proven says why, and what somebody can do about it.
@@ -427,11 +546,22 @@ fn the_prompts_have_the_shape_of_the_class() {
         json!({ "type": "uniform", "min": min, "max": max, "mean": mean })
     };
 
-    let (plain, _) = data("{ prompt: 1000-3000, output: 200 }");
+    // Every prompt is made before the first is sent. The two tokens that all
+    // of them share are what makes their length exact with every tokenizer.
+    let (plain, stage) = data("{ prompt: 1000-3000, output: 200 }");
     assert_eq!(
         plain,
-        json!({ "type": "random", "input_distribution": between(1000, 3000), "output_distribution": fixed(200) })
+        json!({ "type": "shared_prefix", "shared_prefix": {
+            "num_groups": 1,
+            "num_prompts_per_group": stage.requests,
+            "system_prompt_len": 2,
+            "question_len": between(998, 2998),
+            "output_len": 200,
+        } })
     );
+    let (short, _) = data("{ prompt: 1-5, output: 200 }");
+    assert_eq!(short["shared_prefix"]["system_prompt_len"], 2);
+    assert_eq!(short["shared_prefix"]["question_len"], between(1, 3));
     let (shared, stage) = data("{ prompt: 1000-3000, sharedPrefix: 400, output: 200 }");
     assert_eq!(
         shared,
@@ -454,9 +584,11 @@ fn the_prompts_have_the_shape_of_the_class() {
             "question_len": fixed(300),
             "output_len": 200,
             "enable_multi_turn_chat": true,
-            "max_model_len": 32_768,
+            "max_model_len": 32_968,
         } })
     );
+    // A conversation may fill what the version reads: the generator keeps 200
+    // tokens back, and gets them beside.
     let (own, stage) = data("{ prompt: 1000-3000, output: 200, turns: 5, gap: 20s }");
     assert_eq!(
         own,
@@ -467,7 +599,7 @@ fn the_prompts_have_the_shape_of_the_class() {
             "question_len": 1,
             "output_len": 200,
             "enable_multi_turn_chat": true,
-            "max_model_len": 32_768,
+            "max_model_len": 32_968,
         } })
     );
 }
@@ -507,11 +639,10 @@ fn exactly_the_requests_of_a_stage_are_sent() {
             for n in 0..plan.stages() {
                 for (class, stage) in plan.at(n) {
                     let config = configuration(&plan, class.name.as_str(), n, &HERE).unwrap();
-                    // As it reads it, from the text.
-                    let config: Value = serde_json::from_str(&config.to_string()).unwrap();
                     let told = &config["load"]["stages"][0];
-                    let rate = told["rate"].as_f64().unwrap();
-                    let seconds = told["duration"].as_f64().unwrap();
+                    // As it reads them, from the text and to the last digit.
+                    let read = |key: &str| told[key].to_string().parse::<f64>().unwrap();
+                    let (rate, seconds) = (read("rate"), read("duration"));
                     let requests = stage.requests as f64;
                     assert!(
                         ((rate * seconds).trunc() - requests).abs() < 0.5,

@@ -1,0 +1,185 @@
+{
+  "benchmark_time_seconds": 124.55334516600124,
+  "load_summary": {
+    "count": 100,
+    "schedule_delay": {
+      "mean": 20.842047872713884,
+      "min": 0.0006912651297170669,
+      "max": 42.31890178023605,
+      "median": 22.943710027146153,
+      "p90": 36.3840454918507,
+      "p99": 39.71972359364883
+    },
+    "send_duration": 112.48375845802366,
+    "requested_rate": 1.25,
+    "achieved_rate": 0.8801270632946046
+  },
+  "successes": {
+    "count": 100,
+    "latency": {
+      "request_latency": {
+        "mean": 12.07556133127102,
+        "min": 12.050752084003761,
+        "max": 12.090836040995782,
+        "median": 12.075517603996559,
+        "p90": 12.084590788107016,
+        "p99": 12.090317652245867
+      },
+      "normalized_time_per_output_token": {
+        "mean": 0.1207556133127102,
+        "min": 0.12050752084003762,
+        "max": 0.12090836040995782,
+        "median": 0.12075517603996559,
+        "p90": 0.12084590788107016,
+        "p99": 0.12090317652245867
+      },
+      "time_per_output_token": {
+        "mean": 0.10171506388050874,
+        "min": 0.10147245959619841,
+        "max": 0.10186480303004507,
+        "median": 0.10171480765660303,
+        "p90": 0.10180011755046599,
+        "p99": 0.10185832428048021
+      },
+      "time_to_first_token": {
+        "mean": 2.003783488329791,
+        "min": 2.001394416001858,
+        "max": 2.0159815000079107,
+        "median": 2.0037600209907396,
+        "p90": 2.005242920611636,
+        "p99": 2.0059995359319145
+      },
+      "time_to_first_output_token": {
+        "mean": 2.003783488329791,
+        "min": 2.001394416001858,
+        "max": 2.0159815000079107,
+        "median": 2.0037600209907396,
+        "p90": 2.005242920611636,
+        "p99": 2.0059995359319145
+      },
+      "inter_token_latency": {
+        "mean": 0.10171506388050873,
+        "min": 0.07804429199313745,
+        "max": 0.12540258301305585,
+        "median": 0.10207429199363105,
+        "p90": 0.10218813329411205,
+        "p99": 0.10437000081670704
+      }
+    },
+    "throughput": {
+      "input_tokens_per_sec": 1565.5942418897655,
+      "output_tokens_per_sec": 80.28688419947515,
+      "total_tokens_per_sec": 1645.8811260892408,
+      "requests_per_sec": 0.8028688419947516,
+      "images_per_sec": 0.0,
+      "videos_per_sec": 0.0,
+      "audios_per_sec": 0.0
+    },
+    "request_size_bytes": {
+      "mean": 10038.8,
+      "min": 3318.0,
+      "max": 17583.0,
+      "median": 10023.0,
+      "p90": 15915.300000000001,
+      "p99": 17493.9
+    },
+    "image": {
+      "count": {
+        "mean": 0.0,
+        "min": 0.0,
+        "max": 0.0,
+        "median": 0.0,
+        "p90": 0.0,
+        "p99": 0.0
+      },
+      "pixels": null,
+      "bytes": null,
+      "aspect_ratio": null
+    },
+    "video": {
+      "count": {
+        "mean": 0.0,
+        "min": 0.0,
+        "max": 0.0,
+        "median": 0.0,
+        "p90": 0.0,
+        "p99": 0.0
+      },
+      "frames": null,
+      "pixels": null,
+      "bytes": null,
+      "aspect_ratio": null,
+      "seconds": null
+    },
+    "audio": {
+      "count": {
+        "mean": 0.0,
+        "min": 0.0,
+        "max": 0.0,
+        "median": 0.0,
+        "p90": 0.0,
+        "p99": 0.0
+      },
+      "seconds": null,
+      "bytes": null
+    },
+    "prompt_tokens": {
+      "total": 195000.0,
+      "cached": 0.0,
+      "uncached": 195000.0,
+      "mean": 1950.0,
+      "min": 600.0,
+      "max": 3300.0,
+      "median": 1950.0,
+      "p90": 3030.0000000000027,
+      "p99": 3300.0
+    },
+    "output_len": {
+      "mean": 100.0,
+      "min": 100.0,
+      "max": 100.0,
+      "median": 100.0,
+      "p90": 100.0,
+      "p99": 100.0
+    },
+    "output_tokens": {
+      "total": 10000.0,
+      "mean": 100.0,
+      "min": 100.0,
+      "max": 100.0,
+      "median": 100.0,
+      "p90": 100.0,
+      "p99": 100.0
+    },
+    "token_count_mismatches": 0,
+    "tool_token_count_mismatches": 0,
+    "requests_with_token_ids": 100,
+    "client_fallback_requests": {
+      "prompt": 0,
+      "output": 0
+    },
+    "goodput_metrics": {
+      "goodput_percentage": 0.0,
+      "submitted_attainment_percentage": 0.0,
+      "request_goodput": 0.0,
+      "token_goodput": 0.0,
+      "output_token_goodput": 0.0,
+      "good_requests": 0,
+      "good_output_tokens": 0,
+      "total_requests": 100,
+      "submitted_requests": 100,
+      "ttft_attainment_percentage": 0.0,
+      "tpot_attainment_percentage": 0.0
+    }
+  },
+  "failures": {
+    "count": 0,
+    "request_latency": null,
+    "prompt_tokens": {
+      "total": 0.0,
+      "cached": 0.0,
+      "uncached": 0.0
+    },
+    "by_label": {}
+  }
+}

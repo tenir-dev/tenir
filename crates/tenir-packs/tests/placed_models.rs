@@ -431,8 +431,8 @@ fn the_quota_is_the_charter_s_share() {
             "pods": "32",
             "requests.nvidia.com/gpu": "10",
             "requests.cpu": format!("{}m", (150 + 20 / 2 + 1) * 1_000 + 1_100),
-            "requests.memory": format!("{}Mi", (1_400 + 20 + 4 + 6) * 1_024 + 256),
-            "limits.memory": format!("{}Mi", (1_400 + 20 * 4 + 4 + 6) * 1_024 + 256),
+            "requests.memory": format!("{}Mi", (1_400 + 20 + 4 + 8) * 1_024 + 256),
+            "limits.memory": format!("{}Mi", (1_400 + 20 * 4 + 4 + 8) * 1_024 + 256),
         })
     );
     // Another version changes nothing of it.

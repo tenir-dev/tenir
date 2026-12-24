@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use tenir_packs::render::model_proof::PROOF_NO_RESULT;
-use tenir_packs::render::model_proof::load::{ClassPlan, Stage, micros};
+use tenir_packs::render::model_proof::load::{ClassPlan, LeftOut, Stage, micros};
 use tenir_record::Name;
 
 /// What a line for the keeper starts with. The others are for people.
@@ -84,6 +84,10 @@ pub struct Done {
     pub stages: Vec<Vec<Measured>>,
     /// Why there are no more stages.
     pub ended: Ended,
+    /// The classes that promise nothing and were sent beside the others
+    /// without a result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<LeftOut>,
     /// How long it took, in seconds.
     pub seconds: u64,
     /// The digest of the raw reports, as its log has them.
@@ -113,6 +117,12 @@ pub struct Measured {
     /// The requests that were sent, over how many seconds.
     pub sent: u64,
     pub seconds: u64,
+    /// How many of them were to be in flight on average, in hundredths, and
+    /// how many requests the promise asks for, where fewer fit
+    /// ([`Stage::flight`], [`Stage::enough`]).
+    pub flight: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enough: Option<u64>,
     /// Those that got a whole answer.
     pub answered: u64,
     /// Those that got it within both times of the promise. None for a class
@@ -125,6 +135,10 @@ pub struct Measured {
     /// From one token to the next.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tpot: Option<[u64; 3]>,
+    /// For conversations, how much later than it was due a turn was sent: it
+    /// waits for the answer before it. None for the other classes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waited: Option<[u64; 3]>,
 }
 
 /// Why a proof says nothing of the model.
@@ -170,11 +184,18 @@ pub enum Kind {
     Late,
     /// The door was never reached.
     Unreached,
-    /// The door or the server refused the request itself, such as its token,
-    /// its path or its length.
+    /// The door did not know the version or the account yet, as in the moments
+    /// after a version came.
+    Unready,
+    /// The door or the server refused the request itself, such as its length.
     Refused,
+    /// An answer was shorter than it was asked for.
+    Cut,
     /// It was told to stop.
     Stopped,
+    /// Its Job ended without a word: its time was over, or its pod was gone.
+    /// Only who started the Job can say so.
+    Silent,
     /// A fault in Tenir itself.
     Tenir,
 }
@@ -189,7 +210,10 @@ impl Kind {
             | Self::Short
             | Self::Late
             | Self::Unreached
+            | Self::Unready
+            | Self::Cut
             | Self::Stopped
+            | Self::Silent
             | Self::Tenir => true,
             Self::Arguments | Self::Refused => false,
         }
@@ -222,6 +246,7 @@ struct LoadSummary {
 struct Successes {
     count: u64,
     latency: Latency,
+    output_tokens: Option<OutputTokens>,
     #[serde(default)]
     goodput_metrics: Option<Goodput>,
 }
@@ -230,6 +255,13 @@ struct Successes {
 struct Latency {
     time_to_first_token: Option<Percentiles>,
     time_per_output_token: Option<Percentiles>,
+}
+
+/// How many tokens the server says that the answers had.
+#[derive(Deserialize)]
+struct OutputTokens {
+    min: Option<f64>,
+    median: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -261,19 +293,50 @@ impl Percentiles {
     }
 }
 
+/// When one request of a conversation was due and when it was sent.
+#[derive(Deserialize)]
+struct Turn {
+    scheduled_time: f64,
+    start_time: f64,
+}
+
+/// How late nine in ten of the first turns were sent at most: the first
+/// request of each conversation comes before any second one.
+fn first_turns_late(turns: &[u8], talks: u64) -> Option<f64> {
+    let mut turns: Vec<Turn> = serde_json::from_slice(turns).ok()?;
+    turns.sort_by(|a, b| a.scheduled_time.total_cmp(&b.scheduled_time));
+    let first = turns.iter().take(usize::try_from(talks).ok()?);
+    let mut late: Vec<f64> = first.map(|t| t.start_time - t.scheduled_time).collect();
+    late.sort_by(f64::total_cmp);
+    late.get((late.len() * 9).div_ceil(10).checked_sub(1)?)
+        .copied()
+}
+
 /// The label of a request that never reached the door, as
 /// `inference_perf/reportgen/base.py` gives it.
 const UNREACHED: &str = "Connection Error";
 /// The statuses by which a door or a server says that it has no room or no
 /// time, among those that say that the request itself is wrong.
 const BUSY: [&str; 2] = ["408", "429"];
+/// Those by which the door says that it does not know the version, or that
+/// the proof's account may not call it. Its routes and rules come a moment
+/// after the version does, and not all of its copies get them at once.
+const UNREADY: [&str; 3] = ["401", "403", "404"];
 
 /// What `report` says of a class at one stage, or why it says nothing.
 ///
 /// Every request that was sent counts: one that failed, one that was refused
 /// for want of room, one that got no whole answer in its time. The report's
 /// own share of good requests leaves those out, so only its count is read.
-pub fn measured(report: &[u8], class: &ClassPlan, stage: &Stage) -> Result<Measured, Failed> {
+///
+/// For conversations, `turns` is the generator's list of when it sent each
+/// request.
+pub fn measured(
+    report: &[u8],
+    turns: Option<&[u8]>,
+    class: &ClassPlan,
+    stage: &Stage,
+) -> Result<Measured, Failed> {
     let name = &class.name;
     let read: Report = serde_json::from_slice(report).map_err(|e| {
         Failed::new(
@@ -286,15 +349,30 @@ pub fn measured(report: &[u8], class: &ClassPlan, stage: &Stage) -> Result<Measu
     let cancelled = read.cancelled.map_or(0, |c| c.count);
     let sent = answered + failed + cancelled;
 
-    let refused = read.failures.by_label.iter().find(|(label, _)| {
-        let status = label.split(' ').next().unwrap_or_default();
-        status.len() == 3 && status.starts_with('4') && !BUSY.contains(&status)
+    let status = |label: &str| label.split(' ').next().unwrap_or_default().to_owned();
+    let labels = || read.failures.by_label.iter();
+    let refused = labels().find(|(label, _)| {
+        let status = status(label);
+        status.len() == 3
+            && status.starts_with('4')
+            && !BUSY.contains(&status.as_str())
+            && !UNREADY.contains(&status.as_str())
     });
     if let Some((label, times)) = refused {
         return Err(Failed::new(
             Kind::Refused,
             format!(
                 "{} of {sent} requests of the class {name} were refused as wrong, not for want of room ({label}): the proof sends what this version does not take",
+                times.count
+            ),
+        ));
+    }
+    let unready = labels().find(|(label, _)| UNREADY.contains(&status(label).as_str()));
+    if let Some((label, times)) = unready {
+        return Err(Failed::new(
+            Kind::Unready,
+            format!(
+                "{} of {sent} requests of the class {name} were turned away at the models' door ({label}): it did not know the version yet, or the proof's account",
                 times.count
             ),
         ));
@@ -315,25 +393,60 @@ pub fn measured(report: &[u8], class: &ClassPlan, stage: &Stage) -> Result<Measu
             ),
         ));
     }
-    // One in ten was sent later than the next one was due.
+    let unread = |what: &str| {
+        let why = format!("the load generator's report on the class {name} does not say {what}");
+        Failed::new(Kind::Unread, why)
+    };
+    let delay = read.load_summary.schedule_delay;
+    let delay = delay.ok_or_else(|| unread("whether it kept the rate"))?;
+    // One in ten was sent later than the next one was due. A turn of a
+    // conversation waits for the answer before it, so there only the first
+    // turns say it of the generator.
     #[allow(clippy::cast_precision_loss)]
     let apart = stage.seconds as f64 / stage.requests as f64;
-    let late = read.load_summary.schedule_delay.map(|d| d.p90);
-    match late {
-        Some(late) if late <= apart => {}
-        Some(late) => {
-            return Err(Failed::new(
-                Kind::Late,
-                format!(
-                    "the load generator did not keep up: one in ten requests of the class {name} was sent {late:.3} seconds late or more, and they were {apart:.3} seconds apart"
-                ),
-            ));
+    let (late, of_them) = match stage.talks {
+        None => (Some(delay.p90), "requests"),
+        Some(talks) => (
+            turns.and_then(|turns| first_turns_late(turns, talks)),
+            "first requests of a conversation",
+        ),
+    };
+    let late = late.ok_or_else(|| unread("when it sent each request"))?;
+    if late > apart {
+        return Err(Failed::new(
+            Kind::Late,
+            format!(
+                "the load generator did not keep up: one in ten {of_them} of the class {name} was sent {late:.3} seconds late or more, and requests were {apart:.3} seconds apart"
+            ),
+        ));
+    }
+    let waited = stage.talks.and_then(|_| {
+        // One that was sent on time may be a fraction early.
+        let Percentiles { median, p90, p99 } = delay;
+        let on_time = |delay: f64| delay.max(0.0);
+        Percentiles {
+            median: on_time(median),
+            p90: on_time(p90),
+            p99: on_time(p99),
         }
-        None => {
+        .micros()
+    });
+    if answered > 0 {
+        let tokens = read.successes.output_tokens;
+        let tokens = tokens.and_then(|t| Some((t.min?, t.median?)));
+        let (min, median) = tokens.ok_or_else(|| unread("how long the answers were"))?;
+        let asked = f64::from(class.traffic.shape.output);
+        if min < asked {
+            // Most of them are cut in the same place the next time too.
+            let (kind, how) = if median < asked {
+                (Kind::Refused, "most answers were")
+            } else {
+                (Kind::Cut, "an answer was")
+            };
             return Err(Failed::new(
-                Kind::Unread,
+                kind,
                 format!(
-                    "the load generator's report on the class {name} does not say whether it kept the rate"
+                    "{how} shorter than the {asked} tokens that the class {name} asks for: one had {min}"
                 ),
             ));
         }
@@ -343,23 +456,19 @@ pub fn measured(report: &[u8], class: &ClassPlan, stage: &Stage) -> Result<Measu
         (Some(_), Some(goodput)) if goodput.good_requests <= answered => {
             Some(goodput.good_requests)
         }
-        (Some(_), _) => {
-            return Err(Failed::new(
-                Kind::Unread,
-                format!(
-                    "the load generator's report on the class {name} does not say how many requests kept its promise"
-                ),
-            ));
-        }
+        (Some(_), _) => return Err(unread("how many requests kept its promise")),
     };
     let latency = read.successes.latency;
     Ok(Measured {
         class: name.clone(),
         sent,
         seconds: stage.seconds,
+        flight: stage.flight,
+        enough: stage.enough,
         answered,
         kept,
         ttft: latency.time_to_first_token.and_then(|p| p.micros()),
         tpot: latency.time_per_output_token.and_then(|p| p.micros()),
+        waited,
     })
 }

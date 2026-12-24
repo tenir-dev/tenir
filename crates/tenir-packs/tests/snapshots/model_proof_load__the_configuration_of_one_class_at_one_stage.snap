@@ -7,13 +7,14 @@ expression: "serde_json::to_string_pretty(&chat).unwrap()"
     "headers": {
       "tenir-class": "chat"
     },
+    "return_token_ids": true,
     "streaming": true,
     "type": "completion"
   },
   "data": {
     "shared_prefix": {
       "enable_multi_turn_chat": true,
-      "max_model_len": 32768,
+      "max_model_len": 32968,
       "num_groups": 1,
       "num_prompts_per_group": 13,
       "output_len": 250,
@@ -56,7 +57,14 @@ expression: "serde_json::to_string_pretty(&chat).unwrap()"
     "request_lifecycle": {
       "max_error_messages": 1,
       "per_adapter": false,
-      "per_request": false,
+      "per_request": true,
+      "per_request_fields": {
+        "computed_metrics": false,
+        "info": false,
+        "request": false,
+        "response": false,
+        "response_chunks": false
+      },
       "per_stage": true,
       "percentiles": [
         50,

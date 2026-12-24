@@ -56,6 +56,7 @@ use tenir_record::charter::{Authority, AuthorityClass, Charter, WorkloadType};
 use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, Router, claimed_from};
 use tenir_record::scenario::Check;
 use tenir_record::snapshot::{RecordError, Snapshot, WorkloadDir};
+use tenir_record::traffic::{CLASSES_TOGETHER, PlacedClass};
 use tenir_record::values::{ModelSource, Quantity, WorkloadRef};
 use tenir_record::workload::{Completeness, ModelWorkload, Workload};
 use tenir_record::{ChangeClass, Id, Name, changelog};
@@ -1391,7 +1392,7 @@ fn move_faults(
                 match proof(id) {
                     Proof::Passed => {}
                     Proof::Missing(why) => faults.push(format!(
-                        "lets the callers of {w} in to version {id}, {why}: a version serves from the change that records its passed proof, the changelog entry {}<number> with the outcome done and, for each class with an slo, a passed step named after the class",
+                        "lets the callers of {w} in to version {id}, {why}: a version serves from the change that records its passed proof, the changelog entry {}<number> with the outcome done and passed steps: one for each class with an slo, named after the class, and for a model with several classes the step {CLASSES_TOGETHER}",
                         proof_stem(&w, id)
                     )),
                 }
@@ -1722,10 +1723,13 @@ fn proof_stem(w: &WorkloadRef, id: &str) -> String {
 /// What the change says of the proof of version `id`: the last one of them
 /// decides. The proof is recorded by the change itself: one that `main` holds
 /// already was made for what the record said then. It has a step for each
-/// class that is promised something, named after the class. That those steps
-/// measured the promises that the entry has now is not in the entry of the
-/// changelog: the keeper that proves a model has to see to it, as it does for
-/// the proof of an agent.
+/// class that is promised something, named after the class, and one for all
+/// classes together where the model has more than one: each may keep its
+/// promise alone and miss it beside the others. A class that is promised
+/// nothing is not judged, so no step of it matters. That those steps measured
+/// the promises that the entry has now is not in the entry of the changelog:
+/// the keeper that proves a model has to see to it, as it does for the proof
+/// of an agent.
 fn proof(base: &Snapshot, head: &Snapshot, cluster: &Name, entry: &PlacedModel, id: &str) -> Proof {
     let w = entry.workload();
     let stem = proof_stem(&w, id);
@@ -1747,14 +1751,20 @@ fn proof(base: &Snapshot, head: &Snapshot, cluster: &Name, entry: &PlacedModel, 
     };
     let name = &key.1;
     let earlier = base.changelog.get(key).is_some_and(|b| b.outcome.is_some());
-    let steps = last_results(recorded);
+    let mut steps = last_results(recorded);
     let passed = |r: &Option<changelog::StepResult>| *r == Some(changelog::StepResult::Passed);
-    let unproven: Vec<&str> = entry
-        .classes
-        .iter()
-        .filter(|c| c.promise.slo().is_some() && !steps.contains_key(&c.name))
-        .map(|c| c.name.as_str())
-        .collect();
+    let promised = |c: &&PlacedClass| c.promise.slo().is_some();
+    for class in entry.classes.iter().filter(|c| !promised(c)) {
+        steps.remove(&class.name);
+    }
+    let mut unproven: Vec<String> = Vec::new();
+    let without = |c: &&PlacedClass| !steps.contains_key(&c.name);
+    for class in entry.classes.iter().filter(promised).filter(without) {
+        unproven.push(format!("for its class {}", class.name));
+    }
+    if entry.classes.len() > 1 && !steps.keys().any(|id| id.as_str() == CLASSES_TOGETHER) {
+        unproven.push(format!("called {CLASSES_TOGETHER}"));
+    }
     Proof::Missing(if recorded.outcome.is_none() {
         format!("and its proof {name} is not over")
     } else if recorded.outcome != Some(changelog::Outcome::Done) || !steps.values().all(passed) {
@@ -1763,9 +1773,8 @@ fn proof(base: &Snapshot, head: &Snapshot, cluster: &Name, entry: &PlacedModel, 
         format!("and its proof {name} was recorded by an earlier change")
     } else if !unproven.is_empty() {
         format!(
-            "and its proof {name} has no step for its class{} {}",
-            if unproven.len() == 1 { "" } else { "es" },
-            unproven.join(", ")
+            "and its proof {name} has no step {}",
+            unproven.join(" and none ")
         )
     } else {
         return Proof::Passed;
@@ -1896,6 +1905,27 @@ mod tests {
         let (base, head, _) = opened_with(id, &failed_first);
         assert_eq!(faults(&base, &head), Vec::<String>::new());
 
+        // A class that is promised nothing stops nobody, whatever its step says.
+        let batch = PROOF.replace(
+            "outcome: done",
+            "  - id: batch\n    summary: no result\n    startedAt: 2026-11-21T08:30:00Z\n    finishedAt: 2026-11-21T08:40:00Z\n    result: failed\noutcome: done",
+        );
+        let (base, head, _) = opened_with(id, &batch);
+        assert_eq!(faults(&base, &head), Vec::<String>::new());
+
+        // Its two classes were never sent together, or did not pass so.
+        let (alone, both) = PROOF.split_at(PROOF.find("  - id: all-classes").unwrap());
+        let (base, head, _) = opened_with(id, &format!("{alone}outcome: done\n"));
+        let said = faults(&base, &head);
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(
+            said[0].contains("has no step called all-classes-at-the-same-time:"),
+            "{said:#?}"
+        );
+        let missed = both.replace("result: passed", "result: failed");
+        let (base, head, _) = opened_with(id, &format!("{alone}{missed}"));
+        assert!(faults(&base, &head)[0].contains("did not pass"));
+
         // One that main holds already, though it passed.
         let (mut base, head, _) = opened_with(id, PROOF);
         base.changelog
@@ -1929,7 +1959,9 @@ mod tests {
         // A proof without a step proves nothing.
         let empty = format!("{}outcome: done\n", PROOF.split("steps:").next().unwrap());
         let (base, head, _) = opened_with(id, &empty);
-        assert!(faults(&base, &head)[0].contains("has no step for its class chat"));
+        assert!(faults(&base, &head)[0].contains(
+            "has no step for its class chat and none called all-classes-at-the-same-time:"
+        ));
     }
 
     /// The version on trial is the one that the accepted file asks for: a
@@ -3555,7 +3587,7 @@ mod tests {
         assert_eq!(
             faults(&base, &head),
             [
-                "lets the callers of growth/answers in to version 5e4673b0, and its proof prove-growth-answers-5e4673b0-1 has no step for its class documents: a version serves from the change that records its passed proof, the changelog entry prove-growth-answers-5e4673b0-<number> with the outcome done and, for each class with an slo, a passed step named after the class"
+                "lets the callers of growth/answers in to version 5e4673b0, and its proof prove-growth-answers-5e4673b0-1 has no step for its class documents: a version serves from the change that records its passed proof, the changelog entry prove-growth-answers-5e4673b0-<number> with the outcome done and passed steps: one for each class with an slo, named after the class, and for a model with several classes the step all-classes-at-the-same-time"
             ]
         );
         let both = PROOF.replace(

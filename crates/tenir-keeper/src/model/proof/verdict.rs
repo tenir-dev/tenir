@@ -3,6 +3,7 @@
 
 //! What the results of a proof's Jobs say of a version.
 
+use tenir_record::Name;
 use tenir_record::model::PlacedModel;
 use tenir_record::traffic::Slo;
 
@@ -38,37 +39,40 @@ pub enum Verdict {
     Passed,
     /// One does not. No further Job can change that.
     Missed,
-    /// None has missed yet, and there are Jobs without a result.
+    /// None has missed yet, and a class with a promise lacks a result.
     Open,
 }
 
-/// The verdict on the results there are, one for each Job.
+/// The verdict on the results there are, one for each Job. A class that
+/// promises nothing never holds it up: its Job runs before the last one, for
+/// what it measures.
 pub fn verdict(model: &PlacedModel, results: &[&Done]) -> Verdict {
-    let mut open = false;
-    let mut look = |done: Option<&&Done>, classes: &[&tenir_record::Name]| {
-        let lowest = done.and_then(|done| done.stages.first());
-        let Some(lowest) = lowest else {
-            open = true;
-            return false;
-        };
-        // One that its Job did not measure has no result either.
-        open |= classes
-            .iter()
-            .any(|class| !lowest.iter().any(|m| m.class == **class));
-        !missed(model, lowest).is_empty()
+    let promised = model.classes.iter().filter(|c| c.promise.slo().is_some());
+    let promised: Vec<&Name> = promised.map(|c| &c.name).collect();
+    // The lowest stage of a Job, and the classes that it has to have.
+    let of = |alone: Option<&Name>| {
+        let done = results.iter().find(|d| d.alone.as_ref() == alone);
+        done.and_then(|done| done.stages.first())
     };
-    let classes: Vec<_> = model.classes.iter().map(|c| &c.name).collect();
-    let mut any = false;
-    for class in &classes {
-        let alone = results.iter().find(|d| d.alone.as_ref() == Some(class));
-        any |= look(alone, &[class]);
+    let mut jobs: Vec<(Option<&Vec<Measured>>, Vec<&Name>)> = Vec::new();
+    jobs.extend(promised.iter().map(|class| (of(Some(class)), vec![*class])));
+    if model.classes.len() > 1 {
+        jobs.push((of(None), promised.clone()));
     }
-    if classes.len() > 1 {
-        any |= look(results.iter().find(|d| d.alone.is_none()), &classes);
-    }
-    match (any, open) {
-        (true, _) => Verdict::Missed,
-        (false, true) => Verdict::Open,
-        (false, false) => Verdict::Passed,
+    let measured = |(lowest, classes): &(Option<&Vec<Measured>>, Vec<&Name>)| {
+        lowest.is_some_and(|lowest| {
+            let has = |class: &&Name| lowest.iter().any(|m| m.class == **class);
+            classes.iter().all(has)
+        })
+    };
+    if jobs
+        .iter()
+        .any(|(lowest, _)| lowest.is_some_and(|l| !missed(model, l).is_empty()))
+    {
+        Verdict::Missed
+    } else if !promised.is_empty() && jobs.iter().all(measured) {
+        Verdict::Passed
+    } else {
+        Verdict::Open
     }
 }
