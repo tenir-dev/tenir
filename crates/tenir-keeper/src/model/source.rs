@@ -5,6 +5,8 @@
 
 use std::future::Future;
 
+use ring::digest;
+
 /// One file of a checkpoint, as its source lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct File {
@@ -15,6 +17,57 @@ pub struct File {
     /// Its hash, with the kind before it: `sha256:` of the content for a
     /// large file, `git:` and Git's blob id for a small one.
     pub hash: String,
+}
+
+/// The hash that a source lists of a file.
+#[derive(Clone)]
+pub(super) enum Hash {
+    Sha256(String),
+    /// Git's blob id: the SHA-1 of the content, with its size before it.
+    Git(String),
+}
+
+impl Hash {
+    /// The hash of [`File::hash`].
+    pub(super) fn of(text: &str) -> Option<Self> {
+        let (kind, hash) = text.split_once(':')?;
+        let hash = hash.to_ascii_lowercase();
+        match kind {
+            "sha256" => Some(Self::Sha256(hash)),
+            "git" => Some(Self::Git(hash)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn start(&self, size: u64) -> digest::Context {
+        match self {
+            Self::Sha256(_) => digest::Context::new(&digest::SHA256),
+            Self::Git(_) => {
+                let mut hash = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
+                hash.update(format!("blob {size}\0").as_bytes());
+                hash
+            }
+        }
+    }
+
+    pub(super) fn is(&self, hash: digest::Context) -> bool {
+        let (Self::Sha256(expected) | Self::Git(expected)) = self;
+        hex(hash.finish().as_ref()) == *expected
+    }
+}
+
+pub(super) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether `content` is all of `file`, as its source lists it.
+pub(super) fn is_whole(file: &File, content: &[u8]) -> bool {
+    let Some(expected) = Hash::of(&file.hash) else {
+        return false;
+    };
+    let mut hash = expected.start(file.size);
+    hash.update(content);
+    content.len() as u64 == file.size && expected.is(hash)
 }
 
 /// The most files that Tenir lists of a repository. The most seen in a real
@@ -47,6 +100,9 @@ pub enum SourceError {
     /// The text is for a log: it holds no address and no credential.
     #[error("no usable answer: {0}")]
     NoAnswer(String),
+    /// The source was asked too often. Asking again later works.
+    #[error("asked too often: {0}")]
+    SlowDown(String),
 }
 
 /// One checkpoint's repository, at any revision.
@@ -67,11 +123,12 @@ pub trait Source: Send + Sync {
     /// Every file at `commit`.
     fn files(&self, commit: &str) -> impl Future<Output = Result<Vec<File>, SourceError>> + Send;
 
-    /// A whole file, of at most `at_most` bytes.
+    /// A whole file of those listed at `commit`, of at most `at_most` bytes.
+    /// What comes is its content as it is listed, or it is no answer.
     fn read(
         &self,
         commit: &str,
-        path: &str,
+        file: &File,
         at_most: u64,
     ) -> impl Future<Output = Result<Vec<u8>, SourceError>> + Send;
 

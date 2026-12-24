@@ -111,7 +111,8 @@ impl Source for InMemory {
         Ok(self.files.values().map(|(file, _)| file.clone()).collect())
     }
 
-    async fn read(&self, commit: &str, path: &str, at_most: u64) -> Result<Vec<u8>, SourceError> {
+    async fn read(&self, commit: &str, file: &File, at_most: u64) -> Result<Vec<u8>, SourceError> {
+        let path = &file.path;
         let size = self.file(commit, path)?.0.size;
         if size > at_most {
             return Err(SourceError::TooLarge);
