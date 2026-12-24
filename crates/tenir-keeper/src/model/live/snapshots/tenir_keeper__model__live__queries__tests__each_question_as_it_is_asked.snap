@@ -1,0 +1,8 @@
+---
+source: crates/tenir-keeper/src/model/live/queries.rs
+expression: "asked.join(\"\\n\")"
+---
+{__name__=~"up|llm_d_epp_request_ttft_seconds_bucket|llm_d_epp_request_streaming_tpot_seconds_bucket|llm_d_epp_request_total|llm_d_epp_request_error_total",namespace="tenir-models-support",version="assistant-5e4673b0",pod=~"(?:assistant-5e4673b0-router)-.+",model_name=~"|support-assistant|publishers/tenir-models-support/models/support-assistant"}[3900s]
+{__name__=~"up|llm_d_epp_request_ttft_seconds_bucket|llm_d_epp_request_streaming_tpot_seconds_bucket|llm_d_epp_request_total|llm_d_epp_request_error_total",namespace="tenir-models-support",version=~"assistant-5e4673b0|assistant-9c925d64",pod=~"(?:assistant-5e4673b0-router|assistant-9c925d64-router)-.+",model_name=~"|support-assistant"}[3900s]
+{__name__=~"up|envoy_vhost_route_upstream_rq_xx",namespace="tenir-models",pod=~"door-.+",envoy_route=~"|support/assistant/.+"}[3900s]
+{__name__=~"up|vllm:request_generation_tokens_bucket",namespace="tenir-models-support",version="assistant-5e4673b0",pod!~"(?:assistant-5e4673b0-router)-.+"}[3900s]

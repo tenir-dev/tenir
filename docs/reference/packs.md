@@ -101,7 +101,7 @@ The routes and clusters are the ConfigMap `door-routes`, which the record holds 
 
 ### The numbers a model is judged by
 
-A model's owner promises each class of its callers a time to the first token and a time for each one after it. The router of each version measures both, on port 9090 of its pod. Prometheus scrapes them: Tenir's own, or the one that the charter names in `mustReuse.prometheus`. The keeper does not read them yet.
+A model's owner promises each class of its callers a time to the first token and a time for each one after it. The router of each version measures both, on port 9090 of its pod. Prometheus scrapes them: Tenir's own, or the one that the charter names in `mustReuse.prometheus`. The keeper can read them and [judge each class by them](#how-a-class-is-judged), and nothing in this release asks it to.
 
 A Prometheus that the charter names has to scrape three things itself. Put the namespace of each team that has a model, `tenir-models-<team>`, in the first two jobs.
 
@@ -139,7 +139,8 @@ The door, which counts the answers by their status. The router does not count an
 
 - **Its pods need the label `app.kubernetes.io/name: prometheus`,** and have to run in the namespace that the address in the charter names. No other pod is let in to the routers, the servers and the door's status.
 - **It needs the right** to list and watch the pods of those namespaces and of `tenir-models`.
-- **Keep the labels** `namespace`, `version` and `pod` that these jobs write, and the router's own `model_name`, `priority`, `streaming` and `le`.
+- **Keep the labels** `namespace`, `version` and `pod` that these jobs write, and the router's own `model_name`, `priority`, `streaming`, `error_code` and `le`.
+- **It has to let the keeper in.** The keeper asks `/api/v1/query` at the address in the charter, from the pods with the label `app.kubernetes.io/name: tenir-keeper` in the keeper's namespace. A NetworkPolicy around that Prometheus has to name them. The keeper has no sign-in to give, and over HTTPS it trusts only the public authorities that its image has.
 - **Keep `follow_redirects: false`.** A model server that may reach nothing itself could otherwise send what it holds anywhere, through Prometheus.
 - **It stores every name a caller sends as `model`,** up to a thousand for each router. Tenir's own Prometheus drops the names that are not the model's.
 
@@ -149,7 +150,8 @@ Tenir's own Prometheus scrapes every 15 seconds and keeps this:
 | --- | --- | --- |
 | `tenir-routers`, the router of each version | how long a class waited for the first token, `llm_d_epp_request_ttft_seconds` | `model_name`, `priority` (the class), `streaming`, `le` |
 | | the time for each token after it, `llm_d_epp_request_streaming_tpot_seconds`, and the size of the requests, `llm_d_epp_request_size_bytes` | `model_name`, `priority`, `le` |
-| | the calls, `llm_d_epp_request_total` | `model_name`, `priority` |
+| | the calls for which the router chose a pod, `llm_d_epp_request_total` | `model_name`, `priority` |
+| | the calls that the router itself answered with an error, `llm_d_epp_request_error_total` | `model_name`, `priority`, `error_code` |
 | | how much of a prompt the router expected in the cache, `llm_d_epp_prefix_indexer_hit_ratio`, as a sum and a count. Only a `cacheAware` router has it | `plugin_name`, `plugin_type` |
 | `tenir-servers`, the servers of each version | the lengths of prompts and answers, all classes together, `vllm:request_prompt_tokens` and `vllm:request_generation_tokens` | `le` |
 | | the requests that run and wait, how full the cache is, the requests put back, and how many tokens were looked up and found in the GPU's cache and, as `vllm:external_prefix_cache_…`, in the one beside it | |
@@ -163,6 +165,16 @@ Every series has `namespace` and `pod` too, and those of a router or a server ha
 - **Who reaches it.** The keeper alone. Prometheus asks nobody who they are, so on a cluster whose network plugin does not enforce NetworkPolicy, any pod can read these numbers.
 - **What it reaches.** The models' servers and routers, the door's status, the cluster's DNS, and ports 443 and 6443, where the API server listens on most clusters. A policy cannot name the API server itself. Where it listens on another port, Prometheus finds no pod.
 - **When it stops.** One pod has no other to take over, so a restart leaves a gap in the numbers. When its node is lost, Kubernetes starts it elsewhere only once the node or the pod is deleted, and where the volume can follow. The models answer as before.
+
+#### How a class is judged
+
+A class is judged on the last hour, by its streamed calls, in the versions that serve. A call that is not streamed has its first token with its last, so it is only counted.
+
+- **A share is exact only at an edge of the router's histogram.** For a target between two edges, such as 50 ms between 40 and 60, the promise is kept when enough calls are within the lower edge, and missed when too few are within the upper one. In between it is too close to tell, and the last verdict stands.
+- **Under 100 calls** say nothing of a class, and the last verdict stands.
+- **A failed call kept nothing,** however fast its error came. The router's times do not say which calls failed. It has no time for each token of them, and none of an answer of a single token either. How many of those there can be, the servers' lengths of answers and the door's statuses say, for all classes together. So Tenir knows the failed calls of a class from two sides, and gives a verdict only when both agree. A call that the router refuses because it has no pod or no room is one that failed. One that the server refuses for what the caller sent, HTTP 4xx, counts neither way.
+- **When Tenir cannot see, it says so,** with since when and why: Prometheus does not answer, it has read no router of a version for five minutes, or its answer makes no sense. That is no verdict, and never too little traffic.
+- **What is in no number:** a call that the door refuses before it asks the router. An answer that broke off or that the caller left has no time. Tenir counts it, and judges nothing by it.
 
 ### What a model is in the cluster
 

@@ -434,6 +434,7 @@ fn it_keeps_what_a_judgment_needs() {
         "llm_d_epp_request_streaming_tpot_seconds_bucket",
         "llm_d_epp_request_streaming_tpot_seconds_count",
         "llm_d_epp_request_total",
+        "llm_d_epp_request_error_total",
     ] {
         assert_eq!(
             series(metric, "assistant-5e4673b0", "support-assistant"),
