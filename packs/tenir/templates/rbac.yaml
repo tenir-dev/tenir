@@ -117,6 +117,14 @@ rules:
     resourceNames: {{ webhooks | tojson }}
     verbs: [get]
 {% endif %}
+{% if checkpointsSecret %}
+  # The Hugging Face token of the models whose files ask for a sign-in, in
+  # the Secret that the charter names.
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ checkpointsSecret | tojson }}]
+    verbs: [get]
+{% endif %}
   - apiGroups: [""]
     resources: [events]
     verbs: [create, patch]

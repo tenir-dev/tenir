@@ -1,0 +1,33 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared/answers.rs
+expression: all
+---
+## both hold it
+
+May use:         up to 2 nvidia-h100-80gb of support's 6: 1 to serve, 1 to try a new version beside it
+                 or up to 4 nvidia-l4; support has 1
+                 Tenir starts with nvidia-h100-80gb
+Tenir drafted it in #1; nobody has accepted it
+
+
+## one has too few
+
+May use:         up to 2 nvidia-h100-80gb of support's 6: 1 to serve, 1 to try a new version beside it
+                 or up to 1 nvidia-l4, too few for one copy; support has 1
+                 Tenir starts with nvidia-h100-80gb
+Tenir drafted it in #1; nobody has accepted it
+
+
+## the first of two alike has too few
+
+May use:         up to 2 nvidia-l4, as the file says; support has 1
+                 2 to serve
+                 or up to 1 nvidia-h100-80gb, too few for one copy; support has 6
+                 Tenir starts with nvidia-l4
+Tenir drafted it in #1; nobody has accepted it
+
+
+## neither has enough
+
+
+Tenir cannot serve it as #1 declares it: one copy of `Qwen/Qwen3.6-27B-FP8` needs 2 `nvidia-h100-80gb`, and `allocation.gpus` allows 1: write 2 or more, or leave `allocation` out and Tenir chooses

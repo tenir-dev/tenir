@@ -1,0 +1,40 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared/answers.rs
+expression: all
+---
+## no share
+
+Tenir read `Qwen/Qwen3.6-27B-FP8`: its weights fit on 1 `nvidia-h100-80gb`. The charter gives support no `nvidia-h100-80gb`: ops can approve this model all the same, once its card is here, or give support some under `allocations.support.gpus` in the charter.
+
+Only your team can say the rest: who calls it, what its calls look like, and what they are promised. Fill in the blanks below, add the lines to `workloads/support/support-assistant/workload.yaml` in this pull request, and Tenir's card follows.
+
+
+## no share, and only ops can give one
+
+Tenir read `Qwen/Qwen3.6-27B-FP8`: its weights fit on 1 `nvidia-h100-80gb`. The charter gives support no `nvidia-h100-80gb`: only ops can change that, under `allocations.support.gpus` in the charter.
+
+Only your team can say the rest: who calls it, what its calls look like, and what they are promised. Fill in the blanks below, add the lines to `workloads/support/support-assistant/workload.yaml` in this pull request, and Tenir's card follows.
+
+
+## none left
+
+Tenir read `Qwen/Qwen3.6-27B-FP8`: its weights fit on 1 `nvidia-h100-80gb`. Of support's 1 `nvidia-h100-80gb`, its other models leave none: ops can approve this model all the same, once its card is here, or give support more under `allocations.support.gpus` in the charter.
+
+Only your team can say the rest: who calls it, what its calls look like, and what they are promised. Fill in the blanks below, add the lines to `workloads/support/support-assistant/workload.yaml` in this pull request, and Tenir's card follows.
+
+
+## too few in the share
+
+Tenir read `Qwen/Qwen3.6-27B-FP8`: its weights fit on 2 `nvidia-h100-80gb`. The share of support has 1 `nvidia-h100-80gb`, too few for one copy: ops can approve this model all the same, once its card is here, or give support more under `allocations.support.gpus` in the charter.
+
+Only your team can say the rest: who calls it, what its calls look like, and what they are promised. Fill in the blanks below, add the lines to `workloads/support/support-assistant/workload.yaml` in this pull request, and Tenir's card follows.
+
+
+## ops need not be asked
+
+Tenir read `Qwen/Qwen3.6-27B-FP8`: its weights fit on 1 `nvidia-h100-80gb`. Only your team can say the rest: who calls it, what its calls look like, and what they are promised. Fill in the blanks below, add the lines to `workloads/support/support-assistant/workload.yaml` in this pull request, and Tenir's card follows.
+
+
+## enough
+
+Tenir read `Qwen/Qwen3.6-27B-FP8`: its weights fit on 1 `nvidia-h100-80gb`. Only your team can say the rest: who calls it, what its calls look like, and what they are promised. Fill in the blanks below, add the lines to `workloads/support/support-assistant/workload.yaml` in this pull request, and Tenir's card follows.

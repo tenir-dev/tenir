@@ -72,6 +72,32 @@ pub fn at_once_words(team: &Name, fit: Option<u32>, max: u32) -> String {
 /// as the author accepts it, every push theirs: what would need ops, and
 /// what would be refused.
 pub fn dry_run(base: &Snapshot, head: &Snapshot, author: &str, packs: &Index) -> Vec<String> {
+    needs(base, head, author, packs)
+        .into_iter()
+        .map(|need| need.to_string())
+        .collect()
+}
+
+/// What a dry run of the gate says of one change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Need {
+    /// Ops approve it, for these reasons.
+    Ops { change: String, why: Vec<String> },
+    /// Nobody can approve it, for this reason.
+    Refused { change: String, why: String },
+}
+
+impl std::fmt::Display for Need {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Need::Ops { change, why } => write!(f, "{change}: {}", why.join("; ")),
+            Need::Refused { change, why } => write!(f, "{change}: refused, {why}"),
+        }
+    }
+}
+
+/// [`dry_run`], each change by itself.
+pub fn needs(base: &Snapshot, head: &Snapshot, author: &str, packs: &Index) -> Vec<Need> {
     let pushers = [author.to_owned()];
     let report = verdict(
         Revision {
@@ -96,14 +122,20 @@ pub fn dry_run(base: &Snapshot, head: &Snapshot, author: &str, packs: &Index) ->
         .iter()
         .filter_map(|v| match &v.outcome {
             Outcome::Needs { from } => {
-                let ops: Vec<&str> = from
+                let why: Vec<String> = from
                     .iter()
                     .filter(|r| r.crew == "ops")
-                    .map(|r| r.why.as_str())
+                    .map(|r| r.why.clone())
                     .collect();
-                (!ops.is_empty()).then(|| format!("{}: {}", v.change, ops.join("; ")))
+                (!why.is_empty()).then(|| Need::Ops {
+                    change: v.change.clone(),
+                    why,
+                })
             }
-            Outcome::Refused { why } => Some(format!("{}: refused, {why}", v.change)),
+            Outcome::Refused { why } => Some(Need::Refused {
+                change: v.change.clone(),
+                why: why.clone(),
+            }),
             Outcome::Allowed { .. } => None,
         })
         .collect()
@@ -120,6 +152,27 @@ pub fn needs_ops_lines(needs: &[String]) -> String {
         let _ = writeln!(out, "{label:<17}{need}");
     }
     out
+}
+
+/// The rows of a model's card that say what ops approve, and what nobody can,
+/// from [`needs`]. The card is of one model, so no line names it, and one
+/// with nothing to say has no row.
+pub fn model_needs(needs: &[Need]) -> Vec<(&'static str, Vec<String>)> {
+    let ops = needs.iter().filter_map(|need| match need {
+        Need::Ops { why, .. } => Some(why.clone()),
+        Need::Refused { .. } => None,
+    });
+    let refused = needs.iter().filter_map(|need| match need {
+        Need::Refused { why, .. } => Some(why.clone()),
+        Need::Ops { .. } => None,
+    });
+    [
+        ("Needs ops", ops.flatten().collect::<Vec<String>>()),
+        ("In the way", refused.collect()),
+    ]
+    .into_iter()
+    .filter(|(_, lines)| !lines.is_empty())
+    .collect()
 }
 
 /// The record the gate judges once main is in the pull request, as a card's
@@ -192,6 +245,29 @@ pub fn card_holds_on(
             .find(|(label, _)| label == of)
             .map(|(_, value)| value)
     };
+    let file = format!("{folder}workload.yaml");
+    let drafted = draft
+        .files
+        .get(&file)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|text| from_yaml::<Workload>(text).ok());
+    if drafted.as_ref().is_some_and(|w| w.model.is_some()) {
+        let now = needs(main, &with_draft, author, packs);
+        let now = model_needs(&now);
+        for label in ["Needs ops", "In the way"] {
+            let said = row(card, label).unwrap_or_else(|| "nothing".to_owned());
+            let now = now
+                .iter()
+                .find(|(l, _)| *l == label)
+                .map_or_else(|| "nothing".to_owned(), |(_, lines)| lines.join("; "));
+            if said != now {
+                return Err(NotSaid::Differs(format!(
+                    "under \"{label}\" the card says: {said}; over main as it is now: {now}"
+                )));
+            }
+        }
+        return Ok(());
+    }
     let said = row(card, "Needs ops").unwrap_or_else(|| "nothing said".to_owned());
     let now = row(
         &format!(
@@ -221,17 +297,11 @@ pub fn card_holds_on(
     if !proposed.split(" · ").any(at_once) {
         return Ok(());
     }
-    let file = format!("{folder}workload.yaml");
-    let w = draft
-        .files
-        .get(&file)
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .and_then(|text| from_yaml::<Workload>(text).ok())
-        .ok_or_else(|| {
-            NotSaid::Unread(format!(
-                "the card proposes sessions at once, and its drafted {file} cannot be read"
-            ))
-        })?;
+    let w = drafted.ok_or_else(|| {
+        NotSaid::Unread(format!(
+            "the card proposes sessions at once, and its drafted {file} cannot be read"
+        ))
+    })?;
     let charter = crate::actions::charter(main)
         .map_err(|e| NotSaid::Unread(format!("the charter on main cannot be read: {e}")))?;
     if w.workload_type.has_sessions()

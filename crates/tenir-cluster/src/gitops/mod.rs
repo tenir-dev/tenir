@@ -116,7 +116,8 @@ pub struct ObjectsApplied {
     /// one too.
     pub finished: bool,
     /// Each object asked about that the revision no longer holds and the
-    /// cluster still has. `None` until the engine has compared the revision.
+    /// cluster still has. `None` while the engine has not compared the
+    /// revision, or could not.
     pub left: Option<Vec<ObjectRef>>,
 }
 

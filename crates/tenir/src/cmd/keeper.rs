@@ -366,6 +366,12 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
                 args.ax_endpoint.clone(),
             )))
             .with_trials(std::sync::Arc::new(trials))
+            .with_checkpoints(std::sync::Arc::new(
+                tenir_keeper::model::reads::ClusterReads {
+                    client: reader.read_only_client(),
+                    namespace: lease.namespace.clone(),
+                },
+            ))
             .with_scenarios(std::sync::Arc::new(scenarios))
             .with_run_checks(std::sync::Arc::new(ClusterRunChecks {
                 reader: reader.clone(),

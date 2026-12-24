@@ -652,9 +652,12 @@ pub fn not_over(
 ) -> String {
     const NAMED: usize = 5;
     let what = format!("{} {}", component.name, component.version);
+    // The words for the application are those of the failed sync, where one
+    // failed.
+    let why = failed.map_or_else(|| format!(": {why}"), |_| String::new());
     let state = match left {
         Some([]) => format!(
-            "Nothing of {what} is left that Argo CD deletes, but the removal ends only once the application tenir-serving is in sync: {why}."
+            "Nothing of {what} is left that Argo CD deletes, but the removal ends only once the application tenir-serving is in sync{why}."
         ),
         Some(left) => {
             let named: Vec<String> = left.iter().take(NAMED).map(ToString::to_string).collect();
@@ -668,7 +671,7 @@ pub fn not_over(
             )
         }
         None => format!(
-            "The removal of {what} is not over, and Argo CD does not say what is left of it: {why}."
+            "The removal of {what} is not over, and Argo CD does not say what is left of it{why}."
         ),
     };
     state + &sync_failed("tenir-serving", failed)
@@ -688,8 +691,9 @@ fn sync_failed(app: &str, failed: Option<&str>) -> String {
 /// The same of the door in front of models, whose own objects are gone while
 /// its routes are not.
 pub fn routes_left(component: &Component, failed: Option<&str>, why: &str) -> String {
+    let why = failed.map_or_else(|| format!(": {why}"), |_| String::new());
     format!(
-        "The removal of {} {} ends once Argo CD has deleted its routes, and the application tenir-models, which has them, is not in sync: {why}.{}",
+        "The removal of {} {} ends once Argo CD has deleted its routes, and the application tenir-models, which has them, is not in sync{why}.{}",
         component.name,
         component.version,
         sync_failed("tenir-models", failed)
@@ -723,7 +727,7 @@ pub fn already_leaving(decision: &mut Decision, component: &Component, state: &s
             id: Name::new(WAIT).expect("a name"),
             summary: "Go on without asking again.".into(),
             cost: format!(
-                "Nothing else for models changes for as long as something holds the removal. That is most often a finalizer on an object that is left. Only a new install brings {name} back."
+                "Nothing else for models changes for as long as something holds the removal, such as a finalizer on an object that is left. Only a new install brings {name} back."
             ),
         },
     ];
@@ -733,7 +737,8 @@ pub fn already_leaving(decision: &mut Decision, component: &Component, state: &s
 }
 
 /// Whether ops answered `WAIT` to the failure of the last try of the step
-/// that `change` is at, or Tenir took that question back.
+/// that `change` is at, or Tenir took that question back. After that one the
+/// step is tried again when it does not end ([`taken_back`]).
 pub fn waits_for_the_engine(record: &Snapshot, cluster: &Name, change: &InChange) -> bool {
     let step = change.step.as_str();
     let tries = record
@@ -749,6 +754,15 @@ pub fn waits_for_the_engine(record: &Snapshot, cluster: &Name, change: &InChange
                     .as_ref()
                     .is_some_and(|a| a.option.as_str() == WAIT))
     })
+}
+
+/// When Tenir took back the question about the failure of try `n` of the step
+/// that `change` is at.
+pub fn taken_back(record: &Snapshot, change: &InChange, n: usize) -> Option<Timestamp> {
+    let asked = failed_decision_id(&change.entry, change.step.as_str(), n);
+    let mut decisions = record.decisions.iter();
+    let (_, decision) = decisions.find(|(id, _)| id.as_str() == asked)?;
+    Some(decision.withdrawn.as_ref()?.at)
 }
 
 /// The version a change moves a component to: an upgrade's target, or the

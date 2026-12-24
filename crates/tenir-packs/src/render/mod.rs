@@ -247,6 +247,9 @@ fn rendered(
         .unwrap_or_default();
     let charted = system::Charted {
         webhooks,
+        checkpoints_secret: charter
+            .and_then(|c| c.checkpoints.as_ref()?.read_secret.as_ref())
+            .map(ToString::to_string),
         slack: charter.is_some_and(|c| c.slack.is_some()),
         console: charter.and_then(|c| c.console.clone()),
         door: door::config_of(platform, packs),

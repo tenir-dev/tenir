@@ -1,0 +1,11 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared/answers.rs
+expression: "format!(\"{}\\n\\nstatus: {status}\\n\\naccept: {why}\", desk.only(&change).await)"
+---
+This pull request gives the model `support/triage` the name `support/support-assistant`, and that takes two pull requests, since a model is answered and accepted by itself: first one that adds `support/support-assistant` and leaves `support/triage` as it is, then, once `support/support-assistant` is accepted, one that takes `support/triage` out.
+
+<!-- tenir:model cannot -->
+
+status: #1 gives the model `support/triage` the name `support/support-assistant`, and that takes two pull requests, since a model is answered and accepted by itself: first one that adds `support/support-assistant` and leaves `support/triage` as it is, then, once `support/support-assistant` is accepted, one that takes `support/triage` out
+
+accept: the pull request gives the model `support/triage` the name `support/support-assistant`, and that takes two pull requests, since a model is answered and accepted by itself: first one that adds `support/support-assistant` and leaves `support/triage` as it is, then, once `support/support-assistant` is accepted, one that takes `support/triage` out

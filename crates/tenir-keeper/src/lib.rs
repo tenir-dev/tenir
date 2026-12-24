@@ -453,6 +453,8 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// What declared agents' trials need of the platform, from this tick's
     /// drafting (`trying`).
     trying: Mutex<trying::Trying>,
+    /// The models that teams declare.
+    pub declared: model::Declared,
 }
 
 /// A draft that waits for its image to be read.
@@ -580,6 +582,7 @@ impl<H, S> Keeper<H, S> {
             on_main: Mutex::new(BTreeMap::new()),
             declines: Mutex::new(BTreeMap::new()),
             trying: Mutex::new(trying::Trying::default()),
+            declared: model::Declared::default(),
         }
     }
 }
@@ -720,6 +723,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             on_main: self.on_main,
             declines: self.declines,
             trying: self.trying,
+            declared: self.declared,
             ask_again_for: self.ask_again_for,
             judge_again_after: self.judge_again_after,
             refused: self.refused,
@@ -1128,7 +1132,7 @@ where
                 trying.seen_open(status.change.number);
             }
         }
-        for status in open {
+        for status in self.each_by_itself(open, main, charter).await? {
             if charter.bot.matches(&status.author) {
                 continue;
             }
@@ -1140,12 +1144,21 @@ where
             {
                 continue;
             }
+            let record = self.at_head(&status.head).await?;
+            let (head, errors) = &*record;
+            let Some(workload) = model::declared::first_held(&status, head) else {
+                continue;
+            };
             // A card whose draft has no digest was made without reading the
             // image: it is made again.
-            let card = comments
-                .iter()
-                .rev()
-                .find(|c| charter.bot.matches(&c.author) && c.body.contains(draft::DRAFTED));
+            let folder = format!("workloads/{workload}");
+            let file = head.files.get(&format!("{folder}/workload.yaml"));
+            let bot = charter.bot.to_string();
+            let answers = tenir_githost::drafted::Answers {
+                comments: &comments,
+                bot: &bot,
+            };
+            let card = answers.card(&folder, file.map(Vec::as_slice));
             // So is a card made on a main that moved since in what the card
             // reads: what it says may no longer hold, and `tenir accept`
             // waits for the new one.
@@ -1166,19 +1179,6 @@ where
                     }
                 }
             };
-            let Some(workload) = status
-                .paths
-                .iter()
-                .find_map(|p| match RecordPath::parse(p) {
-                    Ok(RecordPath::Workload { team, name }) => {
-                        Some(tenir_record::values::WorkloadRef { team, name })
-                    }
-                    _ => None,
-                })
-            else {
-                continue;
-            };
-            let (head, errors) = self.source.record(&status.head).await?;
             if !errors.is_empty() {
                 continue;
             }
@@ -1202,7 +1202,7 @@ where
             let mut image_changed = false;
             if let Some(before) = carded {
                 if self
-                    .image_changed_since(status.change.number, &before, &head, &workload)
+                    .image_changed_since(status.change.number, &before, head, &workload)
                     .await
                 {
                     again = Some(before);
@@ -1215,7 +1215,7 @@ where
             // card.
             if !image_changed
                 && let Some(before) = &again
-                && !self.unchanged_since(before, &head, &workload).await?
+                && !self.unchanged_since(before, head, &workload).await?
             {
                 continue;
             }
@@ -1326,7 +1326,7 @@ where
                                     found.notes.push(note);
                                 }
                                 self.agent_card(
-                                    main, &head, dir, &workload, &status, charter, found, agent,
+                                    main, head, dir, &workload, &status, charter, found, agent,
                                 )
                                 .await
                             }
@@ -2984,39 +2984,46 @@ where
             .collect();
         let mut open = Vec::new();
         for status in changes {
-            let Some(workload) = status
-                .paths
-                .iter()
-                .find_map(|p| match RecordPath::parse(p) {
-                    Ok(RecordPath::Workload { team, name }) => {
-                        Some(tenir_record::values::WorkloadRef { team, name })
-                    }
-                    _ => None,
-                })
-            else {
+            if status.folders().is_empty() {
                 continue;
-            };
+            }
             // Tenir's card on the pull request, once it has drafted it.
-            let (card, agent) = match record.charters.get(&self.cluster) {
-                Some(charter) => {
-                    let comments = self.host.comments(&status.change).await.ok();
-                    let card = comments.as_ref().and_then(|comments| {
-                        comments
-                            .iter()
-                            .rev()
-                            .find(|c| {
-                                charter.bot.matches(&c.author) && c.body.contains(draft::DRAFTED)
-                            })
-                            .map(|c| draft::card_lines(&c.body))
-                    });
-                    let agent = comments
-                        .as_ref()
-                        .is_some_and(|c| declare::marked(c, charter, declare::AGENT));
-                    (card, agent)
-                }
-                None => (None, false),
+            let charter = record.charters.get(&self.cluster);
+            let comments = match charter {
+                Some(_) => self.host.comments(&status.change).await.unwrap_or_default(),
+                None => Vec::new(),
             };
-            open.push(state::OpenWorkload {
+            // A model is not drafted from an image, and says so itself, as a
+            // file that does not read does.
+            let (workloads, said) = self.said_of(&status, record, charter, &comments).await;
+            let head = self.at_head(&status.head).await.ok();
+            let file = |folder: &str| {
+                let file = format!("{folder}/workload.yaml");
+                head.as_ref().and_then(|head| head.0.files.get(&file))
+            };
+            let card = charter.and_then(|charter| {
+                let bot = charter.bot.to_string();
+                let answers = tenir_githost::drafted::Answers {
+                    comments: &comments,
+                    bot: &bot,
+                };
+                workloads.iter().find_map(|workload| {
+                    let folder = format!("workloads/{workload}");
+                    let card = answers.card(&folder, file(&folder).map(Vec::as_slice))?;
+                    Some(draft::card_lines(&card.body))
+                })
+            });
+            // The mark is of the pull request, whose file may be of another
+            // type since.
+            let is_agent = |workload: &tenir_record::values::WorkloadRef| {
+                let kind = file(&format!("workloads/{workload}"))
+                    .and_then(|file| tenir_githost::drafted::type_of(file));
+                kind.is_none_or(|kind| kind == WorkloadType::Agent)
+            };
+            let agent = charter
+                .is_some_and(|charter| declare::marked(&comments, charter, declare::AGENT))
+                && workloads.iter().all(is_agent);
+            open.extend(workloads.into_iter().map(|workload| state::OpenWorkload {
                 workload,
                 change: status.change.number,
                 waits: self.unread.lock().ok().and_then(|unread| {
@@ -3026,9 +3033,10 @@ where
                         .map(|u| draft::hold_line(&u.why))
                 }),
                 drafted: card.is_some(),
-                card: card.unwrap_or_default(),
+                said: said.clone(),
+                card: card.clone().unwrap_or_default(),
                 agent,
-            });
+            }));
         }
         let mut runs = match (&self.run_checks, record.platforms.get(&self.cluster)) {
             (Some(checks), Some(platform)) => checks.latest(&platform.workloads).await,
@@ -3228,15 +3236,19 @@ where
                 *last = Some(synced);
             }
         }
-        let picked =
-            declare::pick_up_from(self.open_now().await?, &self.host, &self.source, charter)
-                .await?;
+        // A model beside other workloads holds them all up: each is answered
+        // once it has a pull request of its own.
+        let alone = self
+            .each_by_itself(self.open_now().await?, &record, charter)
+            .await?;
+        let picked = declare::pick_up_from(alone, &self.host, &self.source, charter).await?;
         if let Ok(mut last) = self.picked_up.lock() {
             last.extend(picked);
         }
         if let Some(trials) = &self.trials {
             self.draft(&record, &head, charter, trials.as_ref()).await?;
         }
+        self.draft_models(&record, &head, charter).await?;
         // Every step of a change rewrites platform.yaml, so Tenir's open
         // changes for the cluster are the ones that touch it.
         let platform_path = RecordPath::Platform {
@@ -4224,6 +4236,7 @@ where
             return Ok(open);
         }
         let open = self.host.all_open_changes().await?;
+        self.declared.keep_heads(&open);
         if let Ok(mut read) = self.open_read.lock() {
             *read = Some(open.clone());
         }
@@ -6717,6 +6730,7 @@ where
         };
         let id = &change.entry;
         let step = change.step.as_str();
+        let mut taken_back = false;
         if !change.rerun {
             let failed = execute::last_try_failed(&entry, step);
             let asked = execute::failed_decision_id(id, step, tries);
@@ -6727,7 +6741,14 @@ where
                         .as_ref()
                         .is_some_and(|a| a.option.as_str() == "retry")
             });
-            if !(failed && retried) {
+            // It was over when Tenir took the question back, and is not any
+            // more: it has its time again, and then ops are asked.
+            taken_back = !retried
+                && self.left_to_the_engine(record, component, change)
+                && execute::taken_back(record, change, tries)
+                    .is_some_and(|at| past(at, self.apply_within, now()))
+                && !self.applied_for(component, head).await?.synced;
+            if !(failed && (retried || taken_back)) {
                 return Ok(None);
             }
         }
@@ -6823,6 +6844,11 @@ where
         } else if pack_step.action == Some(Action::PauseRuns) {
             format!(
                 "Ops answered retry to the failed {step} step, whose undo lifted the pause. This pull request pauses every task's schedule again: the keeper waits for the runs in flight to end, and the upgrade goes on from there. The schedules resume at its end."
+            )
+        } else if taken_back {
+            format!(
+                "Tenir took back its question about the {step} step, since the removal of {} was over. Argo CD does not have it in sync now, so the step has its time again, and then Tenir asks again.",
+                component.name
             )
         } else {
             format!("Ops answered retry to the failed {step} step: its checks run again.")
