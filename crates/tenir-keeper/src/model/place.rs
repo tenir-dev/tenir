@@ -35,7 +35,7 @@ use tenir_record::workload::Workload;
 use tenir_record::{Name, Snapshot};
 
 use super::card::{Cannot, Longest};
-use super::declared::{WAIT, is_accepted, others};
+use super::declared::{WAIT, is_accepted, others, some_download};
 use super::fetching::{Files, Placing};
 use super::on_cluster::{OnCluster, Server};
 use super::reads::{CannotRead, Cure, Wanted};
@@ -43,6 +43,7 @@ use super::size::choose;
 use crate::branch::{self, Branch};
 use crate::execute::{self, Checker};
 use crate::for_models::acted;
+use crate::in_turn::May;
 use crate::plan::{self, Part};
 use crate::{Error, Keeper, RecordSource, Status};
 
@@ -64,17 +65,28 @@ pub(crate) fn of_a_model(rest: &str) -> bool {
 /// one for each file, so that a placement that a person closed holds back no
 /// later one.
 pub fn branch(branch_prefix: &str, workload: &WorkloadRef, accepted: &Workload) -> String {
-    let file = serde_json::to_string(accepted).unwrap_or_default();
-    let of_file: String = Sha256::digest(file.as_bytes())
-        .iter()
+    format!("{branch_prefix}{PLACE}{workload}-{}", short(accepted))
+}
+
+/// The branch of the change that takes `placed` off the platform: one for
+/// each entry, so that one that a person closed holds back no later one.
+pub fn branch_off(branch_prefix: &str, placed: &PlacedModel) -> String {
+    let workload = placed.workload();
+    format!("{branch_prefix}{UNPLACE}{workload}-{}", short(placed))
+}
+
+/// The start of the hash of `of`, for the name of a branch.
+fn short(of: &impl serde::Serialize) -> String {
+    let text = serde_json::to_string(of).unwrap_or_default();
+    let hash = Sha256::digest(text.as_bytes());
+    hash.iter()
         .take(6)
         .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("{branch_prefix}{PLACE}{workload}-{of_file}")
+        .collect()
 }
 
 /// Whether the record accepts the workload of `dir` as a model.
-fn accepts(dir: &WorkloadDir) -> bool {
+pub(crate) fn accepts(dir: &WorkloadDir) -> bool {
     dir.workload.workload_type == WorkloadType::Model && is_accepted(dir)
 }
 
@@ -138,23 +150,26 @@ pub(crate) fn by_the_record(
         let missing = dir.workload.missing(dir.scenarios.len()).join(", ");
         return Some(format!("its file still misses {missing}"));
     }
-    // The door is the last of what models run on.
     let door = platform.and_then(|p| p.component(MODEL_DOOR));
     let there = door.is_some_and(|door| {
         let change = door.change.as_ref();
         change.is_none_or(|change| change.phase != Phase::Install)
     });
+    // It is the last of what models run on, and Tenir's own on every cluster.
     Some(if there {
         format!("accepted: Tenir is placing it on {cluster}")
     } else {
-        format!("accepted: Tenir places it on {cluster} once what models run on is there")
+        format!(
+            "accepted: Tenir first puts in place on {cluster} what models run on, of which {} is still missing",
+            plan::called(MODEL_DOOR)
+        )
     })
 }
 
 /// What the entry of a model alone tells, for its status.
 fn of_the_entry(placed: &PlacedModel, accepted: bool, cluster: &Name) -> String {
     if !accepted {
-        return format!("no longer accepted: Tenir is taking it off {cluster}");
+        return Step::TakesOff.now(cluster, None);
     }
     let has = |phase| placed.versions.iter().any(|v| v.phase == phase);
     if has(ModelPhase::Serving) {
@@ -185,8 +200,66 @@ struct Leads {
     title: String,
     body: String,
     next: Next,
-    /// What the status says of the model with the change open as `#<n>`.
-    says: fn(&Name, &str) -> String,
+    step: Step,
+}
+
+/// What a model's change does, for its status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Places,
+    PlacesAgain,
+    Starts,
+    TakesOff,
+}
+
+impl Step {
+    /// What is true of the model before the change.
+    fn before(self, cluster: &Name) -> String {
+        match self {
+            Self::Places => "accepted: ".to_owned(),
+            Self::PlacesAgain => "accepted as changed: ".to_owned(),
+            Self::Starts => format!("placed on {cluster}: its files are there, and "),
+            Self::TakesOff => "no longer accepted: ".to_owned(),
+        }
+    }
+
+    /// What the change does, after `Tenir` or `#<n>`.
+    fn does(self, cluster: &Name) -> String {
+        match self {
+            Self::Places => format!("places it on {cluster}"),
+            Self::PlacesAgain => format!("places it on {cluster} again"),
+            Self::Starts => "starts its server".to_owned(),
+            Self::TakesOff => format!("takes it off {cluster}"),
+        }
+    }
+
+    /// The step under way: in a pull request, where `at` names one.
+    fn now(self, cluster: &Name, at: Option<&str>) -> String {
+        let does = match self {
+            Self::Places => format!("is placing it on {cluster}"),
+            Self::PlacesAgain => format!("is placing it on {cluster} again"),
+            Self::Starts => self.does(cluster),
+            Self::TakesOff => format!("is taking it off {cluster}"),
+        };
+        let at = at.map_or_else(String::new, |at| format!(" in {at}"));
+        format!("{}Tenir {does}{at}", self.before(cluster))
+    }
+
+    /// The step that comes only once something else is over, which `then`
+    /// says.
+    fn later(self, cluster: &Name, at: Option<&str>, then: &str) -> String {
+        let at = at.map_or_else(String::new, |at| format!(" in {at}"));
+        let (before, does) = (self.before(cluster), self.does(cluster));
+        format!("{before}Tenir {does}{at} {then}")
+    }
+
+    /// The step in a pull request that a person closed.
+    fn closed(self, cluster: &Name, number: u64) -> String {
+        let (before, does) = (self.before(cluster), self.does(cluster));
+        format!(
+            "{before}#{number}, which {does}, was closed without a merge. Tenir goes on once someone opens it again"
+        )
+    }
 }
 
 /// Why no entry can be made for an accepted model now.
@@ -232,7 +305,7 @@ where
     C: Checker + Sync,
 {
     /// Carries every model of the record one step on. `open` are Tenir's open
-    /// changes of models, and `moves` whether one may move main now. `runs_on`
+    /// changes of models, and `may` whether one may change main now. `runs_on`
     /// is what the tick did about what models run on: while a component of
     /// that is under change, or once the tick changed the record for one, no
     /// model's change moves. The fetches go on either way.
@@ -242,7 +315,7 @@ where
         head: &Revision,
         platform: &Platform,
         open: Vec<ChangeStatus>,
-        moves: bool,
+        may: May,
         runs_on: Option<&Status>,
     ) -> Result<Option<Status>, Error> {
         let Some(on) = self
@@ -258,15 +331,24 @@ where
             return Ok(None);
         };
         let mut seen = self
-            .see_models(on.as_ref(), record, charter, head, platform, runs_on)
+            .see_models(on.as_ref(), record, charter, head, platform, &may, runs_on)
             .await;
         let under_change = platform
             .components
             .iter()
             .any(|c| c.change.is_some() && plan::is_for_models(c.pack.as_str()));
-        let moves = moves && !under_change && !runs_on.is_some_and(acted);
+        let may = match (may, runs_on) {
+            (May::Look(after), _) => May::Look(after),
+            (_, Some(status)) if under_change || acted(status) => {
+                May::Look(self.after(platform, status).await)
+            }
+            (May::Move, None) if under_change => {
+                May::Look("the change of what models run on, which is under way".to_owned())
+            }
+            (may, _) => may,
+        };
         let done = self
-            .move_models(record, platform, &open, moves, &mut seen)
+            .move_models(record, platform, &open, &may, &mut seen)
             .await;
         let on_its_way = seen.on_its_way.take();
         let why = on_its_way.as_ref().and_then(|w| seen.said.get(w)).cloned();
@@ -280,6 +362,7 @@ where
     }
 
     /// What each model leads to, with the fetches carried one step on.
+    #[allow(clippy::too_many_arguments)]
     async fn see_models(
         &self,
         on: &dyn OnCluster,
@@ -287,6 +370,7 @@ where
         charter: &Charter,
         head: &Revision,
         platform: &Platform,
+        may: &May,
         runs_on: Option<&Status>,
     ) -> Seen {
         let cluster = &self.cluster;
@@ -335,6 +419,13 @@ where
                     .contains(&(workload.clone(), version.id.clone()))
                 {
                     seen.leads.push(self.fetched(platform, model, version));
+                } else if files.unread.contains(&workload) {
+                    // One that is open is not judged by what was not read.
+                    let lead = self.fetched(platform, model, version);
+                    seen.leads.push(Leads {
+                        next: Next::Later,
+                        ..lead
+                    });
                 }
                 match fetches.remove(&workload) {
                     Some(says) => format!("placed on {cluster}: {says}"),
@@ -357,7 +448,7 @@ where
                 .await;
             }
         }
-        let not_yet = self.not_yet(record, platform, runs_on);
+        let not_yet = self.not_yet(record, platform, may, runs_on).await;
         for (workload, dir) in accepted {
             if !placed.contains(workload) {
                 let not_yet = not_yet.as_deref();
@@ -372,10 +463,11 @@ where
 
     /// Why no new model is placed on the platform now: something that models
     /// run on is not in place.
-    fn not_yet(
+    async fn not_yet(
         &self,
         record: &Snapshot,
         platform: &Platform,
+        may: &May,
         runs_on: Option<&Status>,
     ) -> Option<String> {
         let plan = self.part(Part::Models, record);
@@ -411,14 +503,16 @@ where
                 waits.join(", ")
             ));
         }
-        let at = match runs_on {
-            Some(Status::Waiting { change, .. }) => {
-                format!(", in #{change}, which waits for its checks or for ops")
+        let at = match (may.after(), runs_on) {
+            (Some(after), _) => format!(" after {after}"),
+            (None, Some(status @ (Status::Waiting { .. } | Status::Opened { .. }))) => {
+                format!(" in {}", self.after(platform, status).await)
             }
-            Some(Status::HeldBack { component }) => {
-                format!(". A decision about {component} waits for ops")
-            }
-            _ => String::new(),
+            (None, Some(Status::HeldBack { component })) => format!(
+                ". That goes on once ops have decided about {}",
+                plan::called(component)
+            ),
+            (None, _) => String::new(),
         };
         Some(format!(
             "Tenir first puts in place what models run on ({}){at}",
@@ -448,13 +542,12 @@ where
             title: format!("Place {workload} on {cluster}"),
             body: String::new(),
             next: Next::Later,
-            says: match was {
-                None => |cluster, at| format!("accepted: Tenir is placing it on {cluster} in {at}"),
-                Some(_) => |cluster, at| {
-                    format!("accepted as changed: Tenir is placing it on {cluster} again in {at}")
-                },
+            step: match was {
+                None => Step::Places,
+                Some(_) => Step::PlacesAgain,
             },
         };
+        let step = leads.step;
         let accepted = if was.is_some() {
             "accepted as changed"
         } else {
@@ -483,7 +576,7 @@ where
                 }
                 leads.next = Next::Now(Box::new(next));
                 seen.leads.push(leads);
-                format!("{accepted}: Tenir is placing it on {cluster}")
+                step.now(cluster, None)
             }
             Err(Stops::Unread(why)) => {
                 leads.next = Next::AsItIs;
@@ -541,7 +634,8 @@ where
             Some(Ok(found)) => found,
         };
         if found.signed_in && charter.checkpoint_class().is_none() {
-            return Err(until(Cannot::nowhere_to_keep(&found, charter)));
+            let downloads = some_download(record, &self.cluster);
+            return Err(until(Cannot::nowhere_to_keep(&found, charter, downloads)));
         }
         let Some(longest) = Longest::of(&model.traffic) else {
             return Err(Stops::Until("its file names no call".into()));
@@ -605,11 +699,7 @@ where
                 version.source, version.gpu.count, version.gpu.kind
             ),
             next: Next::Now(Box::new(next)),
-            says: |cluster, at| {
-                format!(
-                    "placed on {cluster}: its files are there, and Tenir starts its server in {at}"
-                )
-            },
+            step: Step::Starts,
             workload,
         }
     }
@@ -621,13 +711,18 @@ where
         let mut next = platform.clone();
         next.models.retain(|m| m.workload() != workload);
         seen.on_its_way.get_or_insert_with(|| workload.clone());
-        let mut says = of_the_entry(model, false, cluster);
-        if busy {
-            says.push_str(", once the fetch of its files has stopped");
-        }
+        let step = Step::TakesOff;
+        let says = if files.unread.contains(&workload) {
+            let then = "once it knows that no fetch of its files runs. The cluster does not say so now, and Tenir asks again by itself";
+            step.later(cluster, None, then)
+        } else if busy {
+            step.later(cluster, None, "once the fetch of its files has stopped")
+        } else {
+            step.now(cluster, None)
+        };
         seen.said.insert(workload.clone(), says);
         seen.leads.push(Leads {
-            branch: format!("{}{UNPLACE}{workload}", self.branch_prefix),
+            branch: branch_off(&self.branch_prefix, model),
             title: format!("Take {workload} off {cluster}"),
             body: format!(
                 "`{workload}` is no longer accepted, so Tenir takes it off the platform: its server and its router, the volume with its files, and its address at the door."
@@ -637,9 +732,7 @@ where
             } else {
                 Next::Now(Box::new(next))
             },
-            says: |cluster, at| {
-                format!("no longer accepted: Tenir is taking it off {cluster} in {at}")
-            },
+            step: Step::TakesOff,
             workload,
         });
     }
@@ -674,7 +767,7 @@ where
         match server {
             Server::Ready => {
                 format!(
-                    "placed on {cluster}: its server is ready, and it is being proven before anybody may call it"
+                    "placed on {cluster}: its server is ready, and nobody may call it before it is proven"
                 )
             }
             Server::Starting(cause) => {
@@ -693,17 +786,28 @@ where
     }
 
     /// Holds Tenir's open changes of models to what the models lead to now,
-    /// then opens the first that is not open. `moves` is whether the record
-    /// may change in this tick.
+    /// then opens the first that is not open. `may` is what this tick lets
+    /// them do.
     async fn move_models(
         &self,
         record: &Snapshot,
         platform: &Platform,
         open: &[ChangeStatus],
-        moves: bool,
+        may: &May,
         seen: &mut Seen,
     ) -> Result<Option<Status>, Error> {
+        let cluster = &self.cluster;
+        let moves = !matches!(may, May::Look(_));
         let mut waits = None;
+        let after = may.after().map(|after| format!("after {after}"));
+        if let Some(after) = &after {
+            // While it waits for something of its own, that is what is said.
+            let leads = seen.leads.iter();
+            for lead in leads.filter(|l| matches!(l.next, Next::Now(_))) {
+                let says = lead.step.later(cluster, None, after);
+                seen.said.insert(lead.workload.clone(), says);
+            }
+        }
         for change in open {
             let at = format!("#{}", change.change.number);
             let lead = seen.leads.iter().find(|l| l.branch == change.change.branch);
@@ -711,7 +815,7 @@ where
                 if moves {
                     self.withdraw_change(
                         change,
-                        "The model, its file or what is placed of it changed since, and Tenir opens what it leads to now.",
+                        "The model, its file, what is placed of it or its fetched files are not as they were, and Tenir opens what the model leads to now.",
                     )
                     .await?;
                     self.forget_open();
@@ -720,18 +824,16 @@ where
             };
             let passed = change.gate == Gate::Passed;
             let behind = self.host.behind(&change.head).await?;
-            let says = (lead.says)(&self.cluster, &at);
-            let says = match &change.gate {
-                Gate::Failed { summary } if summary.contains("approval from") => {
-                    format!("{says}, which waits for approval")
+            let says = match (&change.gate, &after) {
+                (Gate::Failed { .. }, _) => {
+                    let words = self.gate_words(change).await;
+                    lead.step.now(cluster, Some(&words))
                 }
-                Gate::Failed { .. } => {
-                    format!("{says}, and the gate refuses it: the pull request says why")
-                }
-                Gate::Pending | Gate::Passed => says,
+                (_, Some(after)) => lead.step.later(cluster, Some(&at), after),
+                (Gate::Pending | Gate::Passed, None) => lead.step.now(cluster, Some(&at)),
             };
             let later = matches!(lead.next, Next::Later);
-            if moves && passed && !behind && !later {
+            if *may == May::Move && passed && !behind && !later {
                 seen.said.insert(lead.workload.clone(), says);
                 let revision = self.host.merge(&change.change).await?;
                 return Ok(Some(Status::Merged {
@@ -782,11 +884,7 @@ where
                 Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
                 Branch::Open(_) => continue,
                 Branch::Closed(found) => {
-                    let at = format!(
-                        "#{}, which was closed without a merge; to let Tenir go on, reopen it",
-                        found.change.number
-                    );
-                    let says = (lead.says)(&self.cluster, &at);
+                    let says = lead.step.closed(cluster, found.change.number);
                     seen.said.insert(lead.workload.clone(), says);
                     continue;
                 }
@@ -807,7 +905,7 @@ where
             }
             let opened = branch::open(&self.host, lead.change(files)).await?;
             let at = format!("#{}", opened.number);
-            let says = (lead.says)(&self.cluster, &at);
+            let says = lead.step.now(cluster, Some(&at));
             seen.said.insert(lead.workload.clone(), says);
             return Ok(Some(Status::Opened {
                 change: opened.number,

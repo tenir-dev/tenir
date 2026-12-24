@@ -2724,6 +2724,67 @@ async fn says_whether_main_holds_the_commit_a_change_was_made_on() {
     assert!(host.made_on_main(&made("refused")).await.is_err());
 }
 
+/// The status of a pull request has the title of the gate's check alone. The
+/// report says who has to approve, or what is refused.
+#[tokio::test]
+async fn the_gate_s_report_is_read_whole() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let host = github(&server, &dir)
+        .await
+        .expect("openssl makes the app's key");
+    pull_request(&server, "failure").await;
+    let status = host.change(&three()).await.unwrap();
+    let says = |runs: serde_json::Value| {
+        Mock::given(method("GET"))
+            .and(path(format!("{REPO}/commits/abc123/check-runs")))
+            .and(query_param("check_name", "tenir/verify"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "check_runs": runs })))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&server)
+    };
+    let report = "tenir verify: failed: 1 of 1 changes are not allowed yet\n\nchanges:\n  waiting  team growth's first model on lab [team, undo revert]:\n             approval from ops (avery): authority.team is ask";
+    says(failed(11, report)).await;
+    assert_eq!(
+        host.gate_report(&status).await.unwrap().as_deref(),
+        Some(report)
+    );
+    // It passed since, or it runs again.
+    says(passed(12)).await;
+    assert_eq!(host.gate_report(&status).await.unwrap(), None);
+    says(json!([])).await;
+    assert_eq!(host.gate_report(&status).await.unwrap(), None);
+}
+
+/// GitHub says whether a pull request merges once it has tried, and only of
+/// the head that it has.
+#[tokio::test]
+async fn whether_a_change_merges_is_not_known_until_github_has_tried() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let host = github(&server, &dir)
+        .await
+        .expect("openssl makes the app's key");
+    pull_request(&server, "success").await;
+    let status = host.change(&three()).await.unwrap();
+    for (mergeable, head, merges) in [
+        (json!(null), "abc123", None),
+        (json!(true), "abc123", Some(true)),
+        (json!(false), "abc123", Some(false)),
+        (json!(false), "def456", None),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("{REPO}/pulls/3")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "number": 3, "state": "open", "mergeable": mergeable,
+                "head": { "sha": head, "ref": "tenir/ax" } })))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        assert_eq!(host.merges(&status).await.unwrap(), merges, "{mergeable}");
+    }
+}
+
 /// That main is `behind` commits past the declaration, as GitHub's
 /// comparison with its base says, whatever GitHub's own word for the pull
 /// request's state.

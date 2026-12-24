@@ -186,12 +186,21 @@ struct InTheTeams {
     logs: BTreeMap<String, String>,
     /// The nodes that do not answer.
     silent: Vec<String>,
+    /// The API server does not say whether a node answers.
+    nodes_unread: bool,
     ready: Vec<String>,
     refuses: Option<String>,
     unread: bool,
     /// Every Job that was created, in order.
     started: Vec<String>,
     deleted: Vec<String>,
+}
+
+/// The time `seconds` ago, as the API server writes it.
+fn ago(seconds: i64) -> k8s_openapi::apimachinery::pkg::apis::meta::v1::Time {
+    let at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(seconds);
+    let at = at.round(jiff::Unit::Second).unwrap();
+    serde_json::from_value(json!(at.to_string())).unwrap()
 }
 
 #[derive(Clone, Default)]
@@ -222,6 +231,27 @@ impl OnLab {
             .pods
             .insert(name.clone(), serde_json::from_value(pod).unwrap());
         there.logs.insert(name, log.to_owned());
+    }
+
+    /// The Job was created `seconds` ago.
+    fn is_old(&self, job: &str, seconds: i64) {
+        let mut there = self.has();
+        let job = there.jobs.get_mut(job).expect("the Job");
+        job.metadata.creation_timestamp = Some(ago(seconds));
+    }
+
+    /// The Secret that the fetch reads its token from is not there, or has no
+    /// token, as `message` says it.
+    fn lacks(&self, job: &str, message: &str) {
+        self.pod(
+            job,
+            "node-a",
+            json!({ "phase": "Pending", "containerStatuses": [{
+                "name": "fetch", "image": "x", "imageID": "", "ready": false, "restartCount": 0,
+                "state": { "waiting": { "reason": "CreateContainerConfigError", "message": message } },
+            }] }),
+            "",
+        );
     }
 
     fn job(&self, job: &str, status: Value) {
@@ -297,7 +327,9 @@ impl OnCluster for OnLab {
                 let name = job.metadata.name.clone().unwrap();
                 assert!(!there.jobs.contains_key(&name), "{name} is there already");
                 there.started.push(name.clone());
-                there.jobs.insert(name, job.clone());
+                let mut job = job.clone();
+                job.metadata.creation_timestamp = Some(ago(0));
+                there.jobs.insert(name, job);
                 Ok(())
             }
         };
@@ -320,8 +352,16 @@ impl OnCluster for OnLab {
     }
 
     fn node_answers<'a>(&'a self, node: &'a str) -> Answer<'a, Option<bool>> {
-        let answers = !self.has().silent.iter().any(|n| n == node);
-        Box::pin(async move { Ok(Some(answers)) })
+        let there = self.has();
+        let answers = !there.silent.iter().any(|n| n == node);
+        let unread = there.nodes_unread;
+        Box::pin(async move {
+            if unread {
+                Err("503".to_owned())
+            } else {
+                Ok(Some(answers))
+            }
+        })
     }
 
     fn server<'a>(&'a self, _: &'a Name, name: &'a str) -> Answer<'a, Server> {
@@ -517,11 +557,16 @@ fn gate(held: &Held) -> Box<GateFn> {
         report.passed = report.errors.is_empty() && report.verdicts.iter().all(|v| v.allowed());
         match tenir_packs::gate::said(&report) {
             Said::Passed => Gate::Passed,
-            Said::Waiting => Gate::Pending,
-            Said::Failed(summary) => Gate::Failed { summary },
+            Said::Waiting | Said::Failed(_) => Gate::Failed {
+                summary: report.to_text(),
+            },
         }
     })
 }
+
+/// The title of the gate's check on GitHub, which is all that the status of a
+/// pull request says there.
+const TITLE: &str = "Not every change is allowed yet";
 
 struct World {
     dir: TempDir,
@@ -545,7 +590,8 @@ impl World {
             identity("tenir[bot]"),
             gate(&held),
         )
-        .unwrap();
+        .unwrap()
+        .failing_as(TITLE);
         let bare = host.repository().to_owned();
         let (hub, on) = (Arc::new(Hub::default()), OnLab::default());
         let keeper = Self::keeper(host, &bare, &hub, &on);
@@ -583,7 +629,8 @@ impl World {
             identity("tenir[bot]"),
             gate(&self.held),
         )
-        .unwrap();
+        .unwrap()
+        .failing_as(TITLE);
         self.keeper = Self::keeper(host, &self.bare, &self.hub, &self.on);
     }
 
@@ -670,6 +717,17 @@ impl World {
 
     async fn open(&self) -> Vec<ChangeStatus> {
         self.keeper.host.all_open_changes().await.unwrap()
+    }
+
+    /// The one open change whose title begins with `title`.
+    async fn opened(&self, title: &str) -> ChangeStatus {
+        let open = self.open().await;
+        let found = open.iter().find(|c| c.title.starts_with(title));
+        found.unwrap_or_else(|| panic!("{open:#?}")).clone()
+    }
+
+    fn approve_as(&self, change: &ChangeStatus, login: &str) {
+        self.keeper.host.approve(&change.change, login).unwrap();
     }
 
     async fn titles(&self) -> Vec<String> {
@@ -824,12 +882,29 @@ async fn a_placement_that_waits_says_for_whom() {
     said.push(world.says().await);
     assert!(world.open().await.is_empty());
     world.keeper.host.reopen(&change.change).unwrap();
-    for summary in ["it needs approval from ops", "it is not in the charter"] {
-        let summary = summary.into();
-        world.hold("platform/lab/models/", Gate::Failed { summary });
-        world.approve().await;
-        said.push(world.says().await);
-    }
+    // The gate as it is: the team's first workload is for ops.
+    world.lets_go();
+    said.push(world.says().await);
+    assert_eq!(
+        world.open().await[0].gate,
+        Gate::Failed {
+            summary: TITLE.into()
+        }
+    );
+    // Someone else's approval changes nothing.
+    world.approve_as(&change, "alice");
+    assert_eq!(world.says().await, said[1]);
+    let summary = "tenir verify: failed: 1 of 3 changes are not allowed yet\n\
+        author: tenir[bot]; approvals: none\n\nchanges:\n  \
+        refused  model growth/answers placed on lab [allocation, undo revert]: \
+        growth may hold 2 nvidia-h100-80gb and would hold 3. Ops give it more in the charter\n";
+    world.hold(
+        "platform/lab/models/",
+        Gate::Failed {
+            summary: summary.into(),
+        },
+    );
+    said.push(world.says().await);
     insta::assert_snapshot!(said.join("\n"));
 }
 
@@ -850,36 +925,56 @@ async fn without_a_volume_the_server_fetches_the_files_itself() {
 }
 
 /// A fetch that failed says why and what comes next, and is started again by
-/// itself: soon where a new try can work, and seldom where it cannot.
+/// itself: soon where a new try can work or ops can mend the cause, and seldom
+/// where neither helps.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_fetch_says_why_and_is_tried_again() {
     let mut world = World::fetching().await;
     let mut said = Vec::new();
-    let full = "The volume is full: it has 1.0 GB left, and 4.1 GB are missing.";
+    let full = "the volume of the model's files has 1.2 GB left and is too small: 29.0 GB of the model's 29.5 GB are still to come; ask ops for more room on it, or choose a smaller version of the model";
     world.on.failed(FETCH, Kind::VolumeFull, full, 60);
     said.push(world.says().await);
-    // After ten minutes this one is still not tried again. After an hour it is.
     world.starts_again();
-    world.on.failed(FETCH, Kind::VolumeFull, full, 700);
     world.says().await;
     assert_eq!(world.on.started(), [FETCH]);
-    world.on.failed(FETCH, Kind::VolumeFull, full, 3_700);
+    world.on.failed(FETCH, Kind::VolumeFull, full, 700);
     world.says().await;
     world.says().await;
     assert_eq!(world.on.started(), [FETCH, FETCH]);
+
+    // No access and no volume changes this one, so it waits for an hour.
+    let twice = "`model.safetensors` of `Qwen/Qwen3-8B` came twice with other content than Hugging Face lists for it: ask ops whether a proxy changes what is downloaded, or choose another version of the model";
+    world.on.failed(FETCH, Kind::Mismatch, twice, 700);
+    said.push(world.says().await);
+    world.says().await;
+    assert_eq!(world.on.started().len(), 2);
+    world.on.failed(FETCH, Kind::Mismatch, twice, 3_700);
+    world.says().await;
+    world.says().await;
+    assert_eq!(world.on.started().len(), 3);
 
     // Its time ran out, which leaves no pod to say why.
     world.on.over(FETCH, "DeadlineExceeded", 60);
     said.push(world.says().await);
     world.starts_again();
     world.says().await;
-    assert_eq!(world.on.started().len(), 2);
+    assert_eq!(world.on.started().len(), 3);
     world.on.over(FETCH, "DeadlineExceeded", 700);
     world.says().await;
     world.says().await;
-    assert_eq!(world.on.started().len(), 3);
+    assert_eq!(world.on.started().len(), 4);
+
+    // A try failed, and the Job starts the next one by itself.
+    let line = Failed {
+        kind: Kind::NoAnswer,
+        why: "Hugging Face gave no answer".into(),
+    };
+    let failed = json!({ "phase": "Failed" });
+    world.on.pod(FETCH, "node-a", failed, &line.line());
+    said.push(world.says().await);
 
     // Nobody can say why.
+    world.on.has().pods.clear();
     world.on.over(FETCH, "BackoffLimitExceeded", 60);
     said.push(world.says().await);
 
@@ -888,24 +983,76 @@ async fn a_failed_fetch_says_why_and_is_tried_again() {
     world.on.failed(FETCH, Kind::TokenMissing, why, 5);
     said.push(world.says().await);
     world.says().await;
-    assert_eq!(world.on.started().len(), 4);
+    assert_eq!(world.on.started().len(), 5);
     let job = world.on.has().jobs[FETCH].clone();
     let job = serde_json::to_value(job).unwrap();
     let env = &job["spec"]["template"]["spec"]["containers"][0]["env"];
     assert_eq!(env[0]["valueFrom"]["secretKeyRef"]["name"], "hf-token");
 
-    // That Secret is not in the namespace.
-    world.on.pod(
-        FETCH,
-        "node-a",
-        json!({ "phase": "Pending", "containerStatuses": [{
-            "name": "fetch", "image": "x", "imageID": "", "ready": false, "restartCount": 0,
-            "state": { "waiting": { "reason": "CreateContainerConfigError", "message": "secret \"hf-token\" not found" } },
-        }] }),
-        "",
-    );
-    said.push(world.says().await);
+    // That Secret is not in the namespace, and then it lacks the key.
+    for message in [
+        "secret \"hf-token\" not found",
+        "couldn't find key HF_TOKEN in Secret tenir-models-growth/hf-token",
+    ] {
+        world.on.lacks(FETCH, message);
+        said.push(world.says().await);
+    }
+    // It waits as it is, and is made again long before its time runs out: that
+    // would take its pod away, and the reason with it.
+    world.on.is_old(FETCH, 3_000);
+    world.says().await;
+    assert_eq!(world.on.started().len(), 5);
+    world.on.is_old(FETCH, 3_700);
+    assert_eq!(&world.says().await, said.last().unwrap());
+    assert_eq!(&world.says().await, said.last().unwrap());
+    assert_eq!(world.on.started().len(), 6);
     assert_eq!(world.phase().await, Some(ModelPhase::Fetching));
+    insta::assert_snapshot!(said.join("\n"));
+}
+
+/// A fetch that cannot start gives its place to the team's next model after a
+/// few minutes, and comes again after it. A failed one waits for that too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_that_cannot_start_does_not_hold_up_the_team_s_others() {
+    const OTHER: &str = "drafts-fetch-9c925d64d727";
+    let both = with(
+        &record(false, |charter| charter),
+        &text(SECOND, model("drafts")),
+    );
+    let mut world = World::of(&ready(&both));
+    world.goes_on(10).await;
+    assert_eq!(world.on.jobs(), [FETCH]);
+    world.on.lacks(FETCH, "secret \"hf-token\" not found");
+    world.on.is_old(FETCH, 200);
+    world.says().await;
+    assert_eq!(world.on.jobs(), [FETCH]);
+    world.on.is_old(FETCH, 400);
+    world.says().await;
+    assert_eq!(world.on.jobs(), [OTHER]);
+    let mut said = vec![world.says().await];
+    world.starts_again();
+    world.says().await;
+    assert_eq!(world.on.jobs(), [OTHER]);
+
+    // The second cannot start either, and the first has its turn again.
+    world.on.lacks(OTHER, "secret \"hf-token\" not found");
+    world.on.is_old(OTHER, 400);
+    world.says().await;
+    world.says().await;
+    assert_eq!(world.on.jobs(), [FETCH]);
+
+    // The first fails while the second has the place, and is not deleted, so
+    // that its reason stays.
+    world
+        .on
+        .failed(FETCH, Kind::NoAnswer, "Hugging Face gave no answer", 60);
+    world.says().await;
+    assert_eq!(world.on.jobs(), [FETCH, OTHER]);
+    world
+        .on
+        .failed(FETCH, Kind::NoAnswer, "Hugging Face gave no answer", 700);
+    said.push(world.says().await);
+    assert_eq!(world.on.jobs(), [FETCH, OTHER]);
     insta::assert_snapshot!(said.join("\n"));
 }
 
@@ -930,7 +1077,34 @@ async fn nothing_is_fetched_beside_a_pod_that_has_not_stopped() {
     let still = world.says().await;
     assert!(still.contains("once an earlier fetch"), "{still}");
     assert_eq!(world.on.started(), [FETCH]);
+    // An answer that did not come says nothing of the node.
+    world.on.has().nodes_unread = true;
+    let unread = world.says().await;
+    assert!(!unread.contains("does not answer"), "{unread}");
+    assert!(unread.contains("does not say now whether"), "{unread}");
+    assert_eq!(world.on.started(), [FETCH]);
+    world.on.has().nodes_unread = false;
     world.on.has().silent.clear();
+    world.says().await;
+    assert_eq!(world.on.started(), [FETCH, FETCH]);
+}
+
+/// What a keeper that starts again still knows of such a pod: all of it while
+/// the pod is in the cluster's list, and nothing once someone took it out of
+/// there by force. The files are then safe by what the fetch itself does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_forgets_only_a_pod_that_was_deleted_by_force() {
+    let mut world = World::fetching().await;
+    world.on.runs(FETCH, "node-a", "");
+    world.on.has().silent.push("node-a".into());
+    world.on.has().jobs.clear();
+    world.starts_again();
+    let says = world.says().await;
+    assert!(says.contains("that node does not answer"), "{says}");
+    assert_eq!(world.on.started(), [FETCH]);
+
+    world.on.has().pods.clear();
+    world.starts_again();
     world.says().await;
     assert_eq!(world.on.started(), [FETCH, FETCH]);
 }
@@ -1074,13 +1248,32 @@ async fn nothing_moves_on_what_was_not_read() {
     let world = World::fetching().await;
     world.on.done(FETCH);
     world.on.has().unread = true;
-    assert_eq!(
-        world.says().await,
-        "placed on lab: its files are being fetched, and the cluster does not say now how far that is"
-    );
+    let unread = world.says().await;
+    insta::assert_snapshot!(unread, @"placed on lab: its files are being fetched. The cluster does not say now how far that is, and Tenir asks again by itself");
     assert!(world.open().await.is_empty());
     world.on.has().unread = false;
+
+    // The change that is open by now stays open.
+    world.hold("platform/lab/models/", Gate::Pending);
+    world.says().await;
+    let start = world.opened("Start growth/answers").await;
+    world.on.has().unread = true;
+    world.says().await;
+    assert_eq!(world.opened("Start").await.change, start.change);
+    world.on.has().unread = false;
+    world.lets_go();
     world.until(Some(ModelPhase::Proving)).await;
+
+    // So does the one that takes the model off.
+    world.commit(&Files::from([(MODEL.to_owned(), None)]), "It goes");
+    world.hold("platform/lab/platform.yaml", Gate::Pending);
+    world.says().await;
+    world.says().await;
+    let off = world.opened("Take growth/answers off").await;
+    world.on.has().unread = true;
+    let unread = world.says().await;
+    insta::assert_snapshot!(unread, @"no longer accepted: Tenir takes it off lab once it knows that no fetch of its files runs. The cluster does not say so now, and Tenir asks again by itself");
+    assert_eq!(world.opened("Take").await.change, off.change);
 }
 
 /// A build that does not serve models gives the keeper no cluster to place
@@ -1116,4 +1309,225 @@ fn a_model_s_changes_are_told_by_their_branches() {
         branch,
         tenir_keeper::model::place::branch("tenir/", &workload, &other)
     );
+}
+
+/// A model that a person kept, by closing the change that takes it off, may
+/// be placed otherwise later. Its next retirement is another change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_retirement_holds_back_no_later_one() {
+    let world = World::fetching().await;
+    let placed = world.placed("answers").await.unwrap();
+    let off = |placed: &PlacedModel| tenir_keeper::model::place::branch_off("tenir/", placed);
+    let mut later = placed.clone();
+    later.versions[0].phase = ModelPhase::Proving;
+    assert_ne!(off(&placed), off(&later));
+    assert_eq!(off(&placed), off(&placed.clone()));
+}
+
+/// The task's placement waits for ops. A person merges something else to
+/// main, and the models go on: that placement stays open under its number,
+/// with its approvals, and no model's change merges that could cost it one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placement_that_waits_keeps_its_approvals_while_the_models_go_on() {
+    let world = World::of(&ready(&record(true, |charter| charter)));
+    // The model goes first: the task has no approval to lose yet.
+    for _ in 0..10 {
+        world.says().await;
+        for change in world.open().await {
+            if change.change.branch.contains("place-model/") {
+                world.approve_as(&change, "avery");
+            }
+        }
+        if world.on.started() == [FETCH] && world.open().await.len() == 1 {
+            break;
+        }
+    }
+    let task = world.opened("Place growth/answers-eval").await;
+    assert_eq!(world.on.started(), [FETCH]);
+
+    // The team approves, which is not enough.
+    world.approve_as(&task, "alice");
+    world.commit(&text(SECOND, model("drafts")), "Another model");
+    for _ in 0..3 {
+        world.says().await;
+        for change in world.open().await {
+            if change.change.number != task.change.number {
+                world.approve_as(&change, "avery");
+            }
+        }
+    }
+    let (_, said) = world.tick("drafts").await;
+    let still = world.opened("Place growth/answers-eval").await;
+    assert_eq!(still.change, task.change);
+    assert_eq!(
+        (&still.head, &still.approvals[..]),
+        (&task.head, &["alice".to_owned()][..])
+    );
+    assert!(world.placed("drafts").await.is_none());
+    assert_eq!(world.opened("Place growth/drafts").await.gate, Gate::Passed);
+    insta::assert_snapshot!(said, @"accepted: Tenir places it on lab in #3 after #2, which waits for ops (avery) to approve it");
+    // The files of the first one come all the same.
+    world.on.done(FETCH);
+    world.says().await;
+    world.opened("Start growth/answers on lab").await;
+
+    // With ops' approval the task is placed, and then the models move.
+    world.approve_as(&still, "avery");
+    world.says().await;
+    assert_eq!(world.main().await.platforms[&lab()].workloads.len(), 1);
+    world.goes_on(4).await;
+    assert!(world.placed("drafts").await.is_some());
+    assert_eq!(world.phase().await, Some(ModelPhase::Proving));
+}
+
+/// A placement that no longer merges is built again on the same pull request,
+/// which says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placement_that_no_longer_merges_is_built_again_where_it_is() {
+    let world = World::of(&ready(&record(true, |charter| charter)));
+    world.says().await;
+    world.says().await;
+    let task = world.opened("Place growth/answers-eval").await;
+    world.approve_as(&task, "alice");
+
+    // Someone places another task, whose entry goes where that one's does.
+    let (theirs, errors) = Snapshot::from_git(&world.bare, &task.head.0).unwrap();
+    assert!(errors.is_empty(), "{errors:#?}");
+    let main = world.main().await;
+    let mut files = Files::new();
+    for (path, bytes) in &main.files {
+        if let Some((_, rest)) = path.split_once("growth/answers-eval/") {
+            let path = format!("workloads/growth/more-eval/{rest}");
+            files.insert(path, Some(bytes.clone()));
+        }
+    }
+    let mut placed = theirs.platforms[&lab()].workloads[0].clone();
+    placed.workload = WorkloadRef::parse("growth/more-eval").unwrap();
+    let mut platform = main.platforms[&lab()].clone();
+    platform.workloads.push(placed);
+    let more = with(&main, &files);
+    files.extend(platform_files(&more, &lab(), &Index::builtin().unwrap(), &platform).unwrap());
+    world.commit(&files, "Another task");
+    let host = &world.keeper.host;
+    assert_eq!(host.merges(&task).await.unwrap(), Some(false));
+
+    let (status, _) = world.tick("answers").await;
+    assert!(matches!(status, Status::Rebuilt { .. }), "{status:?}");
+    let again = world.opened("Place growth/answers-eval").await;
+    assert_eq!(again.change, task.change);
+    assert_eq!(host.merges(&again).await.unwrap(), Some(true));
+    assert!(again.approvals.is_empty());
+    world.says().await;
+    let comments = host.comments(&again.change).await.unwrap();
+    let comments: Vec<&str> = comments.iter().map(|c| c.body.as_str()).collect();
+    insta::assert_snapshot!(comments.join("\n"), @"Main moved on and this no longer merged into it, so Tenir built it again on main as it is now, and an approval given before has to be given again.");
+    world.approve_as(&again, "avery");
+    world.says().await;
+    assert_eq!(world.main().await.platforms[&lab()].workloads.len(), 2);
+}
+
+/// Where the host cannot say what merges, a placement that passed still does.
+/// Without a model it is not asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placement_that_passed_merges_whatever_the_host_says() {
+    let world = World::of(&ready(&record(true, |charter| charter)));
+    world.keeper.host.refuse_to_say_what_merges();
+    // The model's change opens first.
+    world.says().await;
+    world.says().await;
+    let task = world.opened("Place growth/answers-eval").await;
+    // Main moves where the two do not meet.
+    let charter = String::from_utf8(world.main().await.files[CHARTER].clone()).unwrap();
+    let commented = format!("# Growth serves models.\n{charter}");
+    world.commit(&text(CHARTER, commented), "A comment");
+    world.approve_as(&task, "avery");
+    let (status, _) = world.tick("answers").await;
+    assert!(matches!(status, Status::Merged { .. }), "{status:?}");
+    assert_eq!(world.keeper.host.merges_asked(), 1);
+
+    let alone = with(
+        &record(true, |charter| charter),
+        &Files::from([(MODEL.to_owned(), None)]),
+    );
+    let world = World::of(&ready(&alone));
+    for _ in 0..3 {
+        world.keeper.tick().await;
+    }
+    let task = world.opened("Place growth/answers-eval").await;
+    let charter = String::from_utf8(world.main().await.files[CHARTER].clone()).unwrap();
+    world.commit(
+        &text(CHARTER, format!("# Growth serves models.\n{charter}")),
+        "A comment",
+    );
+    for _ in 0..3 {
+        world.keeper.tick().await;
+    }
+    assert_eq!(world.opened("Place growth").await.change, task.change);
+    assert_eq!(world.keeper.host.merges_asked(), 0);
+}
+
+/// While something else of the platform changes, a model moves nothing. Its
+/// fetch goes on, and its status says what it waits for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_beside_a_component_s_change_says_what_it_waits_for() {
+    let whole = ready(&record(true, |charter| charter));
+    let mut platform = whole.platforms[&lab()].clone();
+    platform.components.retain(|c| c.pack.as_str() != "ax");
+    let packs = Index::builtin().unwrap();
+    let without = with(
+        &whole,
+        &platform_files(&whole, &lab(), &packs, &platform).unwrap(),
+    );
+    let world = World::of(&without);
+    let mut said = Vec::new();
+    // AX's install waits for ops, and then for its steps.
+    world.says().await;
+    said.push(world.says().await);
+    world.approve().await;
+    said.push(world.says().await);
+    said.push(world.says().await);
+    assert!(world.titles().await.iter().all(|t| !t.contains("answers")));
+    said.dedup();
+    insta::assert_snapshot!(said.join("\n"));
+
+    // One whose files are fetched meanwhile: a failed try is tried again.
+    let world = World::fetching().await;
+    let main = world.main().await;
+    let mut files = Files::new();
+    let task = "workloads/growth/answers-eval/workload.yaml";
+    files.insert(task.into(), Some(whole.files[task].clone()));
+    for (path, bytes) in &whole.files {
+        if path.contains("/answers-eval/") {
+            files.insert(path.clone(), Some(bytes.clone()));
+        }
+    }
+    assert!(main.workloads.len() < with(&main, &files).workloads.len());
+    world.commit(&files, "A task");
+    world.says().await;
+    let waits = world.open().await;
+    assert!(!waits.is_empty(), "what the task needs is under change");
+    world.on.failed(FETCH, Kind::NoAnswer, "no answer", 700);
+    world.says().await;
+    world.says().await;
+    assert_eq!(world.on.started(), [FETCH, FETCH]);
+    world.on.done(FETCH);
+    let says = world.says().await;
+    assert_eq!(world.phase().await, Some(ModelPhase::Fetching));
+    insta::assert_snapshot!(says);
+}
+
+/// The same while the platform is built for the first time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_beside_the_first_build_says_what_it_waits_for() {
+    let world = World::of(&record(true, |charter| charter));
+    let mut said = Vec::new();
+    for _ in 0..3 {
+        said.push(world.says().await);
+    }
+    world.approve().await;
+    for _ in 0..3 {
+        said.push(world.says().await);
+    }
+    said.dedup();
+    insta::assert_snapshot!(said.join("\n"));
 }

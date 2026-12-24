@@ -33,7 +33,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tenir_record::charter::{Charter, GpuType};
-use tenir_record::model::{BATCH_TOKENS, GPU_SHARE, ModelPhase, ModelVersion, PlacedModel, Router};
+pub use tenir_record::model::checkpoints_claim;
+use tenir_record::model::{
+    BATCH_TOKENS, GPU_SHARE, ModelPhase, ModelVersion, PlacedModel, Router, SHARED_MI,
+};
 use tenir_record::traffic::PlacedClass;
 use tenir_record::values::{ModelSource, Quantity, RegistryPath};
 use tenir_record::{Name, Platform, RecordPath, RelPath, Tree};
@@ -102,25 +105,8 @@ const STARTUP_TRIES: u32 = 360;
 
 /// The label of a node's GPUs, as the device plugin counts them.
 const GPU: &str = "nvidia.com/gpu";
-/// The preset's volume at `/dev/shm`, and what the preset gives it: room for
-/// what the server's processes pass each other.
+/// The preset's volume at `/dev/shm`, which it gives [`SHARED_MI`].
 const SHARED_VOLUME: &str = "dshm";
-const SHARED_MI: u64 = 1_024;
-/// What a copy keeps of its memory for the engine itself when it has a CPU
-/// tier: 8Gi for the images and sounds it prepared, since vLLM keeps up to
-/// 4Gi in its API server and 4Gi in its engine unless told otherwise
-/// (`mm_processor_cache_gb`), and 4Gi for each process: these two, and with
-/// several GPUs a worker for each. With one, its engine does the work itself.
-/// What a process takes is an estimate, and no run has measured it.
-///
-/// Each process also maps the whole tier, which takes 8 bytes for each 4 KiB
-/// of it.
-///
-/// What the server reads of the model's files is no part of it: the kernel
-/// takes that memory back when the tier fills it.
-const ENGINE_MI: u64 = 16 * 1_024;
-const WORKER_MI: u64 = 4 * 1_024;
-const MAPPED: u64 = 512;
 /// The files of `/dev/shm` that hold a CPU tier. The server names a new one at
 /// each start and removes it only when it stops in order.
 const TIER_FILES: &str = "/dev/shm/vllm_offload_*";
@@ -155,12 +141,6 @@ pub fn priorities(classes: &[PlacedClass]) -> Vec<(&Name, i32)> {
             (&class.name, *next)
         })
         .collect()
-}
-
-/// The claim that holds a model's checkpoints, in the namespace of its
-/// team's models.
-pub fn checkpoints_claim(model: &Name) -> String {
-    format!("{model}-checkpoints")
 }
 
 /// The folder of [`checkpoints_claim`] that a source is fetched into: the
@@ -461,29 +441,23 @@ pub(super) fn restricted_pod() -> Value {
 }
 
 /// How large a version's CPU tier is, in MiB, once the rest of a copy's memory
-/// is enough for the engine. The tier's pages count towards the container's
-/// memory, and the server takes them all when it starts.
+/// is enough for the engine.
 fn cpu_tier(version: &ModelVersion, memory_mi: u64) -> Result<Option<u64>, String> {
-    let Some(tier) = &version.cpu_tier else {
+    let (Some(tier), Some(size)) = (&version.cpu_tier, version.cpu_tier_mi()) else {
         return Ok(None);
     };
-    let size = whole(tier.millis().div_ceil(1000 << 20));
-    let workers = match u64::from(version.gpu.count) {
-        1 => 0,
-        gpus => gpus,
-    };
-    let kept = SHARED_MI + ENGINE_MI + WORKER_MI * workers;
-    // The engine and each worker map it. The API server does not.
-    let most = memory_mi.saturating_sub(kept) * MAPPED / (MAPPED + 1 + workers);
-    // In whole Gi, as people write it.
-    let most = most / 1_024 * 1_024;
+    let most = version.cpu_tier_most_mi(memory_mi);
     if size <= most {
         return Ok(Some(size));
     }
+    let kept = match most {
+        0 => version.engine_mi(),
+        _ => memory_mi - most,
+    };
     let why = format!(
         "one copy has {} of memory in all, by the charter's memoryPerGpu, and the engine needs {} of it",
         memory(memory_mi),
-        memory(if most == 0 { kept } else { memory_mi - most })
+        memory(kept)
     );
     Err(if most == 0 {
         format!("cpuTier is {tier}, and there is no room for one: {why}")

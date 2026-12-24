@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tenir_record::RecordPath;
 use tenir_record::values::Timestamp;
 
-use crate::repo::{Identity, Workdir, run};
+use crate::repo::{Identity, Workdir, merges, run};
 use crate::{
     Brought, ChangeRef, ChangeStatus, Changed, Comment, Error, Files, Gate, GitHost, NewChange,
     Revision, State, is_under,
@@ -105,6 +105,12 @@ pub struct LocalHost {
     unread: Mutex<std::collections::BTreeSet<u64>>,
     /// How many times the comments of each pull request were read.
     comments_read: Mutex<BTreeMap<u64, usize>>,
+    /// What a pull request's status says when the gate fails it, in place of
+    /// the gate's report.
+    title: Option<String>,
+    /// How many times the host was asked whether a pull request merges, and
+    /// whether it fails to say.
+    merges_asked: Mutex<(usize, bool)>,
 }
 
 /// A pull request as the gate sees it now.
@@ -188,6 +194,8 @@ impl LocalHost {
             refuses: Mutex::new(std::collections::BTreeSet::new()),
             unread: Mutex::new(std::collections::BTreeSet::new()),
             comments_read: Mutex::new(BTreeMap::new()),
+            title: None,
+            merges_asked: Mutex::new((0, false)),
         })
     }
 
@@ -199,6 +207,25 @@ impl LocalHost {
     pub fn judging_on_runs(mut self) -> Self {
         self.on_runs = true;
         self
+    }
+
+    /// The same host, where a status says `title` of every change that the
+    /// gate fails, as GitHub says the title of the check. The gate's report
+    /// is what [`GitHost::gate_report`] reads.
+    #[must_use]
+    pub fn failing_as(mut self, title: &str) -> Self {
+        self.title = Some(title.to_owned());
+        self
+    }
+
+    /// How many times it was asked whether a pull request merges.
+    pub fn merges_asked(&self) -> usize {
+        self.merges_asked.lock().expect("the questions").0
+    }
+
+    /// Fails to say whether a pull request merges from now on.
+    pub fn refuse_to_say_what_merges(&self) {
+        self.merges_asked.lock().expect("the questions").1 = true;
     }
 
     /// The heads at which the gate was asked to run again on a pull
@@ -562,15 +589,25 @@ impl LocalHost {
         Ok(())
     }
 
-    fn status(&self, pull: &Pull) -> Result<ChangeStatus, Error> {
-        let seen = self.seen(pull)?;
-        let gate = match pull.state {
+    /// What the gate says of a pull request now.
+    fn verdict(&self, pull: &Pull, seen: &Seen) -> Gate {
+        match pull.state {
             State::Open if self.on_runs => match &pull.verdict {
                 Some((judged, gate)) if *judged == seen.head => gate.clone(),
                 _ => Gate::Pending,
             },
-            State::Open => self.judge(pull, &seen),
+            State::Open => self.judge(pull, seen),
             State::Merged | State::Closed => Gate::Pending,
+        }
+    }
+
+    fn status(&self, pull: &Pull) -> Result<ChangeStatus, Error> {
+        let seen = self.seen(pull)?;
+        let gate = match (self.verdict(pull, &seen), &self.title) {
+            (Gate::Failed { .. }, Some(title)) => Gate::Failed {
+                summary: title.clone(),
+            },
+            (gate, _) => gate,
         };
         Ok(ChangeStatus {
             change: ChangeRef {
@@ -625,7 +662,9 @@ impl GitHost for LocalHost {
         self.work.commit(&change.files, &change.title)?;
         self.work.push_replacing(&pull.branch, head)?;
         pull.title = change.title;
-        pull.body = change.body;
+        if !change.body.is_empty() {
+            pull.body = change.body;
+        }
         pull.approvals.clear();
         pull.pushed_by(&self.actor);
         self.pushed(&mut pull)?;
@@ -659,6 +698,27 @@ impl GitHost for LocalHost {
         let _held = self.lock.lock().expect("the lock");
         let pull = self.load(change.number)?;
         self.status(&pull)
+    }
+
+    async fn gate_report(&self, change: &ChangeStatus) -> Result<Option<String>, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let pull = self.load(change.change.number)?;
+        Ok(match self.verdict(&pull, &self.seen(&pull)?) {
+            Gate::Failed { summary } => Some(summary),
+            Gate::Pending | Gate::Passed => None,
+        })
+    }
+
+    async fn merges(&self, change: &ChangeStatus) -> Result<Option<bool>, Error> {
+        {
+            let mut asked = self.merges_asked.lock().expect("the questions");
+            asked.0 += 1;
+            if asked.1 {
+                return Err(Error::Host("the host does not answer now".into()));
+            }
+        }
+        let _held = self.lock.lock().expect("the lock");
+        merges(&self.bare, MAIN, &change.head.0).map(Some)
     }
 
     async fn find_change(&self, branch: &str) -> Result<Option<ChangeStatus>, Error> {

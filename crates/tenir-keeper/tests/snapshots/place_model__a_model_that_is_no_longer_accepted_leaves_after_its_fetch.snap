@@ -2,5 +2,5 @@
 source: crates/tenir-keeper/tests/place_model.rs
 expression: "said.join(\"\\n\")"
 ---
-no longer accepted: Tenir is taking it off lab, once the fetch of its files has stopped
+no longer accepted: Tenir takes it off lab once the fetch of its files has stopped
 no longer accepted: Tenir is taking it off lab in #2
