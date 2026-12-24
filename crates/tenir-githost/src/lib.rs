@@ -292,15 +292,6 @@ pub trait GitHost {
         };
         async { Ok(report) }
     }
-    /// Whether `change` merges into main without a conflict, as both are now.
-    /// `None` when the host cannot say, or cannot say yet.
-    fn merges(
-        &self,
-        change: &ChangeStatus,
-    ) -> impl Future<Output = Result<Option<bool>, Error>> + Send {
-        let _ = change;
-        async { Ok(None) }
-    }
     /// Who brought `revision`, a commit of the main branch: the pull
     /// request merged as it, or who pushed it; `None` when the host cannot
     /// say, or cannot say yet: the keeper asks again for a while. A host

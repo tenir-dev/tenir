@@ -118,6 +118,15 @@ impl Refusals {
         }
     }
 
+    /// A server that the keeper may not see is an answer of its own.
+    fn server(&self, answer: &Result<Server, String>) {
+        let why = match answer {
+            Ok(Server::Refused(why)) | Err(why) => Some(why.as_str()),
+            Ok(Server::Ready | Server::Starting(_)) => None,
+        };
+        self.heard("the server of a model", why);
+    }
+
     fn for_models(&self, answer: &Result<Seen, String>) {
         self.read("what the cluster has of what models run on", answer);
         let may_read = self.kept().may_read;
@@ -188,10 +197,10 @@ impl<T: OnCluster> OnCluster for Through<T> {
         })
     }
 
-    fn server<'a>(&'a self, team: &'a Name, name: &'a str) -> Answer<'a, Server> {
+    fn server<'a>(&'a self, team: &'a Name, name: &'a str, copies: u32) -> Answer<'a, Server> {
         Box::pin(async move {
-            let answer = self.asks.server(team, name).await;
-            self.refusals.read("the server of a model", &answer);
+            let answer = self.asks.server(team, name, copies).await;
+            self.refusals.server(&answer);
             answer
         })
     }
@@ -260,14 +269,13 @@ mod tests {
 
     #[test]
     fn what_finds_no_answer_ends_it_the_third_time_in_a_row() {
-        const SERVER: &str = "the server of a model";
         let refusals = Refusals::default();
-        let fails = || refusals.read::<Server>(SERVER, &no("timed out"));
+        let fails = || refusals.server(&no("timed out"));
         fails();
         fails();
         assert_eq!(refusals.missed().len(), 2);
         assert!(refusals.missed().is_empty());
-        refusals.read(SERVER, &Ok(Server::Ready));
+        refusals.server(&Ok(Server::Ready));
         fails();
         // Another question does not count for this one.
         refusals.read::<()>("a node", &no("timed out"));
@@ -278,6 +286,15 @@ mod tests {
             refusals.fatal().as_deref(),
             Some("the server of a model: timed out (3 times in a row)")
         );
+    }
+
+    #[test]
+    fn a_server_that_the_keeper_may_not_see_ends_it_at_once() {
+        let refusals = Refusals::default();
+        refusals.server(&Ok(Server::Starting(None)));
+        assert_eq!(refusals.fatal(), None);
+        refusals.server(&Ok(Server::Refused(NO_RIGHT.into())));
+        assert!(refusals.fatal().is_some());
     }
 
     #[test]

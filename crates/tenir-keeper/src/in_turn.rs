@@ -6,19 +6,23 @@
 //! else.
 //!
 //! A placement of a task or an agent and a model's own change write next to
-//! each other in `platform.yaml`. Main may move past an open placement, which
-//! stays open as long as the two still merge. Where they do not, the
-//! placement is built again on the same pull request, and an approval given
-//! before counts for it no more. So no model's change merges while a
-//! placement has one approval and still lacks another.
+//! each other in `platform.yaml`, and main may move past either while it is
+//! open. One rule holds for both (`Keeper::fits`): it stays as it is, with
+//! its approvals, while merging it gives what Tenir would write now and the
+//! gate would still judge it by the same charter. The gate judges by the
+//! charter of the main that the pull request was last pushed on, also when it
+//! runs again. Otherwise it is built again on the same pull request, where the
+//! gate judges it anew, and an approval given before counts for it no more. So
+//! no model's change merges while a placement has one approval and still lacks
+//! another.
 
 use std::collections::BTreeSet;
 
 use tenir_cluster::gitops::GitOpsEngine;
-use tenir_githost::{ChangeStatus, Gate, GitHost, NewChange, Revision};
-use tenir_record::Snapshot;
+use tenir_githost::{ChangeStatus, Files, Gate, GitHost, NewChange, Revision};
 use tenir_record::platform::Platform;
 use tenir_record::values::WorkloadRef;
+use tenir_record::{RecordPath, Snapshot};
 
 use crate::execute::{self, Checker};
 use crate::plan::{self, Part};
@@ -115,7 +119,8 @@ pub(crate) struct Look {
 
 /// `now` with what a placement of a task or an agent changed between `then`,
 /// which it was made on, and `theirs`. Nothing where it changed something
-/// else too, or where `now` is not as `then` in what it changed.
+/// else too, where `now` is not as `then` in what it changed, or where `now`
+/// has it all.
 fn carried_over(now: &Platform, then: &Platform, theirs: &Platform) -> Option<Platform> {
     let rest = |platform: &Platform| Platform {
         workloads: Vec::new(),
@@ -276,7 +281,7 @@ where
     }
 
     /// Why the gate did not pass `change`, from its whole report.
-    async fn unpassed(&self, change: &ChangeStatus) -> Unpassed {
+    pub(crate) async fn unpassed(&self, change: &ChangeStatus) -> Unpassed {
         match self.host.gate_report(change).await {
             Ok(report) => report.as_deref().map_or(Unpassed::Unsaid, Unpassed::read),
             Err(why) => {
@@ -313,27 +318,124 @@ where
         None
     }
 
+    /// Whether the gate judged `change` by what main, which is `record` at
+    /// `head`, has now: the charter with its people, the gate's workflow, and
+    /// the release that the gate follows. Not where that cannot be read. It
+    /// judged against main as of the last push to `change`.
+    async fn judged_by_the_same(
+        &self,
+        record: &Snapshot,
+        head: &Revision,
+        change: &ChangeStatus,
+    ) -> bool {
+        let was = async {
+            let mut base = change.base.clone();
+            if base.0.is_empty() {
+                let history = self.source.history().await?;
+                let made_on = ["merge-base", &head.0, &change.head.0];
+                base.0 = tenir_githost::repo::run(&history, &made_on)?
+                    .trim()
+                    .to_owned();
+            }
+            self.source.record(&base).await
+        };
+        let Ok((was, _)) = was.await else {
+            return false;
+        };
+        let workflow = RecordPath::GateWorkflow.to_string();
+        let release = |of: &Snapshot| of.platforms.get(&self.cluster).map(|p| p.release.clone());
+        was.charters == record.charters
+            && was.files.get(&workflow) == record.files.get(&workflow)
+            && release(&was) == release(record)
+    }
+
+    /// Whether `change` can stay as it is, though main moved past it: the gate
+    /// would judge it by the same today, and merging it into main, which is
+    /// `record` at `head`, gives what Tenir would write there now: main with
+    /// `files`. Not where the two conflict. A file of main's that is out of
+    /// date by itself is none of `change`'s.
+    pub(crate) async fn fits(
+        &self,
+        record: &Snapshot,
+        head: &Revision,
+        change: &ChangeStatus,
+        files: &Files,
+    ) -> Result<bool, Error> {
+        if !self.judged_by_the_same(record, head, change).await {
+            return Ok(false);
+        }
+        let history = self.source.history().await?;
+        let Some(tree) = tenir_githost::repo::merged(&history, &head.0, &change.head.0)? else {
+            return Ok(false);
+        };
+        let (merged, _) = self.source.record(&tree).await?;
+        let mut now = record.files.clone();
+        for (path, bytes) in files {
+            match bytes {
+                Some(bytes) => now.insert(path.clone(), bytes.clone()),
+                None => now.remove(path),
+            };
+        }
+        let paths: BTreeSet<&String> = merged.files.keys().chain(now.keys()).collect();
+        let mut others = paths
+            .into_iter()
+            .filter(|path| merged.files.get(*path) != now.get(*path))
+            .peekable();
+        if others.peek().is_none() {
+            return Ok(true);
+        }
+        let Some(platform) = record.platforms.get(&self.cluster) else {
+            return Ok(false);
+        };
+        let stale = execute::platform_files(record, &self.cluster, &self.packs, platform)
+            .map_err(Error::Change)?;
+        Ok(others.all(|path| {
+            merged.files.get(path) == record.files.get(path)
+                && stale.get(path).is_some_and(|b| b.as_ref() == now.get(path))
+        }))
+    }
+
+    /// Says on `change` why its head is another one now.
+    pub(crate) async fn say_built_again(&self, change: &ChangeStatus) {
+        let approvals = if change.approvals.is_empty() {
+            ""
+        } else {
+            ", and an approval given before has to be given again"
+        };
+        let why = format!(
+            "Main moved on and this did not fit it any more, so Tenir built it again on main as it is now{approvals}."
+        );
+        if let Err(e) = self.host.comment(&change.change, &why).await {
+            self.say_once(format!("#{}: {why} ({e})", change.change.number));
+        }
+    }
+
     /// Builds `change`, a placement of a task or an agent, again on main where
-    /// main moved past it and the two no longer merge. The pull request stays
+    /// main moved past it and it does not fit any more. The pull request stays
     /// the same one, and says why. Where it cannot be told, or cannot be done,
-    /// nothing changes, so that a placement that passed still merges.
+    /// nothing changes, so that a placement that passed still merges, but
+    /// never on what the gate said under another charter.
     pub(crate) async fn built_again(
         &self,
         record: &Snapshot,
         head: &Revision,
         change: &ChangeStatus,
-    ) -> Option<Status> {
+    ) -> Result<Option<Status>, Error> {
         if !self.places_a_workload(change) || !self.has_models(record) {
-            return None;
+            return Ok(None);
         }
-        let again = self.on_main_again(record, head, change).await;
-        again.unwrap_or_else(|why| {
-            self.say_once(format!(
-                "#{} was not built again on main: {why}",
-                change.change.number
-            ));
-            None
-        })
+        let why = match self.on_main_again(record, head, change).await {
+            Ok(again) => return Ok(again),
+            Err(why) => why,
+        };
+        let number = change.change.number;
+        if change.gate == Gate::Passed && !self.judged_by_the_same(record, head, change).await {
+            return Err(Error::Change(format!(
+                "#{number} passed before the charter or the gate changed, and could not be built again on main: {why}. Where this lasts, close it, and Tenir opens what is due now"
+            )));
+        }
+        self.say_once(format!("#{number} was not built again on main: {why}"));
+        Ok(None)
     }
 
     async fn on_main_again(
@@ -342,8 +444,7 @@ where
         head: &Revision,
         change: &ChangeStatus,
     ) -> Result<Option<Status>, Error> {
-        if !self.host.behind(&change.head).await? || self.host.merges(change).await? != Some(false)
-        {
+        if !self.host.behind(&change.head).await? {
             return Ok(None);
         }
         let (theirs, _) = self.source.record(&change.head).await?;
@@ -355,15 +456,21 @@ where
             .record(&Revision(made_on.trim().to_owned()))
             .await?;
         let of = |record: &Snapshot| record.platforms.get(&self.cluster).cloned();
-        let (Some(now), Some(then), Some(theirs)) = (of(record), of(&then), of(&theirs)) else {
-            return Ok(None);
+        let next = match (of(record), of(&then), of(&theirs)) {
+            (Some(now), Some(then), Some(theirs)) => carried_over(&now, &then, &theirs),
+            _ => None,
         };
-        // Main has something else of that workload by now.
-        let Some(next) = carried_over(&now, &then, &theirs) else {
-            return Ok(None);
+        let Some(next) = next else {
+            return Err(Error::Change(
+                "main has something else of its workload by now, or it changes more than that"
+                    .into(),
+            ));
         };
         let files = execute::platform_files(record, &self.cluster, &self.packs, &next)
             .map_err(Error::Change)?;
+        if self.fits(record, head, change, &files).await? {
+            return Ok(None);
+        }
         let title = change.title.clone();
         let again = NewChange {
             branch: change.change.branch.clone(),
@@ -374,17 +481,7 @@ where
         self.host
             .rebuild_change(&change.change, &change.head, again)
             .await?;
-        let approvals = if change.approvals.is_empty() {
-            ""
-        } else {
-            ", and an approval given before has to be given again"
-        };
-        let why = format!(
-            "Main moved on and this no longer merged into it, so Tenir built it again on main as it is now{approvals}."
-        );
-        if let Err(e) = self.host.comment(&change.change, &why).await {
-            self.say_once(format!("#{}: {why} ({e})", change.change.number));
-        }
+        self.say_built_again(change).await;
         Ok(Some(Status::Rebuilt {
             change: change.change.number,
             title,

@@ -441,7 +441,12 @@ pub fn version_name(model: &PlacedModel, version: &ModelVersion) -> String {
 
 /// The Service of a version's router, in the namespace of its team's models.
 pub fn router_service(model: &PlacedModel, version: &ModelVersion) -> String {
-    format!("{}-router", version_name(model, version))
+    router_of(&version_name(model, version))
+}
+
+/// What the router of the version called `version` is called.
+pub fn router_of(version: &str) -> String {
+    format!("{version}-router")
 }
 
 /// The headless Service of a version's pods, there too.

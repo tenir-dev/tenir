@@ -289,7 +289,7 @@ impl GitHub {
         let reviews = self
             .every_page(&format!("{base}/pulls/{number}/reviews"))
             .await?;
-        let approvals = approvals(&reviews);
+        let approvals = approvals(&of_head(&reviews, &head));
         let mut changed = Changed::default();
         for page in 1.. {
             let files = self
@@ -468,17 +468,6 @@ impl GitHost for GitHub {
         Ok(run
             .filter(|run| matches!(verdict(run), Gate::Failed { .. }))
             .map(report))
-    }
-
-    /// GitHub tries the merge in the background after either side moved, and
-    /// `mergeable` is null until it has. Asking is what starts it.
-    async fn merges(&self, change: &ChangeStatus) -> Result<Option<bool>, Error> {
-        let pull = self
-            .get(format!("{}/pulls/{}", self.base(), change.change.number))
-            .await?;
-        // What it says of another head is no answer for this one.
-        let same = pull["head"]["sha"].as_str() == Some(change.head.0.as_str());
-        Ok(pull["mergeable"].as_bool().filter(|_| same))
     }
 
     async fn find_change(&self, branch: &str) -> Result<Option<ChangeStatus>, Error> {
@@ -670,15 +659,6 @@ impl GitHost for GitHub {
         let reviews = self
             .every_page(&format!("{base}/pulls/{number}/reviews"))
             .await?;
-        let of_head = Value::Array(
-            reviews
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|r| r["commit_id"].as_str() == Some(head.as_str()))
-                .cloned()
-                .collect(),
-        );
         // Everyone who pushed to its branch, up to its merge, since the
         // branch was last created; a fork's pushes are not in the activity.
         let same_repository = pull["head"]["repo"]["id"].as_u64().is_some()
@@ -697,7 +677,7 @@ impl GitHost for GitHub {
                 .unwrap_or_default()
                 .to_owned(),
             pushers,
-            approvals: approvals(&of_head),
+            approvals: approvals(&of_head(&reviews, &head)),
             at,
             change: Some(number),
         }))
@@ -2315,6 +2295,14 @@ fn url_encoded(text: &str) -> String {
 fn url_path(path: &str) -> String {
     let parts: Vec<String> = path.split('/').map(url_encoded).collect();
     parts.join("/")
+}
+
+/// Those of `reviews` that were given on the commit `head`: the gate counts no
+/// other, since GitHub keeps the reviews of an earlier head.
+fn of_head(reviews: &Value, head: &str) -> Value {
+    let reviews = reviews.as_array().into_iter().flatten();
+    let of_head = reviews.filter(|r| r["commit_id"].as_str() == Some(head));
+    Value::Array(of_head.cloned().collect())
 }
 
 /// The logins whose latest review approves.

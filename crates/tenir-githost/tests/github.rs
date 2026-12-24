@@ -118,7 +118,8 @@ async fn pull_request_as(server: &MockServer, conclusion: &str, pull: serde_json
     Mock::given(method("GET"))
         .and(path(format!("{REPO}/pulls/3/reviews")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            { "user": { "login": "avery" }, "state": "APPROVED" },
+            { "user": { "login": "early" }, "state": "APPROVED", "commit_id": "0000000" },
+            { "user": { "login": "avery" }, "state": "APPROVED", "commit_id": "abc123" },
         ])))
         .mount(server)
         .await;
@@ -177,7 +178,7 @@ async fn reads_a_change_with_its_gate_and_approvals() {
     let status = host.change(&three()).await.unwrap();
     assert_eq!(status.state, State::Open);
     assert_eq!(status.head.0, "abc123");
-    assert_eq!(status.approvals, ["avery"]);
+    assert_eq!(status.approvals, ["avery"], "of the head alone");
     assert_eq!(status.paths, ["platform/lab/platform.yaml"]);
     assert_eq!(
         status.gate,
@@ -1845,7 +1846,7 @@ async fn an_approval_on_the_second_page_of_reviews_counts() {
         .and(path(format!("{REPO}/pulls/3/reviews")))
         .and(query_param("page", "2"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            { "user": { "login": "ops-two" }, "state": "APPROVED" },
+            { "user": { "login": "ops-two" }, "state": "APPROVED", "commit_id": "abc123" },
         ])))
         .with_priority(1)
         .mount(&server)
@@ -2754,35 +2755,6 @@ async fn the_gate_s_report_is_read_whole() {
     assert_eq!(host.gate_report(&status).await.unwrap(), None);
     says(json!([])).await;
     assert_eq!(host.gate_report(&status).await.unwrap(), None);
-}
-
-/// GitHub says whether a pull request merges once it has tried, and only of
-/// the head that it has.
-#[tokio::test]
-async fn whether_a_change_merges_is_not_known_until_github_has_tried() {
-    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
-    let host = github(&server, &dir)
-        .await
-        .expect("openssl makes the app's key");
-    pull_request(&server, "success").await;
-    let status = host.change(&three()).await.unwrap();
-    for (mergeable, head, merges) in [
-        (json!(null), "abc123", None),
-        (json!(true), "abc123", Some(true)),
-        (json!(false), "abc123", Some(false)),
-        (json!(false), "def456", None),
-    ] {
-        Mock::given(method("GET"))
-            .and(path(format!("{REPO}/pulls/3")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "number": 3, "state": "open", "mergeable": mergeable,
-                "head": { "sha": head, "ref": "tenir/ax" } })))
-            .with_priority(1)
-            .up_to_n_times(1)
-            .mount(&server)
-            .await;
-        assert_eq!(host.merges(&status).await.unwrap(), merges, "{mergeable}");
-    }
 }
 
 /// That main is `behind` commits past the declaration, as GitHub's
