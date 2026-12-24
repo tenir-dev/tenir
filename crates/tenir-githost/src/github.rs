@@ -292,6 +292,17 @@ impl GitHub {
         Ok(())
     }
 
+    /// The runs of the gate's check on the commit `head`.
+    async fn checks(&self, head: &str) -> Result<Value, Error> {
+        self.get(format!(
+            "{}/commits/{head}/check-runs?check_name={}&app_id={}",
+            self.base(),
+            self.config.check,
+            self.config.check_app
+        ))
+        .await
+    }
+
     async fn status(&self, number: u64) -> Result<ChangeStatus, Error> {
         let base = self.base();
         let pull = self.get(format!("{base}/pulls/{number}")).await?;
@@ -301,17 +312,11 @@ impl GitHub {
             (_, Some(true)) => State::Merged,
             _ => State::Closed,
         };
-        let checks = self
-            .get(format!(
-                "{base}/commits/{head}/check-runs?check_name={}&app_id={}",
-                self.config.check, self.config.check_app
-            ))
-            .await?;
-        let gate = gate(&checks, self.config.check_app);
+        let gate = gate(&self.checks(&head).await?, self.config.check_app);
         let reviews = self
             .every_page(&format!("{base}/pulls/{number}/reviews"))
             .await?;
-        let approvals = approvals(&reviews);
+        let approvals = approvals(&of_head(&reviews, &head));
         let mut changed = Changed::default();
         for page in 1.. {
             let files = self
@@ -435,7 +440,10 @@ impl GitHost for GitHub {
         work.branch_from(&change.branch, MAIN)?;
         work.commit(&change.files, &change.title)?;
         work.push_replacing(&change.branch, head)?;
-        let body = json!({ "title": change.title, "body": change.body });
+        let mut body = json!({ "title": change.title });
+        if !change.body.is_empty() {
+            body["body"] = json!(change.body);
+        }
         let _: Value = self
             .client()
             .await?
@@ -478,6 +486,15 @@ impl GitHost for GitHub {
 
     async fn change(&self, change: &ChangeRef) -> Result<ChangeStatus, Error> {
         self.status(change.number).await
+    }
+
+    /// The gate's workflow writes its whole report into the check's summary.
+    async fn gate_report(&self, change: &ChangeStatus) -> Result<Option<String>, Error> {
+        let checks = self.checks(&change.head.0).await?;
+        let run = latest(&checks, self.config.check_app);
+        Ok(run
+            .filter(|run| matches!(verdict(run), Gate::Failed { .. }))
+            .map(report))
     }
 
     async fn find_change(&self, branch: &str) -> Result<Option<ChangeStatus>, Error> {
@@ -669,15 +686,6 @@ impl GitHost for GitHub {
         let reviews = self
             .every_page(&format!("{base}/pulls/{number}/reviews"))
             .await?;
-        let of_head = Value::Array(
-            reviews
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|r| r["commit_id"].as_str() == Some(head.as_str()))
-                .cloned()
-                .collect(),
-        );
         // Everyone who pushed to its branch, up to its merge, since the
         // branch was last created; a fork's pushes are not in the activity.
         let same_repository = pull["head"]["repo"]["id"].as_u64().is_some()
@@ -696,7 +704,7 @@ impl GitHost for GitHub {
                 .unwrap_or_default()
                 .to_owned(),
             pushers,
-            approvals: approvals(&of_head),
+            approvals: approvals(&of_head(&reviews, &head)),
             at,
             change: Some(number),
         }))
@@ -2618,6 +2626,14 @@ fn url_encoded(text: &str) -> String {
 fn url_path(path: &str) -> String {
     let parts: Vec<String> = path.split('/').map(url_encoded).collect();
     parts.join("/")
+}
+
+/// Those of `reviews` that were given on the commit `head`: the gate counts no
+/// other, since GitHub keeps the reviews of an earlier head.
+fn of_head(reviews: &Value, head: &str) -> Value {
+    let reviews = reviews.as_array().into_iter().flatten();
+    let of_head = reviews.filter(|r| r["commit_id"].as_str() == Some(head));
+    Value::Array(of_head.cloned().collect())
 }
 
 /// The logins whose latest review approves.

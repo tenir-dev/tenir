@@ -4,7 +4,7 @@ kind: Pack
 name: model-door
 tree: serving
 pin:
-  release: v1.38.1
+  release: v1.38.9
   # The door's certificate comes from cert-manager. On a cluster that has its
   # own, that pack is no component, and nothing here compares versions.
   needs:
@@ -21,9 +21,9 @@ pin:
 # platform.yaml (crates/tenir-packs/src/render/model_door.rs). The pods wait for
 # it at their first start, and take each new version of it without a restart.
 #
-# v1.38.1 is the Envoy that the models' router v0.10.0 was tried with on a
-# cluster. The door leans on how Envoy reads the router's answer, so a later one
-# comes with a pass of CI's job `door`.
+# The newest patch of the line that the models' router v0.10.0 was tried with on
+# a cluster. The door leans on how Envoy reads the router's answer, so another
+# one comes with a pass of CI's job `door`.
 #
 # The namespace, `tenir-models`, is not a parameter: the address, the tokens'
 # audience and the certificate all name it.
@@ -33,7 +33,7 @@ after: [kserve]
 images:
   # Its Ubuntu image, not the one without a shell: the pod's stop drains Envoy
   # with a script, the one the agents' door runs.
-  envoy: docker.io/envoyproxy/envoy:v1.38.1@sha256:4e3c734cbe9892a3513c97cf3974ff73cfef5d784f5cceed9ea758a2b80e0c31
+  envoy: docker.io/envoyproxy/envoy:v1.38.9@sha256:b1f389c3a6148e85e9de364cb867aa2e5802153abb37ad80f1f2241d693da32a
   # What publishes the authority's certificate. The same image as Agent
   # Substrate's backup step.
   kubectl: registry.k8s.io/kubectl:v1.37.0@sha256:5ed410ebac5dc976cc717098994dcdb29bbbd38f6bd65f582311f5be4ba719cf

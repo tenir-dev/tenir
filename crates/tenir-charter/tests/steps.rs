@@ -105,6 +105,30 @@ fn running_a_step_again_is_judged_as_the_step() {
     }
 }
 
+/// Going on to another version, or in another change, at the same step is
+/// that step again, and waits for ops as it did.
+#[test]
+fn another_version_or_another_change_at_the_same_step_is_judged_as_the_step() {
+    let was = marker("network");
+    for now in [
+        was.replace("v1.0.2", "v1.0.3"),
+        was.replace("t060000-upgrade", "t070000-upgrade"),
+    ] {
+        assert_ne!(was, now);
+        let report = judge(built(&was, REASON), built(&now, REASON));
+        let step = report
+            .verdicts
+            .iter()
+            .find(|v| v.change == "component lab/agent-substrate at step network of its upgrade")
+            .unwrap_or_else(|| panic!("the step is judged: {:#?}", report.verdicts));
+        assert!(
+            matches!(&step.outcome, Outcome::Needs { from } if from.iter().any(|r| r.crew == "ops")),
+            "{step:#?}"
+        );
+        assert!(!report.passed);
+    }
+}
+
 /// A note that changes only a component's reason passes alone.
 #[test]
 fn a_note_that_changes_only_a_reason_passes() {

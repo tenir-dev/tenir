@@ -165,7 +165,9 @@ impl Engine for Asked {
 /// The tick's status, and main's record once what it opened is merged.
 async fn seen(files: &Files, engine: Behind) -> (Status, Snapshot) {
     let dir = TempDir::new().unwrap();
-    let keeper = keeper(files, engine, Checks { pass: true }, dir.path());
+    let mut keeper = keeper(files, engine, Checks { pass: true }, dir.path());
+    // A keeper that has just started gives a step for models its time again.
+    keeper.apply_within = std::time::Duration::ZERO;
     let status = keeper.tick().await;
     if matches!(status, Status::Opened { .. }) {
         let merged = keeper.tick().await;
@@ -330,15 +332,15 @@ async fn a_removal_that_takes_long_is_never_said_to_be_kept() {
             .map(|o| (o.id.as_str(), o.summary.as_str(), o.cost.as_str()))
             .collect();
         let wait = format!(
-            "New tasks and agents, and Tenir's own upgrade, wait for as long as something holds the removal, such as a finalizer on an object that is left. Only a new install brings {component} back."
+            "Nothing else for models changes for as long as something holds the removal, such as a finalizer on an object that is left. Only a new install brings {component} back."
         );
         assert_eq!(
             options,
             [
                 (
                     "retry",
-                    "Ask again if it is not over in 30 minutes.",
-                    "Until then new tasks and agents, and Tenir's own upgrade, wait."
+                    "Ask again if it is not over in 0 minutes.",
+                    "Until then nothing else for models changes."
                 ),
                 ("wait", "Go on without asking again.", wait.as_str()),
             ]
@@ -346,10 +348,19 @@ async fn a_removal_that_takes_long_is_never_said_to_be_kept() {
         assert_eq!(
             decision.fallback,
             format!(
-                "The platform waits as after wait, and Tenir takes the question back once the removal is over. Only a new install brings {component} back."
+                "What models run on waits as after wait, and Tenir takes the question back once the removal is over. Only a new install brings {component} back."
             )
         );
     }
+    // The door's own objects may be gone while its routes are not.
+    let decision = question("model-door", behind("tenir-models")).await;
+    let version = version_of("model-door");
+    assert_eq!(
+        decision.question,
+        format!(
+            "The removal of model-door {version} ends once Argo CD has deleted its routes, and the application tenir-models, which has them, is not in sync: tenir-models is Degraded. Its files have left the record, so no answer keeps it."
+        )
+    );
     // One whose files stay until its removal has ended is kept as it was.
     let decision = question("ax", behind("tenir-system")).await;
     assert_eq!(decision.fallback, "ax stays as it is.");

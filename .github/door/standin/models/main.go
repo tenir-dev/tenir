@@ -148,6 +148,31 @@ func refused(what string, a answer, code int, kind string, words ...string) {
 	check(ok, "%s: %d %s (%v)", what, a.code, strings.TrimSpace(a.body), a.err)
 }
 
+// streamsToRouters is how many streams the door opened to the routers.
+func (w *world) streamsToRouters() int64 {
+	var all int64
+	for _, v := range w.versions {
+		all += v.router.streams.Load()
+	}
+	return all
+}
+
+// atTheDoor sends a call that the door answers by itself, and checks that
+// answer and that no router heard of it.
+func (w *world) atTheDoor(what string, c call, code int, kind string, words ...string) {
+	before := w.streamsToRouters()
+	refused(what, w.send(c), code, kind, words...)
+	w.unheard(what, before)
+}
+
+func (w *world) unheard(what string, before int64) {
+	// The door holds its reply until a stream that opened is answered, so the
+	// count is there by now. The pause is for a stream that fails.
+	time.Sleep(50 * time.Millisecond)
+	opened := w.streamsToRouters() - before
+	check(opened == 0, "%s: no router hears of it: %d streams", what, opened)
+}
+
 // longPrompt is how many bytes about 100,000 tokens are.
 const longPrompt = 500_000
 
@@ -382,28 +407,36 @@ func (w *world) asRendered(e *envoy, f *files) {
 
 	// Tokens.
 	sub := "system:serviceaccount:support-apps:assistant"
-	refused("no token", w.send(call{path: chatPath}), 401, "invalid_token", audience)
-	refused("not a token", w.send(call{path: chatPath, token: "nonsense"}), 401, "invalid_token", "Authorization: Bearer")
-	refused("a token that ended", w.send(call{path: chatPath, token: w.token(w.key, sub, audience, -time.Minute*5)}), 401, "invalid_token")
-	refused("a token for another audience", w.send(call{path: chatPath, token: w.token(w.key, sub, "https://kubernetes.default.svc", time.Hour)}), 401, "invalid_token", audience)
-	refused("a token somebody else signed", w.send(call{path: chatPath, token: w.token(w.stranger, sub, audience, time.Hour)}), 401, "invalid_token")
-	refused("a token in the query", w.send(call{path: chatPath + "?access_token=" + caller}), 401, "invalid_token")
+	w.atTheDoor("no token", call{path: chatPath}, 401, "invalid_token", audience)
+	w.atTheDoor("not a token", call{path: chatPath, token: "nonsense"}, 401, "invalid_token", "Authorization: Bearer")
+	w.atTheDoor("a token that ended", call{path: chatPath, token: w.token(w.key, sub, audience, -time.Minute*5)}, 401, "invalid_token")
+	w.atTheDoor("a token for another audience", call{path: chatPath, token: w.token(w.key, sub, "https://kubernetes.default.svc", time.Hour)}, 401, "invalid_token", audience)
+	w.atTheDoor("a token somebody else signed", call{path: chatPath, token: w.token(w.stranger, sub, audience, time.Hour)}, 401, "invalid_token")
+	w.atTheDoor("a token in the query", call{path: chatPath + "?access_token=" + caller}, 401, "invalid_token")
 
 	// Callers.
-	refused("a caller the model does not name", w.send(call{path: chatPath, token: w.pod("elsewhere", "batch-job")}), 403, "caller_not_allowed",
+	w.atTheDoor("a caller the model does not name", call{path: chatPath, token: w.pod("elsewhere", "batch-job")}, 403, "caller_not_allowed",
 		"system:serviceaccount:elsewhere:batch-job", "Ask the team support")
-	refused("the same account of another namespace", w.send(call{path: chatPath, token: w.pod("helpdesk", "assistant")}), 403, "caller_not_allowed")
-	refused("the same, for the list of models", w.send(call{path: assistant + "/v1/models", token: w.pod("elsewhere", "batch-job"), method: http.MethodGet}), 403, "caller_not_allowed")
+	// Its prompt is longer than a stream's window, so the reply comes before
+	// all of it was sent.
+	w.atTheDoor("the same, with a long prompt", call{path: chatPath, token: w.pod("elsewhere", "batch-job"), client: w.client2, long: longPrompt}, 403, "caller_not_allowed")
+	w.atTheDoor("the same account of another namespace", call{path: chatPath, token: w.pod("helpdesk", "assistant")}, 403, "caller_not_allowed")
+	w.atTheDoor("the same, for the list of models", call{path: assistant + "/v1/models", token: w.pod("elsewhere", "batch-job"), method: http.MethodGet}, 403, "caller_not_allowed")
 
 	// Models and paths that are not there.
-	refused("a model nobody knows", w.send(call{path: "/support/nothing/v1/chat/completions", token: caller}), 404, "model_not_found", "the name is wrong, or the model was retired")
-	refused("a model still being proven", w.send(call{path: "/support/triage/v1/chat/completions", token: caller}), 404, "model_being_proven", "still being proven")
+	w.atTheDoor("a model nobody knows", call{path: "/support/nothing/v1/chat/completions", token: caller}, 404, "model_not_found", "the name is wrong, or the model was retired")
+	w.atTheDoor("a model still being proven", call{path: "/support/triage/v1/chat/completions", token: caller}, 404, "model_being_proven", "still being proven")
 	for _, path := range []string{"/v1/embeddings", "/metrics", "/tokenize", "/v1/chat/completions/x", "/v1/load_lora_adapter", "", "/v1/../metrics"} {
-		refused("another path of the server, "+path, w.send(call{path: assistant + path, token: caller}), 404, "unknown_path", "/v1/chat/completions")
+		w.atTheDoor("another path of the server, "+path, call{path: assistant + path, token: caller}, 404, "unknown_path", "/v1/chat/completions")
 	}
-	refused("an escaped slash", w.send(call{path: assistant + "/v1%2Fchat/completions", token: caller}), 400, "request_refused", "no escaped slash")
-	refused("an upgrade to another protocol", w.send(call{path: chatPath, token: caller, headers: map[string]string{"connection": "upgrade", "upgrade": "websocket"}}),
+	w.atTheDoor("an escaped slash", call{path: assistant + "/v1%2Fchat/completions", token: caller}, 400, "request_refused", "no escaped slash")
+	w.atTheDoor("an upgrade to another protocol", call{path: chatPath, token: caller, headers: map[string]string{"connection": "upgrade", "upgrade": "websocket"}},
 		403, "request_refused", "no Upgrade header")
+	opened := w.streamsToRouters()
+	// Envoy closes the connection as it answers, which may reach the caller first.
+	a = w.send(call{path: chatPath, token: caller, headers: map[string]string{"x-large": strings.Repeat("a", 100_000)}})
+	check(a.code == http.StatusRequestHeaderFieldsTooLarge || a.err != nil, "headers that are too large are refused: %d (%v)", a.code, a.err)
+	w.unheard("headers that are too large", opened)
 
 	// The proof's path.
 	proof := w.pod("tenir-models-support", "tenir-proof")
@@ -411,9 +444,9 @@ func (w *world) asRendered(e *envoy, f *files) {
 	a = w.send(call{path: proven, token: proof, headers: map[string]string{"tenir-class": "chat"}})
 	check(a.code == 200 && a.reached.Version == triage.id && a.reached.Path == "/v1/chat/completions" && a.reached.Headers["x-llm-d-inference-objective"] == "triage-9667cf89-chat",
 		"the proof reaches the version being proven: %d %s", a.code, a.reached.Version)
-	refused("a caller of the model on the proof's path", w.send(call{path: proven, token: caller}), 403, "caller_not_allowed", "Only the proof of version 9667cf89", "/support/triage/v1")
-	refused("the proof on the callers' path", w.send(call{path: chatPath, token: proof}), 403, "caller_not_allowed")
-	refused("a proof's path of a version that serves", w.send(call{path: assistant + "@" + newer.id + "/v1/chat/completions", token: proof}), 404, "model_not_found")
+	w.atTheDoor("a caller of the model on the proof's path", call{path: proven, token: caller}, 403, "caller_not_allowed", "Only the proof of version 9667cf89", "/support/triage/v1")
+	w.atTheDoor("the proof on the callers' path", call{path: chatPath, token: proof}, 403, "caller_not_allowed")
+	w.atTheDoor("a proof's path of a version that serves", call{path: assistant + "@" + newer.id + "/v1/chat/completions", token: proof}, 404, "model_not_found")
 
 	// The split, and the router of the version that answers.
 	olderBefore, newerBefore := older.router.count(), newer.router.count()
@@ -450,8 +483,10 @@ func (w *world) asRendered(e *envoy, f *files) {
 	}
 	older.pods[1].stop()
 	newer.pods[1].stop()
+	heard := older.router.heard.Load() + newer.router.heard.Load()
 	a = w.send(chat)
 	refused("no pod takes a connection", a, 503, "no_pod_ready", "Send the request again")
+	check(older.router.heard.Load()+newer.router.heard.Load() == heard+1, "and the router that was asked about it hears how it ended")
 	check(a.header.Get("retry-after") == "5", "and it says when to come back: %q", a.header.Get("retry-after"))
 	for _, p := range append(older.pods, newer.pods...) {
 		if err := p.start(); err != nil {
@@ -837,10 +872,32 @@ func (w *world) variants() []variant {
 	onRouters := func(change func(object)) func(*files) {
 		return func(f *files) { f.each("/router", change) }
 	}
-	return []variant{
+	variants := []variant{
+		{
+			name:   "without making the question for a request alone",
+			change: func(f *files) { f.asker()["typed_config"] = f.question() },
+			holds: func(name string) {
+				settle()
+				for _, one := range []struct {
+					what string
+					call call
+					code int
+					kind string
+				}{
+					{"an account that the model does not name", call{path: chatPath, token: w.pod("elsewhere", "batch-job")}, 403, "caller_not_allowed"},
+					{"no token", call{path: chatPath}, 401, "invalid_token"},
+					{"an upgrade to another protocol", call{path: chatPath, token: caller, headers: map[string]string{"connection": "upgrade", "upgrade": "websocket"}}, 403, "request_refused"},
+				} {
+					before := w.streamsToRouters()
+					refused(name+", "+one.what+" is refused all the same", w.send(one.call), one.code, one.kind)
+					opened := w.streamsToRouters() - before
+					check(opened == 1, "%s, and a router hears of %s: %d streams", name, one.what, opened)
+				}
+			},
+		},
 		{
 			name:   "without the metadata the router may send",
-			change: func(f *files) { remove(f.filter("ask_router"), "metadata_options") },
+			change: func(f *files) { remove(f.question(), "metadata_options") },
 			holds: func(name string) {
 				settle()
 				pods := tally(w.many(200, chat), byPod)
@@ -849,7 +906,7 @@ func (w *world) variants() []variant {
 		},
 		{
 			name:   "without the fallback when the router does not answer",
-			change: func(f *files) { remove(f.filter("ask_router"), "failure_mode_allow") },
+			change: func(f *files) { remove(f.question(), "failure_mode_allow") },
 			holds: func(name string) {
 				settle()
 				for _, v := range []*version{older, newer} {
@@ -865,7 +922,7 @@ func (w *world) variants() []variant {
 		},
 		{
 			name:   "without the list of what the router is shown",
-			change: func(f *files) { remove(f.filter("ask_router"), "forward_rules") },
+			change: func(f *files) { remove(f.question(), "forward_rules") },
 			holds: func(name string) {
 				settle()
 				c := chat
@@ -894,7 +951,7 @@ func (w *world) variants() []variant {
 		},
 		{
 			name:   "without keeping the route",
-			change: func(f *files) { remove(f.filter("ask_router"), "route_cache_action") },
+			change: func(f *files) { remove(f.question(), "route_cache_action") },
 			holds: func(name string) {
 				settle()
 				w.routers(func(r *router) { r.reclass = "another" })
@@ -1007,11 +1064,30 @@ func (w *world) variants() []variant {
 			change: func(*files) {},
 			before: func() { _ = w.keys.Close() },
 			holds: func(name string) {
-				a := w.send(chat)
-				refused(name, a, 503, "tokens_not_checked", "cannot check tokens")
+				w.atTheDoor(name, chat, 503, "tokens_not_checked", "cannot check tokens")
 				code, _ := w.status("/keys/pod")
 				check(code != 200, "%s, the status listener says so (%d)", name, code)
 			},
 		},
 	}
+	if w.native != "" {
+		return variants
+	}
+	// Outside a container the files say nothing of its memory. The keys are
+	// gone after the last of the others, so this comes before it.
+	last := len(variants) - 1
+	return slices.Insert(variants, last, variant{
+		name: "with a door that is short of memory",
+		change: func(f *files) {
+			for _, action := range at(f.bootstrap, "overload_manager", "actions").([]any) {
+				if action.(object)["name"] == "envoy.overload_actions.stop_accepting_requests" {
+					at(action, "triggers", 0, "threshold").(object)["value"] = 0.0
+				}
+			}
+		},
+		holds: func(name string) {
+			eventually(5*time.Second, func() bool { return w.send(chat).code == http.StatusServiceUnavailable })
+			w.atTheDoor(name, chat, 503, "door_overloaded", "short of memory")
+		},
+	})
 }

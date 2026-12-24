@@ -1939,9 +1939,17 @@ fn models_have_a_project_and_an_application_once_kserve_is_installed() {
         ("inference.networking.k8s.io", &["inferencepools"]),
         ("keda.sh", &["scaledobjects"]),
         ("llm-d.ai", &["inferenceobjectives"]),
+        // Whoever uses a KServe that is not Tenir's loses what it serves when
+        // it goes, so Tenir names both kinds before it says that ops may
+        // remove it. It lists `inferenceservices` for that alone, and asks
+        // for their names and never their spec.
         (
             "serving.kserve.io",
-            &["llminferenceserviceconfigs", "llminferenceservices"],
+            &[
+                "inferenceservices",
+                "llminferenceserviceconfigs",
+                "llminferenceservices",
+            ],
         ),
     ] {
         assert_eq!(
@@ -1955,6 +1963,16 @@ fn models_have_a_project_and_an_application_once_kserve_is_installed() {
         );
     }
 
+    // Neither platform has a task or an agent, so there is no apps/ to read.
+    // Once a model can run beside that, its path is one that is always there.
+    let source = |tree: &Generated| {
+        let applications = objects(tree, files[1]);
+        object(&applications, "Application", "tenir-apps")["spec"]["source"].clone()
+    };
+    assert_eq!(source(&before)["path"], "platform/lab/apps");
+    assert_eq!(source(&tree)["path"], "platform/lab");
+    assert_eq!(source(&tree)["directory"]["include"], "apps/**");
+
     // Nothing else of the three files changes.
     let without = |objects: Vec<Value>| -> Vec<Value> {
         objects
@@ -1962,7 +1980,7 @@ fn models_have_a_project_and_an_application_once_kserve_is_installed() {
             .filter(|o| {
                 !matches!(
                     o["metadata"]["name"].as_str(),
-                    Some("tenir-models" | "tenir-keeper-pin" | "tenir-reader")
+                    Some("tenir-models" | "tenir-apps" | "tenir-keeper-pin" | "tenir-reader")
                 ) || o["kind"].as_str().is_some_and(|k| k.ends_with("Binding"))
             })
             .collect()
@@ -1973,6 +1991,57 @@ fn models_have_a_project_and_an_application_once_kserve_is_installed() {
             without(objects(&before, file)),
             "{file}"
         );
+    }
+}
+
+/// A KServe that the cluster had is no component. The door in front of models
+/// is one, whatever the cluster had, and brings the same three files.
+#[test]
+fn models_have_a_project_and_an_application_on_the_cluster_s_own_kserve() {
+    let of = |models: &str| {
+        let release = env!("CARGO_PKG_VERSION");
+        let platform = format!(
+            "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: {release}\ncomponents:\n\
+             \x20 - name: argo-cd\n    pack: argo-cd\n    version: v3.6.1\n    reason: The cluster has no GitOps engine.\n\
+             \x20   parameters: {{ recordRepository: \"https://github.com/acme/record.git\" }}\n\
+             \x20 - name: tenir\n    pack: tenir\n    version: v{release}\n    reason: Tenir keeps this cluster.\n\
+             \x20   parameters: {{ recordRepository: \"https://github.com/acme/record.git\" }}\n{models}",
+        );
+        let (record, _) = Snapshot::from_files(BTreeMap::from([(
+            "platform/lab/platform.yaml".to_owned(),
+            platform.into_bytes(),
+        )]));
+        let packs = Index::builtin().expect("the packs load");
+        render(&record, &Name::new("lab").unwrap(), &packs, &ArgoCd)
+            .unwrap_or_else(|e| panic!("{e:#?}"))
+    };
+    let door = of(
+        "  - name: model-door\n    pack: model-door\n    version: v1.38.9\n    reason: Models need it.\n",
+    );
+    let kserve = with_kserve(false);
+    let neither = of("");
+    // The door also brings the application of what serves models, and the pack
+    // that stands in for KServe does not.
+    let objects = |tree: &Generated, file: &str| -> Vec<Value> {
+        let mut objects = objects(tree, file);
+        objects.retain(|o| o["metadata"]["name"] != "tenir-serving");
+        for rule in objects.iter_mut().filter_map(|o| o["rules"].as_array_mut()) {
+            for names in rule
+                .iter_mut()
+                .filter_map(|r| r["resourceNames"].as_array_mut())
+            {
+                names.retain(|name| name != "tenir-serving");
+            }
+        }
+        objects
+    };
+    for file in [
+        "platform/lab/system/argo-cd/projects.yaml",
+        "platform/lab/system/argo-cd/applications.yaml",
+        "platform/lab/system/tenir/rbac.yaml",
+    ] {
+        assert_eq!(objects(&door, file), objects(&kserve, file), "{file}");
+        assert_ne!(objects(&door, file), objects(&neither, file), "{file}");
     }
 }
 

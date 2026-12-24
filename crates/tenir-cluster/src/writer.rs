@@ -21,11 +21,13 @@ pub struct Scope {
 }
 
 impl Scope {
-    /// `tenir-system`, and the teams' runs namespaces, `tenir-runs-<team>`.
+    /// `tenir-system`, the teams' runs namespaces, `tenir-runs-<team>`, and
+    /// those of their models, `tenir-models-<team>`, where the keeper starts
+    /// the fetch of a model's files.
     pub fn tenir() -> Self {
         Self {
             namespaces: vec!["tenir-system".into()],
-            prefixes: vec!["tenir-runs-".into()],
+            prefixes: vec!["tenir-runs-".into(), "tenir-models-".into()],
         }
     }
 
@@ -122,6 +124,9 @@ mod tests {
         assert!(scope.allows("tenir-system"));
         assert!(scope.allows("tenir-runs-growth"));
         assert!(!scope.allows("tenir-runs-"));
+        assert!(scope.allows("tenir-models-growth"));
+        assert!(!scope.allows("tenir-models-"));
+        assert!(!scope.allows("tenir-models"));
         assert!(!scope.allows("tenir-install"));
         assert!(!scope.allows("ax-system"));
         assert!(!scope.allows("kube-system"));

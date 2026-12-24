@@ -14,20 +14,30 @@
 //! proposes to remove AX, and one whose last agent retires, the door; Agent
 //! Substrate and the worker pool go when no workload needs them. Components
 //! install in the order of their packs' needs and each pack's steps in its
-//! own order.
+//! own order. What models run on is in `for_models`, and a caller that asks
+//! for a [`Part`] of the plan gets it without the other.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use tenir_packs::index::WORKER_POOL;
 use tenir_packs::mirror::{self, Copy};
-use tenir_packs::needs::{self, AGENT_SUBSTRATE, ARGO_CD, AX, DOOR, Needs};
+use tenir_packs::needs::{self, AGENT_SUBSTRATE, ARGO_CD, AX, DOOR, MODEL_DOOR, Needs, PROMETHEUS};
 use tenir_packs::sizing::worker_pool;
 use tenir_packs::{Index, Pack};
 use tenir_record::charter::{Charter, Pin, RegistryUse, SnapshotStorage, WorkloadType};
 use tenir_record::platform::{Component, Parameter, Phase};
 use tenir_record::workload::{Completeness, WorkloadAllocation};
 use tenir_record::{ChangeClass, Name, Snapshot, UndoKind};
+
+mod for_models;
+
+pub use for_models::{
+    APPLICATIONS as FOR_MODELS, ForModels, NO_STORAGE_CLASS, may_want_models, taken_namespace,
+};
+pub(crate) use for_models::{
+    brings_application, called, has_its_namespace, is_for_models, of_models,
+};
 
 /// The pack parameter that has a failed install Job tried again.
 const TRY_AGAIN: &str = "tryAgain";
@@ -112,6 +122,9 @@ pub struct Inputs {
     /// The issuer of the cluster's service account tokens, which the door
     /// trusts.
     pub issuer: Issuer,
+    /// What the cluster has of what models run on. Nothing in a build that
+    /// serves no model, where a model then needs none of it.
+    pub for_models: Option<ForModels>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -271,6 +284,10 @@ pub struct Plan {
     /// of installing it, and why: what an agent that needs it waits for.
     #[serde(skip)]
     pub held: BTreeMap<String, String>,
+    /// Why no model may be placed, whatever is installed: nothing would
+    /// apply it, or something it runs on is held.
+    #[serde(skip)]
+    pub no_model: Option<String>,
 }
 
 impl Plan {
@@ -279,14 +296,55 @@ impl Plan {
     }
 }
 
+/// Which changes a plan holds. What holds a pack that only models need holds
+/// models alone, so the keeper carries the two parts apart: tasks, agents
+/// and Tenir itself never wait for a change of a models' pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    All,
+    /// Everything but what only models need.
+    Platform,
+    /// What only models need.
+    Models,
+}
+
+impl Part {
+    /// The part that a change of `pack` belongs to.
+    pub fn of(pack: &str) -> Self {
+        if is_for_models(pack) {
+            Self::Models
+        } else {
+            Self::Platform
+        }
+    }
+
+    fn holds(self, pack: &str) -> bool {
+        self == Self::All || self == Self::of(pack)
+    }
+}
+
 /// The plan for `cluster`.
 pub fn plan(record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -> Plan {
-    plan_by(needs::of, record, cluster, packs, inputs)
+    part(Part::All, record, cluster, packs, inputs)
+}
+
+/// The plan for `cluster`, with the changes of `part` alone, and their
+/// images and their words for ops. What the plan holds back, and why, is
+/// that of the whole.
+pub fn part(part: Part, record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -> Plan {
+    let table = match inputs.for_models {
+        // Only a keeper that reads what models run on, as in a build that
+        // serves them, plans it.
+        Some(_) => needs::as_if_models_were_served,
+        None => needs::of,
+    };
+    plan_by(table, part, record, cluster, packs, inputs)
 }
 
 /// The plan, with what each workload type needs read from `table`.
 fn plan_by(
     table: fn(WorkloadType) -> &'static [&'static str],
+    part: Part,
     record: &Snapshot,
     cluster: &Name,
     packs: &Index,
@@ -369,7 +427,10 @@ fn plan_by(
     {
         kinds.insert(WorkloadType::Model);
     }
-    let needs = Needs::by(table, kinds.iter().copied());
+    let mut needs = Needs::by(table, kinds.iter().copied());
+    if charter.must_reuse.prometheus.is_some() {
+        needs = needs.but(PROMETHEUS);
+    }
     let tasks = kinds.contains(&WorkloadType::Task);
     let agents = kinds.contains(&WorkloadType::Agent);
     let mut agent_teams = if may_run(WorkloadType::Agent) {
@@ -402,15 +463,18 @@ fn plan_by(
                 .map(|why| format!("The door's removal waits: {why}")),
         );
     }
+    let mut leaving = removals(table, record, cluster, packs, &needs, inputs, &mut blocked);
+    leaving.retain(|c| part.holds(c.component.pack.as_str()));
     if needs.is_empty() {
         // No workload of any type is left.
+        settings.retain(|s: &Settings| part.holds(s.component.pack.as_str()));
         return Plan {
             summary: settings
                 .iter()
                 .flat_map(|s| settings_words(s, !placed_agents.is_empty()))
                 .collect(),
             settings,
-            components: removals(record, cluster, packs, &needs),
+            components: leaving,
             blocked,
             ..Plan::default()
         };
@@ -560,7 +624,8 @@ fn plan_by(
     if with_door {
         let found = platform.and_then(|p| p.components.iter().find(|c| c.pack.as_str() == "door"));
         let substrate = substrate_namespace(packs, platform);
-        match door_parameters(packs, found, &inputs.issuer, &substrate) {
+        let actor = tenir_packs::render::door::actor_issuer(&substrate);
+        match door_parameters(packs, DOOR, found, &inputs.issuer, Some(&actor)) {
             DoorIssuer::Set(parameters) => {
                 wanted.push(("door", "Agents are served through the door.", parameters));
             }
@@ -576,6 +641,10 @@ fn plan_by(
             }
         }
     }
+    let models = for_models::planned(record, cluster, packs, charter, inputs, &needs);
+    wanted.extend(models.wanted);
+    held.extend(models.held);
+    blocked.extend(models.blocked);
     // Tenir, which every type needs too, comes through here: ops set the
     // keeper up to carry it.
     for name in &inputs.also {
@@ -619,6 +688,9 @@ fn plan_by(
     let mut components = Vec::new();
     let mut declined_before = BTreeMap::new();
     for (pack_name, reason, mut parameters) in wanted {
+        // The door in front of models follows the cluster's issuer as the
+        // agents' door does, and no platform without models has one.
+        let compare = compare || pack_name == MODEL_DOOR;
         let Some(pack) = packs.get(pack_name) else {
             continue;
         };
@@ -711,6 +783,11 @@ fn plan_by(
         if let Some(pin) = pin
             && pin.version != version
         {
+            // A pin of what models run on holds all of it, and the plan has
+            // said so in one sentence.
+            if is_for_models(pack_name) {
+                continue;
+            }
             let until = pin
                 .until
                 .as_ref()
@@ -759,8 +836,10 @@ fn plan_by(
         });
     }
     order(&mut components, packs);
+    components.retain(|c| part.holds(c.component.pack.as_str()));
     // What no workload needs any more comes out, after what is installed.
-    components.extend(removals(record, cluster, packs, &needs));
+    components.extend(leaving);
+    settings.retain(|s: &Settings| part.holds(s.component.pack.as_str()));
     let copies = charter
         .registry()
         .and_then(|registry| registry.mirror())
@@ -801,6 +880,7 @@ fn plan_by(
         blocked,
         declined_before,
         held,
+        no_model: models.no_model,
     }
 }
 
@@ -840,35 +920,37 @@ fn substrate_namespace(packs: &Index, platform: Option<&tenir_record::Platform>)
     .unwrap_or_else(|| "ate-system".to_owned())
 }
 
-/// The door's parameters for the issuer `issuer` of the cluster's service
-/// account tokens, when `found` is the door in `platform.yaml`, if any, and
-/// Agent Substrate runs in `substrate`: the issuer the API server names
-/// when it is not the pack's default, and nothing when it is, so that a
-/// cluster with Kubernetes' own issuer gets the door it always did.
+/// The parameters of `pack`, the agents' door or the one in front of models,
+/// for the issuer `issuer` of the cluster's service account tokens, when
+/// `found` is that door in `platform.yaml`, if any, and `actor` Agent
+/// Substrate's own issuer of actor tokens, where the door takes those too:
+/// the issuer the API server names when it is not the pack's default, and
+/// nothing when it is, so that a cluster with Kubernetes' own issuer gets the
+/// door it always did.
 ///
-/// The issuer is not taken when it cannot be read, or when it is Agent
-/// Substrate's own issuer of actor tokens, since the door tells a pod from
-/// an actor by its token's issuer: a door in place keeps the value it has,
+/// The issuer is not taken when it cannot be read, or when it is that of
+/// actor tokens, since the door tells a pod from an actor by its token's
+/// issuer: a door in place keeps the value it has,
 /// and a new one is not installed, with why. The key relay serves no key
 /// while the API server names another issuer than the door's, so a door
 /// installed on a guess would refuse every pod's token.
 fn door_parameters(
     packs: &Index,
+    pack: &str,
     found: Option<&Component>,
     issuer: &Issuer,
-    substrate: &str,
+    actor: Option<&str>,
 ) -> DoorIssuer {
     let default = packs
-        .get("door")
+        .get(pack)
         .and_then(|pack| pack.parameters.iter().find(|p| p.name == DOOR_ISSUER))
         .and_then(|p| p.default.clone())
         .unwrap_or_else(|| tenir_packs::render::door::DEFAULT_ISSUER.to_owned());
-    let actor = tenir_packs::render::door::actor_issuer(substrate);
     let (refused, said) = match issuer {
         Issuer::Read(read) if *read == default => return DoorIssuer::Set(BTreeMap::new()),
-        Issuer::Read(read) if *read == actor => (
+        Issuer::Read(read) if Some(read.as_str()) == actor => (
             format!(
-                "the cluster's API server names {actor} as the issuer of service account tokens, which is Agent Substrate's own issuer of actor tokens, and the door tells a pod from an actor by the issuer of its token: Tenir does not give the door that issuer"
+                "the cluster's API server names {read} as the issuer of service account tokens, which is Agent Substrate's own issuer of actor tokens, and the door tells a pod from an actor by the issuer of its token: Tenir does not give the door that issuer"
             ),
             true,
         ),
@@ -880,7 +962,8 @@ fn door_parameters(
         }
         Issuer::Unread(why) => (
             format!(
-                "the keeper could not read which issuer the cluster's API server names for service account tokens ({why}), and the door trusts the pod tokens of one issuer alone, so Tenir does not install it on a guess. The keeper reads it again at each tick"
+                "the keeper could not read which issuer the cluster's API server names for service account tokens ({why}), and {} trusts the pod tokens of one issuer alone, so Tenir does not install it on a guess. The keeper reads it again at each tick",
+                the_door(pack)
             ),
             false,
         ),
@@ -895,6 +978,14 @@ fn door_parameters(
             said.then_some(refused),
         ),
         None => DoorIssuer::Held(refused),
+    }
+}
+
+/// Which door `pack` is, in words.
+fn the_door(pack: &str) -> &'static str {
+    match pack {
+        MODEL_DOOR => "the door in front of models",
+        _ => "the door",
     }
 }
 
@@ -918,7 +1009,8 @@ pub fn may_want_door(record: &Snapshot, cluster: &Name) -> bool {
 /// issuer it trusts, when it is not Kubernetes' own, and the one it
 /// trusted before, when an upgrade changes it.
 pub fn issuer_words(planned: &Planned, before: Option<&Component>) -> Option<String> {
-    if planned.component.pack.as_str() != "door" || planned.phase == Phase::Remove {
+    let models = planned.component.pack.as_str() == MODEL_DOOR;
+    if !(models || planned.component.pack.as_str() == DOOR) || planned.phase == Phase::Remove {
         return None;
     }
     let to = planned.component.parameters.get(DOOR_ISSUER);
@@ -931,6 +1023,12 @@ pub fn issuer_words(planned: &Planned, before: Option<&Component>) -> Option<Str
         ),
     };
     match planned.phase {
+        Phase::Install if models => to.map(|_| {
+            format!(
+                "The door in front of models trusts the pod tokens of the issuer {}, which the cluster's API server names in its discovery document for service account tokens, instead of Kubernetes' own default: a pod with a token of that issuer and an account a model lists may call that model.",
+                named(to)
+            )
+        }),
         Phase::Install => to.map(|_| {
             format!(
                 "The door trusts the pod tokens of the issuer {}, which the cluster's API server names in its discovery document for service account tokens, instead of Kubernetes' own default: a pod with a token of that issuer and an account an agent lists may call that agent.",
@@ -938,6 +1036,11 @@ pub fn issuer_words(planned: &Planned, before: Option<&Component>) -> Option<Str
             )
         }),
         _ if to == from => None,
+        _ if models => Some(format!(
+            "The door in front of models trusts the pod tokens of the issuer {}, which the cluster's API server names now, instead of {}: this upgrade changes who may reach the models, as a settings change of its issuer would. Until it merges, the door's key relay serves no key, so no caller reaches a model.",
+            named(to),
+            named(from)
+        )),
         _ => Some(format!(
             "The door trusts the pod tokens of the issuer {}, which the cluster's API server names now, instead of {}: this upgrade changes who may reach the door, as a settings change of its issuer would. Until it merges, the door's key relay serves no key, so no caller with a pod's token reaches an agent, while actors' tokens still verify.",
             named(to),
@@ -985,7 +1088,7 @@ fn compared(pack: &str, agents: bool) -> &'static [&'static str] {
             "agentTeams",
         ],
         "worker-pool" => &["preStopSeconds", "size", "workerCpu", "workerMemory"],
-        "door" => &[DOOR_ISSUER],
+        "door" | "model-door" => &[DOOR_ISSUER],
         _ => &[],
     }
 }
@@ -1308,6 +1411,14 @@ pub(crate) fn settings_words(settings: &Settings, agents: bool) -> Vec<String> {
                         tenir_packs::render::door::DEFAULT_ISSUER
                     ),
                 };
+                if component.pack.as_str() == MODEL_DOOR {
+                    lines.push(format!(
+                        "The door in front of models trusts the pod tokens of the issuer {}, which the cluster's API server names now, instead of {}. Until this change merges, the door's key relay serves no key, since the API server names another issuer than the door's, so no caller reaches a model. Once Argo CD applies the change, the door's pods roll, each draining its requests in flight, and the door verifies the new issuer's tokens.",
+                        issuer(change.to.as_ref()),
+                        issuer(change.from.as_ref())
+                    ));
+                    continue;
+                }
                 lines.push(format!(
                     "The door trusts the pod tokens of the issuer {}, which the cluster's API server names now, instead of {}. Until this change merges, the door's key relay serves no key, since the API server names another issuer than the door's: the door refuses every pod's token, so no caller with a pod's token reaches an agent, while actors' tokens still verify. Once Argo CD applies the change, the door's pods roll, each draining its requests in flight, and the door verifies the new issuer's pod tokens. Agent Substrate's own API server is another matter: it keeps the issuer it wrote into its settings when it was first installed, so it goes on refusing the new issuer's tokens, the session drivers' and the access Job's among them, until its settings are written again, which Tenir does not do; until then new sessions fail.",
                     issuer(change.to.as_ref()),
@@ -1721,8 +1832,19 @@ pub fn rolling_with(
 /// What no workload needs any more, as `needs` says: AX goes with the last
 /// task, the door with the last agent, and Agent Substrate and the worker
 /// pool with the last workload of either, in the order of
-/// [`needs::REMOVED`]. Argo CD stays: it applies the record.
-fn removals(record: &Snapshot, cluster: &Name, packs: &Index, needs: &Needs) -> Vec<Planned> {
+/// [`needs::REMOVED`]. What models run on goes with the last model, each once
+/// nothing on the cluster needs it: `blocked` gains what one waits for. Argo
+/// CD stays: it applies the record. A pack that no type needs by `table` is
+/// left as it is.
+fn removals(
+    table: fn(WorkloadType) -> &'static [&'static str],
+    record: &Snapshot,
+    cluster: &Name,
+    packs: &Index,
+    needs: &Needs,
+    inputs: &Inputs,
+    blocked: &mut Vec<String>,
+) -> Vec<Planned> {
     let Some(platform) = record.platforms.get(cluster) else {
         return Vec::new();
     };
@@ -1742,6 +1864,15 @@ fn removals(record: &Snapshot, cluster: &Name, packs: &Index, needs: &Needs) -> 
         };
         if pack.steps.remove.is_empty() {
             continue;
+        }
+        if is_for_models(pack.name.as_str()) {
+            if !table(WorkloadType::Model).contains(&pack.name.as_str()) {
+                continue;
+            }
+            if let Some(why) = for_models::stays(pack.name.as_str(), platform, inputs) {
+                blocked.extend(why);
+                continue;
+            }
         }
         let mut component = found.clone();
         component.reason = "No workload needs it any more.".into();
@@ -1772,9 +1903,13 @@ fn component_name(pack: &str) -> &str {
     }
 }
 
-/// Packs a component needs come first; otherwise the order of the list.
+/// Packs a component needs come first; otherwise the order of the list,
+/// which is the order that models' packs need.
 fn order(components: &mut [Planned], packs: &Index) {
     let depth = |p: &Planned| -> usize {
+        if is_for_models(p.component.pack.as_str()) {
+            return 1;
+        }
         packs
             .get(p.component.pack.as_str())
             .map(|pack| pack.pin.needs.len())
@@ -1843,6 +1978,16 @@ fn summary(
     lines
 }
 
+/// What the removal `planned` takes from others than Tenir, in words for
+/// ops, when it takes anything.
+pub fn removal_words(planned: &Planned) -> Option<String> {
+    (planned.phase == Phase::Remove && planned.component.pack.as_str() == needs::CERT_MANAGER)
+        .then(|| {
+            "Nothing renews a certificate on this cluster once cert-manager is gone, whoever asked for it: a Certificate that someone else made keeps its Secret, and that Secret runs out. Tenir does not look for them. `kubectl get certificates --all-namespaces` lists them."
+                .to_owned()
+        })
+}
+
 /// The rights a pack's component brings, in words for ops.
 pub(crate) fn privileges(pack: &Pack, component: &Component) -> Vec<String> {
     match pack.name.as_str() {
@@ -1871,6 +2016,24 @@ pub(crate) fn privileges(pack: &Pack, component: &Component) -> Vec<String> {
             "AX's server reads Secrets in every namespace, as upstream's manifests ask.".into(),
         ],
         "argo-cd" => vec!["Argo CD applies system/ with cluster-wide rights.".into()],
+        "cert-manager" => vec![
+            "cert-manager reads and writes every Secret on the cluster, so whoever controls it can take over the cluster. It makes the certificates of KServe's webhook and of the door in front of models, and of anyone else who asks it for one.".into(),
+            "Where a cert-manager that was removed left its kinds behind, this one replaces them with its own, and looks after the certificates that they still hold.".into(),
+        ],
+        "model-door" => {
+            let mut lines = vec![
+                "Its Envoy is the one way to every model: it verifies each caller's token and lets through only the accounts that the model lists. Its pods have no right in Kubernetes.".to_owned(),
+            ];
+            if let Some(Parameter::Text(issuer)) = component.parameters.get(DOOR_ISSUER) {
+                lines.push(format!(
+                    "It trusts the pod tokens of the issuer {issuer}, which the cluster's API server names in its discovery document, instead of Kubernetes' own default."
+                ));
+            }
+            lines
+        }
+        "prometheus" => vec![
+            "Prometheus finds pods only in the namespaces that hold models and in that of their door, and keeps their numbers for 15 days on a volume of 10Gi.".into(),
+        ],
         "kserve" => vec![
             "KServe's controller reads every Secret on the cluster, so whoever controls it can take over the cluster. It writes only in the namespaces that hold models.".into(),
             "Once it is installed, Argo CD applies models/ through a project of its own, only in those namespaces, and the keeper reads the kinds a model is served with and pins that application.".into(),
@@ -1937,6 +2100,7 @@ mod tests {
             registry_endpoints: Vec::new(),
             registry_read: false,
             issuer: Issuer::default(),
+            for_models: None,
         }
     }
 
@@ -1955,7 +2119,14 @@ mod tests {
         let mut record = record(&[WorkloadType::Agent]);
         record.workloads.clear();
         let planned = |record: &Snapshot| {
-            let plan = plan_by(agents_need_nothing, record, &lab(), &packs, &inputs());
+            let plan = plan_by(
+                agents_need_nothing,
+                Part::All,
+                record,
+                &lab(),
+                &packs,
+                &inputs(),
+            );
             plan.components
                 .iter()
                 .map(|p| p.component.name.to_string())
@@ -1975,6 +2146,7 @@ mod tests {
         let packs = Index::builtin().unwrap();
         let plan = plan_by(
             agents_need_nothing,
+            Part::All,
             &record(&[WorkloadType::Agent]),
             &lab(),
             &packs,
@@ -2002,7 +2174,14 @@ mod tests {
             .iter()
             .map(|p| p.component.clone())
             .collect();
-        let after = plan_by(agents_need_nothing, &record, &lab(), &packs, &inputs());
+        let after = plan_by(
+            agents_need_nothing,
+            Part::All,
+            &record,
+            &lab(),
+            &packs,
+            &inputs(),
+        );
         assert_eq!(
             phases(&after),
             [
@@ -2039,7 +2218,14 @@ mod tests {
         };
         let both = record(&[WorkloadType::Task, WorkloadType::Agent]);
         let tasks = plan(&record(&[WorkloadType::Task]), &lab(), &packs, &inputs());
-        let beside = plan_by(agents_need_nothing, &both, &lab(), &packs, &inputs());
+        let beside = plan_by(
+            agents_need_nothing,
+            Part::All,
+            &both,
+            &lab(),
+            &packs,
+            &inputs(),
+        );
         assert_eq!(size(&beside), size(&tasks));
         assert_ne!(size(&plan(&both, &lab(), &packs, &inputs())), size(&tasks));
         assert!(phases(&beside).iter().all(|(name, _)| *name != "door"));

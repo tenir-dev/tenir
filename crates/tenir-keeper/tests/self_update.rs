@@ -237,6 +237,7 @@ fn keeper(host: LocalHost, packs: Index, image: &str, image_fails: bool) -> Movi
         registry_endpoints: Vec::new(),
         registry_read: false,
         issuer: Default::default(),
+        for_models: None,
     };
     Keeper::new(Name::new("lab").unwrap(), host, source, packs)
         .with(

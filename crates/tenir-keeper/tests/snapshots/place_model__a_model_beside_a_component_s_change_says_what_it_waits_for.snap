@@ -1,0 +1,7 @@
+---
+source: crates/tenir-keeper/tests/place_model.rs
+expression: "said.join(\"\\n\")"
+---
+accepted: Tenir places it on lab after #1, which waits for ops (avery) to approve it
+accepted: Tenir places it on lab after #1, which has just merged
+accepted: Tenir places it on lab after #2, which Tenir has just opened

@@ -44,6 +44,11 @@ pub struct CopyImages {
         value_name = "REPOSITORY"
     )]
     pub image_repository: String,
+    /// The record's charter, such as charter/lab.yaml. When it allows models,
+    /// the images that only models need are copied too. One of them alone,
+    /// the model server, is larger than all the others together.
+    #[arg(long, value_name = "FILE")]
+    pub charter: Option<PathBuf>,
     /// Print each image and where it goes, `from to` on each line, and copy
     /// nothing.
     #[arg(long)]
@@ -132,9 +137,15 @@ fn host(image: &str) -> String {
 /// Every image this release runs, copied into `registry`: each image the
 /// packs pin, then Tenir's own from `repository`, last. The keeper reads
 /// newer releases from the tags Tenir's own image goes under, so it sees
-/// this release only once the others are copied.
-fn release(packs: &Index, registry: &RegistryPath, repository: &str) -> Vec<mirror::Copy> {
-    mirror::release_copies(packs, registry)
+/// this release only once the others are copied. Those that only models need
+/// are among them when `models` says so.
+fn release(
+    packs: &Index,
+    registry: &RegistryPath,
+    repository: &str,
+    models: bool,
+) -> Vec<mirror::Copy> {
+    mirror::release_copies(packs, registry, models)
         .into_iter()
         .chain(mirror::tenir_copy(packs, registry, repository))
         .collect()
@@ -202,10 +213,13 @@ fn size(bytes: u64) -> String {
 /// tag, such as [`mirror::TENIR_REPOSITORY`]. It uses the
 /// credentials `credentials` gives for each registry, and tells `each` how
 /// each image ended. An image that fails does not stop the others. An image
-/// that `layouts` holds is read from there, not from its registry.
+/// that `layouts` holds is read from there, not from its registry. `models`
+/// says whether the charter allows models.
+#[allow(clippy::too_many_arguments)]
 pub async fn copy_release(
     registry: &RegistryPath,
     repository: &str,
+    models: bool,
     credentials: &CredentialSource,
     endpoints: &[Endpoint],
     jobs: usize,
@@ -215,7 +229,7 @@ pub async fn copy_release(
     let packs = super::packs()?;
     let tenir = mirror::tenir_image(&packs, repository);
     let mut report = Report::default();
-    for wanted in release(&packs, registry, repository) {
+    for wanted in release(&packs, registry, repository, models) {
         let started = Instant::now();
         let tag = tag_of(&wanted, tenir.as_deref());
         let done = copy_one(
@@ -308,8 +322,14 @@ pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
             mirror::TENIR_REPOSITORY
         );
     }
+    let charter = args
+        .charter
+        .as_deref()
+        .map(super::preflight::read_charter)
+        .transpose()?;
+    let models = charter.as_ref().is_some_and(super::serves_models);
     if args.list {
-        for copy in release(&super::packs()?, &registry, repository) {
+        for copy in release(&super::packs()?, &registry, repository, models) {
             println!("{} {}", copy.from, copy.to);
         }
         return Ok(ExitCode::SUCCESS);
@@ -326,6 +346,7 @@ pub fn run(args: &CopyImages) -> anyhow::Result<ExitCode> {
     let report = runtime.block_on(copy_release(
         &registry,
         repository,
+        models,
         &credentials,
         &args.endpoint,
         args.jobs,
@@ -394,12 +415,25 @@ mod tests {
     use tenir_packs::mirror;
     use tenir_record::values::RegistryPath;
 
+    /// The images that only models need go before Tenir's own too, which
+    /// stays the last: the keeper finds the release by it.
+    #[test]
+    fn a_charter_that_allows_models_adds_their_images_before_tenir_s_own() {
+        let packs = crate::cmd::packs().expect("the packs");
+        let registry = RegistryPath::parse("localhost:5001/acme").expect("a registry path");
+        let of = |models| release(&packs, &registry, mirror::TENIR_REPOSITORY, models);
+        let (without, with) = (of(false), of(true));
+        assert!(with.len() > without.len());
+        assert!(without.iter().all(|copy| with.contains(copy)));
+        assert_eq!(with.last(), without.last());
+    }
+
     #[test]
     fn tenir_s_own_image_goes_under_the_release_the_keeper_runs_and_the_packs_images_under_none() {
         let packs = crate::cmd::packs().expect("the packs");
         let registry = RegistryPath::parse("localhost:5001/acme").expect("a registry path");
         let tenir = mirror::tenir_image(&packs, mirror::TENIR_REPOSITORY);
-        let copies = release(&packs, &registry, mirror::TENIR_REPOSITORY);
+        let copies = release(&packs, &registry, mirror::TENIR_REPOSITORY, false);
         assert!(copies.len() > 1, "{copies:?}");
         for wanted in &copies {
             let tag = tag_of(wanted, tenir.as_deref());
@@ -435,6 +469,7 @@ mod tests {
         let report = copy_release(
             &registry,
             mirror::TENIR_REPOSITORY,
+            false,
             &credentials,
             &[],
             1,
@@ -450,7 +485,7 @@ mod tests {
         let tenir = mirror::tenir_image(&packs, mirror::TENIR_REPOSITORY).expect("Tenir's image");
         assert_eq!(
             ended.len(),
-            release(&packs, &registry, mirror::TENIR_REPOSITORY).len()
+            release(&packs, &registry, mirror::TENIR_REPOSITORY, false).len()
         );
         let (last, before) = ended.split_last().expect("images");
         assert!(last.starts_with(&format!("{tenir}:")), "{last}");

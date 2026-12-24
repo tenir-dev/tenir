@@ -82,6 +82,44 @@ fn a_revert_to_where_the_change_began_is_judged_by_being_that_revision() {
     assert!(reverting.is_empty(), "{reverting:#?}");
 }
 
+/// A change of what only models need goes on beside AX's, and began earlier.
+#[test]
+fn a_revert_is_judged_so_beside_a_change_of_what_only_models_need() {
+    const EARLIER: &str = "89abcdef0123456789abcdef0123456789abcdef";
+    let beside = |record: &Snapshot| {
+        with_platform(record.files.clone(), &|text| {
+            text.replacen(
+                "components:\n",
+                &format!(
+                    "components:\n  - name: prometheus\n    pack: prometheus\n    version: v98.0.0\n    reason: Models need it.\n    change: {{ phase: remove, step: remove, entry: 20261201t080000-remove-prometheus, from: {EARLIER} }}\n"
+                ),
+                1,
+            )
+        })
+    };
+    let (alone, under_way) = records();
+    let (before, base) = (beside(&alone), beside(&under_way));
+    assert_eq!(
+        base.platforms.values().next().unwrap().components[0]
+            .name
+            .as_str(),
+        "prometheus"
+    );
+    let packs = Index::builtin().unwrap();
+    let earlier = |revision: &str| match revision {
+        START => Some(before.clone()),
+        EARLIER => Some(alone.clone()),
+        _ => None,
+    };
+    let plain = check_change(&base, &before, &packs, &ArgoCd);
+    assert!(
+        !plain.is_empty(),
+        "this release cannot render the old commit"
+    );
+    let reverting = check_change_reverting(&base, &before, &packs, &ArgoCd, &earlier);
+    assert!(reverting.is_empty(), "{reverting:#?}");
+}
+
 #[test]
 fn a_revert_that_differs_by_one_file_or_names_no_revision_is_not_one() {
     let (before, base) = records();

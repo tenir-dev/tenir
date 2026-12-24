@@ -10,6 +10,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use k8s_openapi::api::core::v1::Secret;
+use tenir_record::charter::Charter;
+use tenir_record::values::ModelSource;
 
 use super::hub::NotUsable;
 use super::{Checkpoint, Hub, Refusal, Source, read};
@@ -28,6 +30,21 @@ pub struct Wanted {
     pub revision: String,
     /// The Secret that the charter names for models that ask for a sign-in.
     pub secret: Option<String>,
+}
+
+impl Wanted {
+    /// The model at `source` on Hugging Face, as `charter` lets Tenir read it.
+    pub fn of(source: &ModelSource, charter: &Charter) -> Self {
+        let name = source.as_str().trim_start_matches("hf://");
+        let secret = charter.checkpoints.as_ref();
+        Self {
+            model: name.split(':').next().unwrap_or(name).to_owned(),
+            revision: source.revision().unwrap_or("main").to_owned(),
+            secret: secret
+                .and_then(|c| c.read_secret.as_ref())
+                .map(ToString::to_string),
+        }
+    }
 }
 
 /// A checkpoint that was read.

@@ -353,6 +353,7 @@ pub async fn make(
             volume: inputs.database_volume,
             pool: Some(&worker_pool()),
             needs: Some(&needs()),
+            charter: None,
         },
     )?;
     // The keys' folder: the apps' keys go there next.

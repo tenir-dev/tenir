@@ -178,7 +178,7 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<Ended> {
     };
     let registry = RegistryPath::parse(mirror_path.trim_end_matches('/'))
         .map_err(|e| anyhow::anyhow!("the mirror {mirror_path}: {e}"))?;
-    let mut wanted: Vec<String> = mirror::release_copies(&packs, &registry)
+    let mut wanted: Vec<String> = mirror::release_copies(&packs, &registry, false)
         .into_iter()
         .map(|copy| copy.to)
         .collect();

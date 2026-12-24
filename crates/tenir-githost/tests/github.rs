@@ -118,7 +118,8 @@ async fn pull_request_as(server: &MockServer, conclusion: &str, pull: serde_json
     Mock::given(method("GET"))
         .and(path(format!("{REPO}/pulls/3/reviews")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            { "user": { "login": "avery" }, "state": "APPROVED" },
+            { "user": { "login": "early" }, "state": "APPROVED", "commit_id": "0000000" },
+            { "user": { "login": "avery" }, "state": "APPROVED", "commit_id": "abc123" },
         ])))
         .mount(server)
         .await;
@@ -177,7 +178,7 @@ async fn reads_a_change_with_its_gate_and_approvals() {
     let status = host.change(&three()).await.unwrap();
     assert_eq!(status.state, State::Open);
     assert_eq!(status.head.0, "abc123");
-    assert_eq!(status.approvals, ["avery"]);
+    assert_eq!(status.approvals, ["avery"], "of the head alone");
     assert_eq!(status.paths, ["platform/lab/platform.yaml"]);
     assert_eq!(
         status.gate,
@@ -1845,7 +1846,7 @@ async fn an_approval_on_the_second_page_of_reviews_counts() {
         .and(path(format!("{REPO}/pulls/3/reviews")))
         .and(query_param("page", "2"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            { "user": { "login": "ops-two" }, "state": "APPROVED" },
+            { "user": { "login": "ops-two" }, "state": "APPROVED", "commit_id": "abc123" },
         ])))
         .with_priority(1)
         .mount(&server)
@@ -2722,6 +2723,38 @@ async fn says_whether_main_holds_the_commit_a_change_was_made_on() {
     )
     .await;
     assert!(host.made_on_main(&made("refused")).await.is_err());
+}
+
+/// The status of a pull request has the title of the gate's check alone. The
+/// report says who has to approve, or what is refused.
+#[tokio::test]
+async fn the_gate_s_report_is_read_whole() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let host = github(&server, &dir)
+        .await
+        .expect("openssl makes the app's key");
+    pull_request(&server, "failure").await;
+    let status = host.change(&three()).await.unwrap();
+    let says = |runs: serde_json::Value| {
+        Mock::given(method("GET"))
+            .and(path(format!("{REPO}/commits/abc123/check-runs")))
+            .and(query_param("check_name", "tenir/verify"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "check_runs": runs })))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&server)
+    };
+    let report = "tenir verify: failed: 1 of 1 changes are not allowed yet\n\nchanges:\n  waiting  team growth's first model on lab [team, undo revert]:\n             approval from ops (avery): authority.team is ask";
+    says(failed(11, report)).await;
+    assert_eq!(
+        host.gate_report(&status).await.unwrap().as_deref(),
+        Some(report)
+    );
+    // It passed since, or it runs again.
+    says(passed(12)).await;
+    assert_eq!(host.gate_report(&status).await.unwrap(), None);
+    says(json!([])).await;
+    assert_eq!(host.gate_report(&status).await.unwrap(), None);
 }
 
 /// That main is `behind` commits past the declaration, as GitHub's

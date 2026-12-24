@@ -1,0 +1,5 @@
+---
+source: crates/tenir-keeper/tests/place_model.rs
+expression: says
+---
+placed on lab: its files are there, and Tenir starts its server after #2, which waits for ops (avery) to approve it

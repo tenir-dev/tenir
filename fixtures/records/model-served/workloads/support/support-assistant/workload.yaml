@@ -1,0 +1,23 @@
+# The model of the scenario model-served. Its files are in the claim `files`
+# of the team's models, which the scenario makes as a person would.
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model:
+  source: pvc://files/support-assistant
+  name: support-assistant
+serve:
+  callers: ["pod:support-apps/assistant"]
+traffic:
+  chat:
+    shape: { prompt: 2000, sharedPrefix: 1500, output: 300 }
+    slo: { ttft: 1s, tpot: 50ms, goodput: 99% }
+  documents:
+    shape: { prompt: 4000, output: 500 }
+    slo: { ttft: 5s, tpot: 80ms, goodput: 95% }
+  batch:
+    shape: { prompt: 4000, output: 500 }
+    sheddable: true
+pass: 2 of 3
+allocation: { gpus: { simulated: 1 } }

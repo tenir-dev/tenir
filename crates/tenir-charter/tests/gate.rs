@@ -511,8 +511,8 @@ fn ops_approve_a_version_that_is_fetched_once() {
 #[test]
 fn a_charter_answers_for_the_models_only_when_it_is_the_only_one() {
     let lab = Name::new("lab").unwrap();
-    let judged = |others: bool| {
-        let mut base = models_tree("models-serving");
+    let judged = |others: bool, tree: &str| {
+        let mut base = models_tree(tree);
         if others {
             let mut other = base.charters[&lab].clone();
             other.cluster = Name::new("prod").unwrap();
@@ -522,11 +522,18 @@ fn a_charter_answers_for_the_models_only_when_it_is_the_only_one() {
         head.charters.get_mut(&lab).unwrap().gpus.clear();
         asked(&base, &head, "avery", "charter lab changed")
     };
-    let alone = judged(false);
+    let alone = judged(false, "models-accepted");
     assert!(
         alone[0].starts_with("refused: the change would break what the record accepts"),
         "{alone:#?}"
     );
     // With another, the gate cannot tell which of them the model is held to.
-    assert_eq!(judged(true), ["only ops change the charter"]);
+    let both = judged(true, "models-accepted");
+    assert_eq!(both, ["only ops change the charter"]);
+    // One that is placed is written from the charter of its cluster.
+    let placed = judged(true, "models-serving");
+    assert!(
+        placed[0].contains("gpus no longer describes nvidia-h100-80gb, which its version 5e4673b0 runs on. Ops can keep what the charter says there"),
+        "{placed:#?}"
+    );
 }

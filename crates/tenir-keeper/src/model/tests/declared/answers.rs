@@ -9,7 +9,8 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::model::card::WAITS;
-use crate::model::declared::{FRESH_FOR, WAIT};
+use crate::model::declared::WAIT;
+use crate::model::reading::FRESH_FOR;
 use crate::model::size::choose;
 
 const NAME: &str = "Qwen/Qwen3.6-27B-FP8";
@@ -154,13 +155,6 @@ async fn a_refusal_that_was_mended_does_not_stand_in_an_outage() {
     *there.token.lock().unwrap() = Ok("hf_x".into());
     let nowhere = secret("hf-token").replace("storageClass: standard-rwx, ", "");
     let placed = |charter: &str| files(charter);
-    let unplaced = |charter: &str| {
-        let mut record = files(charter);
-        let platform = PLATFORM.split("models:").next().unwrap();
-        let platform = Some(platform.as_bytes().to_vec());
-        record.insert("platform/lab/platform.yaml".into(), platform);
-        record
-    };
     for (before, after, fake) in [
         (placed(&unnamed), secret("hf-token"), missing()),
         (placed(&secret("hf-token")), secret("hf-other"), missing()),
@@ -231,6 +225,48 @@ async fn a_refusal_that_was_mended_does_not_stand_in_an_outage() {
     desk.restart();
     let status = desk.tick().await;
     assert!(status.starts_with(waits), "{status}");
+}
+
+/// What ops can do about a model that asks for a sign-in changes once the
+/// models are gone whose copies downloaded their own files, and so does what
+/// Tenir says, in an outage too.
+#[tokio::test]
+async fn a_place_for_files_waits_until_no_model_is_placed() {
+    let no_class = WITH_SECRET.replace("storageClass: standard-rwx, ", "");
+    let no_class = charter(&[("authority:", &no_class)]);
+    let there = Fake::with(&[(NAME, gated(), qwen_27b())]);
+    *there.token.lock().unwrap() = Ok("hf_x".into());
+    // Its team retired the one that is placed, and Tenir takes it off next.
+    let mut record = files(&no_class);
+    record.retain(|path, _| !path.starts_with("workloads/support/search/"));
+    let mut desk = Desk::on(&record, there);
+    let change = desk.assistant();
+    let status = desk.tick().await;
+    assert!(
+        status.contains("choose a model whose files are open"),
+        "{status}"
+    );
+    let known = desk.fake.models.lock().unwrap().clone();
+    desk.fake.set(NAME, away());
+    desk.restart();
+    assert!(desk.tick().await.contains("what Tenir last said"));
+    let path = "platform/lab/platform.yaml";
+    let none_placed = unplaced(&no_class)[path].clone().unwrap();
+    let none_placed = String::from_utf8(none_placed).unwrap();
+    desk.on_main(path, &none_placed).await;
+    desk.record
+        .insert(path.to_owned(), Some(none_placed.into_bytes()));
+    desk.restart();
+    let status = desk.tick().await;
+    assert!(status.starts_with("Tenir has not read it yet"), "{status}");
+    *desk.fake.models.lock().unwrap() = known;
+    desk.restart();
+    let status = desk.tick().await;
+    assert!(
+        status.contains("ask ops to name a storage class"),
+        "{status}"
+    );
+    assert_eq!(desk.said(&change).await.len(), 3);
 }
 
 /// A refusal is not said twice where what it rests on changed, and it did

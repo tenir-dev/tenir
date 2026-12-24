@@ -20,6 +20,7 @@ pub mod install;
 pub mod keeper;
 pub mod key_relay;
 pub mod login;
+pub mod model_fetch;
 pub mod on;
 pub mod onboard;
 pub mod person;
@@ -48,6 +49,12 @@ pub fn packs() -> anyhow::Result<Index> {
         let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
         anyhow::anyhow!("the packs in this build are invalid: {}", lines.join("; "))
     })
+}
+
+/// Whether `charter` allows models, in a build that serves them.
+pub fn serves_models(charter: &tenir_record::charter::Charter) -> bool {
+    use tenir_packs::needs::{KSERVE, Needs};
+    Needs::of(charter.may_run.iter().map(|m| m.kind)).contains(KSERVE)
 }
 
 /// A digest cut to its first twelve hex digits; any other version as it is.

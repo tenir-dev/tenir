@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tenir_packs::Index;
 use tenir_packs::model::PackTree;
 use tenir_packs::render::{ArgoCd, Generated, render, render_with, step_objects};
+use tenir_record::class::UndoKind;
 use tenir_record::{Name, Snapshot};
 
 const FOUR: [&str; 4] = ["cert-manager", "kserve", "model-door", "prometheus"];
@@ -193,7 +194,9 @@ fn what_models_run_on_is_in_a_tree_of_its_own() {
         .filter(|p| p.tree == PackTree::Serving)
         .map(|p| p.name.as_str())
         .collect();
-    assert_eq!(serving, tenir_packs::index::MODELS);
+    let mut only = tenir_packs::needs::only_for_models(&index);
+    only.sort_unstable();
+    assert_eq!(serving, only);
     assert_eq!(serving, FOUR);
 
     let tree = with(&FOUR, MODEL);
@@ -334,7 +337,8 @@ fn its_application_applies_its_tree_and_no_other_does() {
         sources,
         [
             same("platform/lab/system", ""),
-            same("platform/lab/apps", ""),
+            // No task and no agent is placed, so there is no apps/.
+            same("platform/lab", "apps/**"),
             same("platform/lab", "serving/**"),
             same("platform/lab", "models/**"),
         ]
@@ -518,10 +522,12 @@ fn a_removal_s_step_takes_the_files_and_leaves_the_application() {
     }
     // What Tenir's other files hold for one of the four goes in the same
     // commit: the models' application with KServe, the door's routes with the
-    // door.
-    let removing = |component: &str| {
+    // door. The models' application stays while the door is there, whose
+    // routes it applies, so the door goes before KServe.
+    let removing = |component: &str, others: &[&'static str]| {
         let change = removal(component);
-        let components = FOUR.map(|c| (c, if c == component { change.as_str() } else { "" }));
+        let mut components: Vec<(&str, &str)> = others.iter().map(|c| (*c, "")).collect();
+        components.push((component, &change));
         rendered(files(&components, ""))
     };
     assert!(
@@ -530,7 +536,12 @@ fn a_removal_s_step_takes_the_files_and_leaves_the_application() {
             .contains(&"tenir-models".to_owned())
     );
     assert!(
-        !applications(&removing("kserve"))
+        !applications(&removing("kserve", &["cert-manager"]))
+            .0
+            .contains(&"tenir-models".to_owned())
+    );
+    assert!(
+        applications(&removing("model-door", &["cert-manager"]))
             .0
             .contains(&"tenir-models".to_owned())
     );
@@ -539,7 +550,10 @@ fn a_removal_s_step_takes_the_files_and_leaves_the_application() {
         [] as [Value; 0]
     );
     assert_eq!(
-        under(&removing("model-door"), "platform/lab/models/door/"),
+        under(
+            &removing("model-door", &["cert-manager", "kserve"]),
+            "platform/lab/models/door/"
+        ),
         [] as [Value; 0]
     );
 }
@@ -653,6 +667,44 @@ fn one_that_waits_for_its_turn_keeps_its_files() {
     assert_eq!(its(&after), its(&before));
 }
 
+/// A release that pins another version comes while one of the four is in the
+/// middle of its change: its files stay as the record holds them for as long
+/// as that change stays as it is, and this release takes no step of it.
+#[test]
+fn one_under_change_to_a_version_of_another_release_keeps_its_files() {
+    let step = |name: &str| {
+        format!("{{ phase: install, step: {name}, entry: install-cert-manager-v1-21-4 }}")
+    };
+    let held = |change: &str| {
+        let mut record = files(&[("cert-manager", change)], "");
+        let tree = rendered(record.clone());
+        record.extend(
+            tree.files
+                .iter()
+                .map(|(path, bytes)| (path.to_string(), bytes.clone())),
+        );
+        let (record, errors) = Snapshot::from_files(record);
+        assert!(errors.is_empty(), "{errors:#?}");
+        (record, tree)
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/cert-manager/pack.yaml");
+    let text =
+        std::fs::read_to_string(root)
+            .unwrap()
+            .replacen("release: v1.21.4", "release: v99.0.0", 1);
+    let next = Index::builtin_with([("cert-manager/pack.yaml".to_owned(), text)]).unwrap();
+    let lab = Name::new("lab").unwrap();
+    let (first, before) = held(&step("cert-manager"));
+    let after =
+        render_with(&first, &first, &lab, &next, &ArgoCd).unwrap_or_else(|e| panic!("{e:#?}"));
+    let its = |tree: &Generated| under(tree, "platform/lab/serving/cert-manager/");
+    assert_ne!(its(&before), Vec::<Value>::new());
+    assert_eq!(its(&after), its(&before));
+    // Its next step is one that this release cannot render.
+    let (second, _) = held(&step("webhook"));
+    assert!(render_with(&second, &first, &lab, &next, &ArgoCd).is_err());
+}
+
 /// A step that runs again leaves its Jobs out of the component's own tree, so
 /// that Argo CD deletes them, and leaves out nothing else.
 #[test]
@@ -680,4 +732,17 @@ fn a_step_s_objects_are_found_in_its_tree() {
     let lab = Name::new("lab").unwrap();
     let objects = step_objects(&tree, &lab, &Name::new("prometheus").unwrap(), step);
     assert!(objects.iter().any(|o| o.kind == "StatefulSet"));
+}
+
+/// A failed step of theirs is undone alone, and never by putting the whole
+/// platform back to the commit that the change began from: the rest of the
+/// platform goes on beside them, and what it did since would go back too.
+#[test]
+fn an_upgrade_of_what_models_run_on_never_goes_back_whole() {
+    for pack in packs().packs().filter(|p| p.tree == PackTree::Serving) {
+        assert!(!pack.steps.upgrade.is_empty(), "{}", pack.name);
+        for step in &pack.steps.upgrade {
+            assert_ne!(step.undo, UndoKind::Revert, "{}: {}", pack.name, step.id);
+        }
+    }
 }

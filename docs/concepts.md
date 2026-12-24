@@ -147,7 +147,9 @@ Every change has a **class**. The charter's `authority` table gives each class o
 | `allocation` | More than the team's share | `ask` |
 | `team` | A team's first workload on the cluster, which brings its namespace, quota and access | `ask` |
 
-One more class has no row: `workload-new-version`, which covers declaring a workload and changing its image, schedule, finish time or reach. It is always its team's to accept, whatever the charter says. A valid charter names every other class.
+One more class has no row: `workload-new-version`, which covers declaring a workload and changing its image, schedule, finish time or reach. It is always its team's to accept, whatever the charter says. A valid charter names every class of the table.
+
+Two more classes are for models: `model-climb`, for a better way to run a model that serves, inside its team's GPUs, once it is proven, and `model-expose`, for a model that callers outside the cluster may reach. This release serves no model yet, so nothing uses them and `tenir init` does not write them. A charter may name them, and [an earlier release then cannot read it](guides/upgrading.md#a-charter-that-names-anything-for-models). Without them, Tenir asks.
 
 ## Workloads
 

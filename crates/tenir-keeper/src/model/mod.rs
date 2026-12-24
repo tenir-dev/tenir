@@ -13,6 +13,10 @@
 //! open declaration ([`reads`]), chooses the GPUs ([`size`]), fills in the
 //! file ([`complete`]) and says it all in its card, or asks for what only
 //! the team knows ([`card`]). [`declared`] does so on every tick.
+//!
+//! Once it is accepted, [`place`] puts it on the platform and [`fetching`]
+//! runs the Job that brings its files into a volume, by the command
+//! [`fetch`]. [`on_cluster`] is what both see of the cluster.
 
 pub mod blanks;
 mod cache;
@@ -20,11 +24,16 @@ pub mod card;
 pub mod complete;
 mod config;
 pub mod declared;
+pub mod fetch;
+pub mod fetching;
 pub mod hub;
 #[cfg(test)]
 mod in_memory;
 pub mod inspect;
 mod known;
+pub mod on_cluster;
+pub mod place;
+mod reading;
 pub mod reads;
 pub mod refusal;
 pub mod size;

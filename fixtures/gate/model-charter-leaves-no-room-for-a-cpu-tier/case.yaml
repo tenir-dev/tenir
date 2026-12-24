@@ -1,0 +1,8 @@
+# A copy keeps the prompts it read in its memory, and the engine needs the rest: no server could be written for it.
+base: models-with-a-cpu-tier
+modelsServed: true
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: gpus", outcome: refused, why: "a copy of version fa78ff25 of growth/answers no room for its cpuTier beside the engine. Ops can give 78Gi or more there, or make this change once its team has retired the model" }
