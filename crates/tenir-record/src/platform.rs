@@ -77,9 +77,10 @@ pub struct Platform {
     /// The models on the platform, each with the versions that run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<PlacedModel>,
-    /// The models that left the platform in the last 30 days, so that their
-    /// callers read at the door that they are gone, instead of nothing. Tenir
-    /// writes a note as it takes a model off, and drops it by itself.
+    /// The models that left the platform, so that their callers read at the
+    /// door that they are gone, instead of nothing. Tenir writes a note as it
+    /// takes a model off. It stays for 30 days, and goes with Tenir's next
+    /// change of a model after that.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_models: Vec<RetiredModel>,
 }
@@ -880,7 +881,8 @@ impl Platform {
     /// `written` are the notes of this same change as it stands in its pull
     /// request, if it is open. They keep their day, and one that was not over
     /// then stays: a change that waits for an approval does not become another
-    /// one at midnight.
+    /// one at midnight. A day that no change of the last 30 days can have is
+    /// not kept.
     pub fn note_retired(&mut self, before: &Platform, today: &Date, written: &[RetiredModel]) {
         let gone = before.models.iter().map(|m| RetiredModel {
             team: m.team.clone(),
@@ -889,6 +891,7 @@ impl Platform {
             retired: written
                 .iter()
                 .find(|w| w.workload() == m.workload() && w.callers == m.callers)
+                .filter(|w| w.retired.as_str() <= today.as_str() && !w.is_over(today))
                 .map_or_else(|| today.clone(), |w| w.retired.clone()),
         });
         let mut notes: Vec<RetiredModel> = before

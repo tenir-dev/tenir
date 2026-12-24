@@ -182,6 +182,15 @@ impl Judge<'_> {
                     "the changelog only grows: an entry is never rewritten, and only a declined one is removed, by ops",
                 ),
             },
+            Subject::PlatformNote { .. }
+                if self.tenirs()
+                    && matches!(&c.change, Change::RetiredModelNoted { cluster, workload, .. }
+                        if self.retires_later(cluster, workload)) =>
+            {
+                refused(
+                    "the model was not retired yet on the day that its note gives: with that day, the note would stay longer than the 30 days it is for",
+                )
+            }
             Subject::PlatformNote { .. } if self.tenirs() => {
                 allowed("Tenir's own notes in platform.yaml")
             }
@@ -380,6 +389,20 @@ impl Judge<'_> {
             }
             _ => false,
         }
+    }
+
+    /// Whether the head's note of the retired model `w` gives a day that is
+    /// still to come. The clocks of Tenir and of the gate may differ by some
+    /// minutes at midnight, so tomorrow is let through.
+    fn retires_later(&self, cluster: &Name, w: &WorkloadRef) -> bool {
+        let tomorrow = self.request.now.as_jiff() + std::time::Duration::from_secs(24 * 60 * 60);
+        let tomorrow = tomorrow.strftime("%Y-%m-%d").to_string();
+        self.head
+            .platforms
+            .get(cluster)
+            .into_iter()
+            .flat_map(|p| &p.retired_models)
+            .any(|r| &r.workload() == w && r.retired.as_str() > tomorrow.as_str())
     }
 
     fn workload(&self, c: &Classified, w: &WorkloadRef) -> Outcome {

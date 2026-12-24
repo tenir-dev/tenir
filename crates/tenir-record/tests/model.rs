@@ -314,6 +314,14 @@ fn a_model_that_goes_leaves_a_note() {
     let mut open = off.clone();
     open.note_retired(&off, &day("2027-01-24"), &notes);
     assert_eq!(open, off);
+    // A day still to come is not kept, nor one more than 30 days ago.
+    for (kept, today) in [("2099-01-01", "2026-12-25"), ("2026-12-24", "2027-02-02")] {
+        let mut odd = notes.clone();
+        odd[0].retired = day(kept);
+        let mut change = later.clone();
+        change.note_retired(&before, &day(today), &odd);
+        assert_eq!(change.retired_models[0].retired, day(today));
+    }
     // Not with other callers than the model has by now.
     let mut other = notes.clone();
     other[0].callers.clear();

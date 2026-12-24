@@ -895,7 +895,7 @@ One of: string.
 | `kind` | `PlatformKind` | yes |  |
 | `models` | list of `PlacedModel` | no | The models on the platform, each with the versions that run. |
 | `release` | string | yes | The Tenir release whose packs the platform follows. |
-| `retiredModels` | list of `RetiredModel` | no | The models that left the platform in the last 30 days, so that their callers read at the door that they are gone, instead of nothing. Tenir writes a note as it takes a model off, and drops it by itself. |
+| `retiredModels` | list of `RetiredModel` | no | The models that left the platform, so that their callers read at the door that they are gone, instead of nothing. Tenir writes a note as it takes a model off. It stays for 30 days, and goes with Tenir's next change of a model after that. |
 | `version` | `Version` | yes |  |
 | `workloads` | list of `Placed` | no | The workloads whose objects are on the platform, each as it was last accepted: a change to a workload file reaches the cluster only when Tenir materialises it here. |
 

@@ -46,7 +46,7 @@
       "type": "string"
     },
     "retiredModels": {
-      "description": "The models that left the platform in the last 30 days, so that their\ncallers read at the door that they are gone, instead of nothing. Tenir\nwrites a note as it takes a model off, and drops it by itself.",
+      "description": "The models that left the platform, so that their callers read at the\ndoor that they are gone, instead of nothing. Tenir writes a note as it\ntakes a model off. It stays for 30 days, and goes with Tenir's next\nchange of a model after that.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/RetiredModel"
