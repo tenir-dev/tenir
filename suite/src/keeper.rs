@@ -35,6 +35,12 @@ pub struct SuiteProbe<'c> {
 }
 
 impl Probe for SuiteProbe<'_> {
+    async fn for_models(
+        &self,
+        asked: &tenir_cluster::for_models::Asked,
+    ) -> Result<tenir_cluster::for_models::Seen, String> {
+        self.kube.for_models(asked).await
+    }
     async fn lease(
         &self,
         namespace: &str,

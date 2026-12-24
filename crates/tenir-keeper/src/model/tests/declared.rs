@@ -886,6 +886,42 @@ async fn what_ops_must_give_is_on_the_card() {
     insta::assert_snapshot!("cards_for_ops", all);
 }
 
+/// The cluster had its own cert-manager and KServe, so Tenir's platform lists
+/// neither. The charter may name its Prometheus too.
+#[tokio::test]
+async fn ops_are_not_asked_for_an_install_that_is_done() {
+    let own = "mustReuse:\n  prometheus: http://prometheus.monitoring.svc:9090";
+    let own = charter(&[("mustReuse:", own)]);
+    for (charter, packs, asked) in [
+        (CHARTER, &["model-door", "prometheus"][..], false),
+        (CHARTER, &["model-door"][..], true),
+        (&own, &["model-door"][..], false),
+        (&own, &[][..], true),
+    ] {
+        let mut components = "components:\n".to_owned();
+        for pack in packs {
+            let _ = writeln!(
+                components,
+                "  - {{ name: {pack}, pack: {pack}, version: v1, reason: Models need it. }}"
+            );
+        }
+        if packs.is_empty() {
+            components = "components: []\n".to_owned();
+        }
+        let mut record = files(charter);
+        record.insert(
+            "platform/lab/platform.yaml".to_owned(),
+            Some(PLATFORM.replace("components: []\n", &components).into()),
+        );
+        let desk = Desk::on(&record, Fake::qwen());
+        let change = desk.assistant();
+        desk.tick().await;
+        let card = desk.only(&change).await;
+        let says = card.contains("approve the install of what serves models");
+        assert_eq!(says, asked, "{packs:?}\n{card}");
+    }
+}
+
 #[tokio::test]
 async fn a_sign_in_that_works_is_on_the_card_only_where_ops_have_more_to_do() {
     let fake = Fake::with(&[(

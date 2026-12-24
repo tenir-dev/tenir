@@ -47,8 +47,10 @@ use super::model_door::{
 };
 use super::{Generated, Marks, RenderError, door, model_fetch, system, yaml};
 use crate::index::Index;
+use crate::needs::{MODEL_DOOR, PROMETHEUS};
 
-/// The pack that runs models. Without it a model renders nothing here.
+/// The pack that runs models. Its images are what a model's router and the
+/// fetch of its files run, on a KServe that the cluster had too.
 pub const PACK: &str = "kserve";
 
 /// Which of a checkpoint's files are fetched: the weights as safetensors,
@@ -334,7 +336,7 @@ pub(super) fn numbers_namespace<'a>(
 /// Whether the platform has Tenir's own Prometheus.
 fn own_prometheus(platform: &Platform) -> bool {
     let mut components = platform.components.iter();
-    components.any(|c| c.pack.as_str() == "prometheus")
+    components.any(|c| c.pack.as_str() == PROMETHEUS)
 }
 
 /// What every object of the models is made with.
@@ -829,13 +831,21 @@ fn checkpoints(model: &PlacedModel, class: &str, size: &Quantity) -> Value {
     })
 }
 
+/// Which of the platform's components are Tenir's own. A KServe that the
+/// cluster had came with its rights, and needs none from Tenir.
+#[derive(Clone, Copy)]
+struct Own {
+    kserve: bool,
+    prometheus: bool,
+}
+
 /// The namespace of a team's models: what may run there, how much of it, and
 /// who may write there.
 fn team_objects(
     team: &Name,
     gpus: &BTreeMap<Name, u32>,
     charter: &Charter,
-    own_prometheus: bool,
+    own: Own,
 ) -> Vec<Value> {
     let namespace = models_namespace(team);
     let managed =
@@ -876,13 +886,6 @@ fn team_objects(
                 "limits.memory": memory(memory_mi + routers * ROUTER_LIMIT_MI),
             } },
         }),
-        json!({
-            "apiVersion": "rbac.authorization.k8s.io/v1",
-            "kind": "RoleBinding",
-            "metadata": metadata("tenir-kserve-models"),
-            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "tenir-kserve-models" },
-            "subjects": [{ "kind": "ServiceAccount", "name": "llmisvc-controller-manager", "namespace": "kserve" }],
-        }),
         // It proves a version by calling it through the door, and has no
         // right in Kubernetes.
         json!({
@@ -892,7 +895,16 @@ fn team_objects(
             "automountServiceAccountToken": false,
         }),
     ];
-    if own_prometheus {
+    if own.kserve {
+        objects.insert(2, json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": metadata("tenir-kserve-models"),
+            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "tenir-kserve-models" },
+            "subjects": [{ "kind": "ServiceAccount", "name": "llmisvc-controller-manager", "namespace": "kserve" }],
+        }));
+    }
+    if own.prometheus {
         // It finds the team's pods with it.
         objects.push(json!({
             "apiVersion": "rbac.authorization.k8s.io/v1",
@@ -905,7 +917,8 @@ fn team_objects(
     objects
 }
 
-/// The files of the platform's models. None without the `kserve` component.
+/// The files of the platform's models. None where the platform has neither
+/// `kserve` nor the door in front of models.
 pub(super) fn render(
     cluster: &Name,
     platform: &Platform,
@@ -915,7 +928,13 @@ pub(super) fn render(
     marks: &dyn Marks,
 ) -> Result<Generated, Vec<RenderError>> {
     let mut generated = Generated::default();
-    if platform.models.is_empty() || !platform.components.iter().any(|c| c.pack.as_str() == PACK) {
+    let has = |pack: &str| platform.components.iter().any(|c| c.pack.as_str() == pack);
+    // On a KServe that the cluster had, the door is what Tenir brought.
+    let own = Own {
+        kserve: has(PACK),
+        prometheus: own_prometheus(platform),
+    };
+    if platform.models.is_empty() || !(own.kserve || has(MODEL_DOOR)) {
         return Ok(generated);
     }
     let file = format!("platform/{cluster}/platform.yaml");
@@ -1027,7 +1046,7 @@ pub(super) fn render(
                 Tree::System,
                 WAVE,
                 format!("{}/models.yaml", models_namespace(team)),
-                team_objects(team, &allocation.gpus, charter, own_prometheus(platform)),
+                team_objects(team, &allocation.gpus, charter, own),
             )),
             _ => errors.push(RenderError::new(
                 format!("charter/{cluster}.yaml: allocations"),

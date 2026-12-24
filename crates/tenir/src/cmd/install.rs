@@ -15,7 +15,9 @@ use std::process::ExitCode;
 
 use anyhow::Context;
 use serde_json::Value;
+use tenir_packs::needs::MODEL_DOOR;
 use tenir_packs::render::{ArgoCd, render_bootstrap};
+use tenir_record::charter::Charter;
 use tenir_record::platform::{Component, Parameter, Platform, PlatformKind};
 use tenir_record::{Name, RecordPath, Snapshot, Version};
 
@@ -68,6 +70,8 @@ pub struct Install {
     /// registry, the keeper reads with that registry's Secret and Tenir's
     /// service accounts name its pull secret, as the record renders them
     /// afterwards. Tenir writes none of them: make them before the keeper.
+    /// When it allows models, the cluster's own Argo CD also gets the project
+    /// and the application that apply them.
     #[arg(long, value_name = "FILE")]
     pub charter: Option<PathBuf>,
     /// The charter's registry, when onboarding has it before the charter
@@ -385,6 +389,18 @@ pub fn uninstall(args: &Install) -> anyhow::Result<String> {
 }
 
 pub fn manifests(args: &Install) -> anyhow::Result<String> {
+    let charter = args
+        .charter
+        .as_deref()
+        .map(super::preflight::read_charter)
+        .transpose()?;
+    let models = charter.as_ref().is_some_and(super::serves_models);
+    manifests_for(args, charter, models)
+}
+
+/// The manifests for `charter`, the one that `args` name, which allows
+/// models when `models` says so.
+fn manifests_for(args: &Install, charter: Option<Charter>, models: bool) -> anyhow::Result<String> {
     let cluster =
         Name::new(args.cluster.as_str()).map_err(|e| anyhow::anyhow!("--cluster: {e}"))?;
     let repository = args
@@ -424,6 +440,18 @@ pub fn manifests(args: &Install) -> anyhow::Result<String> {
         argo,
         "The cluster had no GitOps engine.",
     )?);
+    // Tenir's own Argo CD gets the models' project and application from the
+    // record, once the cluster can serve a model. One that the cluster had
+    // gets them here: with the door in front of models on the platform, the
+    // pack renders them. The door itself comes with the record.
+    if models && args.gitops == Gitops::ArgoCd {
+        components.push(component(
+            MODEL_DOOR,
+            &packs,
+            BTreeMap::new(),
+            "The charter allows models.",
+        )?);
+    }
     let mut record = Snapshot::default();
     record.platforms.insert(
         cluster.clone(),
@@ -439,11 +467,10 @@ pub fn manifests(args: &Install) -> anyhow::Result<String> {
             models: Vec::new(),
         },
     );
-    let registry = match (&args.registry, &args.charter) {
-        (Some(registry), _) => Some(registry.clone()),
-        (None, Some(file)) => super::preflight::read_charter(file)?.registry,
-        (None, None) => None,
-    };
+    let registry = args
+        .registry
+        .clone()
+        .or_else(|| charter.and_then(|charter| charter.registry));
     let tree = render_bootstrap(&record, &cluster, &packs, &ArgoCd, registry.as_ref()).map_err(
         |errors| {
             let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
@@ -459,6 +486,10 @@ pub fn manifests(args: &Install) -> anyhow::Result<String> {
             && !path.to_string().ends_with("/projects.yaml")
             && !path.to_string().ends_with("/applications.yaml");
         if args.gitops == Gitops::ArgoCd && own_argo {
+            continue;
+        }
+        let bootstrap = ["/system/argo-cd/", "/system/tenir/"];
+        if !bootstrap.iter().any(|tree| path.to_string().contains(tree)) {
             continue;
         }
         let text = std::str::from_utf8(bytes).with_context(|| format!("{path}"))?;
@@ -544,5 +575,63 @@ fn priority(kind: &str) -> u8 {
         "AppProject" => 5,
         "Application" => 6,
         _ => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn objects(gitops: Gitops, models: bool) -> Vec<(String, String)> {
+        let args = Install {
+            cluster: "lab".into(),
+            repository: Some("https://git.example.com/acme/record.git".into()),
+            gitops,
+            image: None,
+            registry_endpoint: Vec::new(),
+            registry_read: false,
+            charter: None,
+            registry: None,
+            uninstall: false,
+            apply: false,
+            context: None,
+            kubeconfig: None,
+        };
+        let text = manifests_for(&args, None, models).expect("the manifests");
+        let documents: Vec<Value> = serde_saphyr::from_multiple(&text).expect("YAML");
+        documents
+            .iter()
+            .filter(|d| !d.is_null())
+            .map(|d| {
+                let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+                (text(&d["kind"]), text(&d["metadata"]["name"]))
+            })
+            .collect()
+    }
+
+    /// An Argo CD that the cluster had gets the two applications for models
+    /// with the other two: nothing in the record brings it there.
+    #[test]
+    fn a_reused_argo_cd_gets_the_applications_for_models_when_the_charter_allows_a_model() {
+        let without = objects(Gitops::ArgoCd, false);
+        let with = objects(Gitops::ArgoCd, true);
+        let more: Vec<&(String, String)> = with.iter().filter(|o| !without.contains(o)).collect();
+        let owned = |kind: &str, name: &str| (kind.to_owned(), name.to_owned());
+        assert_eq!(
+            more,
+            [
+                &owned("AppProject", "tenir-serving"),
+                &owned("AppProject", "tenir-models"),
+                &owned("Application", "tenir-serving"),
+                &owned("Application", "tenir-models"),
+            ]
+        );
+        assert_eq!(with.len(), without.len() + 4);
+    }
+
+    /// Tenir's own Argo CD gets it from the record, with KServe.
+    #[test]
+    fn tenir_s_own_argo_cd_is_installed_the_same_whatever_the_charter_allows() {
+        assert_eq!(objects(Gitops::None, true), objects(Gitops::None, false));
     }
 }

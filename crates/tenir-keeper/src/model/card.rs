@@ -11,7 +11,7 @@
 use std::fmt::Write as _;
 
 use tenir_githost::drafted::{MODEL, UNTYPED};
-use tenir_packs::index::MODELS;
+use tenir_packs::needs::{MODEL_DOOR, PROMETHEUS};
 use tenir_packs::render::model_door::AUDIENCE as DOOR;
 use tenir_record::Name;
 use tenir_record::agent::Caller;
@@ -830,7 +830,10 @@ impl Card<'_> {
             self.platform
                 .is_some_and(|p| p.components.iter().any(|c| c.pack.as_str() == pack))
         };
-        if !MODELS.iter().all(|pack| there(pack)) {
+        // The door is Tenir's own on every cluster and goes in after KServe,
+        // which may be the cluster's, as cert-manager and Prometheus may.
+        let numbers = there(PROMETHEUS) || self.charter.must_reuse.prometheus.is_some();
+        if !(there(MODEL_DOOR) && numbers) {
             match self.charter.authority(AuthorityClass::PlatformInstall) {
                 Authority::Alone => {}
                 Authority::Ask => lines.push(

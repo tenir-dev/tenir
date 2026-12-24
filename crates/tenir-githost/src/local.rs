@@ -148,6 +148,9 @@ impl LocalHost {
         let bare = root.join("record.git");
         std::fs::create_dir_all(&bare)?;
         run(&bare, &["init", "-q", "--bare", "--initial-branch", MAIN])?;
+        // A push starts a clean-up in the background, which moves objects while
+        // a clone of the same folder reads them.
+        run(&bare, &["config", "receive.autogc", "false"])?;
         let seed = root.join("seed");
         std::fs::create_dir_all(&seed)?;
         run(&seed, &["init", "-q", "--initial-branch", MAIN])?;

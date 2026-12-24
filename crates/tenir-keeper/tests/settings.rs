@@ -55,6 +55,7 @@ fn inputs() -> Inputs {
         registry_endpoints: Vec::new(),
         registry_read: false,
         issuer: Default::default(),
+        for_models: None,
     }
 }
 
@@ -460,14 +461,15 @@ fn shown(keeper: &Keeps, branch: &str, path: &str) -> String {
 /// Ticks until the keeper opens a pull request, and gives its title. Its
 /// own pull requests merge, since the gate passes them.
 async fn next_opened(keeper: &Keeps<impl Checker + Sync>) -> String {
+    let mut last = None;
     for _ in 0..12 {
         match keeper.tick().await {
             Status::Opened { title, .. } => return title,
             Status::Failed { error } => panic!("{error}"),
-            _ => {}
+            status => last = Some(status),
         }
     }
-    panic!("nothing opened: {:#?}", open(keeper).await);
+    panic!("nothing opened: {last:?}, {:#?}", open(keeper).await);
 }
 
 /// A person's commit on main: what `files` change, merged at once.
@@ -2201,6 +2203,12 @@ impl Probe for Cluster {
             images: Vec::new(),
             pre_stop_sleeps: BTreeMap::from([("worker".into(), 150)]),
         }))
+    }
+    async fn for_models(
+        &self,
+        _: &tenir_cluster::for_models::Asked,
+    ) -> Result<tenir_cluster::for_models::Seen, String> {
+        Err("no model is planned here".into())
     }
     async fn missing_crds(&self, _: &[String]) -> Result<Vec<String>, String> {
         Ok(Vec::new())
@@ -5087,6 +5095,64 @@ async fn a_held_pull_request_is_closed_and_opened_again_from_main_once_tenir_s_r
         shown(&keeper, &again.change.branch, "platform/lab/platform.yaml")
             .contains(&format!("tenir:{next}@")),
         "made on main as the release left it"
+    );
+}
+
+/// A step of a pack that only models need is under way beside it, which the
+/// pool's change does not wait for. Its merge waits for the drivers all the
+/// same.
+#[tokio::test]
+async fn a_held_pull_request_waits_for_the_drivers_while_a_change_for_models_is_under_way() {
+    let dir = TempDir::new().unwrap();
+    let checks = Checks::default();
+    let mut files = with_a_placed_agent(record(all, false, built_for_all));
+    let platform = "platform/lab/platform.yaml";
+    let text = String::from_utf8(files[platform].clone().unwrap()).unwrap();
+    let packs = Index::builtin().unwrap();
+    let version = packs.get("cert-manager").unwrap().pin.version();
+    let with = text.replacen(
+        "components:\n",
+        &format!(
+            "components:\n- name: cert-manager\n  pack: cert-manager\n  version: {version}\n  reason: Models need it.\n  change: {{ phase: install, step: cert-manager, entry: install-cert-manager }}\n"
+        ),
+        1,
+    );
+    assert_ne!(with, text);
+    files.insert(platform.into(), Some(with.into_bytes()));
+    let (record, errors) = Snapshot::from_files(
+        files
+            .iter()
+            .filter_map(|(path, bytes)| Some((path.clone(), bytes.clone()?)))
+            .collect(),
+    );
+    assert!(errors.is_empty(), "{errors:#?}");
+    for (path, bytes) in
+        tenir_keeper::execute::platform_files(&record, &lab(), &packs, &record.platforms[&lab()])
+            .unwrap()
+    {
+        files.insert(path, bytes);
+    }
+    let keeper = keeper_with(
+        &dir,
+        &files,
+        Some(Running::default()),
+        checks.clone(),
+        Applies::default(),
+    );
+    assert_eq!(
+        next_opened(&keeper).await,
+        "Change tenir-workers's settings: the pause step"
+    );
+    let held = titled(&keeper, "Change tenir-workers's settings: the pause step").await;
+    checks.driver_down(
+        "growth",
+        "Lease tenir-runs-growth/tenir-session-driver has no holder: no replica leads",
+    );
+    let said = never_merges(&keeper, &held, 4).await;
+    assert!(
+        said.iter()
+            .all(|s| matches!(s, Status::AwaitingDrivers { .. })),
+        "{said:#?}"
     );
 }
 
