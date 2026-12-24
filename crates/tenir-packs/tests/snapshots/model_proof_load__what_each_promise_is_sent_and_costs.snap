@@ -1,0 +1,31 @@
+---
+source: crates/tenir-packs/tests/model_proof_load.rs
+expression: table
+---
+class          stages  the lowest stage                        in flight  the last stage                          the whole time  GPU-hours
+a short promise
+  a            7       100 in 128s, 46.9/min                   1.0        3000 in 60s, 3000.0/min                 0h 11m          0.20
+a long promise
+  a            5       120 in 2160s, 3.3/min                   23.9       1912 in 2151s, 53.3/min                 3h 37m          3.63
+an answer of a minute
+  a            8       100 in 1800s, 3.3/min                   3.3        2134 in 301s, 425.4/min                 1h 29m          1.49
+a thousand answers a minute
+  a            2       1000 in 60s, 1000.0/min                 1.0        2000 in 60s, 2000.0/min                 0h 03m          0.05
+a strict promise
+  a            7       1000 in 1280s, 46.9/min                 1.0        3000 in 60s, 3000.0/min                 0h 47m          0.78
+a promise without a miss
+  a            7       1000 in 1280s, 46.9/min                 1.0        3000 in 60s, 3000.0/min                 0h 47m          0.78
+a conversation with long pauses
+  a            5       104 in 1801s in 13 talks, 3.5/min       0.8        1664 in 1801s in 208 talks, 55.4/min    2h 33m          2.56
+short answers beside long ones
+  short        2       1000 in 60s, 1000.0/min                 1.0        2000 in 60s, 2000.0/min                 0h 03m          0.05
+  long         8       100 in 1800s, 3.3/min                   3.3        2134 in 301s, 425.4/min                 1h 29m          1.49
++ short        1       3000 in 1800s, 100.0/min                0.1        the same                                0h 31m          0.53
++ long         1       101 in 1818s, 3.3/min                   3.3        the same                                0h 31m          0.53
+three classes
+  chat         5       104 in 588s in 13 talks, 10.6/min       2.4        1664 in 588s in 208 talks, 169.8/min    0h 52m          0.88
+  documents    8       100 in 1800s, 3.3/min                   1.6        1032 in 146s, 424.1/min                 1h 13m          1.23
+  batch        1       100 in 1452s, 4.1/min                   -          the same                                0h 24m          0.42
++ chat         1       320 in 1809s in 40 talks, 10.6/min      2.4        the same                                0h 31m          0.52
++ documents    1       101 in 1818s, 3.3/min                   1.6        the same                                0h 31m          0.52
++ batch        1       124 in 1801s, 4.1/min                   -          the same                                0h 31m          0.52

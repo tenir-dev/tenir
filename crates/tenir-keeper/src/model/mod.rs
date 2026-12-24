@@ -14,7 +14,8 @@
 //! file ([`complete`]) and says it all in its card, or asks for what only
 //! the team knows ([`card`]). [`declared`] does so on every tick.
 //!
-//! [`fetch`] is what brings the files themselves into a volume.
+//! [`fetch`] is what brings the files themselves into a volume, and [`proof`]
+//! is what says whether a version keeps the model's promises.
 
 pub mod blanks;
 mod cache;
@@ -28,6 +29,7 @@ pub mod hub;
 mod in_memory;
 pub mod inspect;
 mod known;
+pub mod proof;
 pub mod reads;
 pub mod refusal;
 pub mod size;

@@ -1,0 +1,92 @@
+---
+source: crates/tenir-packs/tests/model_proof_load.rs
+expression: "serde_json::to_string_pretty(&chat).unwrap()"
+---
+{
+  "api": {
+    "headers": {
+      "tenir-class": "chat"
+    },
+    "streaming": true,
+    "type": "completion"
+  },
+  "data": {
+    "shared_prefix": {
+      "enable_multi_turn_chat": true,
+      "max_model_len": 32768,
+      "num_groups": 1,
+      "num_prompts_per_group": 13,
+      "output_len": 250,
+      "question_len": {
+        "max": 300,
+        "mean": 300.0,
+        "min": 300,
+        "type": "fixed"
+      },
+      "seed": 3604308392,
+      "system_prompt_len": 2000
+    },
+    "type": "shared_prefix"
+  },
+  "load": {
+    "base_seed": 3604308392,
+    "interval": 0,
+    "num_workers": 1,
+    "request_retries": 0,
+    "request_timeout": 28,
+    "stage_teardown_grace_seconds": 28,
+    "stages": [
+      {
+        "duration": 588,
+        "rate": 0.17687074829931973
+      }
+    ],
+    "type": "constant",
+    "worker_max_concurrency": 104,
+    "worker_max_tcp_connections": 104
+  },
+  "report": {
+    "goodput": {
+      "constraints": {
+        "tpot": 0.05,
+        "ttft": 1.0
+      }
+    },
+    "prometheus": null,
+    "request_lifecycle": {
+      "max_error_messages": 1,
+      "per_adapter": false,
+      "per_request": false,
+      "per_stage": true,
+      "percentiles": [
+        50,
+        90,
+        99
+      ],
+      "summary": false,
+      "use_server_output_tokens": true
+    },
+    "session_lifecycle": {
+      "per_session": false,
+      "per_stage": false,
+      "summary": false
+    }
+  },
+  "server": {
+    "api_key": "the-token",
+    "base_url": "https://door.tenir-models.svc/support/triage@9667cf89",
+    "ignore_eos": true,
+    "model_name": "triage",
+    "type": "vllm",
+    "wait_for": "none"
+  },
+  "storage": {
+    "local_storage": {
+      "path": "/proof/0/chat"
+    }
+  },
+  "tokenizer": {
+    "pretrained_model_name_or_path": "/tokenizer",
+    "trust_remote_code": false
+  }
+}
