@@ -3,8 +3,8 @@
 
 //! A worker goes while a session runs on it (the case "A
 //! worker is `DRAINING`"), on a real Agent Substrate. It runs on the
-//! platform agent-first leaves, after agent-sessions, in the same job: the
-//! notes sample, which keeps its notes in a kept directory, its team's
+//! platform agent-tried-once leaves, after it, in the same job: the notes
+//! sample, which keeps its notes in a kept directory, its team's
 //! session driver, the worker pool with its `preStop` hook, and the callers
 //! notes lists. Run alone on a cluster without that platform, it says so and
 //! fails.
@@ -13,7 +13,8 @@
 //! Substrate's own list and from the worker pods:
 //!
 //! 0. A place under `sessions.max`: caller-a and the second caller end the
-//!    sessions agent-sessions left them (`lead-1`, `max-<n>`: 204 or 404),
+//!    sessions agent-sessions would leave them on one cluster (`lead-1`,
+//!    `max-<n>`: 204 or 404),
 //!    and the scenario waits, `expireAfter` and a minute at most, until
 //!    fewer than `sessions.max` serving sessions of notes are left. A
 //!    second worker pod must be ready besides the one the session will run
@@ -24,8 +25,8 @@
 //!    the agent's answer limit (`answerWithin`, 1 minute for notes) and
 //!    5 s, since a request the other replica let in may still be in flight;
 //!    before that, a draining worker's session waits for that moment or for
-//!    its deadline. agent-sessions ends by deleting the leading driver's
-//!    pod, so the scenario reads the lease (its holder and `acquireTime`),
+//!    its deadline. A leader may be new, as after agent-sessions, which
+//!    deletes the leading driver's pod, so the scenario reads the lease (its holder and `acquireTime`),
 //!    prints when that replica settles, and waits for it, with 3 s for the
 //!    clocks. Run 49133364087 did not wait: the new leader took the lease
 //!    at 17:02:18.9, the worker pod was deleted at 17:02:27.3, the driver
@@ -70,7 +71,7 @@
 //!    writes a note in session `fault-2`, waits until the driver's idle
 //!    suspend has saved it (`suspendAfter`), and writes a second note. The
 //!    agent answers two requests in a row with a 503 of its own, in the
-//!    router's very 95 bytes (the notes image agent-first builds has the
+//!    router's very 95 bytes (the notes image agent-tried-once builds has the
 //!    path [`ANSWER_503_PATH`]): the
 //!    driver reverts nothing, its lines call both the agent's own, and the
 //!    session reads `RUNNING`. Then caller-a asks the process to end
@@ -106,7 +107,7 @@
 //! and how long the old pod had left. It adds about four minutes to the
 //! job (the wait for the leader to settle and step 4's included), and
 //! about two minutes more for the saves of steps 5 and 6, up to
-//! `expireAfter` more when agent-sessions left every place taken.
+//! `expireAfter` more when every place is taken as it starts.
 
 use std::time::{Duration, Instant};
 
@@ -125,11 +126,11 @@ use crate::substrate::Api;
 /// The worker pool's namespace, the pack's default.
 pub(super) const WORKERS: &str = "tenir-workers";
 
-/// The path of the notes image agent-first builds that ends the agent's
+/// The path of the notes image agent-tried-once builds that ends the agent's
 /// process (the Dockerfile's `EXIT_PATH`).
 pub(super) const EXIT_PATH: &str = "/test/exit-now";
 
-/// The path of the notes image agent-first builds that the agent answers
+/// The path of the notes image agent-tried-once builds that the agent answers
 /// 503 on itself (the Dockerfile's `ANSWER_503_PATH`).
 pub(super) const ANSWER_503_PATH: &str = "/test/answer-503";
 
@@ -169,7 +170,7 @@ const ROUTER_WORDS_BYTES: usize = 95;
 const CRASH_REVERTED_WITHIN: Duration = Duration::from_secs(10);
 
 /// The longest `suspendAfter` and `expireAfter` the scenario runs with:
-/// those agent-first leaves notes with.
+/// those agent-tried-once leaves notes with.
 const SHORT_SUSPEND: Duration = Duration::from_secs(120);
 const SHORT_EXPIRY: Duration = Duration::from_secs(300);
 
@@ -337,7 +338,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             "-o",
             "jsonpath={.data.agent\\.yaml}",
         ])
-        .context("agent-fault-worker runs on the platform agent-first leaves: run agent-first first, in the same run")?;
+        .context("agent-fault-worker runs on the platform agent-tried-once leaves: run agent-tried-once first, in the same run")?;
     let file = AgentFile::read(&text).map_err(|e| anyhow::anyhow!("the agent's file: {e:?}"))?;
     let settings = &file.settings;
     let suspend_after = Duration::from_secs(settings.suspend_after.seconds());
@@ -349,14 +350,14 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         expire_after.as_secs(),
         settings.at_once
     ));
-    // It runs on the platform agent-first leaves, with notes' short
+    // It runs on the platform agent-tried-once leaves, with notes' short
     // settings: without them its waits, which follow them, would last as
     // long as an hour, and it says so at once instead.
     ensure!(
         suspend_after <= SHORT_SUSPEND
             && expire_after <= SHORT_EXPIRY
             && settings.at_once < settings.sessions.max,
-        "agent-fault-worker needs notes' short settings (suspendAfter at most {} s, expireAfter at most {} s, atOnce under sessions.max), as fixtures/records/agent-first and agent-first's last change give them: notes has suspendAfter {} s, expireAfter {} s, atOnce {} and sessions.max {}",
+        "agent-fault-worker needs notes' short settings (suspendAfter at most {} s, expireAfter at most {} s, atOnce under sessions.max), as fixtures/records/agent-first and agent-tried-once give them: notes has suspendAfter {} s, expireAfter {} s, atOnce {} and sessions.max {}",
         SHORT_SUSPEND.as_secs(),
         SHORT_EXPIRY.as_secs(),
         suspend_after.as_secs(),
@@ -1079,7 +1080,7 @@ async fn dead_process(
         )?;
         ensure!(
             own.status == 503 && super::sessions::retry_after(&own.headers).is_none(),
-            "the agent's own 503: GET {ANSWER_503_PATH} got {} {}: the notes image has no such path (agent-first builds it with ANSWER_503_PATH), or the door or the driver refused it",
+            "the agent's own 503: GET {ANSWER_503_PATH} got {} {}: the notes image has no such path (agent-tried-once builds it with ANSWER_503_PATH), or the door or the driver refused it",
             own.status,
             own.body
         );
@@ -1132,7 +1133,7 @@ async fn dead_process(
     ));
     ensure!(
         exit.status == 503 && super::sessions::retry_after(&exit.headers).is_none(),
-        "the exit request: GET {EXIT_PATH} got {} {}, not the router's 503: the notes image has no such path (agent-first builds it with EXIT_PATH), or the door or the driver refused it each time",
+        "the exit request: GET {EXIT_PATH} got {} {}, not the router's 503: the notes image has no such path (agent-tried-once builds it with EXIT_PATH), or the door or the driver refused it each time",
         exit.status,
         exit.body.trim()
     );

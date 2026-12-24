@@ -1,12 +1,13 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! A new version of an agent that serves, on a real Agent Substrate. It runs
-//! on the platform agent-first leaves, after agent-fault-worker, in the same
-//! job, with the record and the keeper's settings for trials that agent-first
-//! keeps for it ([`keep`]): the notes sample, which keeps its notes in a kept
-//! directory, its team's session driver, and caller-a, which notes lists. Run
-//! alone on a cluster without that platform, it says so and fails.
+//! A new version of an agent that serves, on a real Agent Substrate. It builds
+//! a platform of its own ([`platform`]), as agent-first does, with an expiry
+//! of 2 minutes and with notes proven by the scenario agent-first gives it:
+//! the notes sample, which keeps its notes in a kept directory, its team's
+//! session driver, and caller-a, which notes lists. The keeper that built it
+//! stops there. The steps below run another, on a copy of the record's host
+//! ([`keep`]), as a keeper that restarts takes up its record.
 //!
 //! Each new version is a resize inside the allocation, a version that
 //! differs only in its memory limit: the image stays the sample's, which the
@@ -21,7 +22,7 @@
 //! 0. alice's change gives notes an hour of `expireAfter`, which the keeper
 //!    places again: its sessions live through every wait below. The
 //!    scenario gives notes back the expiry it found at its end, whatever
-//!    came of its steps, for agent-remove-tenir.
+//!    came of its steps.
 //! 1. caller-a writes a note in session `ver-old`; Agent Substrate holds its
 //!    actor on the template of the version notes' file gives new sessions,
 //!    v1.
@@ -58,7 +59,7 @@
 //!    Agent Substrate no longer lists within two of the driver's passes and
 //!    a margin.
 //!
-//! notes has a scenario on this platform (agent-first gives it one), so
+//! notes has a scenario on this platform, so
 //! each new version is proven before new sessions get it: once its trial
 //! passed, while it is still beside, a Job of three runs and a resume
 //! check, each run a candidate session of the new version, then a change of
@@ -80,11 +81,8 @@
 //! minutes each on a runner: one after each of alice's changes of notes'
 //! expiry, which place it again, and one of each new version beside.
 //!
-//! A new version whose proof fails is not shown here: on this platform it
-//! would be a resize of notes-8080, whose scenario always fails, placed
-//! beside, tried and proven, about five minutes more, and its version left
-//! beside would change the platform the scenarios after this one start
-//! from. The keeper's tests show it, with a proof that decides nothing.
+//! A new version whose proof fails is not shown here. The keeper's tests show
+//! it, with a proof that decides nothing.
 //!
 //! What two resizes do not show: a new image, with its version named by
 //! its digest, its staging and its first pull on a worker inside the
@@ -93,9 +91,9 @@
 //! stand-in of the cluster.
 //!
 //! Each wait is bounded by the product's own times and said in the trace,
-//! under `agent-first/agent-version`, with the keeper's words for each
+//! under `agent-version`, with the keeper's words for each
 //! agent, the record's entry at each step and Agent Substrate's lists. It
-//! adds about eight minutes to the job: two trials, two idle suspends, and
+//! takes about eleven minutes once the platform stands: two trials, two idle suspends, and
 //! the keeper's waits for the door and the driver after each change.
 
 use std::path::PathBuf;
@@ -110,34 +108,46 @@ use tenir_record::platform::PlacedAgent;
 use tenir_substrate::control::{ActorExt, ate};
 
 use super::sessions::patiently;
-use super::{AGENT, CALLERS, Caller, Calls, ONE_STATUS, RUNS, TEAM, Trace, notes_of};
+use super::{
+    AGENT, CALLERS, Caller, Calls, NOTES_PROOF, ONE_STATUS, RUNS, TEAM, Trace, ended, expires_soon,
+    in_cluster_registry, notes_of, place_notes, proven,
+};
 use crate::cluster::Cluster;
 use crate::keeper::drive_until;
+use crate::scenarios::substrate_upgrade::take_substrate_away;
 use crate::substrate::Api;
 
-/// Where agent-first keeps the record's host for agent-version, outside its
+/// Where the record's host is kept for the second keeper, outside the
 /// artifact.
 fn kept_record(cluster: &Cluster) -> PathBuf {
     cluster.work.join("agent-version-record")
 }
 
-/// Where agent-first keeps the keeper's settings for trials: Tenir's image
+/// Where the first keeper leaves the keeper's settings for trials: Tenir's image
 /// as the nodes hold it, and the registry's address on the cluster's
 /// network.
 fn kept_settings(cluster: &Cluster) -> PathBuf {
     cluster.work.join("agent-version-settings.json")
 }
 
-/// Keeps agent-first's record and the keeper's settings for trials, for
-/// agent-version: a copy of the record's host, and a small file.
-pub(super) fn keep(
-    cluster: &Cluster,
-    trace: &Trace,
-    tenir: &str,
-    in_cluster: &str,
-) -> anyhow::Result<()> {
+/// The platform with notes placed, short-lived and proven, and what the steps
+/// need of it kept.
+async fn platform(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
+    take_substrate_away(cluster).await?;
+    let placed = place_notes(cluster, trace, expires_soon).await?;
+    proven(cluster, trace, &placed.keeper, AGENT, NOTES_PROOF, true).await?;
+    keep(cluster, trace, &placed.tenir, &in_cluster_registry()?)?;
+    // The steps go on from the copy: the first host's changes would no longer
+    // be the whole record.
+    *trace.record.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    Ok(())
+}
+
+/// Keeps the record and the keeper's settings for trials: a copy of the
+/// record's host, and a small file.
+fn keep(cluster: &Cluster, trace: &Trace, tenir: &str, in_cluster: &str) -> anyhow::Result<()> {
     let record = trace.record.lock().unwrap_or_else(|p| p.into_inner());
-    let (_, dir) = record.as_ref().context("agent-first holds no record")?;
+    let (_, dir) = record.as_ref().context("the trace holds no record")?;
     let to = kept_record(cluster);
     let _ = std::fs::remove_dir_all(&to);
     let copied = std::process::Command::new("cp")
@@ -151,8 +161,8 @@ pub(super) fn keep(
         to.display()
     );
     // The host's working clone names the bare repository it was cloned from,
-    // in agent-first's temporary directory, which goes when agent-first
-    // ends: without it, the host opened on the copy clones the copy's own.
+    // in the first keeper's temporary directory, which goes with it: without
+    // it, the host opened on the copy clones the copy's own.
     std::fs::remove_dir_all(to.join("work"))
         .with_context(|| format!("the working clone under {}", to.display()))?;
     std::fs::write(
@@ -160,27 +170,26 @@ pub(super) fn keep(
         serde_json::json!({ "tenir": tenir, "inCluster": in_cluster }).to_string(),
     )?;
     trace.say(format!(
-        "kept the record and the keeper's settings for agent-version under {}",
+        "kept the record and the keeper's settings under {}",
         cluster.work.display()
     ));
     Ok(())
 }
 
 pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
-    let trace = Trace::under(cluster, "agent-version")?;
-    let outcome = scenario(cluster, &trace).await;
-    if let Err(e) = &outcome {
-        trace.say(format!("FAILED: {e:#}"));
+    let trace = Trace::start(cluster, "agent-version")?;
+    let outcome = async {
+        platform(cluster, &trace).await?;
+        let outcome = scenario(cluster, &trace).await;
+        leave(cluster, &trace);
+        outcome
     }
-    leave(cluster, &trace);
-    trace.collect(cluster);
-    let clean = trace.check_secrets();
-    outcome?;
-    clean
+    .await;
+    ended(cluster, &trace, outcome)
 }
 
-/// Leaves the platform as agent-remove-tenir, which runs after it, needs
-/// it, whatever came of the scenario: caller-a ends every session the
+/// Leaves the platform without this scenario's sessions, whatever came of its
+/// steps: caller-a ends every session the
 /// scenario may have opened (204, or 404 for one it never opened), and the
 /// copy of the record goes, so that no keeper of the suite's can act on the
 /// cluster from here. A version beside or an earlier one that a failed run
@@ -244,7 +253,7 @@ fn entry(keeper_repo: &std::path::Path) -> anyhow::Result<PlacedAgent> {
                 .find(|a| a.workload.to_string() == format!("{TEAM}/{AGENT}"))
         })
         .cloned()
-        .context("notes is not placed in the record agent-first left")
+        .context("notes is not placed in the record")
 }
 
 /// notes' file as its ConfigMap holds it.
@@ -682,7 +691,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let record = kept_record(cluster);
     ensure!(
         record.join("record.git").exists(),
-        "agent-version runs on the platform and record agent-first leaves: run agent-first first, in the same run ({} is not there)",
+        "the platform's record was not kept: {} is not there",
         record.display()
     );
     let settings: serde_json::Value =
@@ -727,7 +736,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         .map_err(anyhow::Error::msg)?;
     let lab = super::common::lab();
 
-    // 0. notes serves on one version, as agent-first leaves it.
+    // 0. notes serves on one version.
     let first = entry(&repo)?;
     ensure!(
         !first.trying && first.next.is_none() && first.earlier.is_empty(),
@@ -757,7 +766,6 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let api = Api::default();
     let mut calls = Calls { trace, n: 0 };
     let base = format!("/{TEAM}/{AGENT}");
-    // Sessions agent-fault-worker may have left count towards sessions.max.
     for name in ["ver-old", "ver-new"] {
         let _ = patiently(
             &mut calls,
@@ -802,13 +810,13 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     // Its sessions must live through every wait: from ver-old's last
     // request to its read after the switch, one run of the keeper's flow
     // (FLOW_WITHIN); from both sessions' idle suspend to the moves, another
-    // and the moves' bound. agent-sessions placed notes with an expiry of
+    // and the moves' bound. notes is placed with an expiry of
     // 2 minutes, which a placement beside, the driver's passes, a trial and
     // a switch outlast on a runner (a first run: ver-old was ended,
     // expired, 121 s after its note, before the keeper looked for actors on
     // v1). So a change of alice's gives notes an hour first, no new version
     // and one placement again, and the scenario gives it back its expiry at
-    // its end, whatever came of its steps, for agent-remove-tenir.
+    // its end, whatever came of its steps.
     let placed_again = format!("Place {w} again on {lab}");
     let merged = owner_change(
         cluster,
@@ -1390,8 +1398,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     Ok::<(), anyhow::Error>(())
     }
     .await;
-    // notes' expiry back, whatever came of the steps: agent-remove-tenir
-    // needs one of 5 minutes at most.
+    // notes' expiry back, whatever came of the steps.
     let back = format!("{}s", expire.as_secs());
     let restored = async {
         let merged = owner_change(
@@ -1399,7 +1406,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
             trace,
             &keeper,
             "notes-version-expiry-back",
-            "notes: keep an idle session as agent-sessions left it",
+            "notes: keep an idle session as long as before",
             |w| expiry(w, &back),
         )
         .await?;

@@ -24,7 +24,7 @@ use super::story::{self, Recorder};
 use super::{Check, Group, Machine, Outcome, Plan, Results, Tried, asked_for, root};
 use crate::cluster::Cluster;
 use crate::logs;
-use crate::scenarios::NOT_BUILT;
+use crate::scenarios::{self, NOT_BUILT};
 
 /// How long the keeper's status may stay the same while a platform is built,
 /// in seconds. The longest a passing run held one was six minutes.
@@ -34,9 +34,9 @@ const STALL: &str = "900";
 pub fn goes_on_from(check: &str) -> Option<&'static str> {
     match check {
         "remove-keeper" => Some("build-from-empty"),
-        "agent-sessions" | "agent-fault-worker" | "agent-version" | "agent-remove-tenir" => {
-            Some("agent-first")
-        }
+        "agent-remove-tenir" => Some("agent-first"),
+        "agent-fault-worker" => Some("agent-tried-once"),
+        "agent-sessions" => Some("agent-calls-agent"),
         "onboarding-agent" => Some("onboarding"),
         _ => None,
     }
@@ -410,7 +410,9 @@ pub fn clean(logs: &Path) -> anyhow::Result<Vec<String>> {
     let mut raw = vec![logs.join("cluster")];
     let work = std::env::var("TENIR_SUITE_WORK")
         .map_or_else(|_| root().join("suite/.tmp-acceptance"), PathBuf::from);
-    for traces in ["agent-first", "agent-upgrade", "agent-called-by-task"] {
+    // Each scenario that builds a platform with an agent keeps its own, and in
+    // it those of the scenario that goes on from it.
+    for traces in scenarios::ALL.iter().filter(|n| n.starts_with("agent-")) {
         let (from, to) = (work.join(traces), logs.join(traces));
         if from.is_dir() {
             let copied = Command::new("cp").arg("-R").args([&from, &to]).status()?;
@@ -789,14 +791,15 @@ mod tests {
     }
 
     #[test]
-    fn the_agents_checks_go_on_from_agent_first_alone() {
+    fn a_check_goes_on_from_the_one_whose_platform_it_uses_alone() {
         let before = [
-            check("agent-first", Outcome::Passed, ""),
+            check("agent-tried-once", Outcome::Passed, ""),
             check("agent-sessions", Outcome::Failed, "a note is gone"),
         ];
-        assert_eq!(pointless("agent-version", &before), None);
+        assert_eq!(pointless("agent-fault-worker", &before), None);
         let before = [check("agent-first", Outcome::Failed, "a note is gone")];
-        assert!(pointless("agent-version", &before).is_some());
+        assert!(pointless("agent-remove-tenir", &before).is_some());
+        assert_eq!(pointless("agent-version", &before), None);
     }
 
     #[test]
@@ -810,17 +813,18 @@ mod tests {
             names.map(|(n, _)| n.clone()).collect::<Vec<_>>()
         };
         assert_eq!(
-            take("agents", &["agent-version"]),
-            ["agent-first", "agent-version"]
+            take("agent-first", &["agent-remove-tenir"]),
+            ["agent-first", "agent-remove-tenir"]
         );
         assert_eq!(
-            take("faults", &["live-tests"]),
+            take("live", &["live-tests"]),
             ["killed-driver", "live-tests"]
         );
-        assert_eq!(
-            take("faults", &["fault-step", "live-tests"]),
-            ["fault-step", "live-tests"]
-        );
+        // One asked for before them leaves a platform too.
+        let mut more = plan.group("live").unwrap().clone();
+        more.checks.insert(0, "fault-step".into());
+        let asked = ["fault-step", "live-tests"].map(str::to_owned);
+        assert_eq!(taken(&more, Some(&asked)), [true, false, true]);
         assert!(take("tasks", &["hold"]).is_empty());
         let all = plan.group("build").unwrap();
         assert!(taken(all, None).iter().all(|t| *t));
