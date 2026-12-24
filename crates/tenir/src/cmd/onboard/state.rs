@@ -434,9 +434,12 @@ pub struct KnownState {
     pub taken_off: Option<jiff::Timestamp>,
 }
 
-/// The clusters that the onboardings on this machine know, and the names of
-/// the onboardings that could not be read, with why.
-pub fn known_states() -> anyhow::Result<(Vec<KnownState>, Vec<(String, String)>)> {
+/// The onboardings that could not be read, by their clusters, with why.
+pub type Unread = Vec<(String, String)>;
+
+/// The clusters that the onboardings on this machine know, and the
+/// onboardings that could not be read.
+pub fn known_states() -> anyhow::Result<(Vec<KnownState>, Unread)> {
     let store = Store::beside_login()?;
     let (mut known, mut unread) = (Vec::new(), Vec::new());
     for cluster in store.clusters()? {
