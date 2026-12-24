@@ -5303,9 +5303,7 @@ async fn status_says_in_one_line_that_the_keeper_s_address_is_missing_until_it_i
     let status = sample.shell(&["status"]);
     assert_eq!(
         String::from_utf8_lossy(&status.stderr),
-        format!(
-            "tenir: Tenir is not installed on lab yet, so its keeper's address is not known: tenir onboard --cluster lab goes on with it, or give --keeper or TENIR_KEEPER\n"
-        )
+        "tenir: Tenir is not installed on lab yet, so its keeper's address is not known: tenir onboard --cluster lab goes on with it, or give --keeper or TENIR_KEEPER\n"
     );
     assert!(!status.status.success());
     // A flag still comes first.
