@@ -2398,6 +2398,8 @@ struct GateWrong {
     run_failed: bool,
     /// The record holds the gate's variables already.
     variables_set: bool,
+    /// GitHub gave the failed run no machine, as its job and its note say.
+    never_started: bool,
     /// The failed run's step that pulls Tenir's image failed, as its jobs say.
     image_not_pulled: bool,
     /// A run before left a test pull request open, whose gate run failed.
@@ -2534,7 +2536,14 @@ async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
         (
             "GET",
             format!("{repo}/actions/runs/2/jobs"),
-            if wrong.image_not_pulled {
+            if wrong.never_started {
+                answer(
+                    200,
+                    json!({ "total_count": 1, "jobs": [
+                        { "id": 77, "name": "verify", "status": "completed", "conclusion": "failure", "runner_id": 0, "steps": [] },
+                    ] }),
+                )
+            } else if wrong.image_not_pulled {
                 answer(
                     200,
                     json!({ "total_count": 1, "jobs": [{ "name": "verify", "conclusion": "failure", "steps": [
@@ -2546,6 +2555,14 @@ async fn github_for_the_gate(wrong: GateWrong) -> MockServer {
             } else {
                 ResponseTemplate::new(404)
             },
+        ),
+        (
+            "GET",
+            format!("{repo}/check-runs/77/annotations"),
+            answer(
+                200,
+                json!([{ "annotation_level": "failure", "message": "The job was not started because your spending limit needs to be increased." }]),
+            ),
         ),
         (
             "GET",
@@ -2929,7 +2946,7 @@ async fn a_gate_run_that_fails_before_its_check_is_named_at_once() {
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(
         stderr.contains(
-            "the gate's workflow run https://github.com/alice/tenir-record/actions/runs/2 ended failure without posting tenir/verify on pull request 3: its log says why"
+            "the gate's workflow run https://github.com/alice/tenir-record/actions/runs/2 ended failure without posting tenir/verify on pull request 3: its page says why"
         ),
         "the run after the pull request, not the one before: {stderr}"
     );
@@ -3009,6 +3026,28 @@ async fn a_test_pull_request_whose_gate_run_failed_is_replaced_by_a_new_one() {
     );
     assert_eq!(bodies(&requests, "POST", &format!("{repo}/pulls")).len(), 1);
     assert_eq!(gate.host.state()["gate"]["checkedWith"], 3);
+}
+
+/// GitHub gave the run no machine: there is no log to look at, and what
+/// stands in the way is GitHub's to say.
+#[tokio::test]
+async fn a_gate_run_that_never_started_is_told_in_github_s_words() {
+    let gate = Gate::new(GateWrong {
+        run_failed: true,
+        never_started: true,
+        ..GateWrong::default()
+    })
+    .await;
+    let output = gate.run();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(
+            "the gate posted no tenir/verify on pull request 3: the gate's run never started. GitHub says: \"The job was not started because your spending limit needs to be increased\". That is to be put right on GitHub, not in Tenir. The pull request stays open; run tenir onboard again to try the gate again"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("log says"), "{stderr}");
 }
 
 /// The gate's workflow could not pull Tenir's image from the person's
@@ -3719,6 +3758,13 @@ impl World {
         let rest = at.strip_prefix(RECORD).unwrap_or(at);
         let parts: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
         match (verb, parts.as_slice()) {
+            ("POST", ["graphql"]) if body["variables"]["gone"].is_string() => {
+                let name = body["variables"]["name"].as_str().unwrap_or_default();
+                self.branches
+                    .remove(name.trim_start_matches("refs/heads/"))
+                    .expect("the branch that goes is there");
+                ok(json!({ "data": { "updateRefs": { "clientMutationId": null } } }))
+            }
             ("POST", ["graphql"]) if at == "/graphql" => {
                 let id = body["variables"]["id"].as_str().unwrap_or_default();
                 let number: u64 = id.trim_start_matches("PR_").parse().unwrap_or_default();
@@ -3780,9 +3826,21 @@ impl World {
                 Some(pr) => ok(pr.json()),
                 None => missing(),
             },
-            // Main has not moved past a pull request here.
-            ("GET", ["compare", _]) => {
-                ok(json!({ "behind_by": 0, "base_commit": { "sha": sha(0) } }))
+            // Main has not moved past a pull request here, and what a branch
+            // alone holds is one commit of somebody else's.
+            ("GET", ["compare", range]) => {
+                let tip = range.rsplit("...").next().unwrap_or_default();
+                let alone = [sha(0xa003), sha(0xb4a)].contains(&tip.to_owned());
+                let commits = if alone {
+                    json!([{ "author": { "login": "bob" }, "commit": { "message": "A try" } }])
+                } else {
+                    json!([])
+                };
+                ok(json!({
+                    "ahead_by": u8::from(alone), "behind_by": 0, "commits": commits,
+                    "base_commit": { "sha": sha(0) }, "files": [{ "filename": "notes.md" }],
+                    "html_url": format!("https://github.com/alice/tenir-record/compare/{range}"),
+                }))
             }
             ("GET", ["pulls", n, "files"]) => {
                 match self.pulls.get(&n.parse().unwrap_or_default()) {
@@ -3922,14 +3980,6 @@ impl World {
                         free.insert(head);
                         ResponseTemplate::new(201).set_body_json(json!({ "ref": body["ref"] }))
                     }
-                }
-            }
-            ("DELETE", ["git", "refs", "heads", branch @ ..]) => {
-                if self.branches.remove(&branch.join("/")).is_some() {
-                    ResponseTemplate::new(204)
-                } else {
-                    ResponseTemplate::new(422)
-                        .set_body_json(json!({ "message": "Reference does not exist" }))
                 }
             }
             ("GET", ["git", "trees", "main"]) => {
@@ -6573,11 +6623,14 @@ async fn a_declaration_merged_before_on_a_record_reset_since_is_declared_again()
             .iter()
             .position(|(v, p, _, _)| v == verb && p == path)
     };
-    let deleted = at(
-        "DELETE",
-        &format!("{RECORD}/git/refs/heads/declare/growth/echo"),
-    )
-    .expect("the branch left from #2 is deleted");
+    let deleted = world
+        .seen
+        .iter()
+        .position(|(_, _, _, body)| {
+            body["variables"]["name"] == "refs/heads/declare/growth/echo"
+                && body["variables"]["gone"].is_string()
+        })
+        .expect("the branch left from #2 is deleted");
     let made = at("POST", &format!("{RECORD}/git/refs")).expect("the declaration's branch is made");
     assert!(deleted < made, "deleted before it is made again");
     assert!(
@@ -6599,7 +6652,7 @@ async fn a_branch_of_the_declaration_s_name_from_no_pull_request_is_left_and_nam
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     assert!(
         both(&output).contains(
-            "alice/tenir-record has a branch declare/growth/echo already, from no pull request: rename or delete it"
+            "the branch declare/growth/echo holds commits that are in no pull request, so it was left as it is ("
         ),
         "{}",
         both(&output)
@@ -7483,7 +7536,7 @@ async fn a_leftover_branch_that_moved_after_its_pull_request_merged_is_left_and_
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     assert!(
         both(&output).contains(
-            "alice/tenir-record has a branch declare/growth/echo already, which holds commits that no pull request has: rename or delete it"
+            "the branch declare/growth/echo holds commits that are in no pull request, so it was left as it is ("
         ),
         "{}",
         both(&output)

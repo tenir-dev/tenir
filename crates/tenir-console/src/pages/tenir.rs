@@ -8,6 +8,7 @@ use crate::keeper::{Closed, DecisionItem, Status};
 use serde::Serialize;
 use serde_json::Value;
 use tenir_chat::open::Open;
+use tenir_chat::words;
 
 /// The sentence, and the record's errors when the record has some.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -21,7 +22,7 @@ fn field<'a>(last: &'a Value, name: &str) -> &'a str {
 }
 
 /// What the keeper's gate field, `{"result": …}`, says a change waits for.
-fn waits_for(gate: &Value) -> String {
+fn waits(gate: &Value) -> String {
     match gate["result"].as_str() {
         Some("pending") => "for its checks".to_owned(),
         Some("passed") => "to merge".to_owned(),
@@ -59,7 +60,7 @@ fn waits_on_people(closed: &[Closed]) -> Option<String> {
 /// waits for anyone.
 pub fn sentence(status: &Status) -> Sentence {
     let last = &status.last;
-    let pass = said_of(last);
+    let pass = brief(status, &said_of(last, status));
     let mut open = open(status).beside(field(last, "status"), last["change"].as_u64(), &pass);
     let text = if field(last, "status") == "idle" {
         // What people closed is named with the way on, not only counted.
@@ -76,6 +77,11 @@ pub fn sentence(status: &Status) -> Sentence {
             None => pass,
         }
     };
+    let text = [text]
+        .into_iter()
+        .chain(not_judged(status))
+        .collect::<Vec<_>>()
+        .join(" ");
     let errors = if field(last, "status") == "invalid" {
         last["errors"]
             .as_array()
@@ -98,7 +104,15 @@ pub fn open(status: &Status) -> Open<'_> {
     for item in &status.decisions {
         match item {
             DecisionItem::Choice { .. } => decisions += 1,
-            DecisionItem::Change { change, .. } => approvals.push(*change),
+            // Until the gate has judged it, nobody's approval is known to
+            // lack.
+            DecisionItem::Change {
+                change, waits_for, ..
+            } => {
+                if waits_for != words::THE_VERDICT {
+                    approvals.push(*change);
+                }
+            }
         }
     }
     Open::new(
@@ -114,15 +128,61 @@ pub fn open(status: &Status) -> Open<'_> {
     )
 }
 
+/// The pull requests that no verdict of the gate is coming for, a sentence
+/// for each reason. After a pass that read nothing, what the report says of
+/// them is old, and is left out.
+fn not_judged(status: &Status) -> Vec<String> {
+    if matches!(
+        field(&status.last, "status"),
+        "starting" | "standby" | "failed"
+    ) {
+        return Vec::new();
+    }
+    let mut each: Vec<(bool, &str, Vec<u64>)> = Vec::new();
+    for change in &status.changes {
+        let Some(why) = &change.gate_run else {
+            continue;
+        };
+        let again = change.gate != "pending";
+        match each.iter_mut().find(|(a, w, _)| *a == again && w == why) {
+            Some((_, _, numbers)) => numbers.push(change.number),
+            None => each.push((again, why, vec![change.number])),
+        }
+    }
+    each.into_iter()
+        .map(|(again, why, numbers)| words::not_judged(&numbers, again, why))
+        .collect()
+}
+
+/// `said` on a page that says why a pull request is not judged elsewhere.
+pub fn brief(status: &Status, said: &str) -> String {
+    status
+        .changes
+        .iter()
+        .filter_map(|c| c.gate_run.as_deref())
+        .fold(said.to_owned(), |said, why| words::without_why(&said, why))
+}
+
 /// The keeper's last pass, in a sentence.
-fn said_of(last: &Value) -> String {
+fn said_of(last: &Value, status: &Status) -> String {
+    let change = last["change"].as_u64();
+    let unjudged = status
+        .changes
+        .iter()
+        .any(|c| Some(c.number) == change && c.gate_run.is_some());
     match field(last, "status") {
+        // Why has a sentence of its own.
+        "waiting" if unjudged => format!(
+            "A change waits: #{}, {}.",
+            change.unwrap_or_default(),
+            field(last, "title")
+        ),
         "idle" => "Tenir has nothing to do right now.".to_owned(),
         "waiting" => format!(
             "A change waits: #{}, {}, {}.",
             last["change"].as_u64().unwrap_or_default(),
             field(last, "title"),
-            waits_for(&last["gate"])
+            waits(&last["gate"])
         ),
         "opened" => format!(
             "Tenir opened a change: #{}, {}.",
@@ -435,6 +495,46 @@ mod tests {
             })
             .text,
             "1 workload is unmet. Tenir waits on a person for a change: Place growth/x on lab. To let Tenir go on, reopen it."
+        );
+    }
+
+    /// A change that the gate does not judge is said to wait for what stands
+    /// in the way, not for its checks, and those of people are named too.
+    #[test]
+    fn a_gate_that_never_ran_is_told_with_what_waits() {
+        let why = "the gate's run never started. GitHub says: \"The spending limit is reached\"";
+        let change = |number| crate::keeper::Change {
+            number,
+            title: "Prove growth/x".into(),
+            author: "tenir[bot]".into(),
+            gate: "pending".into(),
+            gate_run: Some(why.into()),
+        };
+        let says = |last: Value| {
+            sentence(&Status {
+                last,
+                changes: vec![change(12), change(14)],
+                ..Status::default()
+            })
+            .text
+        };
+        assert_eq!(
+            says(
+                json!({ "status": "waiting", "change": 12, "title": "Prove growth/x", "gate": { "result": "pending" } })
+            ),
+            format!("A change waits: #12, Prove growth/x. #12 and #14 are not judged yet: {why}.")
+        );
+        assert_eq!(
+            says(
+                json!({ "status": "proving", "workload": "growth/x", "why": format!("its proof waits in #12, and {why}") })
+            ),
+            format!(
+                "The scenarios of a workload run: growth/x, its proof waits in #12, which is not judged yet. #12 and #14 are not judged yet: {why}."
+            )
+        );
+        assert_eq!(
+            says(json!({ "status": "failed", "error": "no route to host" })),
+            "Tenir's last pass failed: no route to host."
         );
     }
 }

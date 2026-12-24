@@ -296,6 +296,10 @@ pub struct ChangeLine {
     pub author: String,
     /// `passed`, `pending` or why it failed.
     pub gate: String,
+    /// While no verdict is coming: how the gate's run stands, in the host's
+    /// words where it gave some, and what follows. It has no full stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_run: Option<String>,
 }
 
 /// A changelog entry, as the read endpoints give it.
@@ -446,6 +450,31 @@ impl Shared {
         report.moves.extend(views.moves);
         let excess = report.moves.len().saturating_sub(MOVES_KEPT);
         report.moves.drain(..excess);
+    }
+
+    /// Keeps how the open pull requests stand. A tick that ends early gives
+    /// only these: what was said before of the gate's runs, in a workload's
+    /// words, then changes with them.
+    pub async fn record_changes(&self, changes: Vec<ChangeLine>) {
+        let mut report = self.0.write().await;
+        let report = &mut *report;
+        let says = |number: u64, run: Option<&String>| match run {
+            Some(run) => format!("#{number}, and {run}"),
+            None => format!("#{number} for the gate"),
+        };
+        for before in &report.changes {
+            let now = changes.iter().find(|c| c.number == before.number);
+            let (was, is) = (
+                says(before.number, before.gate_run.as_ref()),
+                says(before.number, now.and_then(|c| c.gate_run.as_ref())),
+            );
+            if was != is {
+                for workload in &mut report.workloads {
+                    workload.because = workload.because.replace(&was, &is);
+                }
+            }
+        }
+        report.changes = changes;
     }
 
     /// Keeps the closed changes the last tick came across.
@@ -1004,7 +1033,7 @@ pub fn workload_views(
                         ),
                         None => (
                             WorkloadState::Unmet,
-                            format!("its scenarios have not run at {} yet", short(&p.image)),
+                            format!("{NOT_RUN_AT}{} yet", short(&p.image)),
                         ),
                     }
                 }
@@ -1238,6 +1267,40 @@ pub fn name_placements(
             .find(|v| v.workload == name && v.state == WorkloadState::Unmet)
         {
             view.because = placing(cluster, on.is_some(), Some(p));
+        }
+    }
+}
+
+/// What a task's view says before its proof is on main, up to the version.
+const NOT_RUN_AT: &str = "its scenarios have not run at ";
+
+/// Says, on each task whose proof waits in a pull request, that its
+/// scenarios ran, and where the proof waits: `proofs` holds those words.
+pub fn name_proofs(views: &mut [WorkloadView], proofs: &[(String, String)]) {
+    for (workload, words) in proofs {
+        if let Some(view) = views
+            .iter_mut()
+            .find(|v| &v.workload == workload && v.because.starts_with(NOT_RUN_AT))
+        {
+            view.because.clone_from(words);
+        }
+    }
+}
+
+/// Says, on each workload whose view names a pull request that no verdict of
+/// the gate is coming for, why: `unjudged` holds those words.
+pub fn name_gate(views: &mut [WorkloadView], unjudged: &std::collections::BTreeMap<u64, String>) {
+    for view in views {
+        let named = unjudged.iter().find(|(number, _)| {
+            let name = format!("#{number}");
+            view.because
+                .split(|c: char| c != '#' && !c.is_ascii_digit())
+                .any(|word| word == name)
+        });
+        if let Some((_, words)) = named
+            && !view.because.contains(words.as_str())
+        {
+            view.because = format!("{}, and {words}", view.because);
         }
     }
 }
