@@ -11,8 +11,13 @@
 //! for the other. They are read from the record as it was before the
 //! action: a cluster held already is not "not held yet".
 
+use tenir_githost::gate_run::GateRun;
+use tenir_githost::{AlreadyOpen, Files, NewChange};
 use tenir_record::Snapshot;
+use tenir_record::decision::Decision;
+use tenir_record::parse::from_yaml;
 use tenir_record::values::WorkloadRef;
+use tenir_record::workload::Workload;
 
 use crate::actions::{PinTo, charter, serves_placed};
 
@@ -272,6 +277,93 @@ impl Said {
     }
 }
 
+/// The option an answer takes, in the decision's file as a request writes it.
+fn answered(files: &Files) -> Option<String> {
+    files.iter().find_map(|(path, text)| {
+        path.starts_with("decisions/").then_some(())?;
+        let text = String::from_utf8_lossy(text.as_deref()?);
+        let decision: Decision = from_yaml(&text).ok()?;
+        Some(decision.answer?.option.to_string())
+    })
+}
+
+/// The image a declaration names, in the workload's file.
+fn declared(files: &Files) -> Option<String> {
+    files.iter().find_map(|(path, text)| {
+        path.ends_with("/workload.yaml").then_some(())?;
+        let text = String::from_utf8_lossy(text.as_deref()?);
+        let workload: Workload = from_yaml(&text).ok()?;
+        Some(workload.image?.to_string())
+    })
+}
+
+/// What a person reads when they ask for what waits already in a pull
+/// request: that it does, where, and what to do when they want something
+/// else now. `change` is what they ask for, `login` who they are. It reads on
+/// after "Nothing was opened: " too.
+pub fn waits_already(change: &NewChange, open: &AlreadyOpen, login: &str) -> String {
+    let number = open.number;
+    let at = open
+        .url
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .map(|u| format!(": {u}"))
+        .unwrap_or_default();
+    let merge = format!("Merge #{number} yourself once the gate has passed.");
+    let by = if open.author.eq_ignore_ascii_case(login) || open.author.is_empty() {
+        String::new()
+    } else {
+        format!(", opened by {}", open.author)
+    };
+    let mut branch = change.branch.split('/');
+    let (kind, first, second) = (branch.next(), branch.next(), branch.next());
+    match (kind, first, second) {
+        (Some("decide"), Some(id), _) => match (answered(&open.files), answered(&change.files)) {
+            (Some(waits), Some(asked)) if waits != asked => format!(
+                "your answer to {id} is already waiting in #{number}{by}, and it is {waits}, not {asked}{at}\nTo answer {asked} instead, close #{number} and answer again."
+            ),
+            (Some(waits), _) => format!(
+                "your answer to {id}, {waits}, is already waiting in #{number}{by}{at}\n{merge}"
+            ),
+            (None, _) => {
+                format!("your answer to {id} is already waiting in #{number}{by}{at}\n{merge}")
+            }
+        },
+        (Some("retire"), Some(team), Some(name)) => format!(
+            "the retirement of {team}/{name} is already waiting in #{number}{by}{at}\n{merge}"
+        ),
+        (Some("declare"), Some(team), Some(name)) => {
+            match (declared(&open.files), declared(&change.files)) {
+                (Some(waits), Some(asked)) if waits != asked => format!(
+                    "{team}/{name} is already declared in #{number}{by}, with the image {waits}, not {asked}{at}\nTo declare {asked} instead, change the image in #{number}, or close it and declare again."
+                ),
+                _ => format!(
+                    "{team}/{name} is already declared in #{number}{by}{at}\nIt waits for its team to accept Tenir's draft: tenir accept {team}/{name}"
+                ),
+            }
+        }
+        _ => format!("{} is already open in #{number}{by}{at}", open.title),
+    }
+}
+
+/// What a person reads after they opened something while the gate judges
+/// nothing: why, in the host's words, and what to do. `None` for a gate that
+/// goes about its work.
+pub fn stands_still(gate: &GateRun) -> Option<String> {
+    let words = gate.words();
+    let mut first = words.chars();
+    let said = first
+        .next()
+        .map(|c| format!("{}{}", c.to_uppercase(), first.as_str()))?;
+    let next = gate.next(None);
+    let next = if next.is_empty() {
+        next
+    } else {
+        format!(" {next}.")
+    };
+    Some(format!("{said}.{next}"))
+}
+
 /// Who merges a pull request opened in a person's name.
 pub const MERGE_IT_YOURSELF: &str = "Merge it on GitHub yourself once the gate has passed: Tenir merges only its own pull requests.";
 
@@ -378,6 +470,89 @@ mod tests {
             assert_eq!(read.0, asked);
             assert_eq!(read.1, merged);
         }
+    }
+
+    fn open(change: &NewChange, author: &str) -> AlreadyOpen {
+        AlreadyOpen {
+            number: 42,
+            url: Some("https://github.com/acme/record/pull/42".into()),
+            title: change.title.clone(),
+            author: author.into(),
+            head: tenir_githost::Revision::default(),
+            files: change.files.clone(),
+        }
+    }
+
+    /// A person who answers twice reads that their answer waits already, and
+    /// which one it is when they now ask for another.
+    #[test]
+    fn what_waits_already_is_named_with_the_way_to_change_it() {
+        let id = "20261120-growth-memory";
+        let record = tree("lab");
+        let alice = tenir_record::values::Login::parse("alice").unwrap();
+        let answer = |option: &str| {
+            let at = tenir_record::values::Timestamp::now();
+            crate::actions::decide(&record, &alice, id, option, at).unwrap()
+        };
+        let options: Vec<String> = record.decisions[&tenir_record::Id::new(id).unwrap()]
+            .options
+            .iter()
+            .map(|o| o.id.to_string())
+            .collect();
+        let (one, other) = (answer(&options[0]), answer(&options[1]));
+        let waits = open(&one, "alice");
+        assert_eq!(
+            waits_already(&one, &waits, "alice"),
+            format!(
+                "your answer to {id}, {}, is already waiting in #42: https://github.com/acme/record/pull/42\nMerge #42 yourself once the gate has passed.",
+                options[0]
+            )
+        );
+        assert_eq!(
+            waits_already(&other, &waits, "alice"),
+            format!(
+                "your answer to {id} is already waiting in #42, and it is {0}, not {1}: https://github.com/acme/record/pull/42\nTo answer {1} instead, close #42 and answer again.",
+                options[0], options[1]
+            )
+        );
+        // Its file could not be read: which answer it is stays unsaid.
+        let unread = AlreadyOpen {
+            files: Files::new(),
+            ..waits
+        };
+        assert!(
+            waits_already(&other, &unread, "alice").starts_with(&format!(
+                "your answer to {id} is already waiting in #42: https"
+            ))
+        );
+        let (team, name) = (
+            tenir_record::Name::new("growth").unwrap(),
+            tenir_record::Name::new("notes").unwrap(),
+        );
+        let declares = |image: &str| crate::actions::declaration(image, &team, &name).unwrap();
+        let first = declares("ghcr.io/acme/notes:1.0");
+        assert_eq!(
+            waits_already(&first, &open(&first, "bob"), "alice"),
+            "growth/notes is already declared in #42, opened by bob: https://github.com/acme/record/pull/42\nIt waits for its team to accept Tenir's draft: tenir accept growth/notes"
+        );
+        assert_eq!(
+            waits_already(
+                &declares("ghcr.io/acme/notes:2.0"),
+                &open(&first, "alice"),
+                "alice"
+            ),
+            "growth/notes is already declared in #42, with the image ghcr.io/acme/notes:1.0, not ghcr.io/acme/notes:2.0: https://github.com/acme/record/pull/42\nTo declare ghcr.io/acme/notes:2.0 instead, change the image in #42, or close it and declare again."
+        );
+        let retires = NewChange {
+            branch: "retire/growth/notes/alice".into(),
+            title: "Retire growth/notes".into(),
+            body: String::new(),
+            files: Files::new(),
+        };
+        assert_eq!(
+            waits_already(&retires, &open(&retires, "alice"), "alice"),
+            "the retirement of growth/notes is already waiting in #42: https://github.com/acme/record/pull/42\nMerge #42 yourself once the gate has passed."
+        );
     }
 
     #[test]

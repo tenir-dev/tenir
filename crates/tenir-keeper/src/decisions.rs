@@ -38,6 +38,9 @@ pub enum Item {
         options: Vec<String>,
         fallback: String,
         opened_at: String,
+        /// The open pull requests that hold an answer to it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        answered_in: Vec<u64>,
     },
 }
 
@@ -47,10 +50,11 @@ pub fn list(record: &Snapshot, cluster: &Name, changes: &[ChangeStatus]) -> Vec<
     let mut items: Vec<Item> = changes
         .iter()
         .filter_map(|c| match &c.gate {
+            // Whether it needs an approval, and whose, only the gate says.
             Gate::Pending => Some(Item::Change {
                 change: c.change.number,
                 title: c.title.clone(),
-                waits_for: "approvals the charter asks for".into(),
+                waits_for: tenir_chat::words::THE_VERDICT.into(),
                 kind: String::new(),
             }),
             Gate::Failed { summary } if summary.contains("approval from") => Some(Item::Change {
@@ -83,9 +87,30 @@ pub fn list(record: &Snapshot, cluster: &Name, changes: &[ChangeStatus]) -> Vec<
                     .collect(),
                 fallback: d.fallback.clone(),
                 opened_at: d.opened_at.to_string(),
+                answered_in: Vec::new(),
             }),
     );
     items
+}
+
+/// Names, on each open decision, the pull requests that hold an answer to
+/// it, by the branch a person's answer comes from. `open` is every open
+/// pull request's branch and number.
+pub fn name_answers(items: &mut [Item], open: &[(String, u64)]) {
+    for item in items {
+        if let Item::Choice {
+            id, answered_in, ..
+        } = item
+        {
+            let branch = format!("decide/{id}/");
+            answered_in.extend(
+                open.iter()
+                    .filter(|(from, _)| from.starts_with(&branch))
+                    .map(|(_, number)| number),
+            );
+            answered_in.sort_unstable();
+        }
+    }
 }
 
 /// The kinds of a change that waits, in words, from the gate's report on

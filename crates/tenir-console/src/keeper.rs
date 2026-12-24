@@ -154,6 +154,19 @@ pub struct Change {
     pub author: String,
     /// `passed`, `pending` or why it failed.
     pub gate: String,
+    /// While no verdict is coming: how the gate's run stands, and what
+    /// follows, in the keeper's words.
+    #[serde(rename = "gateRun")]
+    pub gate_run: Option<String>,
+}
+
+impl Change {
+    /// That no verdict is coming for it as things are, with why.
+    pub fn not_judged(&self) -> Option<String> {
+        self.gate_run
+            .as_deref()
+            .map(|why| tenir_chat::words::not_judged(&[self.number], self.gate != "pending", why))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -217,6 +230,10 @@ pub struct Standing {
     pub state: String,
     /// `passed`, `pending`, or what the gate said.
     pub gate: String,
+    /// While no verdict is coming: how the gate's run stands, and what
+    /// follows, in the keeper's words.
+    #[serde(rename = "gateRun")]
+    pub gate_run: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

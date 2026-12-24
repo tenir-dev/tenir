@@ -105,8 +105,8 @@ pub fn waiting(report: &str) -> Vec<String> {
 
 /// The record repository on GitHub, read and approved on with the person's
 /// own sign-in.
-pub struct Record {
-    pub github: GitHub,
+pub struct Record<'a> {
+    pub github: GitHub<'a>,
     /// `owner/name`.
     pub repository: String,
     /// The person.
@@ -116,7 +116,7 @@ pub struct Record {
     pub cluster: String,
 }
 
-impl Record {
+impl Record<'_> {
     /// The open pull requests, oldest first.
     pub async fn open(&self) -> anyhow::Result<Vec<Pull>> {
         let mut pulls = Vec::new();

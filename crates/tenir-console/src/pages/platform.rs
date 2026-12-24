@@ -304,6 +304,9 @@ pub async fn page(
                         .collect::<Vec<_>>(),
                 ),
                 waits: match (gate, step) {
+                    (Some(c), _) if c.gate_run.is_some() => {
+                        format!("at #{}, which is not judged yet", c.number)
+                    }
                     (Some(c), _) if c.gate == "pending" => {
                         format!("at #{}, which waits for its checks", c.number)
                     }

@@ -302,7 +302,13 @@ pub async fn renewed(sign_in: SignIn) -> anyhow::Result<SignIn> {
     };
     tenir_api::signin::renewed_with(sign_in, secret.as_deref())
         .await
-        .map_err(|e| anyhow::anyhow!("{e}; run tenir login, or the onboard step tenir-install"))
+        .map_err(|e| {
+            if e.is::<tenir_api::signin::Unreached>() {
+                // Signing in anew would not reach GitHub either.
+                return e;
+            }
+            anyhow::anyhow!("{e}; run tenir login, or the onboard step tenir-install")
+        })
 }
 
 /// The client secret of the app that made `sign_in`, from the file that the

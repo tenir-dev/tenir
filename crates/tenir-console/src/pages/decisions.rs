@@ -161,7 +161,12 @@ fn open_lines(status: &Status, record: &Snapshot, cluster: &str, crews: &Crews) 
                     href: format!("/decisions/{change}"),
                     question: format!("#{change} {title}"),
                     about: change_about(waits_for, kind),
-                    then: "Until it is approved, Tenir changes nothing it holds.".to_owned(),
+                    then: if waits_for == words::THE_VERDICT {
+                        "Whether it needs an approval, and whose, the gate says."
+                    } else {
+                        "Until it is approved, Tenir changes nothing it holds."
+                    }
+                    .to_owned(),
                     mine,
                 },
             ));
@@ -349,14 +354,23 @@ pub async fn one(
                 title,
                 waits_for,
                 kind,
-            } if *change == number => Some((title.clone(), change_said(waits_for, kind))),
+            } if *change == number => Some((
+                title.clone(),
+                change_said(waits_for, kind),
+                waits_for != words::THE_VERDICT,
+            )),
             _ => None,
         });
-        if let Some((title, waits_for)) = waiting {
+        if let Some((title, waits_for, judged)) = waiting {
             page.found = true;
             page.title = format!("#{number} {title}");
             page.question = format!("#{number} {title}");
-            page.about = "A change that waits for approval".to_owned();
+            page.about = if judged {
+                "A change that waits for approval"
+            } else {
+                "A change that the gate has not judged yet"
+            }
+            .to_owned();
             page.change = Some(ChangePart {
                 number,
                 title,

@@ -288,6 +288,7 @@ pub fn views() -> Views {
             title: "Place growth/weekly-digest on lab".into(),
             author: "tenir[bot]".into(),
             gate: "waits for approval from ops (avery)".into(),
+            gate_run: None,
         }],
         changelog: vec![ChangelogLine {
             id: "20261120t070003-build".into(),

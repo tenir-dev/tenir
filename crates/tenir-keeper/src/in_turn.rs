@@ -272,7 +272,10 @@ where
         let at = format!("#{}", change.change.number);
         match change.gate {
             Gate::Passed => format!("{at}, which the gate has passed"),
-            Gate::Pending => format!("{at}, which the gate has not passed yet"),
+            Gate::Pending => match self.gate.of(change.change.number) {
+                Some(words) => format!("{at}, and {words}"),
+                None => format!("{at}, which the gate has not passed yet"),
+            },
             Gate::Failed { .. } => {
                 let why = self.unpassed(change).await;
                 format!("{at}, {}", why.words())

@@ -955,6 +955,7 @@ where
             && let Some(views) = views.as_mut()
         {
             crate::state::name_models(&mut views.workloads, record, &self.cluster, &said);
+            crate::state::name_gate(&mut views.workloads, &self.gate.words());
             // Another step of the tick starts its words again from these.
             if let Ok(mut bases) = self.view_bases.lock() {
                 for view in &views.workloads {
