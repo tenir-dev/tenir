@@ -457,33 +457,55 @@ data:
               - disabled: true
                 name: ask_router
                 typed_config:
-                  "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
-                  failure_mode_allow: true
-                  forward_rules:
-                    allowed_headers:
-                      patterns:
-                      - exact: ":method"
-                      - exact: ":path"
-                      - exact: ":status"
-                      - exact: content-length
-                      - exact: content-type
-                      - exact: x-request-id
-                      - exact: x-llm-d-inference-objective
-                  grpc_service:
-                    envoy_grpc:
-                      cluster_name: key_relay
-                  metadata_options:
-                    receiving_namespaces:
-                      untyped:
-                      - envoy.lb
-                  processing_mode:
-                    request_body_mode: FULL_DUPLEX_STREAMED
-                    request_header_mode: SEND
-                    request_trailer_mode: SEND
-                    response_body_mode: FULL_DUPLEX_STREAMED
-                    response_header_mode: SEND
-                    response_trailer_mode: SEND
-                  route_cache_action: RETAIN
+                  "@type": type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcher
+                  extension_config:
+                    name: composite
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.composite.v3.Composite
+                  xds_matcher:
+                    matcher_tree:
+                      input:
+                        name: path
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                          header_name: ":path"
+                      prefix_match_map:
+                        map:
+                          /:
+                            action:
+                              name: ask_router
+                              typed_config:
+                                "@type": type.googleapis.com/envoy.extensions.filters.http.composite.v3.ExecuteFilterAction
+                                typed_config:
+                                  name: ask_router
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+                                    failure_mode_allow: true
+                                    forward_rules:
+                                      allowed_headers:
+                                        patterns:
+                                        - exact: ":method"
+                                        - exact: ":path"
+                                        - exact: ":status"
+                                        - exact: content-length
+                                        - exact: content-type
+                                        - exact: x-request-id
+                                        - exact: x-llm-d-inference-objective
+                                    grpc_service:
+                                      envoy_grpc:
+                                        cluster_name: key_relay
+                                    metadata_options:
+                                      receiving_namespaces:
+                                        untyped:
+                                        - envoy.lb
+                                    processing_mode:
+                                      request_body_mode: FULL_DUPLEX_STREAMED
+                                      request_header_mode: SEND
+                                      request_trailer_mode: SEND
+                                      response_body_mode: FULL_DUPLEX_STREAMED
+                                      response_header_mode: SEND
+                                      response_trailer_mode: SEND
+                                    route_cache_action: RETAIN
               - name: envoy.filters.http.router
                 typed_config:
                   "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
@@ -855,7 +877,7 @@ spec:
   template:
     metadata:
       annotations:
-        tenir.dev/config: 45b51494027339597df3abf55902ee377871a067a34636d765d6d8a8caf89ad3
+        tenir.dev/config: 0113537b7f7f8fc1752418619c0b9916b075682cd3d8de08d75748349554f9ce
       labels:
         app.kubernetes.io/name: door
     spec:
