@@ -63,9 +63,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::ax_sync::{AxSync, Synced};
 
-use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine};
+use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, ObjectRef};
 use tenir_githost::{ChangeStatus, Gate, GitHost, Revision};
 use tenir_packs::model::{Action, PackTree, Step};
+use tenir_packs::render::{ArgoCd, render_with, step_objects};
 use tenir_packs::{Index, Pack};
 use tenir_record::changelog::{ChangelogEntry, CheckRecord, CheckResult, Outcome, StepResult};
 use tenir_record::charter::WorkloadType;
@@ -6451,10 +6452,7 @@ where
             .change
             .as_ref()
             .is_some_and(|c| c.phase == Phase::Remove);
-        if !(applied.synced
-            && applied.healthy
-            && leaves
-            && component.pack.as_str() == tenir_packs::needs::MODEL_DOOR)
+        if !(applied.synced && leaves && component.pack.as_str() == tenir_packs::needs::MODEL_DOOR)
         {
             return Ok(applied);
         }
@@ -6599,7 +6597,95 @@ where
         self.packs
             .get(component.pack.as_str())
             .is_some_and(|pack| pack.leaves_first(component))
-            && execute::left_at(record, &self.cluster, change)
+            && execute::waits_for_the_engine(record, &self.cluster, change)
+    }
+
+    /// Takes back the question about a removal whose files went first, once
+    /// the engine has deleted everything after all: the removal then ends
+    /// by itself.
+    pub(crate) async fn over_meanwhile(
+        &self,
+        record: &Snapshot,
+        head: &Revision,
+        component: &Component,
+    ) -> Result<Option<Status>, Error> {
+        let leaves = self
+            .packs
+            .get(component.pack.as_str())
+            .is_some_and(|pack| pack.leaves_first(component));
+        let over = leaves
+            && self
+                .removed_for(component, head)
+                .await
+                .is_ok_and(|applied| applied.synced);
+        if !over {
+            return Ok(None);
+        }
+        let Some((id, decision)) = execute::holding(record, &self.cluster, &component.name) else {
+            return Ok(None);
+        };
+        let why = format!("the removal of {} is over", component.name);
+        self.withdraw(record, id, decision, why).await
+    }
+
+    /// What is so of the removal of `component`, whose files went first and
+    /// which took too long, in sentences for ops. `why` is what the engine
+    /// says of the application.
+    async fn not_over(
+        &self,
+        record: &Snapshot,
+        head: &Revision,
+        component: &Component,
+        pack: &Pack,
+        why: &str,
+    ) -> Result<String, Error> {
+        // Its own objects are gone, and what is left is another
+        // application's.
+        if self.applied_for(component, head).await?.synced {
+            let found = self
+                .gitops
+                .objects_applied(&self.models, &head.0, &[])
+                .await
+                .map_err(|e| Error::Engine(e.to_string()))?;
+            let failed = found.operation_failed.as_deref();
+            return Ok(execute::routes_left(component, failed, why));
+        }
+        // What it brought: its files as they were before the removal, but
+        // for what the pack keeps.
+        let mut before = record.clone();
+        for c in before
+            .platforms
+            .get_mut(&self.cluster)
+            .into_iter()
+            .flat_map(|p| &mut p.components)
+            .filter(|c| c.name == component.name)
+        {
+            c.change = None;
+        }
+        let tree =
+            render_with(&before, record, &self.cluster, &self.packs, &ArgoCd).unwrap_or_default();
+        let brought: Vec<ObjectRef> = pack
+            .steps
+            .install
+            .iter()
+            .flat_map(|step| step_objects(&tree, &self.cluster, &component.name, step))
+            .filter(|object| !object.kept)
+            .map(|object| build::object_ref(&object))
+            .collect();
+        match self
+            .gitops
+            .objects_applied(&self.serving_app, &head.0, &brought)
+            .await
+        {
+            Ok(found) => Ok(execute::not_over(
+                component,
+                found.left.as_deref().filter(|_| !brought.is_empty()),
+                found.operation_failed.as_deref(),
+                why,
+            )),
+            Err(tenir_cluster::Error::Missing(_)) => Ok(execute::nothing_deletes(component)),
+            Err(e) => Err(Error::Engine(e.to_string())),
+        }
     }
 
     /// Runs the step under way again once ops answered `retry` to the
@@ -6629,12 +6715,7 @@ where
         let id = &change.entry;
         let step = change.step.as_str();
         if !change.rerun {
-            let failed = entry
-                .steps
-                .iter()
-                .rev()
-                .find(|s| s.id.as_str() == step)
-                .is_some_and(|s| s.result == Some(StepResult::Failed));
+            let failed = execute::last_try_failed(&entry, step);
             let asked = execute::failed_decision_id(id, step, tries);
             let retried = record.decisions.iter().any(|(d, decision)| {
                 d.as_str() == asked
@@ -6891,13 +6972,26 @@ where
             return Ok(status);
         }
         let applied = self.removed_for(component, head).await?;
+        // A removal whose files went first is over once the engine has
+        // deleted everything: the health of what else its application holds
+        // is none of its own.
+        let leaves = self
+            .packs
+            .get(component.pack.as_str())
+            .is_some_and(|pack| pack.leaves_first(component));
+        let wanted = if leaves {
+            "synced"
+        } else {
+            "synced and healthy"
+        };
+        let mut why_not = String::new();
         let mut checks = Vec::new();
-        if applied.synced && applied.healthy {
+        if applied.synced && (applied.healthy || leaves) {
             checks.push(CheckRecord {
                 name: "applied".into(),
                 result: CheckResult::Passed,
                 at: now(),
-                evidence: format!("the GitOps engine applied {}: synced and healthy", head.0),
+                evidence: format!("the GitOps engine applied {}: {wanted}", head.0),
             });
         } else {
             // Waiting has an end: the time the step's objects have, from
@@ -6943,11 +7037,12 @@ where
                 result: CheckResult::Failed,
                 at: now(),
                 evidence: format!(
-                    "the GitOps engine did not report {} synced and healthy within {}m of {since}: {why}",
+                    "the GitOps engine did not report {} {wanted} within {}m of {since}: {why}",
                     head.0,
                     self.apply_within.as_secs() / 60
                 ),
             });
+            why_not = why;
         }
         let pack = self.packs.get(component.pack.as_str()).ok_or_else(|| {
             Error::Change(format!("this release carries no {} pack", component.pack))
@@ -7154,9 +7249,9 @@ where
         let prefix = &self.branch_prefix;
         let id: &Id = &change.entry;
         if passed {
-            // Its last try failed, and ops let the engine go on: that it is
-            // gone now is a try of its own.
-            if self.left_to_the_engine(record, component, &change) {
+            // Its last try failed, and the engine went on: that it is gone
+            // now is a try of its own.
+            if leaves && execute::last_try_failed(&entry, step.id.as_str()) {
                 entry.steps.push(changelog::started(
                     &PlannedStep {
                         id: step.id.to_string(),
@@ -7311,7 +7406,10 @@ where
         );
         if pack.leaves_first(component) {
             let minutes = self.apply_within.as_secs() / 60;
-            execute::already_leaving(&mut decision, component, &evidence, minutes);
+            let state = self
+                .not_over(record, head, component, pack, &why_not)
+                .await?;
+            execute::already_leaving(&mut decision, component, &state, minutes);
         }
         // A paused settings change keeps the schedules paused while ops
         // decide: its decision and its pull request say so.

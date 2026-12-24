@@ -26,7 +26,8 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The tests take 14 minutes on a fast runner and close to 30 on a slow one.
+    timeout-minutes: 45
     services:
       registry:
         image: registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c

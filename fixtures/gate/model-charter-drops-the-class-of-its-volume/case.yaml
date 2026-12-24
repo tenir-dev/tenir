@@ -1,0 +1,8 @@
+# Without a class the volume would go while a model's files are fetched into it.
+base: models-fetching
+modelsServed: true
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: checkpoints", outcome: refused, why: "checkpoints.storageClass would go" }

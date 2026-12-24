@@ -371,6 +371,11 @@
       "description": "Where a version of a model is in its life.",
       "oneOf": [
         {
+          "description": "Its files are fetched into the volume of its model. It holds no GPU\nyet, and answers no caller.",
+          "type": "string",
+          "const": "fetching"
+        },
+        {
           "description": "It runs to be measured, and answers no caller.",
           "type": "string",
           "const": "proving"
@@ -798,6 +803,17 @@
           "items": {
             "$ref": "#/$defs/ModelVersion"
           }
+        },
+        "volumeSize": {
+          "description": "The size of the volume that Tenir fetches the model's files into, as\nthe charter's GPUs gave it when the model came. A volume never gets\nsmaller, so it stays whatever becomes of the charter, and a version\nthat comes may raise it. Left out when Tenir fetches no file of the\nmodel: the charter names no `checkpoints.storageClass`, or the files\nare in a volume already. Tenir writes it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Quantity"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,

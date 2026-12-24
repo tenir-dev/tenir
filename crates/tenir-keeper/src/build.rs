@@ -64,7 +64,7 @@ pub(crate) struct Passed {
 
 /// An object's reference as the GitOps engine names it, from its
 /// `apiVersion`: the group before the slash, none for the core group.
-fn object_ref(object: &tenir_packs::render::StepObject) -> ObjectRef {
+pub(crate) fn object_ref(object: &tenir_packs::render::StepObject) -> ObjectRef {
     let group = object
         .api_version
         .rsplit_once('/')

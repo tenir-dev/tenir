@@ -1,0 +1,9 @@
+# A version goes into the volume that is there, whatever the charter gives by now.
+base: models-in-smaller-volumes-than-now
+head: model-new-version-fetched-beside
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, class: workload-same-version }

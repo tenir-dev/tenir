@@ -392,12 +392,17 @@ where
                 match self.gitops.target(app).await {
                     Ok(target) => target.revision,
                     // It comes with the first component under `serving/`, in
-                    // a commit that `tenir-system` applies. Once that one has,
-                    // it is gone by another hand, and the log says so. A step
+                    // a commit that `tenir-system` applies. Once that sync has
+                    // ended, it is gone by another hand, and the log says so. A step
                     // that waits for it says so too, and nothing else needs it.
                     Err(tenir_cluster::Error::Missing(what)) if app == &self.serving_app => {
-                        if target.synced.as_ref() == Some(&accepted)
-                            && self.applies_serving(&accepted).await?
+                        if self.applies_serving(&accepted).await?
+                            && self
+                                .gitops
+                                .objects_applied(&self.app, &accepted, &[])
+                                .await
+                                .map_err(engine)?
+                                .succeeded
                         {
                             self.say_once(format!(
                                 "{what} is not on the cluster, though the record at {accepted} has it, so nothing \

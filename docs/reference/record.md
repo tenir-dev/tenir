@@ -247,7 +247,7 @@ The registry, as the user set it up: Tenir pushes what it builds there, with a S
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `mirror` | `RegistryPath` | no | Where every pack image is pulled from, under the digest the release pins. The user copies the images in, with `tenir copy-images` if they like. Without it, each image is pulled from where the release pins it. |
-| `pullSecret` | `Name` | no | The Secret that Tenir's service accounts name for kubelet's pulls. Without it, the nodes pull as they are set up to. With agents, the user makes this Secret in `tenir-door` and in each team's `tenir-runs-<team>` too, since the door's key relay and each team's session driver run Tenir's image there; Tenir writes none and copies none, and says where a pod cannot pull Tenir's image. A failed step's evidence can hold the kubelet's message about such a pull, with the image and the registry's answer, scrubbed of credentials, and that evidence is written into the record. |
+| `pullSecret` | `Name` | no | The Secret that Tenir's service accounts name for kubelet's pulls. Without it, the nodes pull as they are set up to. With agents, the user makes this Secret in `tenir-door` and in each team's `tenir-runs-<team>` too, since the door's key relay and each team's session driver run Tenir's image there; Tenir writes none and copies none, and says where a pod cannot pull Tenir's image. With models whose files are fetched into volumes (`checkpoints.storageClass`), in each `tenir-models-<team>` too, where the fetch runs Tenir's image. A failed step's evidence can hold the kubelet's message about such a pull, with the image and the registry's answer, scrubbed of credentials, and that evidence is written into the record. |
 | `pushSecret` | `Name` | yes | The Secret that the wrap Jobs push to `wraps` with. |
 | `readSecret` | `Name` | no | The Secret that the keeper reads `wraps`, the declared images and Tenir's releases with. Without it, `pushSecret`. |
 | `wraps` | `RegistryPath` | yes | Where Tenir pushes the images it builds: each team's wrapped image. |
@@ -1031,7 +1031,7 @@ The GPUs of one copy of a model.
 
 Where a version of a model is in its life.
 
-One of: `proving` or `serving` or `leaving`.
+One of: `fetching` or `proving` or `serving` or `leaving`.
 
 ### `ModelSource`
 
@@ -1153,6 +1153,7 @@ A model on the platform: what its accepted file says of its callers and of what 
 | `servedName` | `Name` | yes | The name that callers send as `model`, as it was accepted. |
 | `team` | `Name` | yes | The team that owns the model. |
 | `versions` | list of `ModelVersion` | yes | The versions that run: one, or two while one takes over from the other. |
+| `volumeSize` | `Quantity` | no | The size of the volume that Tenir fetches the model's files into, as the charter's GPUs gave it when the model came. A volume never gets smaller, so it stays whatever becomes of the charter, and a version that comes may raise it. Left out when Tenir fetches no file of the model: the charter names no `checkpoints.storageClass`, or the files are in a volume already. Tenir writes it. |
 
 ### `PlatformKind`
 

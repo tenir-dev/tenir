@@ -1,0 +1,8 @@
+# The charter keeps the models' files in volumes: the first version comes as fetching, and waits for ops as any first model does.
+base: models-with-volumes
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }

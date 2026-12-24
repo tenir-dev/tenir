@@ -1476,7 +1476,7 @@ async fn the_gate_passes_what_brings_and_removes_the_four() {
 
 /// A removal that Argo CD cannot end holds nothing else: AX is upgraded, and
 /// a task and an agent are placed, also by a release that pins another version
-/// of what leaves. After `leave` nobody is asked again, and it ends once all
+/// of what leaves. After `wait` nobody is asked again, and it ends once all
 /// is gone.
 #[tokio::test]
 async fn a_removal_that_does_not_end_holds_nothing_else_of_the_platform() {
@@ -1492,7 +1492,7 @@ async fn a_removal_that_does_not_end_holds_nothing_else_of_the_platform() {
     world.keeper = upgrades(world.keeper);
     let there = (NEXT_AX.to_owned(), None);
     world.until("ax", |at| at == Some(&there)).await;
-    world.answer("leave").await;
+    world.answer("wait").await;
     world.ticks(5).await;
     let record = world.main().await;
     assert!(record.decisions.values().all(|d| !d.is_open()));
@@ -1501,6 +1501,29 @@ async fn a_removal_that_does_not_end_holds_nothing_else_of_the_platform() {
     world.argo.heals();
     world.to_the_end().await;
     assert_eq!(world.has().await, Vec::<String>::new());
+}
+
+/// A removal that ops let go on keeps no later install of the same version
+/// out, and a second one that does not end asks ops again.
+#[tokio::test]
+async fn what_ops_let_go_comes_back_with_the_next_model() {
+    let accepted = alone(&accepted());
+    let mut world = World::of(&without_its_model(&with_models(&accepted)));
+    world.keeper.apply_within = Duration::ZERO;
+    for _ in 0..2 {
+        world.argo.is("tenir-serving", Sick::NotSynced);
+        world.until_asked().await;
+        world.answer("wait").await;
+        world.argo.heals();
+        world.to_the_end().await;
+        assert_eq!(world.has().await, Vec::<String>::new());
+
+        let model = Some(accepted.files[MODEL].clone());
+        world.commit(&Files::from([(MODEL.to_owned(), model)]), "A model");
+        world.to_the_end().await;
+        assert_eq!(world.has().await, MODELS);
+        world.commit(&Files::from([(MODEL.to_owned(), None)]), "No model");
+    }
 }
 
 /// The door's routes are applied by the models' application, so its removal

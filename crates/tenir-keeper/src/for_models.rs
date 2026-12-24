@@ -291,9 +291,10 @@ where
                 if let Some(stale) = self.catching_up() {
                     return Ok(Some(self.waiting(stale).await));
                 }
-                return Ok(Some(Status::HeldBack {
+                let over = self.over_meanwhile(record, head, component).await?;
+                return Ok(over.or(Some(Status::HeldBack {
                     component: component.name.to_string(),
-                }));
+                })));
             }
             return self
                 .continue_change(record, head, platform, component)
