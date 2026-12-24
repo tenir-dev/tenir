@@ -13,6 +13,8 @@
 //! open declaration ([`reads`]), chooses the GPUs ([`size`]), fills in the
 //! file ([`complete`]) and says it all in its card, or asks for what only
 //! the team knows ([`card`]). [`declared`] does so on every tick.
+//!
+//! [`fetch`] is what brings the files themselves into a volume.
 
 pub mod blanks;
 mod cache;
@@ -20,6 +22,7 @@ pub mod card;
 pub mod complete;
 mod config;
 pub mod declared;
+pub mod fetch;
 pub mod hub;
 #[cfg(test)]
 mod in_memory;
