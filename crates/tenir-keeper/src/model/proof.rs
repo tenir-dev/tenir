@@ -5,9 +5,9 @@
 //! before a caller reaches it.
 //!
 //! What a proof sends is made in [`tenir_packs::render::model_proof`], and so
-//! is the Job that sends it. Here is the rest: what the Job does ([`run`]),
+//! is the Job that sends it. Here is the rest: what the Job does ([`mod@run`]),
 //! what it says to the keeper ([`report`]), what that says of the version
-//! ([`verdict`]), and what the record keeps of it ([`evidence`]).
+//! ([`mod@verdict`]), and what the record keeps of it ([`evidence`]).
 //!
 //! Nothing starts a proof yet.
 
