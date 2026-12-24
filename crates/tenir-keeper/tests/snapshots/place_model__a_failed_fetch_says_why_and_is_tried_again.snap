@@ -2,8 +2,11 @@
 source: crates/tenir-keeper/tests/place_model.rs
 expression: "said.join(\"\\n\")"
 ---
-placed on lab: its files are not all there: The volume is full: it has 1.0 GB left, and 4.1 GB are missing. Tenir tries again every hour by itself
+placed on lab: its files are not all there: the volume of the model's files has 1.2 GB left and is too small: 29.0 GB of the model's 29.5 GB are still to come; ask ops for more room on it, or choose a smaller version of the model. Tenir tries again every 10 minutes by itself
+placed on lab: its files are not all there: `model.safetensors` of `Qwen/Qwen3-8B` came twice with other content than Hugging Face lists for it: ask ops whether a proxy changes what is downloaded, or choose another version of the model. Tenir tries again every hour by itself
 placed on lab: its files are not all there: they did not all come in 12 hours. Tenir fetches again within 10 minutes, and goes on from what is there
-placed on lab: its files are not all there: the fetch ended and did not say why (BackoffLimitExceeded). Tenir fetches again within 10 minutes, and goes on from what is there
+placed on lab: its files are not all there: Hugging Face gave no answer. The next try starts by itself
+placed on lab: its files are not all there: the fetch ended without saying why. Ops find more in the events of the Job `answers-fetch-9c925d64d727` in the namespace `tenir-models-growth`. Tenir fetches again within 10 minutes, and goes on from what is there
 placed on lab: its files ask for a sign-in by now, and Tenir fetches them again with the token that the charter names
-placed on lab: the fetch of its files cannot start yet: pod tenir-models-growth/answers-fetch-9c925d64d727-0 has its node, and cannot start yet. The cluster says: `secret "hf-token" not found`. Ops make the Secret `hf-token` in the namespace `tenir-models-growth`, with the key `HF_TOKEN`
+placed on lab: the fetch of its files cannot start yet: the Secret `hf-token` is not in the namespace `tenir-models-growth`. Ops make it there, with the key `HF_TOKEN`
+placed on lab: the fetch of its files cannot start yet: the Secret `hf-token` in the namespace `tenir-models-growth` has no key `HF_TOKEN`. Ops add it

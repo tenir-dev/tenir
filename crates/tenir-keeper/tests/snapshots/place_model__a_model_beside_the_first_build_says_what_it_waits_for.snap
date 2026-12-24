@@ -1,0 +1,10 @@
+---
+source: crates/tenir-keeper/tests/place_model.rs
+expression: "said.join(\"\\n\")"
+---
+accepted: Tenir first puts in place on lab what models run on, of which the door in front of models is still missing
+accepted: Tenir first puts in place what models run on (cert-manager, KServe, the door in front of models, Tenir's Prometheus) after #2, which Tenir has just opened
+accepted: Tenir first puts in place what models run on (cert-manager, KServe, the door in front of models, Tenir's Prometheus) after #2, which waits for ops (avery) to approve it
+accepted: Tenir first puts in place what models run on (cert-manager, KServe, the door in front of models, Tenir's Prometheus) after #2, which has just merged
+accepted: Tenir first puts in place what models run on (cert-manager, KServe, the door in front of models, Tenir's Prometheus) after #3, which Tenir has just opened
+accepted: Tenir first puts in place what models run on (cert-manager, KServe, the door in front of models, Tenir's Prometheus) after #3, which has just merged

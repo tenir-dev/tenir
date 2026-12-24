@@ -31,6 +31,7 @@ pub mod execute;
 pub mod expiry;
 pub mod for_models;
 pub mod images;
+pub mod in_turn;
 pub mod issuer;
 mod leftover;
 pub mod look;
@@ -401,6 +402,8 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     for_models_kept: Mutex<for_models::Kept>,
     /// When this keeper last had no eyes for the change of a models' pack.
     models_turn: Mutex<for_models::Turn>,
+    /// No change for models merges in this tick.
+    models_held: std::sync::atomic::AtomicBool,
     /// What the reads of the issuer found: the last issuer read, kept while
     /// a later read fails.
     issuer_kept: Mutex<issuer::Kept>,
@@ -568,6 +571,7 @@ impl<H, S> Keeper<H, S> {
             for_models: None,
             for_models_kept: Mutex::new(for_models::Kept::default()),
             models_turn: Mutex::new(for_models::Turn::default()),
+            models_held: std::sync::atomic::AtomicBool::new(false),
             issuer_kept: Mutex::new(issuer::Kept::default()),
             issuer_within: ISSUER_WAIT,
             asked: Mutex::new(BTreeMap::new()),
@@ -713,6 +717,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             for_models: self.for_models,
             for_models_kept: self.for_models_kept,
             models_turn: self.models_turn,
+            models_held: self.models_held,
             issuer_kept: self.issuer_kept,
             issuer_within: self.issuer_within,
             asked: self.asked,
@@ -3164,7 +3169,37 @@ where
         }
     }
 
+    /// The platform that the record has, or one with nothing on it.
+    fn platform_of(&self, record: &Snapshot) -> Platform {
+        record
+            .platforms
+            .get(&self.cluster)
+            .cloned()
+            .unwrap_or_else(|| Platform {
+                kind: PlatformKind::Platform,
+                version: Version::V1alpha1,
+                cluster: self.cluster.clone(),
+                release: self_update::this_release(&self.packs),
+                build: None,
+                components: Vec::new(),
+                workloads: Vec::new(),
+                agents: Vec::new(),
+                models: Vec::new(),
+            })
+    }
+
     async fn decide(&self) -> Result<Status, Error> {
+        let mut look = None;
+        let status = Box::pin(self.decide_with(&mut look)).await?;
+        if let Some(look) = look {
+            Box::pin(self.models_wait(look, &status)).await;
+        }
+        Ok(status)
+    }
+
+    /// The tick's one step. `look` is what the models are looked at with
+    /// where it ends before their turn.
+    async fn decide_with(&self, look: &mut Option<in_turn::Look>) -> Result<Status, Error> {
         // What a proof runs against stays as it is while it runs: the keeper
         // only says how it goes.
         if let Some(going_on) = self.proofs.going_on().await {
@@ -3305,6 +3340,7 @@ where
         let (for_models, open): (Vec<_>, Vec<_>) = kept
             .into_iter()
             .partition(|c| self.of_models(&c.change.branch));
+        *look = self.look(&record, &head, &for_models);
         if let Some(change) = open.first() {
             // A step that restarts the pool's workers merges only while
             // every team's session driver leads. Its pull request stays
@@ -3324,11 +3360,10 @@ where
             // before, such as by a keeper of an earlier release, or before
             // the agent had scenarios, is closed, and the version is proven
             // first.
-            if self.let_in_behind(change).await?
-                || self.switch_unproven(&record, change).await?
-                || Box::pin(self.models_moved_past(&record, change)).await?
-            {
+            if self.let_in_behind(change).await? || self.switch_unproven(&record, change).await? {
                 // Closed: this tick goes on as if it were not open.
+            } else if let Some(again) = Box::pin(self.built_again(&record, &head, change)).await {
+                return Ok(again);
             } else if change.gate == Gate::Passed {
                 let revision = self.host.merge(&change.change).await?;
                 return Ok(Status::Merged {
@@ -3337,8 +3372,14 @@ where
                 });
             } else if !self.host.behind(&change.head).await? {
                 let waits = self.waiting(change.clone()).await;
-                let models = self.models_beside(&record, &head, change, for_models, waits);
-                return Ok(Box::pin(models).await);
+                let models = self.models_beside(&record, &head, &open, &for_models, &waits);
+                return Ok(match Box::pin(models).await {
+                    Some(status) => {
+                        *look = None;
+                        status
+                    }
+                    None => waits,
+                });
             } else if let Some(why) = self.door_waits_for_the_issuer(change) {
                 // Its approvals are judged again as any waiting change's.
                 self.waiting(change.clone()).await;
@@ -3351,21 +3392,7 @@ where
                 self.catch_up(Some(change.clone()));
             }
         }
-        let platform = record
-            .platforms
-            .get(&self.cluster)
-            .cloned()
-            .unwrap_or_else(|| Platform {
-                kind: PlatformKind::Platform,
-                version: Version::V1alpha1,
-                cluster: self.cluster.clone(),
-                release: self_update::this_release(&self.packs),
-                build: None,
-                components: Vec::new(),
-                workloads: Vec::new(),
-                agents: Vec::new(),
-                models: Vec::new(),
-            });
+        let platform = self.platform_of(&record);
         // A first build under way is one change: its steps are checked in
         // order, and it ends, done or undone whole, in one pull request.
         if let Some(build) = platform.build.clone() {
@@ -3429,8 +3456,14 @@ where
                     && !self.of_a_component(&stale)
                 {
                     let waits = self.waiting(stale.clone()).await;
-                    let models = self.models_beside(&record, &head, &stale, for_models, waits);
-                    return Ok(Box::pin(models).await);
+                    let models = self.models_beside(&record, &head, &open, &for_models, &waits);
+                    return Ok(match Box::pin(models).await {
+                        Some(status) => {
+                            *look = None;
+                            status
+                        }
+                        None => waits,
+                    });
                 }
                 let instead = "It leads to no change of a component now.";
                 if let Some(component) = held_by {
@@ -3449,8 +3482,9 @@ where
                 // the gate, for ops or for the cluster, holds nothing else
                 // up: the tick goes on, and says it at its end.
                 // On the heap, since the tick holds enough already.
-                let models = self.models_part(&record, &head, &platform, for_models);
+                let models = self.models_part(&record, &head, &platform, for_models, &open);
                 let models = Box::pin(models).await;
+                *look = None;
                 if let Some(status) = models.as_ref().filter(|s| for_models::acted(s)) {
                     return Ok(status.clone());
                 }
