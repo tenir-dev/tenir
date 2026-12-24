@@ -11,6 +11,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use k8s_openapi::api::admissionregistration::v1::{
+    ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
+};
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{
     Namespace, PersistentVolumeClaim, PodSpec, ResourceQuota, Service, ServiceAccount,
@@ -20,7 +23,7 @@ use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
 use serde_json::{Value, json};
 use tenir_packs::Index;
-use tenir_packs::render::{ArgoCd, Generated, RenderError, model, model_door, render};
+use tenir_packs::render::{ArgoCd, Generated, RenderError, model, model_door, model_fetch, render};
 use tenir_record::model::{ModelPhase, PlacedModel, Router};
 use tenir_record::values::{ModelSource, Quantity};
 use tenir_record::{Charter, Name, Platform, Snapshot, traffic};
@@ -40,10 +43,15 @@ fn fixture(path: &str) -> std::path::PathBuf {
 fn attempt(edit: impl Fn(&mut Platform, &mut Charter)) -> Result<Generated, Vec<RenderError>> {
     let (mut record, errors) = Snapshot::from_dir(&fixture("packs/models")).expect("readable");
     assert!(errors.is_empty(), "{errors:#?}");
-    edit(
-        record.platforms.get_mut(&lab()).unwrap(),
-        record.charters.get_mut(&lab()).unwrap(),
-    );
+    let platform = record.platforms.get_mut(&lab()).unwrap();
+    let charter = record.charters.get_mut(&lab()).unwrap();
+    edit(platform, charter);
+    // As the keeper leaves a model whose files are no longer fetched.
+    for model in &mut platform.models {
+        if charter.volume_size(&model.versions).is_none() {
+            model.volume_size = None;
+        }
+    }
     let packs = Index::builtin().expect("the packs in packs/ load");
     render(&record, &lab(), &packs, &ArgoCd)
 }
@@ -184,6 +192,8 @@ fn the_files_of_a_model() {
     assert_eq!(
         paths,
         [
+            "platform/lab/system/tenir-models-support/fetch.yaml",
+            "platform/lab/system/tenir-models-support/keeper-fetch.yaml",
             "platform/lab/system/tenir-models-support/models.yaml",
             "platform/lab/models/support/support-assistant/5e4673b0-router.yaml",
             "platform/lab/models/support/support-assistant/5e4673b0-server.yaml",
@@ -384,6 +394,11 @@ fn the_quota_is_the_charter_s_share() {
     assert_eq!(
         object(&one, "ResourceQuota", "tenir-models")["spec"]["hard"],
         hard
+    );
+    // The fetch that it holds is the one that the keeper starts.
+    assert_eq!(
+        fetch()["spec"]["template"]["spec"]["containers"][0]["resources"],
+        json!({ "requests": { "cpu": "1", "memory": "4Gi" }, "limits": { "memory": "4Gi" } })
     );
     // The quota refuses a pod that says nothing of one of these.
     for object in objects(&of_models(tree)) {
@@ -1175,6 +1190,10 @@ fn every_object_is_one_of_its_kind() {
                 "RoleBinding" => again::<RoleBinding>(&object),
                 "Service" => again::<Service>(&object),
                 "ServiceAccount" => again::<ServiceAccount>(&object),
+                "ValidatingAdmissionPolicy" => again::<ValidatingAdmissionPolicy>(&object),
+                "ValidatingAdmissionPolicyBinding" => {
+                    again::<ValidatingAdmissionPolicyBinding>(&object)
+                }
                 _ => {
                     let version = object["apiVersion"].as_str().unwrap().to_owned();
                     let schema = schemas
@@ -1196,7 +1215,7 @@ fn every_object_is_one_of_its_kind() {
             seen.insert(kind);
         }
     }
-    assert_eq!(seen.len(), 13, "{seen:?}");
+    assert_eq!(seen.len(), 15, "{seen:?}");
 }
 
 /// The reader of schemas finds what is wrong.
@@ -1223,6 +1242,20 @@ fn a_schema_refuses_what_is_not_its_own() {
     );
     assert_eq!(wrong(&|o| o["spec"]["replicas"] = json!("1")).len(), 1);
     assert_eq!(wrong(&|o| o["spec"]["replicas"] = json!(-1)).len(), 1);
+}
+
+/// The Job that fetches the files of the fixture's first model.
+fn fetch() -> Value {
+    let (record, _) = Snapshot::from_dir(&fixture("packs/models")).unwrap();
+    let model = &record.platforms[&lab()].models[0];
+    let job = model_fetch::fetch_job(&model_fetch::Fetch {
+        model,
+        version: &model.versions[0],
+        charter: &record.charters[&lab()],
+        tenir_image: "ghcr.io/tenir-dev/tenir:0.9.0",
+        signs_in: true,
+    });
+    serde_json::to_value(job.unwrap()).unwrap()
 }
 
 /// What the restricted Pod Security level refuses of a pod.
@@ -1324,6 +1357,8 @@ fn the_restricted_level_takes_every_pod() {
         }
         assert_eq!(pods, 6, "a server and a router for each of 3 versions");
     }
+    // The Job that fetches the files, which the keeper creates.
+    assert_eq!(unrestricted(&fetch()["spec"]["template"]["spec"]), [""; 0]);
     let mut pod = merged(&rendered(|_, _| {}), "triage-9667cf89");
     pod["containers"][0]["securityContext"] = json!({ "runAsNonRoot": false });
     pod["volumes"] = json!([{ "name": "node", "hostPath": { "path": "/" } }]);

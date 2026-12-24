@@ -221,6 +221,15 @@ pub enum Change {
         workload: WorkloadRef,
         version: Name,
     },
+    /// The files of a version of a placed model are in their volume, and its
+    /// proof begins: it goes from `fetching` to `proving`, and nothing else
+    /// of the entry changes. Tenir's own: the version came with the
+    /// charter's approval, for the GPUs that it now takes.
+    ModelFetched {
+        cluster: Name,
+        workload: WorkloadRef,
+        version: String,
+    },
     /// The first version of a placed model passed its proof and answers the
     /// model's callers: it goes from `proving` to `serving` with every call
     /// its own, and nothing else of the entry changes. Tenir's own, as the
@@ -392,6 +401,14 @@ impl fmt::Display for Change {
             } => write!(
                 f,
                 "agent {workload} drops its version {version} on {cluster}"
+            ),
+            Change::ModelFetched {
+                cluster,
+                workload,
+                version,
+            } => write!(
+                f,
+                "model {workload} has the files of its version {version} on {cluster}, and proves it"
             ),
             Change::ModelServes {
                 cluster,
@@ -761,13 +778,22 @@ fn platform_changes(
             }),
             (Some(_), None) => out.push(Change::WorkloadUnplaced { cluster, workload }),
             (Some(before), Some(after)) if before != after => {
-                out.push(match crate::model::opened(before, after) {
-                    Some(version) => Change::ModelServes {
+                let (fetched, opened) = (
+                    crate::model::fetched(before, after),
+                    crate::model::opened(before, after),
+                );
+                out.push(match (fetched, opened) {
+                    (Some(version), _) => Change::ModelFetched {
                         cluster,
                         workload,
                         version,
                     },
-                    None => Change::WorkloadReplaced {
+                    (None, Some(version)) => Change::ModelServes {
+                        cluster,
+                        workload,
+                        version,
+                    },
+                    (None, None) => Change::WorkloadReplaced {
                         cluster,
                         workload,
                         fields: changed_fields(before, after, &[]),

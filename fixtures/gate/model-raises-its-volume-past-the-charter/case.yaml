@@ -1,0 +1,10 @@
+# A raise goes to what the charter gives, and to no other size.
+base: models-in-smaller-volumes-than-now
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers replaced on lab: versions, volumeSize", outcome: needs, from: [ops], why: "grows from 160Gi to 500Gi" }
+errors:
+  - "makes the volume of growth/answers larger, 500Gi instead of 160Gi, and the charter gives 192Gi"

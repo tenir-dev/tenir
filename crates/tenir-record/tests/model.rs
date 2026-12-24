@@ -112,7 +112,7 @@ fn an_entry_tells_what_its_file_changed() {
     let theirs = "hf://Qwen/Qwen3.6-27B-FP8:9c925d64d72725edaf899c6cb9c377fd0709d9c5";
     let file = assistant(&[(theirs, &source)]);
     let workload = WorkloadRef::parse("support/answers").unwrap();
-    let entry = PlacedModel::of(&workload, &file, versions).unwrap();
+    let entry = PlacedModel::of(&workload, &file, versions, None).unwrap();
     assert_eq!(entry.workload(), workload);
     assert_eq!(entry.served_name.as_str(), "support-assistant");
     assert_eq!(entry.differs(&file), Vec::<&str>::new());
@@ -127,7 +127,7 @@ fn an_entry_tells_what_its_file_changed() {
     ] {
         let changed = assistant(&[(theirs, &source), (from, to)]);
         assert_eq!(entry.differs(&changed), [field], "{from} -> {to}");
-        let next = PlacedModel::of(&workload, &changed, entry.versions.clone()).unwrap();
+        let next = PlacedModel::of(&workload, &changed, entry.versions.clone(), None).unwrap();
         assert_eq!(next.versions[0].computed_id(), id, "no new version");
     }
     // The callers are a set; the classes are not.
@@ -155,13 +155,15 @@ fn an_entry_tells_what_its_file_changed() {
         version.phase = phase;
         version
     };
-    use ModelPhase::{Leaving, Proving, Serving};
+    use ModelPhase::{Fetching, Leaving, Proving, Serving};
     for (versions, differs) in [
+        (vec![old(Serving), new(Fetching)], false),
         (vec![old(Serving), new(Proving)], false),
         (vec![old(Leaving), new(Serving)], false),
         (vec![new(Serving)], false),
         // The team put its file back, and the change it left is still there.
         (vec![new(Serving), old(Proving)], true),
+        (vec![new(Serving), old(Fetching)], true),
         // What answers is not what the team accepted.
         (vec![new(Leaving), old(Serving)], true),
         (vec![old(Serving)], true),
@@ -182,7 +184,7 @@ fn an_entry_tells_what_its_file_changed() {
     let task: Workload = from_yaml(&text("release-notes.yaml")).unwrap();
     assert_eq!(entry.differs(&task), ["type"]);
     assert!(
-        PlacedModel::of(&workload, &task, Vec::new())
+        PlacedModel::of(&workload, &task, Vec::new(), None)
             .unwrap_err()
             .contains("is not a model")
     );
