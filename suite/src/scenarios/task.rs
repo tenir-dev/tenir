@@ -203,7 +203,7 @@ fn trust_local_origins(cluster: &Cluster) -> anyhow::Result<()> {
 }
 
 /// The keeper's endpoints for the CLI, on a free local port.
-async fn endpoints(shared: Shared, runs: ClusterRuns) -> anyhow::Result<String> {
+pub async fn endpoints(shared: Shared, runs: ClusterRuns) -> anyhow::Result<String> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port();

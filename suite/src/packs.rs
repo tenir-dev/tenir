@@ -98,6 +98,52 @@ fn with_server_at(pack: &str, digest: &str) -> anyhow::Result<(String, String)> 
     ))
 }
 
+/// Takes the keeper's Deployment out of the suite's copy of the tenir pack,
+/// with the check that it runs, until [`forget_all`]. A scenario whose keeper
+/// carries the component `tenir`, as `tenir keeper` does, then has all of a
+/// real installation on its cluster, the keeper's rights with it, while the
+/// one keeper there is the suite's own process.
+pub fn without_the_keeper() -> anyhow::Result<()> {
+    let file = |name: &str| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packs/tenir");
+        std::fs::read_to_string(root.join(name)).with_context(|| format!("the tenir pack's {name}"))
+    };
+    let (pack, keeper) =
+        without_its_deployment(&file("pack.yaml")?, &file("templates/keeper.yaml")?)?;
+    println!("  LEFT OUT: the Deployment tenir-keeper, since the keeper is this process");
+    ADDED.lock().expect("the packs").extend([
+        ("tenir/pack.yaml".to_owned(), pack),
+        ("tenir/templates/keeper.yaml".to_owned(), keeper),
+    ]);
+    Ok(())
+}
+
+/// The tenir pack's text without the check of the keeper's Deployment, and
+/// the text of the template with that Deployment without it.
+fn without_its_deployment(pack: &str, keeper: &str) -> anyhow::Result<(String, String)> {
+    const DEPLOYMENT: &str = "---\napiVersion: apps/v1\nkind: Deployment\n";
+    let (settings, deployment) = keeper
+        .split_once(DEPLOYMENT)
+        .context("the tenir pack's keeper.yaml has no Deployment")?;
+    anyhow::ensure!(
+        !deployment.contains("\n---\n"),
+        "the tenir pack's keeper.yaml has more than a Deployment after it"
+    );
+    let (steps, checks) = pack
+        .split_once("\nchecks:\n")
+        .context("the tenir pack has no checks")?;
+    anyhow::ensure!(
+        checks.matches("- id: ").count() == 1 && checks.contains("name: tenir-keeper }"),
+        "the tenir pack checks more than the keeper's Deployment:\n{checks}"
+    );
+    let steps = steps.replace("      checks: [keeper]\n", "");
+    anyhow::ensure!(
+        !steps.contains(" checks: "),
+        "a step of the tenir pack has other checks"
+    );
+    Ok((format!("{steps}\n"), settings.to_owned()))
+}
+
 /// Drops every pack a scenario added or put in place, so that one
 /// scenario's packs, even one that failed, never reach the next.
 pub fn forget_all() {
@@ -120,7 +166,7 @@ pub fn index() -> anyhow::Result<Index> {
 
 #[cfg(test)]
 mod tests {
-    use super::with_server_at;
+    use super::{with_server_at, without_its_deployment};
 
     /// The simulator takes the server's place under the server's own name and
     /// tag, by which the preset's image is found, and nothing else changes.
@@ -143,5 +189,29 @@ mod tests {
             )]
         );
         assert_eq!(pack.lines().count(), changed.lines().count());
+    }
+
+    /// The Deployment and its check go, and nothing else of the pack.
+    #[test]
+    fn the_tenir_pack_loses_the_keepers_deployment_alone() {
+        let pack = include_str!("../../packs/tenir/pack.yaml");
+        let keeper = include_str!("../../packs/tenir/templates/keeper.yaml");
+        let (less, settings) = without_its_deployment(pack, keeper).expect("the tenir pack");
+        assert!(settings.contains("kind: ConfigMap") && !settings.contains("Deployment"));
+        let gone: Vec<&str> = pack.lines().filter(|l| !less.contains(l)).collect();
+        let of_the_check = ["checks:", "      checks: [keeper]"];
+        assert!(
+            gone.iter()
+                .all(|l| of_the_check.contains(l) || l.contains("name: tenir-keeper }")),
+            "{gone:?}"
+        );
+        let index = tenir_packs::Index::builtin_with([
+            ("tenir/pack.yaml".to_owned(), less),
+            ("tenir/templates/keeper.yaml".to_owned(), settings),
+        ])
+        .expect("the packs");
+        let tenir = index.get("tenir").expect("the tenir pack");
+        assert!(tenir.checks.is_empty());
+        assert_eq!(tenir.steps.install[0].renders.len(), 8);
     }
 }

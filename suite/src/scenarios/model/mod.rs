@@ -9,15 +9,20 @@
 //! being proven, and [`serves`] the model from the outside: its answers, its
 //! refusals, its priorities, the router's choice, Prometheus' view of it, and
 //! the ways around the door. [`argo`] says when Argo CD applied the record,
-//! [`watch`] keeps what a run saw, and [`caller`] is a pod that calls.
+//! [`watch`] keeps what a run saw, [`words`] holds what a team is told of its
+//! model to what it should read, [`heard`] keeps what the cluster refused the
+//! keeper, and [`caller`] is a pod that calls.
 
 pub mod argo;
 pub mod caller;
+pub mod heard;
 mod prometheus;
 pub mod watch;
+pub mod words;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
@@ -33,6 +38,16 @@ use super::common::{self, lab};
 use crate::cluster::{Cluster, wait_until};
 
 pub const APPLY: [&str; 5] = ["apply", "--server-side", "--force-conflicts", "-f", "-"];
+
+/// The namespaces and the kinds that only agents and tasks bring.
+const OF_AGENTS: [&str; 5] = [
+    "ate-system",
+    "ax-system",
+    "tenir-workers",
+    "tenir-door",
+    "tenir-install",
+];
+const KINDS_OF_AGENTS: &str = ".ate.dev";
 
 /// The account that no model of the suite names.
 const STRANGER: &str = "stranger";
@@ -223,7 +238,70 @@ impl<'a> Callers<'a> {
     }
 }
 
-/// Whether KServe says that each version is Ready, or what it says instead.
+/// This checkout's image, loaded into the nodes under the name by which a
+/// platform without the `tenir` component asks for the release's: the door's
+/// key relay then runs this checkout, and no published image is read.
+pub fn load_tenir_image(cluster: &Cluster, packs: &Index, trace: &Trace) -> anyhow::Result<()> {
+    let named = tenir_packs::mirror::tenir_image(packs, tenir_packs::mirror::TENIR_REPOSITORY)
+        .context("the tenir pack pins no release")?;
+    let built = std::env::var("TENIR_SUITE_IMAGE").context("TENIR_SUITE_IMAGE is not set")?;
+    let docker = |args: &[&str]| -> anyhow::Result<()> {
+        let out = Command::new("docker").args(args).output()?;
+        ensure!(
+            out.status.success(),
+            "docker {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        Ok(())
+    };
+    docker(&["pull", "--quiet", &built])?;
+    docker(&["tag", &built, &named])?;
+    let nodes = cluster.kubectl(&["get", "nodes", "-o", "jsonpath={.items[*].metadata.name}"])?;
+    for node in nodes.split_whitespace() {
+        let mut save = Command::new("docker")
+            .args(["save", &named])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let import = Command::new("docker")
+            .args(["exec", "-i", node, "ctr", "--namespace=k8s.io"])
+            .args(["images", "import", "--all-platforms", "-"])
+            .stdin(save.stdout.take().context("docker save's output")?)
+            .output()?;
+        ensure!(
+            save.wait()?.success() && import.status.success(),
+            "loading {named} into {node}: {}",
+            String::from_utf8_lossy(&import.stderr).trim()
+        );
+    }
+    trace.say(format!("the nodes hold this checkout's {built} as {named}"));
+    Ok(())
+}
+
+/// The namespaces and the kinds on the cluster that only agents need.
+pub fn brought_for_agents(cluster: &Cluster) -> anyhow::Result<Vec<String>> {
+    let names = |kind: &str| -> anyhow::Result<Vec<String>> {
+        let out = cluster.kubectl(&["get", kind, "-o", "name"])?;
+        Ok(out
+            .lines()
+            .filter_map(|line| Some(line.rsplit_once('/')?.1.to_owned()))
+            .collect())
+    };
+    Ok(of_agents(&names("namespaces")?, &names("crds")?))
+}
+
+fn of_agents(namespaces: &[String], kinds: &[String]) -> Vec<String> {
+    let namespaces = namespaces
+        .iter()
+        .filter(|n| OF_AGENTS.contains(&n.as_str()) || n.starts_with("tenir-runs-"));
+    let kinds = kinds.iter().filter(|k| k.ends_with(KINDS_OF_AGENTS));
+    namespaces.chain(kinds).cloned().collect()
+}
+
+/// Whether KServe says that each version is Ready and as many pods of its
+/// server as it has copies are, or what is so instead. KServe's word alone is
+/// not enough: it follows a Deployment that counts as available while one pod
+/// is missing, and with one copy that is before there is any.
 pub fn ready(cluster: &Cluster, served: &Served) -> Result<(), String> {
     for version in &served.versions {
         let text = cluster
@@ -247,8 +325,49 @@ pub fn ready(cluster: &Cluster, served: &Served) -> Result<(), String> {
         {
             return Err(format!("the conditions of {}: {conditions}", version.name));
         }
+        let selector = of_the_server(&version.name);
+        let text = cluster
+            .kubectl(&[
+                "-n",
+                &served.namespace,
+                "get",
+                "pods",
+                "-l",
+                &selector,
+                "-o",
+                "json",
+            ])
+            .map_err(|e| format!("{e:#}"))?;
+        let pods: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let ready = pods_ready(&pods);
+        if ready < version.copies {
+            return Err(format!(
+                "KServe says that {} is Ready, and {ready} of its server's {} pods are",
+                version.name, version.copies
+            ));
+        }
     }
     Ok(())
+}
+
+/// The labels of the pods of a version's server.
+fn of_the_server(version: &str) -> String {
+    format!("app.kubernetes.io/name={version},kserve.io/component=workload")
+}
+
+/// How many of the pods in a list take calls: they are Ready, and nobody
+/// deleted them.
+fn pods_ready(list: &Value) -> usize {
+    let pods = list["items"].as_array().into_iter().flatten();
+    pods.filter(|pod| {
+        let conditions = pod["status"]["conditions"].as_array();
+        pod["metadata"]["deletionTimestamp"].is_null()
+            && conditions
+                .into_iter()
+                .flatten()
+                .any(|c| c["type"] == "Ready" && c["status"] == "True")
+    })
+    .count()
 }
 
 /// Checks a version that is being proven: its proof alone is answered, at the
@@ -306,7 +425,7 @@ pub async fn proven(
 }
 
 /// Checks that the door gives this caller no answer, for this reason.
-fn refused(
+pub fn refused(
     trace: &Trace,
     caller: &Caller<'_>,
     address: &str,
@@ -678,10 +797,7 @@ async fn around_the_door(
 ) -> anyhow::Result<()> {
     let mut tries = Vec::new();
     for version in &served.versions {
-        let servers = format!(
-            "app.kubernetes.io/name={},kserve.io/component=workload",
-            version.name
-        );
+        let servers = of_the_server(&version.name);
         for (pod, ip) in running(cluster, &served.namespace, &servers, version.copies)? {
             let port = model_door::POD_PORT;
             let target = format!("pod/{pod}");
@@ -767,6 +883,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pod_counts_once_it_is_ready_and_until_it_is_deleted() {
+        let pod = |ready: &str, deleted: Value| {
+            json!({
+                "metadata": { "deletionTimestamp": deleted },
+                "status": { "conditions": [
+                    { "type": "PodScheduled", "status": "True" },
+                    { "type": "Ready", "status": ready },
+                ] },
+            })
+        };
+        let gone = json!("2027-01-01T00:00:00Z");
+        let pods = [
+            pod("True", Value::Null),
+            pod("False", Value::Null),
+            pod("True", gone),
+            json!({ "metadata": {}, "status": { "phase": "Pending" } }),
+        ];
+        assert_eq!(pods_ready(&json!({ "items": pods })), 1);
+        assert_eq!(pods_ready(&json!({ "items": [] })), 0);
+    }
+
+    #[test]
     fn the_router_counts_requests_by_priority() {
         let metrics = r#"# TYPE llm_d_epp_request_total counter
 llm_d_epp_request_total{fairness_id="a",model_name="m",priority="100",target_model_name="m"} 2
@@ -837,6 +975,25 @@ llm_d_epp_request_error_total{fairness_id="a",model_name="m",priority="100",targ
         assert_eq!(
             of("e"),
             Err("the request e is not in the door's log".to_owned())
+        );
+    }
+
+    #[test]
+    fn what_agents_need_is_told_from_what_models_need() {
+        let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert!(
+            of_agents(
+                &names(&["tenir-models", "tenir-models-support", "tenir-system"]),
+                &names(&["llminferenceservices.serving.kserve.io"])
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            of_agents(
+                &names(&["ate-system", "tenir-runs-support"]),
+                &names(&["workerpools.ate.dev"])
+            ),
+            ["ate-system", "tenir-runs-support", "workerpools.ate.dev"]
         );
     }
 }
