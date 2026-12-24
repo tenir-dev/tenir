@@ -108,7 +108,7 @@ Each step is one pull request, titled `Move <component> <version>: the <step> st
 
 Once the step has merged, the keeper:
 
-1. waits until Argo CD reports the revision applied to `platform/<cluster>/system/`, synced and healthy. The step has 30 minutes from its merge for this, however long it waited for an approval; past that, it fails its checks;
+1. waits until Argo CD reports the revision applied, synced and healthy, to `platform/<cluster>/system/`, or to `platform/<cluster>/serving/` for a step of one of the packs that only models need. The step has 30 minutes from its merge for this, however long it waited for an approval; past that, it fails its checks;
 2. carries out the step's action, if the pack names one, such as waiting for running runs or wrapping images;
 3. runs the step's checks from the pack, such as a Deployment being ready or a Job having completed;
 4. writes each check's result and evidence into the changelog entry, and opens the next step.

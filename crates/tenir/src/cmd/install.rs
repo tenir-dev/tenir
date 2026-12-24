@@ -243,7 +243,15 @@ pub(crate) fn removals() -> anyhow::Result<Vec<Removal>> {
     let argo = namespace(&packs, "argo-cd");
     let tenir = namespace(&packs, "tenir");
     // The one for models is there on a platform that has KServe.
-    let every = || ["tenir-system", "tenir-apps", "tenir-models"].map(str::to_owned);
+    let every = || {
+        [
+            "tenir-system",
+            "tenir-apps",
+            "tenir-serving",
+            "tenir-models",
+        ]
+        .map(str::to_owned)
+    };
     Ok(vec![
         Removal {
             part: Part::Applications,

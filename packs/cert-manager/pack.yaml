@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 kind: Pack
 name: cert-manager
+tree: serving
 pin:
   release: v1.21.4
 # What the certificates of KServe's webhook come from. Only models need it.

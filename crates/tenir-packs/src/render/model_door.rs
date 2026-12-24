@@ -243,7 +243,7 @@ pub struct Config {
 /// The door's files for the platform's models. Without a `model-door`
 /// component it is empty, and nothing reads it.
 pub(super) fn config_of(platform: &Platform, packs: &Index) -> Config {
-    if !on(platform) {
+    if !on(platform, packs) {
         return Config::default();
     }
     let parameter = |pack: &str, name: &str| door::parameter(platform, packs, pack, name);
@@ -257,8 +257,12 @@ pub(super) fn config_of(platform: &Platform, packs: &Index) -> Config {
     config
 }
 
-fn on(platform: &Platform) -> bool {
-    platform.components.iter().any(|c| c.pack.as_str() == PACK)
+/// Whether the platform has the door. Its removal takes its namespace first,
+/// and what is in it goes in the same commit.
+fn on(platform: &Platform, packs: &Index) -> bool {
+    platform.components.iter().any(|c| {
+        c.pack.as_str() == PACK && !packs.get(PACK).is_some_and(|pack| pack.leaves_first(c))
+    })
 }
 
 /// The version of the routes that `platform` renders, which every pod of the

@@ -110,9 +110,15 @@ pub struct ObjectsApplied {
     /// earlier wave's objects are healthy, so one of a later wave says that
     /// an earlier wave is done.
     pub applied_now: Vec<ObjectRef>,
-    /// The engine's operation at the revision ended in success and the
-    /// application is healthy: every wave is done, the last one too.
+    /// The engine's operation at the revision ended in success.
+    pub succeeded: bool,
+    /// It did, and the application is healthy: every wave is done, the last
+    /// one too.
     pub finished: bool,
+    /// Each object asked about that the revision no longer holds and the
+    /// cluster still has. `None` while the engine has not compared the
+    /// revision, or could not.
+    pub left: Option<Vec<ObjectRef>>,
 }
 
 pub trait GitOpsEngine: Sync {
@@ -172,7 +178,9 @@ pub trait GitOpsEngine: Sync {
             let applied = self.applied(app, revision).await?;
             if applied.synced && applied.healthy {
                 return Ok(ObjectsApplied {
+                    succeeded: true,
                     finished: true,
+                    left: Some(Vec::new()),
                     ..ObjectsApplied::default()
                 });
             }
