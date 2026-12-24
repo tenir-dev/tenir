@@ -18,13 +18,14 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 
+use tenir_cluster::gitops::ObjectRef;
 use tenir_githost::{Files, NewChange};
 use tenir_packs::model::Step;
 use tenir_packs::render::{ArgoCd, render_with};
 use tenir_packs::{Index, Pack};
-use tenir_record::changelog::CheckRecord;
+use tenir_record::changelog::{CheckRecord, StepResult};
 use tenir_record::decision::{Crew, DecisionKind, DecisionOption};
-use tenir_record::platform::{Component, Phase, Platform};
+use tenir_record::platform::{Component, InChange, Phase, Platform};
 use tenir_record::values::Timestamp;
 use tenir_record::{ChangelogEntry, Decision, Id, Name, RecordPath, Snapshot, Version};
 
@@ -620,6 +621,134 @@ pub fn failed_decision(
     }
 }
 
+/// What it means to be without `component` while its files are gone and its
+/// objects go.
+fn without(component: &str) -> &'static str {
+    match component {
+        "kserve" => {
+            " Without KServe no model is started or changed, and an LLMInferenceService that is left does not go by itself: only KServe takes its finalizer off."
+        }
+        "cert-manager" => {
+            " Without cert-manager nobody's certificate is renewed, and each ends on its date. Its namespace and its kinds stay."
+        }
+        _ => "",
+    }
+}
+
+/// What ops answer about a removal whose files went first, to let it go on
+/// without being asked again. It is no `leave`: that one keeps a version out
+/// ([`left`]), and this one keeps nothing.
+const WAIT: &str = "wait";
+
+/// What is so of a removal of `component` whose files went first and that is
+/// not over, as sentences: `left` is what Argo CD still has to delete of it,
+/// when it says, `failed` its last sync's failure, and `why` its words for
+/// the application.
+pub fn not_over(
+    component: &Component,
+    left: Option<&[ObjectRef]>,
+    failed: Option<&str>,
+    why: &str,
+) -> String {
+    const NAMED: usize = 5;
+    let what = format!("{} {}", component.name, component.version);
+    // The words for the application are those of the failed sync, where one
+    // failed.
+    let why = failed.map_or_else(|| format!(": {why}"), |_| String::new());
+    let state = match left {
+        Some([]) => format!(
+            "Nothing of {what} is left that Argo CD deletes, but the removal ends only once the application tenir-serving is in sync{why}."
+        ),
+        Some(left) => {
+            let named: Vec<String> = left.iter().take(NAMED).map(ToString::to_string).collect();
+            let more = match left.len().saturating_sub(NAMED) {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            format!(
+                "{what} is not gone yet. Still on the cluster: {}{more}.",
+                named.join(", ")
+            )
+        }
+        None => format!(
+            "The removal of {what} is not over, and Argo CD does not say what is left of it{why}."
+        ),
+    };
+    let failed = failed
+        .map(|failed| {
+            format!(
+                " Argo CD's sync failed: {failed}. It does not try the same commit again: it tries the next one on main, or this one once ops sync tenir-serving in Argo CD."
+            )
+        })
+        .unwrap_or_default();
+    format!("{state}{failed}")
+}
+
+/// The same where Argo CD has no application for it.
+pub fn nothing_deletes(component: &Component) -> String {
+    format!(
+        "Argo CD has no application tenir-serving, so nothing deletes what {} {} brought. The application tenir-system brings that one back: look at it first.",
+        component.name, component.version
+    )
+}
+
+/// Changes `decision`, about a removal that failed, for a component whose
+/// files the removal took first (`Pack::leaves_first`): no answer keeps it,
+/// so nothing here says that it stays. `state` is what is so of it now.
+pub fn already_leaving(decision: &mut Decision, component: &Component, state: &str, minutes: u64) {
+    let name = &component.name;
+    decision.question = format!(
+        "{state} Its files have left the record, so no answer keeps it.{}",
+        without(component.pack.as_str())
+    );
+    decision.options = vec![
+        DecisionOption {
+            id: Name::new("retry").expect("a name"),
+            summary: format!("Ask again if it is not over in {minutes} minutes."),
+            cost: "Until then new tasks and agents, and Tenir's own upgrade, wait.".into(),
+        },
+        DecisionOption {
+            id: Name::new(WAIT).expect("a name"),
+            summary: "Go on without asking again.".into(),
+            cost: format!(
+                "New tasks and agents, and Tenir's own upgrade, wait for as long as something holds the removal, such as a finalizer on an object that is left. Only a new install brings {name} back."
+            ),
+        },
+    ];
+    decision.fallback = format!(
+        "The platform waits as after {WAIT}, and Tenir takes the question back once the removal is over. Only a new install brings {name} back."
+    );
+}
+
+/// Whether ops answered `WAIT` to the failure of the last try of the step
+/// that `change` is at, or Tenir took that question back. After that one the
+/// step is tried again when it does not end ([`taken_back`]).
+pub fn waits_for_the_engine(record: &Snapshot, cluster: &Name, change: &InChange) -> bool {
+    let step = change.step.as_str();
+    let tries = record
+        .changelog
+        .get(&(cluster.clone(), change.entry.clone()))
+        .map_or(1, |e| tries(e, step));
+    let asked = failed_decision_id(&change.entry, step, tries);
+    record.decisions.iter().any(|(id, decision)| {
+        id.as_str() == asked
+            && (decision.withdrawn.is_some()
+                || decision
+                    .answer
+                    .as_ref()
+                    .is_some_and(|a| a.option.as_str() == WAIT))
+    })
+}
+
+/// When Tenir took back the question about the failure of try `n` of the step
+/// that `change` is at.
+pub fn taken_back(record: &Snapshot, change: &InChange, n: usize) -> Option<Timestamp> {
+    let asked = failed_decision_id(&change.entry, change.step.as_str(), n);
+    let mut decisions = record.decisions.iter();
+    let (_, decision) = decisions.find(|(id, _)| id.as_str() == asked)?;
+    Some(decision.withdrawn.as_ref()?.at)
+}
+
 /// The version a change moves a component to: an upgrade's target, or the
 /// version it installs or removes.
 fn moving_to(component: &Component, phase: Phase) -> &str {
@@ -682,11 +811,30 @@ pub fn left_settings<'r>(record: &'r Snapshot, cluster: &Name, stem: &str) -> Op
 
 /// Whether an unanswered decision holds back a component.
 pub fn held_back(record: &Snapshot, cluster: &Name, component: &str) -> bool {
+    Name::new(component).is_ok_and(|component| holding(record, cluster, &component).is_some())
+}
+
+/// The unanswered decision that holds back a component.
+pub fn holding<'r>(
+    record: &'r Snapshot,
+    cluster: &Name,
+    component: &Name,
+) -> Option<(&'r Id, &'r Decision)> {
     let cause = format!("check/{component}/");
     record
         .decisions
-        .values()
-        .any(|d| &d.cluster == cluster && d.is_open() && d.cause.starts_with(&cause))
+        .iter()
+        .find(|(_, d)| &d.cluster == cluster && d.is_open() && d.cause.starts_with(&cause))
+}
+
+/// Whether the last try of `step` failed.
+pub fn last_try_failed(entry: &ChangelogEntry, step: &str) -> bool {
+    entry
+        .steps
+        .iter()
+        .rev()
+        .find(|s| s.id.as_str() == step)
+        .is_some_and(|s| s.result == Some(StepResult::Failed))
 }
 
 /// A changelog entry id that the record does not use yet, from a stem.

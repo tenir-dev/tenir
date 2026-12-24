@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 kind: Pack
 name: model-door
+tree: serving
 pin:
   release: v1.38.1
   # The door's certificate comes from cert-manager. On a cluster that has its

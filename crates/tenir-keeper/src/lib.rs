@@ -63,9 +63,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::ax_sync::{AxSync, Synced};
 
-use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine};
+use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, ObjectRef};
 use tenir_githost::{ChangeStatus, Gate, GitHost, Revision};
-use tenir_packs::model::{Action, Step};
+use tenir_packs::model::{Action, PackTree, Step};
+use tenir_packs::render::{ArgoCd, render_with, step_objects};
 use tenir_packs::{Index, Pack};
 use tenir_record::changelog::{ChangelogEntry, CheckRecord, CheckResult, Outcome, StepResult};
 use tenir_record::charter::WorkloadType;
@@ -240,6 +241,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// The GitOps engine's application for `models/`, which only a platform
     /// that can serve a model has.
     pub models: AppRef,
+    /// The GitOps engine's application for `serving/`, which only a platform
+    /// with what models run on has.
+    pub serving_app: AppRef,
     /// How long a step's objects have, from the merge of the step's pull
     /// request, to be applied synced and healthy: past it, the step fails
     /// its checks. A step that waited for ops' approval has all of it once
@@ -493,6 +497,10 @@ impl<H, S> Keeper<H, S> {
                 namespace: "argocd".into(),
                 name: "tenir-models".into(),
             },
+            serving_app: AppRef {
+                namespace: "argocd".into(),
+                name: "tenir-serving".into(),
+            },
             apply_within: APPLY_WITHIN,
             router_within: ROUTER_WITHIN,
             router_since: Mutex::new(BTreeMap::new()),
@@ -646,6 +654,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             app: self.app,
             apps: self.apps,
             models: self.models,
+            serving_app: self.serving_app,
             apply_within: self.apply_within,
             router_within: self.router_within,
             router_since: self.router_since,
@@ -2401,7 +2410,10 @@ where
         step: &str,
         failure: &str,
     ) -> Result<(), Error> {
-        let prefix = format!("platform/{}/system/{}/", self.cluster, component.name);
+        let Some(pack) = self.packs.get(component.pack.as_str()) else {
+            return Ok(());
+        };
+        let prefix = pack.folder(&self.cluster, &component.name);
         let files: Vec<(String, String)> = record
             .files
             .range(prefix.clone()..)
@@ -3381,9 +3393,24 @@ where
         // tells, and changes no platform file.
         if let Some(component) = platform.components.iter().find(|c| c.change.is_some()) {
             if !execute::held_back(&record, &self.cluster, component.name.as_str()) {
-                return self
+                let status = self
                     .continue_change(&record, &head, &platform, component)
-                    .await;
+                    .await?;
+                // A removal that ops leave to the engine goes on as long as
+                // it takes, with what the keeper does beside a decision, the
+                // look at the session drivers too.
+                if matches!(status, Status::Applying { .. })
+                    && component
+                        .change
+                        .as_ref()
+                        .is_some_and(|c| self.left_to_the_engine(&record, component, c))
+                {
+                    let _ = self.drivers_seen(&platform).await;
+                    return self
+                        .beside(&record, &head, &platform, ax_changed, status)
+                        .await;
+                }
+                return Ok(status);
             }
             // While ops decide about a failed step, the keeper keeps looking
             // at the session drivers, so that a driver mended meanwhile has
@@ -3392,6 +3419,9 @@ where
             let _ = self.drivers_seen(&platform).await;
             if let Some(stale) = self.catching_up() {
                 return Ok(self.waiting(stale).await);
+            }
+            if let Some(status) = self.over_meanwhile(&record, &head, component).await? {
+                return Ok(status);
             }
             let held = Status::HeldBack {
                 component: component.name.to_string(),
@@ -6286,7 +6316,7 @@ where
                 cluster: self.cluster.clone(),
             }
             .to_string(),
-            format!("{prefix}system/{name}/"),
+            pack.folder(&self.cluster, name),
         ];
         let mut others: Vec<&str> = record
             .files
@@ -6398,6 +6428,31 @@ where
             format!("{}-try-{n}", self.step_branch(entry, step))
         } else {
             self.step_branch(entry, step)
+        }
+    }
+
+    /// What the GitOps engine says of the application that applies
+    /// `component`, against the commit `head`. The one for `serving/` comes
+    /// with the first component there, so until the engine has made it,
+    /// nothing is applied yet, and the step's time runs.
+    async fn applied_for(&self, component: &Component, head: &Revision) -> Result<Applied, Error> {
+        let serving = self
+            .packs
+            .get(component.pack.as_str())
+            .is_some_and(|pack| pack.tree == PackTree::Serving);
+        let app = if serving {
+            &self.serving_app
+        } else {
+            &self.app
+        };
+        match self.gitops.applied(app, &head.0).await {
+            Err(tenir_cluster::Error::Missing(what)) if serving => Ok(Applied {
+                revision: None,
+                synced: false,
+                healthy: false,
+                message: Some(what),
+            }),
+            applied => applied.map_err(|e| Error::Engine(e.to_string())),
         }
     }
 
@@ -6515,6 +6570,98 @@ where
         Ok(said)
     }
 
+    /// Whether `change` is a removal whose files went first, that took too
+    /// long, and that ops leave to the engine: it is waited for, and ops are
+    /// not asked again.
+    fn left_to_the_engine(
+        &self,
+        record: &Snapshot,
+        component: &Component,
+        change: &InChange,
+    ) -> bool {
+        self.packs
+            .get(component.pack.as_str())
+            .is_some_and(|pack| pack.leaves_first(component))
+            && execute::waits_for_the_engine(record, &self.cluster, change)
+    }
+
+    /// Takes back the question about a removal whose files went first, once
+    /// the engine has deleted everything after all: the removal then ends
+    /// by itself.
+    async fn over_meanwhile(
+        &self,
+        record: &Snapshot,
+        head: &Revision,
+        component: &Component,
+    ) -> Result<Option<Status>, Error> {
+        let leaves = self
+            .packs
+            .get(component.pack.as_str())
+            .is_some_and(|pack| pack.leaves_first(component));
+        let over = leaves
+            && self
+                .applied_for(component, head)
+                .await
+                .is_ok_and(|applied| applied.synced);
+        if !over {
+            return Ok(None);
+        }
+        let Some((id, decision)) = execute::holding(record, &self.cluster, &component.name) else {
+            return Ok(None);
+        };
+        let why = format!("the removal of {} is over", component.name);
+        self.withdraw(record, id, decision, why).await
+    }
+
+    /// What is so of the removal of `component`, whose files went first and
+    /// which took too long, in sentences for ops. `why` is what the engine
+    /// says of the application.
+    async fn not_over(
+        &self,
+        record: &Snapshot,
+        head: &Revision,
+        component: &Component,
+        pack: &Pack,
+        why: &str,
+    ) -> Result<String, Error> {
+        // What it brought: its files as they were before the removal, but
+        // for what the pack keeps.
+        let mut before = record.clone();
+        for c in before
+            .platforms
+            .get_mut(&self.cluster)
+            .into_iter()
+            .flat_map(|p| &mut p.components)
+            .filter(|c| c.name == component.name)
+        {
+            c.change = None;
+        }
+        let tree =
+            render_with(&before, record, &self.cluster, &self.packs, &ArgoCd).unwrap_or_default();
+        let brought: Vec<ObjectRef> = pack
+            .steps
+            .install
+            .iter()
+            .flat_map(|step| step_objects(&tree, &self.cluster, &component.name, step))
+            .filter(|object| !object.kept)
+            .map(|object| build::object_ref(&object))
+            .collect();
+        match self
+            .gitops
+            .objects_applied(&self.serving_app, &head.0, &brought)
+            .await
+        {
+            Ok(found) => Ok(execute::not_over(
+                component,
+                found.left.as_deref().filter(|_| !brought.is_empty()),
+                found.operation_failed.as_deref(),
+                why,
+            )),
+            Err(tenir_cluster::Error::Missing(_)) => Ok(execute::nothing_deletes(component)),
+            Err(e) => Err(Error::Engine(e.to_string())),
+        }
+    }
+
     /// Runs the step under way again once ops answered `retry` to the
     /// failure of its last try. A Job whose manifest stays the same never
     /// runs again, so a first pull request sets `rerun`, which takes the
@@ -6541,13 +6688,9 @@ where
         };
         let id = &change.entry;
         let step = change.step.as_str();
+        let mut taken_back = false;
         if !change.rerun {
-            let failed = entry
-                .steps
-                .iter()
-                .rev()
-                .find(|s| s.id.as_str() == step)
-                .is_some_and(|s| s.result == Some(StepResult::Failed));
+            let failed = execute::last_try_failed(&entry, step);
             let asked = execute::failed_decision_id(id, step, tries);
             let retried = record.decisions.iter().any(|(d, decision)| {
                 d.as_str() == asked
@@ -6556,7 +6699,14 @@ where
                         .as_ref()
                         .is_some_and(|a| a.option.as_str() == "retry")
             });
-            if !(failed && retried) {
+            // It was over when Tenir took the question back, and is not any
+            // more: it has its time again, and then ops are asked.
+            taken_back = !retried
+                && self.left_to_the_engine(record, component, change)
+                && execute::taken_back(record, change, tries)
+                    .is_some_and(|at| past(at, self.apply_within, now()))
+                && !self.applied_for(component, head).await?.synced;
+            if !(failed && (retried || taken_back)) {
                 return Ok(None);
             }
         }
@@ -6636,11 +6786,7 @@ where
         let body = if change.rerun {
             // The Jobs come back only once the engine has deleted them:
             // brought back before, they would stay as they ended.
-            let applied = self
-                .gitops
-                .applied(&self.app, &head.0)
-                .await
-                .map_err(|e| Error::Engine(e.to_string()))?;
+            let applied = self.applied_for(component, head).await?;
             if !applied.synced {
                 return Ok(Some(Status::Applying {
                     revision: head.0.clone(),
@@ -6656,6 +6802,11 @@ where
         } else if pack_step.action == Some(Action::PauseRuns) {
             format!(
                 "Ops answered retry to the failed {step} step, whose undo lifted the pause. This pull request pauses every task's schedule again: the keeper waits for the runs in flight to end, and the upgrade goes on from there. The schedules resume at its end."
+            )
+        } else if taken_back {
+            format!(
+                "Tenir took back its question about the {step} step, since the removal of {} was over. Argo CD does not have it in sync now, so the step has its time again, and then Tenir asks again.",
+                component.name
             )
         } else {
             format!("Ops answered retry to the failed {step} step: its checks run again.")
@@ -6807,18 +6958,27 @@ where
         {
             return Ok(status);
         }
-        let applied = self
-            .gitops
-            .applied(&self.app, &head.0)
-            .await
-            .map_err(|e| Error::Engine(e.to_string()))?;
+        let applied = self.applied_for(component, head).await?;
+        // A removal whose files went first is over once the engine has
+        // deleted everything: the health of what else its application holds
+        // is none of its own.
+        let leaves = self
+            .packs
+            .get(component.pack.as_str())
+            .is_some_and(|pack| pack.leaves_first(component));
+        let wanted = if leaves {
+            "synced"
+        } else {
+            "synced and healthy"
+        };
+        let mut why_not = String::new();
         let mut checks = Vec::new();
-        if applied.synced && applied.healthy {
+        if applied.synced && (applied.healthy || leaves) {
             checks.push(CheckRecord {
                 name: "applied".into(),
                 result: CheckResult::Passed,
                 at: now(),
-                evidence: format!("the GitOps engine applied {}: synced and healthy", head.0),
+                evidence: format!("the GitOps engine applied {}: {wanted}", head.0),
             });
         } else {
             // Waiting has an end: the time the step's objects have, from
@@ -6848,7 +7008,12 @@ where
                     why: said,
                 });
             }
-            let Some(since) = self.late(record, &change).await? else {
+            let since = if self.left_to_the_engine(record, component, &change) {
+                None
+            } else {
+                self.late(record, &change).await?
+            };
+            let Some(since) = since else {
                 return Ok(Status::Applying {
                     revision: head.0.clone(),
                     why: said,
@@ -6859,11 +7024,12 @@ where
                 result: CheckResult::Failed,
                 at: now(),
                 evidence: format!(
-                    "the GitOps engine did not report {} synced and healthy within {}m of {since}: {why}",
+                    "the GitOps engine did not report {} {wanted} within {}m of {since}: {why}",
                     head.0,
                     self.apply_within.as_secs() / 60
                 ),
             });
+            why_not = why;
         }
         let pack = self.packs.get(component.pack.as_str()).ok_or_else(|| {
             Error::Change(format!("this release carries no {} pack", component.pack))
@@ -7070,6 +7236,18 @@ where
         let prefix = &self.branch_prefix;
         let id: &Id = &change.entry;
         if passed {
+            // Its last try failed, and the engine went on: that it is gone
+            // now is a try of its own.
+            if leaves && execute::last_try_failed(&entry, step.id.as_str()) {
+                entry.steps.push(changelog::started(
+                    &PlannedStep {
+                        id: step.id.to_string(),
+                        class: step.class,
+                        undo: step.undo,
+                    },
+                    at,
+                ));
+            }
             changelog::finish(
                 &mut entry,
                 step.id.as_str(),
@@ -7213,6 +7391,13 @@ where
             &evidence,
             at,
         );
+        if pack.leaves_first(component) {
+            let minutes = self.apply_within.as_secs() / 60;
+            let state = self
+                .not_over(record, head, component, pack, &why_not)
+                .await?;
+            execute::already_leaving(&mut decision, component, &state, minutes);
+        }
         // A paused settings change keeps the schedules paused while ops
         // decide: its decision and its pull request say so.
         let paused = if plan::is_settings(change.entry.as_str()) && change.paused {
