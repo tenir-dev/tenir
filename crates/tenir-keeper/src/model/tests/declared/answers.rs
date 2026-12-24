@@ -147,17 +147,27 @@ async fn a_refusal_that_was_mended_does_not_stand_in_an_outage() {
     // Ops name a Secret, or another one, or a GPU that holds it.
     let small = charter(&[("memory: 80Gi", "memory: 24Gi")]);
     let missing = || Fake::with(&[(NAME, gated(), gated())]);
-    // Or a place to keep it.
+    let unnamed = secret("hf-token").replace(", readSecret: hf-token", "");
+    // Or a place to keep it, which can come only before any model is placed:
+    // the copies of one that runs would start again, with no files.
     let there = Fake::with(&[(NAME, gated(), qwen_27b())]);
     *there.token.lock().unwrap() = Ok("hf_x".into());
     let nowhere = secret("hf-token").replace("storageClass: standard-rwx, ", "");
+    let placed = |charter: &str| files(charter);
+    let unplaced = |charter: &str| {
+        let mut record = files(charter);
+        let platform = PLATFORM.split("models:").next().unwrap();
+        let platform = Some(platform.as_bytes().to_vec());
+        record.insert("platform/lab/platform.yaml".into(), platform);
+        record
+    };
     for (before, after, fake) in [
-        (CHARTER.to_owned(), secret("hf-token"), missing()),
-        (secret("hf-token"), secret("hf-other"), missing()),
-        (nowhere, secret("hf-token"), there),
-        (small, CHARTER.to_owned(), Fake::qwen()),
+        (placed(&unnamed), secret("hf-token"), missing()),
+        (placed(&secret("hf-token")), secret("hf-other"), missing()),
+        (unplaced(&nowhere), secret("hf-token"), there),
+        (placed(&small), CHARTER.to_owned(), Fake::qwen()),
     ] {
-        let mut desk = Desk::new(&before, fake);
+        let mut desk = Desk::on(&before, fake);
         let change = desk.assistant();
         let status = desk.tick().await;
         assert!(status.starts_with("Tenir cannot serve it"), "{status}");
