@@ -2,7 +2,6 @@
 base: models
 remove:
   - charter/lab.yaml
-modelsServed: true
 author: avery
 approvals: []
 passes: true
