@@ -1243,7 +1243,7 @@ async fn accept_commits_the_draft_only_on_the_head_that_it_read() {
         no_merge(&server, "PR_seven", "merging pull request #7").await;
         let said = accept(&server, &notes(Some(424242))).await.unwrap_err();
         let words = match then {
-            Then::Lands => unreachable!(),
+            Then::Lands | Then::LandsSlowly => unreachable!(),
             Then::PushedBefore | Then::PushedMeanwhile => {
                 "pull request #7 changed while it was being accepted, so nothing is merged: read what changed there and what Tenir says of it now, then accept again"
             }
