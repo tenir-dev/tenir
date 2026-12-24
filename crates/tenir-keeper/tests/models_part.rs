@@ -1474,6 +1474,33 @@ async fn the_gate_passes_what_brings_and_removes_the_four() {
     assert_eq!(world.has().await, Vec::<String>::new());
 }
 
+/// The last model leaves while the first of the four is installed, and one
+/// comes back while the last of them leaves: the same component's next change
+/// begins once its first one has ended, and the gate passes both.
+#[tokio::test]
+async fn a_component_s_next_change_begins_after_the_end_of_its_first() {
+    let packs = || Index::builtin().unwrap();
+    let record = alone(&accepted());
+    let model = record.files[MODEL].clone();
+    let world = World::judged(&record, Passes::default(), packs(), verified(packs()));
+    let moves = |at: Option<&(String, Option<String>)>| at.is_some_and(|(_, s)| s.is_some());
+    world.until("cert-manager", moves).await;
+    world.commit(&Files::from([(MODEL.to_owned(), None)]), "No model");
+    world.until("cert-manager", |at| at.is_none()).await;
+    world.to_the_end().await;
+    assert_eq!(world.has().await, Vec::<String>::new());
+
+    let record = without_its_model(&with_models(&record));
+    let world = World::judged(&record, Passes::default(), packs(), verified(packs()));
+    world.until("cert-manager", moves).await;
+    let back = Files::from([(MODEL.to_owned(), Some(model))]);
+    world.commit(&back, "A model");
+    world.to_the_end().await;
+    let mut has = world.has().await;
+    has.sort();
+    assert_eq!(has, MODELS);
+}
+
 /// A removal that Argo CD cannot end holds nothing else: AX is upgraded, and
 /// a task and an agent are placed, also by a release that pins another version
 /// of what leaves. After `wait` nobody is asked again, and it ends once all

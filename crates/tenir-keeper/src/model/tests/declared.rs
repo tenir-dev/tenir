@@ -863,12 +863,16 @@ async fn what_ops_must_give_is_on_the_card() {
 }
 
 /// The cluster had its own cert-manager and KServe, so Tenir's platform lists
-/// neither.
+/// neither. The charter may name its Prometheus too.
 #[tokio::test]
 async fn ops_are_not_asked_for_an_install_that_is_done() {
-    for (packs, asked) in [
-        (&["model-door", "prometheus"][..], false),
-        (&["model-door"][..], true),
+    let own = "mustReuse: { prometheus: http://prometheus.monitoring.svc:9090 }\nauthority:";
+    let own = charter(&[("authority:", own)]);
+    for (charter, packs, asked) in [
+        (CHARTER, &["model-door", "prometheus"][..], false),
+        (CHARTER, &["model-door"][..], true),
+        (&own, &["model-door"][..], false),
+        (&own, &[][..], true),
     ] {
         let mut components = "components:\n".to_owned();
         for pack in packs {
@@ -877,7 +881,10 @@ async fn ops_are_not_asked_for_an_install_that_is_done() {
                 "  - {{ name: {pack}, pack: {pack}, version: v1, reason: Models need it. }}"
             );
         }
-        let mut record = files(CHARTER);
+        if packs.is_empty() {
+            components = "components: []\n".to_owned();
+        }
+        let mut record = files(charter);
         record.insert(
             "platform/lab/platform.yaml".to_owned(),
             Some(PLATFORM.replace("components: []\n", &components).into()),

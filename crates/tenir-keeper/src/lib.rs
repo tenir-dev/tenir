@@ -5538,8 +5538,8 @@ where
     /// end had merged, so that no pull request only says "done". Nothing
     /// when the end is under way or declined on its own branch, when the
     /// plan has no change to start then, or when the next change would not
-    /// open at its first step: one declined or under way, or a component
-    /// the cluster runs already. Nothing either before an upgrade whose
+    /// open at its first step: one declined or under way, a component the
+    /// cluster runs already, or the one whose change ends here. Nothing either before an upgrade whose
     /// every step undoes by a revert: a failed step takes the cluster's
     /// tree back to the commit the upgrade began from, and that commit
     /// would still have the change before it under way.
@@ -5576,6 +5576,17 @@ where
         let Some(first) = planned.steps.first() else {
             return Ok(None);
         };
+        // One component's two changes take two commits: the second begins
+        // from the first one's end, and the gate refuses it before that.
+        let name = planned.component.name.as_str();
+        if record
+            .platforms
+            .get(&self.cluster)
+            .and_then(|p| p.component(name))
+            .is_some_and(|c| c.change.is_some())
+        {
+            return Ok(None);
+        }
         if execute::goes_back_whole(&planned) {
             return Ok(None);
         }
