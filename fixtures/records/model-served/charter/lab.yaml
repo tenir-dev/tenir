@@ -20,7 +20,7 @@ gpus:
     memory: 24Gi
     perNode: 4
     cpuPerGpu: 250m
-    memoryPerGpu: 512Mi
+    memoryPerGpu: 1Gi
 allocations:
   support: { cpu: "1", memory: 1Gi, atOnce: 1, gpus: { simulated: 2 } }
 callers:
