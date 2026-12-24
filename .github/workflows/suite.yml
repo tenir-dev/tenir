@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       scenarios:
-        description: The scenarios to run, separated by spaces. Empty runs them all.
+        description: The scenarios to run, separated by spaces. Empty runs them all, but for those whose names start with model-, which run only when named.
         required: false
         default: ""
       candidate:
@@ -78,8 +78,10 @@ jobs:
   # the job for the scenarios that need one node only makes a cluster of two
   # instead: on this runner one node counts 4 CPUs, and a platform built with
   # Agent Substrate's database and a pool of four workers asks for more, so
-  # its workers stay pending. The workflow is green when every job it
-  # started is.
+  # its workers stay pending. The scenarios whose names start with model- run
+  # in the job "models", on one node without Agent Substrate
+  # (suite/cluster/models-up.sh), and only when the list names them: Tenir
+  # ships with models off. The workflow is green when every job it started is.
   plan:
     if: inputs.candidate == ''
     runs-on: ubuntu-latest
@@ -107,6 +109,7 @@ jobs:
           two=false
           upgrade=false
           task=false
+          models=()
           if ((${#chosen[@]} == 0)); then
             two=true
             upgrade=true
@@ -114,7 +117,13 @@ jobs:
           else
             others=0
             rest=()
+            unmodelled=()
             for name in "${chosen[@]}"; do
+              if [[ "${name}" == model-* ]]; then
+                models+=("${name}")
+                continue
+              fi
+              unmodelled+=("${name}")
               if [[ "${name}" == agent-first || "${name}" == agent-sessions || "${name}" == agent-fault-worker || "${name}" == agent-version || "${name}" == agent-remove-tenir ]]; then two=true
               elif [[ "${name}" == agent-upgrade ]]; then upgrade=true
               elif [[ "${name}" == agent-called-by-task ]]; then task=true
@@ -126,13 +135,15 @@ jobs:
             ((others > 0)) || one=false
             # On two nodes the suite would run the agents' scenarios of the
             # list too, which have jobs of their own: leave them out.
+            SCENARIOS="${unmodelled[*]}"
             if ((others_nodes == 2)); then SCENARIOS="${rest[*]}"; fi
           fi
-          clusters="$(jq -cn --arg scenarios "${SCENARIOS}" --argjson one "${one}" --argjson two "${two}" --argjson upgrade "${upgrade}" --argjson task "${task}" --argjson others "${others_nodes}" '
+          clusters="$(jq -cn --arg scenarios "${SCENARIOS}" --argjson one "${one}" --argjson two "${two}" --argjson upgrade "${upgrade}" --argjson task "${task}" --argjson others "${others_nodes}" --arg models "${models[*]}" '
             [ (if $one then {name: (if $others == 2 then "two nodes, the others" else "one node" end), nodes: $others, scenarios: $scenarios} else empty end),
               (if $two then {name: "two nodes, agent-first", nodes: 2, scenarios: "agent-first agent-sessions agent-fault-worker agent-version agent-remove-tenir"} else empty end),
               (if $upgrade then {name: "two nodes, agent-upgrade", nodes: 2, scenarios: "agent-upgrade"} else empty end),
-              (if $task then {name: "two nodes, agent-called-by-task", nodes: 2, scenarios: "agent-called-by-task"} else empty end) ]')"
+              (if $task then {name: "two nodes, agent-called-by-task", nodes: 2, scenarios: "agent-called-by-task"} else empty end),
+              (if $models != "" then {name: "models", nodes: 1, scenarios: $models} else empty end) ]')"
           echo "clusters=${clusters}" >> "${GITHUB_OUTPUT}"
           echo "the clusters: ${clusters}"
 
@@ -179,6 +190,14 @@ jobs:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
         run: crane auth login ghcr.io -u "${ACTOR}" --password-stdin <<< "${TOKEN}"
+      # Agent Substrate's script builds a kind of its own. The cluster of the
+      # scenarios of models needs one that makes its node image's Kubernetes.
+      - name: kind, which makes the cluster for models
+        if: matrix.name == 'models'
+        run: |
+          curl -fsSL -o kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind" | sha256sum -c -
+          sudo install kind /usr/local/bin/kind && rm kind
       # Go builds the kind that Agent Substrate's script pins; GOTOOLCHAIN
       # fetches the Go release its tools ask for.
       # On one node, a list that names agent-first ends with it NOT RUN,
@@ -275,6 +294,29 @@ jobs:
         with:
           name: agent-called-by-task
           path: suite/.tmp/agent-called-by-task
+          retention-days: 30
+          if-no-files-found: error
+      # model-served keeps what it saw under suite/.tmp/model-served: its own
+      # lines, every pod's logs, every object and Event of the cluster but the
+      # Secrets, the record it rendered, each answer, and what the node used.
+      # Masked and checked the same way, and kept as the artifact
+      # model-served only when nothing is left.
+      - name: The traces of model-served, checked for secrets
+        id: model-served-traces
+        if: always() && matrix.name == 'models' && hashFiles('suite/.tmp/model-served/summary.txt') != ''
+        run: |
+          target="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)"
+          "${target}/suite/tenir-suite" --mask-traces suite/.tmp/model-served
+          "${target}/suite/tenir-suite" --check-traces suite/.tmp/model-served
+          if grep -rlE 'PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}' suite/.tmp/model-served; then
+            echo "::error title=model-served::a token or a key in the traces; nothing is kept"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.model-served-traces.outcome == 'success'
+        with:
+          name: model-served
+          path: suite/.tmp/model-served
           retention-days: 30
           if-no-files-found: error
       # A job that reaches its time limit is cancelled, and says no less.

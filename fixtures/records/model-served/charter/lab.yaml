@@ -1,0 +1,44 @@
+# The suite's charter for the scenarios of models: support may serve models,
+# and nobody may run anything else. The type of GPU is the one that
+# suite/cluster/models-up.sh gives its node, where no device stands behind
+# it, and what a copy gets with each fits a small machine. It names no
+# checkpoints.storageClass: the model's files are in a volume already. Nothing
+# here pushes an image, so nobody makes the push Secret that every registry
+# has to name.
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams: { support: [sam] }
+mayRun:
+  - { type: model, sandbox: none }
+gpus:
+  simulated:
+    nodes: { suite.tenir.dev/gpu: simulated }
+    memory: 24Gi
+    perNode: 4
+    cpuPerGpu: 250m
+    memoryPerGpu: 512Mi
+allocations:
+  support: { cpu: "1", memory: 1Gi, atOnce: 1, gpus: { simulated: 2 } }
+callers:
+  support:
+    namespaces: [support-apps]
+registry:
+  wraps: localhost:5001/tenir
+  mirror: localhost:5001/tenir
+  pushSecret: tenir-registry-push
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask
+  model-climb: alone
+  model-expose: ask

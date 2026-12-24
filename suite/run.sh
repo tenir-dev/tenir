@@ -5,6 +5,11 @@
 # line, or all of them, and takes the cluster down again. With
 # TENIR_SUITE_REUSE set it uses the cluster that is already up and leaves it;
 # with TENIR_SUITE_KEEP set it leaves the cluster it made.
+#
+# The scenarios whose names start with `model-` have a cluster of their own
+# kind, with nothing for agents (suite/cluster/models-up.sh), so a run names
+# them alone. A run that names nothing leaves them out: Tenir ships with
+# models off.
 set -euo pipefail
 
 suite="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,11 +17,26 @@ export TENIR_SUITE_WORK="${TENIR_SUITE_WORK:-${suite}/.tmp}"
 export TENIR_SUITE_CLUSTER="${TENIR_SUITE_CLUSTER:-tenir-suite}"
 export TENIR_SUITE_CONTEXT="kind-${TENIR_SUITE_CLUSTER}"
 
+models=0
+for name in "$@"; do
+  if [[ "${name}" == model-* ]]; then models=$((models + 1)); fi
+done
+if ((models > 0 && models < $#)); then
+  echo "The scenarios of models run on a cluster without Agent Substrate: name them in a run of their own." >&2
+  exit 64
+fi
+up="${suite}/cluster/up.sh"
+if ((models > 0)); then up="${suite}/cluster/models-up.sh"; fi
+
 if [[ -z "${TENIR_SUITE_REUSE:-}" ]]; then
-  "${suite}/cluster/up.sh"
+  "${up}"
 fi
 TENIR_SUITE_IMAGE="$("${suite}/cluster/image.sh")"
 export TENIR_SUITE_IMAGE
+if ((models > 0)); then
+  TENIR_SUITE_ENGINE="$("${suite}/cluster/models-engine.sh")"
+  export TENIR_SUITE_ENGINE
+fi
 # The suite runs the keeper in its own process, so both are built with
 # optimisations: the suite profile, in the workspace's Cargo.toml.
 cargo build --quiet --locked --profile suite -p tenir -p tenir-suite
