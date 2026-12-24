@@ -7,8 +7,11 @@
 //! once in its log, and tells the team that the model is on its way. A
 //! scenario would then wait until its time is over, and say only that. So the
 //! keeper asks the cluster through [`Through`], which passes each question on
-//! and keeps the first answer that says no.
+//! and listens to the answers. A right that the keeper lacks ends the
+//! scenario at once. A question that found no answer does not, since the
+//! keeper asks again: only the third time in a row.
 
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -18,33 +21,34 @@ use tenir_keeper::for_models::ReadForModels;
 use tenir_keeper::model::on_cluster::{Answer, Fetches, OnCluster, Server};
 use tenir_record::Name;
 
-/// Words of the keeper, and of Kubernetes, for what it may not do or could
-/// not read on the cluster.
-const REFUSED: [&str; 5] = [
-    "forbidden",
-    "could not be read",
-    "cannot be read",
-    "the cluster does not say",
-    "the cluster refuses",
-];
+/// How many times in a row something may go wrong that can pass by itself,
+/// the last of them counted.
+pub const IN_A_ROW: u32 = 3;
 
-/// Whether a sentence says that the keeper may not do something, or could not
-/// read it.
-pub fn is_refused(sentence: &str) -> bool {
+/// Whether a sentence, of Kubernetes or of the keeper, says that the keeper
+/// may not do something.
+pub fn is_forbidden(sentence: &str) -> bool {
     let sentence = sentence.to_lowercase();
-    REFUSED.iter().any(|words| sentence.contains(words))
+    ["forbidden", "the cluster refuses"]
+        .iter()
+        .any(|words| sentence.contains(words))
 }
 
 #[derive(Debug, Default)]
 struct Kept {
-    first: Option<String>,
+    /// What ends the scenario.
+    fatal: Option<String>,
+    /// How many times in a row each question found no answer.
+    in_a_row: BTreeMap<&'static str, u32>,
+    /// What found no answer since somebody asked last.
+    missed: Vec<String>,
     /// Argo CD applied the keeper's right to read what models run on.
     may_read: bool,
     /// The cluster let the keeper start a fetch.
     started: bool,
 }
 
-/// What was refused, whichever keeper asked.
+/// What was refused or not answered, whichever keeper asked.
 #[derive(Debug, Clone, Default)]
 pub struct Refusals(Arc<Mutex<Kept>>);
 
@@ -53,9 +57,15 @@ impl Refusals {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The first refusal, but for those that a right on its way explains.
-    pub fn first(&self) -> Option<String> {
-        self.kept().first.clone()
+    /// Why the scenario ends: the first right that the keeper lacks, but for
+    /// one that is on its way, or what found no answer [`IN_A_ROW`] times.
+    pub fn fatal(&self) -> Option<String> {
+        self.kept().fatal.clone()
+    }
+
+    /// What found no answer since this was asked last. The keeper asks again.
+    pub fn missed(&self) -> Vec<String> {
+        std::mem::take(&mut self.kept().missed)
     }
 
     /// From now on the keeper has to be able to read the models that KServe
@@ -64,15 +74,28 @@ impl Refusals {
         self.kept().may_read = true;
     }
 
-    fn keep(&self, what: &str, why: &str) {
-        let first = &mut self.kept().first;
-        first.get_or_insert_with(|| format!("{what}: {why}"));
+    fn heard(&self, what: &'static str, why: Option<&str>) {
+        let mut kept = self.kept();
+        let Some(why) = why else {
+            kept.in_a_row.remove(what);
+            return;
+        };
+        let times = kept.in_a_row.entry(what).or_default();
+        *times += 1;
+        let times = *times;
+        let said = format!("{what}: {why}");
+        if is_forbidden(why) {
+            kept.fatal.get_or_insert(said);
+        } else if times >= IN_A_ROW {
+            kept.fatal
+                .get_or_insert(format!("{said} ({times} times in a row)"));
+        } else {
+            kept.missed.push(said);
+        }
     }
 
-    fn read<T>(&self, what: &str, answer: &Result<T, String>) {
-        if let Err(why) = answer {
-            self.keep(what, why);
-        }
+    fn read<T>(&self, what: &'static str, answer: &Result<T, String>) {
+        self.heard(what, answer.as_ref().err().map(String::as_str));
     }
 
     /// The right to start a fetch comes with the team's namespace, a moment
@@ -80,32 +103,30 @@ impl Refusals {
     /// cluster may refuse it.
     fn start(&self, answer: &Result<(), String>) {
         match answer {
-            Ok(()) => self.kept().started = true,
-            Err(why) if !is_refused(why) || self.kept().started => {
-                self.keep("starting the fetch of a model's files", why);
-            }
+            Err(why) if is_forbidden(why) && !self.kept().started => return,
             Err(_) => {}
+            Ok(()) => self.kept().started = true,
         }
+        self.read("starting the fetch of a model's files", answer);
     }
 
     /// A pod that only just started may have no log yet. A right that is
     /// missing is another matter.
     fn log(&self, answer: &Result<String, String>) {
-        if let Err(why) = answer
-            && is_refused(why)
-        {
-            self.keep("the log of a fetch", why);
+        if !answer.as_ref().is_err_and(|why| !is_forbidden(why)) {
+            self.read("the log of a fetch", answer);
         }
     }
 
     fn for_models(&self, answer: &Result<Seen, String>) {
-        const WHAT: &str = "what the cluster has of what models run on";
-        self.read(WHAT, answer);
-        if let Ok(seen) = answer
-            && let Served::Unread(why) = &seen.served
-            && self.kept().may_read
-        {
-            self.keep("the models that KServe serves", why);
+        self.read("what the cluster has of what models run on", answer);
+        let may_read = self.kept().may_read;
+        if let Some(seen) = answer.as_ref().ok().filter(|_| may_read) {
+            let why = match &seen.served {
+                Served::Read(_) => None,
+                Served::Unread(why) => Some(why.as_str()),
+            };
+            self.heard("the models that KServe serves", why);
         }
     }
 }
@@ -187,33 +208,30 @@ mod tests {
     }
 
     #[test]
-    fn the_words_of_a_refusal_are_known() {
+    fn a_right_that_is_missing_is_known_by_its_words() {
         for sentence in [
             NO_RIGHT,
-            "the server of support/qwen3 could not be read: timed out",
-            "placed on lab: its files are being fetched. The cluster does not say now how far that is, and Tenir asks again by itself",
             "placed on lab: the cluster refuses the fetch of its files. Ops look at what Argo CD applied",
         ] {
-            assert!(is_refused(sentence), "{sentence}");
+            assert!(is_forbidden(sentence), "{sentence}");
         }
-        assert!(!is_refused(
-            "placed on lab: the fetch of its files starts once Argo CD has applied Tenir's right to start it. If that takes longer than 5 minutes, something is wrong, and what ops look at is said here"
-        ));
+        for sentence in [
+            "the server of support/qwen3 could not be read: timed out",
+            "placed on lab: the fetch of its files starts once Argo CD has applied Tenir's right to start it. If that takes longer than 5 minutes, something is wrong, and what ops look at is said here",
+        ] {
+            assert!(!is_forbidden(sentence), "{sentence}");
+        }
     }
 
     #[test]
     fn a_fetch_may_be_refused_until_its_right_is_there() {
         let refusals = Refusals::default();
         refusals.start(&no(NO_RIGHT));
-        assert_eq!(refusals.first(), None);
+        assert_eq!(refusals.fatal(), None);
         refusals.start(&Ok(()));
         refusals.start(&no(NO_RIGHT));
-        let first = refusals.first().expect("a refusal");
-        assert!(first.ends_with(NO_RIGHT), "{first}");
-
-        let broken = Refusals::default();
-        broken.start(&no("the Job is invalid"));
-        assert!(broken.first().is_some());
+        let why = refusals.fatal().expect("a refusal");
+        assert!(why.ends_with(NO_RIGHT), "{why}");
     }
 
     #[test]
@@ -232,24 +250,44 @@ mod tests {
             })
         };
         refusals.for_models(&seen(Served::Unread(NO_RIGHT.into())));
-        assert_eq!(refusals.first(), None);
+        assert_eq!(refusals.fatal(), None);
         refusals.may_read();
         refusals.for_models(&seen(Served::Read(Vec::new())));
-        assert_eq!(refusals.first(), None);
+        assert_eq!(refusals.fatal(), None);
         refusals.for_models(&seen(Served::Unread(NO_RIGHT.into())));
-        assert!(refusals.first().is_some());
+        assert!(refusals.fatal().is_some());
     }
 
     #[test]
-    fn a_server_that_cannot_be_read_is_kept_and_a_log_that_is_not_there_is_not() {
+    fn what_finds_no_answer_ends_it_the_third_time_in_a_row() {
+        const SERVER: &str = "the server of a model";
         let refusals = Refusals::default();
-        refusals.log(&no("the container is waiting to start"));
-        assert_eq!(refusals.first(), None);
-        refusals.read::<Server>("the server of a model", &no("timed out"));
-        refusals.log(&no(NO_RIGHT));
+        let fails = || refusals.read::<Server>(SERVER, &no("timed out"));
+        fails();
+        fails();
+        assert_eq!(refusals.missed().len(), 2);
+        assert!(refusals.missed().is_empty());
+        refusals.read(SERVER, &Ok(Server::Ready));
+        fails();
+        // Another question does not count for this one.
+        refusals.read::<()>("a node", &no("timed out"));
+        fails();
+        assert_eq!(refusals.fatal(), None);
+        fails();
         assert_eq!(
-            refusals.first().as_deref(),
-            Some("the server of a model: timed out")
+            refusals.fatal().as_deref(),
+            Some("the server of a model: timed out (3 times in a row)")
         );
+    }
+
+    #[test]
+    fn a_log_that_is_not_there_yet_is_no_failure() {
+        let refusals = Refusals::default();
+        for _ in 0..IN_A_ROW {
+            refusals.log(&no("the container is waiting to start"));
+        }
+        assert_eq!(refusals.fatal(), None);
+        refusals.log(&no(NO_RIGHT));
+        assert!(refusals.fatal().is_some());
     }
 }

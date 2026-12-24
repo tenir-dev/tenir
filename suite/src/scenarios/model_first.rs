@@ -10,16 +10,20 @@
 //!    The card on the pull request says what it would be.
 //! 2. They accept it. The keeper puts in place what models run on, and the
 //!    model, by pull requests of its own that pass the gate.
-//! 3. A Job fetches the files from Hugging Face into a volume, and no pod
-//!    holds a GPU meanwhile. The keeper stops and starts again in the middle,
-//!    and the same Job goes on.
+//! 3. A Job fetches the files from Hugging Face into a volume, and until they
+//!    are there no pod holds a GPU. The keeper stops and starts again in the
+//!    middle, and the same Job goes on. The keeper has the rights that this
+//!    asks for and none of those next to them, and its fetches reach nothing
+//!    but names and port 443.
 //! 4. The server starts and reads ready, and only its proof is answered.
 //! 5. Declarations that Tenir cannot serve, and one that finds no GPU free,
 //!    each get one comment that says why and what to do next. Nothing opens on
 //!    the platform for them, and the placed model's pods stay as they are.
-//! 6. The model's file is taken out, and everything of it leaves. What models
-//!    run on stays until ops let it go: Tenir opens a pull request that begins
-//!    to take it out, and the scenario ends there.
+//! 6. The model's file is taken out, and everything of it leaves, with the
+//!    namespace of the team's models. The volume keeps its files, since its
+//!    class says so, and what models run on is still there: Tenir opens a pull
+//!    request that begins to take it out, with Prometheus, and the scenario
+//!    ends there. Nobody approves it.
 //!
 //! All the way, the scenario reads `tenir status` after each tick of the
 //! keeper and holds it to what the team should read ([`Words`]).
@@ -33,12 +37,13 @@
 //!   names as ops, whatever the gate leaves to ops, and the person of the team
 //!   is `sam`, for whom it runs `tenir declare`, `accept` and `retire`.
 //! - The keeper runs in the suite's own process, as the keeper's account in
-//!   the cluster. It carries Tenir itself on the platform, as `tenir keeper`
-//!   does, so that Argo CD applies to that account what the record gives it
-//!   and nothing else does. Only the Deployment `tenir-keeper` is left out,
-//!   which would be a second keeper. It stops by being dropped and starts by
-//!   being made anew from the same Git host, which takes from it what the end
-//!   of its pod would: everything it held in memory.
+//!   the cluster. That account has the rights that `tenir install` prints,
+//!   which the suite applies, and then those of the record, which Argo CD
+//!   applies: the keeper carries Tenir itself on the platform, as `tenir
+//!   keeper` does. The scenario gives it no other. Only the Deployment
+//!   `tenir-keeper` is left out, which would be a second keeper. It stops by
+//!   being dropped and starts by being made anew from the same Git host, which
+//!   takes from it what the end of its pod would: everything it held in memory.
 //! - llm-d's inference simulator stands in for the model server, on a GPU that
 //!   does not exist. It reads no weights, so that the server can use the files
 //!   is not shown; that they are the model's own is, by the fetch.
@@ -72,14 +77,15 @@ use tenir_record::{Name, Snapshot};
 
 use super::common::{self, ArgoImages, SuiteKeeper, lab};
 use super::model::argo::{self, APPLICATIONS, settled};
-use super::model::heard::{Refusals, Through, is_refused};
+use super::model::caller::Caller;
+use super::model::heard::{IN_A_ROW, Refusals, Through, is_forbidden};
 use super::model::watch::{Load, Trace, pods, watched};
-use super::model::words::{State, Words};
+use super::model::words::{State, Told, Words, asks_again, is_of, passes};
 use super::model::{self, Callers, Served, minutes};
 use super::task::{endpoints, run as command, tenir};
 use crate::cluster::{Cluster, wait_until};
 use crate::keeper::{tick_once, waited_for_ops};
-use crate::record::{self, Record};
+use crate::record::{self, IN_CLUSTER_URL, Record};
 use crate::{images, packs as suite_packs};
 
 const TEAM: &str = "support";
@@ -132,6 +138,20 @@ const FETCHES_WITH: [(&str, &[&str]); 6] = [
     ("get", &["pods", "--subresource=log"]),
 ];
 
+/// What stands next to those rights, and the keeper must not have: a Job
+/// anywhere else, the Secrets of the team, and the pods of its models. The
+/// second word is a namespace, that of the team's models when it is empty.
+const NEVER: [(&str, &str, &str); 8] = [
+    ("create", "default", "jobs.batch"),
+    ("create", "kserve", "jobs.batch"),
+    ("delete", "default", "jobs.batch"),
+    ("get", "", "secrets"),
+    ("list", "", "secrets"),
+    ("create", "", "secrets"),
+    ("delete", "", "pods"),
+    ("create", "", "pods"),
+];
+
 /// What the team promises its callers.
 const TRAFFIC: &str = "\
 chat:
@@ -144,6 +164,9 @@ batch:
 
 /// What agents alone need: none of its images is copied.
 const NOT_FOR_MODELS: [&str; 4] = ["agent-substrate", "worker-pool", "ax", "door"];
+
+/// The components of the platform that only models need.
+const FOR_MODELS: [&str; 4] = ["cert-manager", "kserve", "model-door", "prometheus"];
 
 /// How long the keeper waits between two looks when nothing moves.
 const PAUSE: Duration = Duration::from_secs(1);
@@ -160,7 +183,7 @@ struct Bad {
 const REFUSED: [Bad; 4] = [
     Bad {
         name: "too-large",
-        source: "hf://Qwen/Qwen2.5-72B-Instruct",
+        source: "hf://Qwen/Qwen2.5-72B-Instruct:495f39366efef23836d0cfae4fbe635880d2be31",
         says: [
             "of GPU memory",
             "Choose a smaller or more compressed version of the model",
@@ -178,7 +201,7 @@ const REFUSED: [Bad; 4] = [
     },
     Bad {
         name: "no-safetensors",
-        source: "hf://facebook/opt-125m",
+        source: "hf://facebook/opt-125m:27dcfa74d334bc871f3234de431e71c6eeba5dd6",
         says: [
             "Tenir serves only weights in safetensors files",
             "convert it to one",
@@ -187,7 +210,7 @@ const REFUSED: [Bad; 4] = [
     },
     Bad {
         name: "signs-in",
-        source: "hf://google/gemma-3-1b-it",
+        source: "hf://google/gemma-3-1b-it:dcc83ea841ab6100d6b47a070329e1ba4cf78752",
         says: [
             "is open only to accounts that were given access",
             "Tenir has no Hugging Face token",
@@ -196,11 +219,14 @@ const REFUSED: [Bad; 4] = [
     },
 ];
 
+/// Another open model, which nobody places.
+const ANOTHER: &str = "hf://Qwen/Qwen3-0.6B:c1899de289a04d12100db370d81485cdf75e47ca";
+
 /// One that fits, while the team's other model holds all of its GPUs: no
 /// refusal but a card, that asks ops for more.
 const NO_GPU_FREE: Bad = Bad {
     name: "one-more",
-    source: "hf://Qwen/Qwen3-0.6B",
+    source: ANOTHER,
     says: [
         "of support's 2, its other models leave none",
         "Needs ops:",
@@ -312,25 +338,25 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
         })
     })?;
     no_gpu_is_held(cluster, trace)?;
+    may_not(cluster, trace, &namespace)?;
     world.starts_again().await?;
-    world.tick().await?;
+    let line = world.says_after_its_start(State::Fetching).await?;
     ensure!(
-        world.words.reached(State::Fetching) && world.one_fetch()? == fetch,
-        "after its start the keeper goes on with another fetch, or says \"{}\"",
-        world.words.now()
+        world.one_fetch()? == fetch,
+        "after its start the keeper goes on with another fetch"
     );
     trace.say(format!(
-        "CHECKED: the keeper stopped while the files were fetched, and started again: the same Job goes on, and the status says \"{}\"",
-        world.words.now()
+        "CHECKED: the keeper stopped while the files were fetched, and started again: the same Job goes on, and the new keeper says \"{line}\""
     ));
     world.guard_admits_this_fetch_alone(trace)?;
     world.until(State::FilesThere, minutes(20)).await?;
-    ensure!(
-        world.fetches.len() == 1,
-        "the files were fetched {} times",
-        world.fetches.len()
-    );
+    trace.say(format!(
+        "CHECKED: no pod of the cluster asked for a GPU in any of the {} looks, one after each tick of the keeper, until the files were there",
+        world.looks
+    ));
+    world.fetched_once()?;
     files_on_the_node(cluster, trace)?;
+    fetches_reach_the_hub_alone(cluster, trace, &namespace).await?;
 
     trace.part("the server, to ready");
     trace.step("3-proving");
@@ -411,6 +437,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     // Until here the keeper stood still, since it goes on to take out what
     // models run on.
     world.until(State::Gone, minutes(2)).await?;
+    world.takes_the_platform_out(&packs, minutes(2)).await?;
 
     world.judged()?;
     load.told(
@@ -521,6 +548,10 @@ struct World<'c> {
     refusals: Refusals,
     /// What was not ready yet when the team was told that the server is.
     too_early: Option<String>,
+    /// How many ticks in a row failed.
+    failed: u32,
+    /// How often no pod held a GPU, before the files were there.
+    looks: u32,
 }
 
 impl<'c> World<'c> {
@@ -557,6 +588,8 @@ impl<'c> World<'c> {
             errors: BTreeSet::new(),
             refusals,
             too_early: None,
+            failed: 0,
+            looks: 0,
         })
     }
 
@@ -575,6 +608,26 @@ impl<'c> World<'c> {
         self.url = endpoints(self.shared.clone(), runs(self.reader, &self.writer)).await?;
         self.trace.say("the keeper stopped and started again");
         Ok(())
+    }
+
+    /// What the team reads of the keeper that just started: the sentence of
+    /// `state`, asked of it alone. Before that it may say only what else may
+    /// be read of the state.
+    async fn says_after_its_start(&mut self, state: State) -> anyhow::Result<String> {
+        for _ in 0..10 {
+            self.tick().await?;
+            let Some(line) = self.status(MODEL) else {
+                continue;
+            };
+            if is_of(state, false, &line) {
+                return Ok(line);
+            }
+            ensure!(
+                is_of(state, true, &line) || passes(&line),
+                "after its start, while the model is at {state:?}, the keeper says \"{line}\""
+            );
+        }
+        bail!("in ten ticks after its start the keeper did not say that the model is at {state:?}")
     }
 
     fn local(&self) -> String {
@@ -602,7 +655,8 @@ impl<'c> World<'c> {
     }
 
     /// One tick of the keeper, and what the team reads after it. Fails at once
-    /// when the keeper may not do something, or could not read it.
+    /// when the keeper may not do something, and when anything else goes
+    /// wrong for it [`IN_A_ROW`] times in a row.
     async fn tick(&mut self) -> anyhow::Result<()> {
         let (status, pause) = tick_once(&self.keeper, self.cluster, OPS)
             .await
@@ -614,27 +668,46 @@ impl<'c> World<'c> {
         if let Some(record) = self.keeper.last_record() {
             self.shared.record_snapshot(record).await;
         }
-        if let Some(line) = self.status(MODEL).and_then(|line| self.words.hear(&line)) {
-            self.trace.say(format!("STATUS: {line}"));
+        let missed = self.refusals.missed();
+        for what in &missed {
+            self.trace
+                .say(format!("NOT READ, and the keeper asks again: {what}"));
         }
-        // What the keeper is at, whatever it is, and what failed.
-        let (at, failed) = match &status {
-            Status::Failed { error } => (error.clone(), is_refused(error)),
-            other => {
-                let other = format!("{other:?}");
-                let forbidden = other.to_lowercase().contains("forbidden");
-                (other, forbidden)
-            }
-        };
-        ensure!(!failed, "the keeper says: {at}");
-        if let Some(refused) = self.refusals.first() {
-            bail!("the cluster refuses the keeper: {refused}");
+        if let Some(line) = self.status(MODEL)
+            && let Some(told) = self.words.hear(&line, !missed.is_empty())
+        {
+            let what = match told {
+                Told::OfItsState => "STATUS",
+                Told::Passes => "STATUS, while somebody does not answer",
+                Told::Wrong => "WRONG, the status says",
+            };
+            self.trace.say(format!("{what}: {line}"));
+            ensure!(!is_forbidden(&line), "the team reads: {line}");
         }
-        ensure!(
-            !is_refused(self.words.now()),
-            "the team reads: {}",
-            self.words.now()
-        );
+        if let Some(why) = self.refusals.fatal() {
+            bail!("the keeper cannot go on: {why}");
+        }
+        if let Status::Failed { error } = &status {
+            self.failed += 1;
+            self.trace.say(format!("THE KEEPER FAILED: {error}"));
+            ensure!(
+                self.failed < IN_A_ROW,
+                "the keeper failed {IN_A_ROW} times in a row: {error}"
+            );
+        } else {
+            self.failed = 0;
+        }
+        // Whatever the keeper is at.
+        let at = format!("{status:?}");
+        ensure!(!is_forbidden(&at), "the keeper says: {at}");
+        if !self.words.reached(State::FilesThere) {
+            let held = gpus_held(&all_pods(self.cluster)?);
+            ensure!(
+                held == 0,
+                "{held} GPUs are held before the model's files are there"
+            );
+            self.looks += 1;
+        }
         self.fetches.extend(fetches(self.cluster)?.into_keys());
         for error in argo::errors(self.cluster).unwrap_or_default() {
             if self.errors.insert(error.clone()) {
@@ -690,7 +763,7 @@ impl<'c> World<'c> {
     }
 
     /// What Tenir answers on a pull request: one comment, and no second one in
-    /// two more ticks.
+    /// two more ticks. That Hugging Face does not answer is not it.
     async fn comment(&mut self, on: &ChangeStatus, limit: Duration) -> anyhow::Result<String> {
         let began = Instant::now();
         while self.said_on(&on.change).await?.is_empty() {
@@ -719,7 +792,82 @@ impl<'c> World<'c> {
     async fn said_on(&self, change: &ChangeRef) -> anyhow::Result<Vec<String>> {
         let comments = self.keeper.host.comments(change).await?;
         let of_tenir = comments.into_iter().filter(|c| c.author == BOT);
-        Ok(of_tenir.map(|c| c.body).collect())
+        let bodies = of_tenir.map(|c| c.body);
+        Ok(bodies.filter(|body| !asks_again(body)).collect())
+    }
+
+    /// What the status says of a model once somebody answered the keeper.
+    async fn status_that_stays(&mut self, name: &str, limit: Duration) -> anyhow::Result<String> {
+        let began = Instant::now();
+        loop {
+            let line = self.status(name).unwrap_or_default();
+            if !passes(&line) {
+                self.trace.say(format!("STATUS of {name}: {line}"));
+                return Ok(line);
+            }
+            self.trace.say(format!(
+                "STATUS of {name}, while somebody does not answer: {line}"
+            ));
+            ensure!(
+                began.elapsed() < limit,
+                "after {} s the status of {name} still says \"{line}\"",
+                limit.as_secs()
+            );
+            self.tick().await?;
+        }
+    }
+
+    /// The files were fetched by one Job, unless Hugging Face made Tenir start
+    /// another.
+    fn fetched_once(&self) -> anyhow::Result<()> {
+        let times = self.fetches.len();
+        ensure!(
+            times == 1 || (times > 1 && self.words.fetched_again()),
+            "{times} fetches were started"
+        );
+        Ok(())
+    }
+
+    /// Ticks until Tenir opens the pull request that begins to take out what
+    /// models run on, which is all still there: the last that was put in place
+    /// goes first.
+    async fn takes_the_platform_out(
+        &mut self,
+        packs: &tenir_packs::Index,
+        limit: Duration,
+    ) -> anyhow::Result<()> {
+        let version = packs.get("prometheus").context("no pack prometheus")?;
+        let version = version.pin.version();
+        let title = format!("Remove prometheus {version}: the prometheus step");
+        let began = Instant::now();
+        let first = loop {
+            if let Some(first) = self.opened.iter().find(|t| t.starts_with("Remove ")) {
+                break first.clone();
+            }
+            ensure!(
+                began.elapsed() < limit,
+                "Tenir opens nothing within {} s to take out what models run on",
+                limit.as_secs()
+            );
+            self.tick().await?;
+        };
+        ensure!(
+            first == title,
+            "Tenir begins to take the platform out with \"{first}\", not with \"{title}\""
+        );
+        let record = common::head_record(&self.bare)?;
+        let gone: Vec<&str> = FOR_MODELS
+            .into_iter()
+            .filter(|name| record.platforms[&lab()].component(name).is_none())
+            .collect();
+        ensure!(
+            gone.is_empty() && self.open().await?.iter().any(|c| c.title == title),
+            "\"{title}\" is not open, or main has no {gone:?} any more"
+        );
+        self.trace.say(format!(
+            "CHECKED: with no model left, Tenir opens \"{title}\", and all of what models run on is still in the record"
+        ));
+        Ok(())
     }
 
     /// `tenir accept` in the person's name. What the gate leaves to ops is
@@ -807,19 +955,57 @@ impl<'c> World<'c> {
             "the fetch that runs is not the one that Tenir would start again: {own}"
         );
         let guard = fetch_guard(&Name::new(TEAM)?);
-        for (what, other) in others(&job) {
+        for (what, rule, other) in others(&job) {
             let answer = create(&other);
             ensure!(
-                answer.is_err() && told(&answer).contains(&guard),
-                "a Job with {what} is not stopped by the guard {guard}: {}",
+                answer.is_err() && told(&answer).contains(&guard) && told(&answer).contains(rule),
+                "a Job with {what} is not stopped by the rule of {guard} that says \"{rule}\": {}",
                 told(&answer)
             );
             trace.say(format!("a Job with {what}: {}", told(&answer)));
         }
+        self.guard_deletes_fetches_alone(trace, &job, &guard)?;
         trace.say(format!(
-            "CHECKED: the guard {guard} lets the keeper start this fetch, and none of the {} others that differ from it",
+            "CHECKED: the guard {guard} lets the keeper start this fetch, and none of the {} others that differ from it, each stopped by the rule it breaks; and it lets the keeper delete this fetch, and no Job that is none",
             others(&job).len()
         ));
+        Ok(())
+    }
+
+    /// Asks the cluster, as the keeper, to delete the fetch, and a Job that is
+    /// none, without deleting either. That Job is the suite's: it is
+    /// suspended, so it never has a pod.
+    fn guard_deletes_fetches_alone(
+        &self,
+        trace: &Trace,
+        fetch: &Value,
+        guard: &str,
+    ) -> anyhow::Result<()> {
+        const RULE: &str = "the Job of a fetch alone";
+        let word = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let namespace = word(&fetch["metadata"]["namespace"]);
+        let mut none = fetch.clone();
+        none["metadata"] = json!({ "name": "suite-no-fetch", "namespace": namespace });
+        none["spec"]["template"]["metadata"] = json!({});
+        none["spec"]["suspend"] = json!(true);
+        self.cluster
+            .kubectl_with(&["create", "-f", "-"], Some(none.to_string().as_bytes()))?;
+        let as_keeper = format!("--as={KEEPER}");
+        let delete = |name: &str, how: &[&str]| {
+            let of = ["-n", &namespace, "delete", "job", name];
+            self.cluster.kubectl(&[&of[..], how].concat())
+        };
+        let dry = ["--dry-run=server", "--wait=false", as_keeper.as_str()];
+        let other = delete("suite-no-fetch", &dry);
+        delete("suite-no-fetch", &["--wait=true"])?;
+        ensure!(
+            other.is_err() && told(&other).contains(guard) && told(&other).contains(RULE),
+            "the guard {guard} does not keep the keeper from deleting a Job that is no fetch: {}",
+            told(&other)
+        );
+        trace.say(format!("deleting a Job that is no fetch: {}", told(&other)));
+        delete(&word(&fetch["metadata"]["name"]), &dry)
+            .context("the keeper may not delete its own fetch")?;
         Ok(())
     }
 
@@ -841,8 +1027,7 @@ impl<'c> World<'c> {
             "Tenir's answer on {} does not say {missing:?}:\n{comment}",
             bad.name
         );
-        let line = self.status(bad.name).unwrap_or_default();
-        self.trace.say(format!("STATUS of {}: {line}", bad.name));
+        let line = self.status_that_stays(bad.name, minutes(4)).await?;
         let of_tenir: Vec<String> = self
             .open()
             .await?
@@ -891,8 +1076,7 @@ impl<'c> World<'c> {
             self.trace.say(format!("THE TEAM READ, for {line}"));
         }
         for error in &self.errors {
-            self.trace
-                .say(format!("ARGO CD said on the way, and no longer: {error}"));
+            self.trace.say(format!("ARGO CD said on the way: {error}"));
         }
         let mut wrong = self.words.wrong();
         for title in titles() {
@@ -901,8 +1085,9 @@ impl<'c> World<'c> {
                 wrong.push(format!("\"{title}\" was opened {times} times"));
             }
         }
-        if self.fetches.len() != 1 {
-            wrong.push(format!("{} fetches were started", self.fetches.len()));
+        wrong.extend(opened_again(&self.opened));
+        if let Err(why) = self.fetched_once() {
+            wrong.push(why.to_string());
         }
         if let Some(why) = &self.too_early {
             wrong.push(format!(
@@ -917,7 +1102,11 @@ impl<'c> World<'c> {
         let [place, ..] = titles();
         waited_for_ops(&|title| common::a_build_step_for_ops(title) || title == place)?;
         self.trace.say(format!(
-            "CHECKED: the team read each state in its own words, in order; each change was opened once and the files were fetched once. The keeper opened: {}",
+            "CHECKED: the team read each state in its own words, in order; each change was opened once, and {} fetched the files. The keeper opened: {}",
+            match self.fetches.len() {
+                1 => "one Job".to_owned(),
+                n => format!("{n} Jobs, since Hugging Face did not answer,"),
+            },
             self.opened.join("; ")
         ));
         Ok(())
@@ -975,6 +1164,44 @@ fn charter_file(cluster: &Cluster, files: &Files) -> anyhow::Result<PathBuf> {
     Ok(at)
 }
 
+/// What the cluster says of one ask of the keeper's account.
+fn can(cluster: &Cluster, ask: &[&str]) -> anyhow::Result<bool> {
+    let as_keeper = format!("--as={KEEPER}");
+    let args = [&["auth", "can-i"], ask, &[&as_keeper]].concat();
+    match cluster.kubectl(&args) {
+        Ok(said) => Ok(said.trim() == "yes"),
+        // For a no, kubectl fails and complains of nothing.
+        Err(e) if format!("{e:#}").trim_end() == format!("kubectl {}:", args.join(" ")) => {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The keeper's account may do nothing of [`NEVER`].
+fn may_not(cluster: &Cluster, trace: &Trace, models: &str) -> anyhow::Result<()> {
+    let mut may = Vec::new();
+    for (verb, namespace, kind) in NEVER {
+        let within = if namespace.is_empty() {
+            models
+        } else {
+            namespace
+        };
+        if can(cluster, &[verb, kind, "--namespace", within])? {
+            may.push(format!("{verb} {kind} in {within}"));
+        }
+    }
+    ensure!(
+        may.is_empty(),
+        "{KEEPER} has rights that no fetch asks for: {}",
+        may.join("; ")
+    );
+    trace.say(format!(
+        "CHECKED: the keeper's account may start no Job in default and kserve, and in {models} read no Secret and start or delete no pod"
+    ));
+    Ok(())
+}
+
 /// Asks the cluster whether the keeper's account may do each of `asks`, as
 /// `kubectl auth can-i` takes them. The scenario itself gives it no right.
 fn may<'a, I: Iterator<Item = Vec<&'a str>>>(
@@ -983,13 +1210,10 @@ fn may<'a, I: Iterator<Item = Vec<&'a str>>>(
     what_for: &str,
     asks: impl Fn() -> I,
 ) -> anyhow::Result<()> {
-    let as_keeper = format!("--as={KEEPER}");
     let mut not = Vec::new();
     for ask in asks() {
-        let said = cluster.kubectl(&[&["auth", "can-i"], &ask[..], &[&as_keeper]].concat());
-        // For a no, kubectl fails.
-        if !said.as_ref().is_ok_and(|said| said.trim() == "yes") {
-            not.push(format!("{}: {}", ask.join(" "), told(&said)));
+        if !can(cluster, &ask)? {
+            not.push(ask.join(" "));
         }
     }
     ensure!(
@@ -1123,8 +1347,19 @@ fn no_gpu_is_held(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
 }
 
 /// Jobs that differ from the fetch in one thing, each of which the keeper's
-/// right alone would let it start.
-fn others(job: &Value) -> Vec<(&'static str, Value)> {
+/// right alone would let it start, with words of the guard's rule that it
+/// breaks. Each rule for a Job that is created has one at least. Kubernetes
+/// itself would take every one of them, or it would refuse before the guard.
+fn others(job: &Value) -> Vec<(&'static str, &'static str, Value)> {
+    const ANOTHER_FETCH: &str = "fetches the files of a version that the record places there";
+    const ACCOUNT: &str = "and mounts no token of it";
+    const CONTAINER: &str = "runs one container of Tenir's own image";
+    const USER: &str = "without a privilege";
+    const TRIES: &str = "runs one pod at a time";
+    const FAILURES: &str = "does not count a pod that a disruption took away";
+    const NODE: &str = "has no other container, no access to its node";
+    const VOLUME: &str = "mounts one volume";
+    const LABELS: &str = "carry the labels that Tenir gives them and no other";
     let with = |change: &dyn Fn(&mut Value)| {
         let mut other = job.clone();
         change(&mut other);
@@ -1134,34 +1369,113 @@ fn others(job: &Value) -> Vec<(&'static str, Value)> {
     let set = |at: String, value: Value| {
         with(&move |job: &mut Value| {
             let (parent, field) = at.rsplit_once('/').expect("a path");
+            let field = field.replace("~1", "/");
             job.pointer_mut(parent).expect("the fetch's Job has it")[field] = value.clone();
         })
     };
+    let pod = "/spec/template/spec";
+    let first = |of: &str| job.pointer(of).cloned().unwrap_or_default();
+    let mut init = first(container);
+    init["name"] = json!("before");
+    let mut volumes = first(&format!("{pod}/volumes"));
+    if let Some(volumes) = volumes.as_array_mut() {
+        volumes.push(json!({ "name": "node", "hostPath": { "path": "/" } }));
+    }
+    let mut privileged = first(&format!("{container}/securityContext"));
+    if let Some(fields) = privileged.as_object_mut() {
+        // Kubernetes takes no privileged container that says it gains none.
+        fields.remove("allowPrivilegeEscalation");
+        fields.insert("privileged".to_owned(), json!(true));
+    }
     vec![
         (
+            "another model's volume",
+            ANOTHER_FETCH,
+            set(
+                format!("{pod}/volumes/0/persistentVolumeClaim/claimName"),
+                json!("another-checkpoints"),
+            ),
+        ),
+        (
+            "a volume of the node beside its own",
+            VOLUME,
+            set(format!("{pod}/volumes"), volumes),
+        ),
+        (
+            "an init container",
+            NODE,
+            set(format!("{pod}/initContainers"), json!([init])),
+        ),
+        (
+            "the node's network",
+            NODE,
+            set(format!("{pod}/hostNetwork"), json!(true)),
+        ),
+        (
+            "the node's processes",
+            NODE,
+            set(format!("{pod}/hostPID"), json!(true)),
+        ),
+        (
+            "another user",
+            USER,
+            set(format!("{pod}/securityContext/runAsUser"), json!(1000)),
+        ),
+        (
+            "a privileged container",
+            USER,
+            set(format!("{container}/securityContext"), privileged),
+        ),
+        (
+            "a label of its own on its pod",
+            LABELS,
+            set(
+                "/spec/template/metadata/labels/kserve.io~1component".into(),
+                json!("workload"),
+            ),
+        ),
+        (
+            "two pods at a time",
+            TRIES,
+            set("/spec/parallelism".into(), json!(2)),
+        ),
+        (
+            "failures counted in another way",
+            FAILURES,
+            with(&|job| {
+                let rules = job.pointer_mut("/spec/podFailurePolicy/rules");
+                rules.and_then(Value::as_array_mut).expect("rules").pop();
+            }),
+        ),
+        (
             "another name",
+            ANOTHER_FETCH,
             set("/metadata/name".into(), json!("another")),
         ),
         (
             "another image",
+            CONTAINER,
             set(format!("{container}/image"), json!("busybox:1.37")),
         ),
         (
             "a command of its own",
+            CONTAINER,
             set(format!("{container}/command"), json!(["sleep", "1"])),
         ),
         (
             "another model's files",
+            ANOTHER_FETCH,
             with(&|job| {
                 let args = job.pointer_mut(&format!("{container}/args"));
                 let args = args.and_then(Value::as_array_mut).expect("arguments");
                 for arg in args.iter_mut().filter(|a| **a == SOURCE) {
-                    *arg = json!("hf://Qwen/Qwen3-0.6B:c1899de289a04d12100db370d81485cdf75e47ca");
+                    *arg = json!(ANOTHER);
                 }
             }),
         ),
         (
             "a GPU",
+            CONTAINER,
             set(format!("{container}/resources/limits"), {
                 let mut limits = job
                     .pointer(&format!("{container}/resources/limits"))
@@ -1173,6 +1487,7 @@ fn others(job: &Value) -> Vec<(&'static str, Value)> {
         ),
         (
             "a Secret of the team",
+            CONTAINER,
             set(
                 format!("{container}/env"),
                 json!([{ "name": "KEY", "valueFrom": { "secretKeyRef": { "name": "a-key", "key": "key" } } }]),
@@ -1180,6 +1495,7 @@ fn others(job: &Value) -> Vec<(&'static str, Value)> {
         ),
         (
             "another account",
+            ACCOUNT,
             set(
                 "/spec/template/spec/serviceAccountName".into(),
                 json!("default"),
@@ -1189,8 +1505,7 @@ fn others(job: &Value) -> Vec<(&'static str, Value)> {
 }
 
 /// Once the files are there: they are in a folder of the volume, written by
-/// the fetch's own user into a folder of the node that was root's, and what
-/// let the fetch out is its policy as it stands on the cluster.
+/// the fetch's own user into a folder of the node that was root's.
 fn files_on_the_node(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let node = cluster.kubectl(&["get", "nodes", "-o", "jsonpath={.items[0].metadata.name}"])?;
     let seen = command(
@@ -1208,9 +1523,38 @@ fn files_on_the_node(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     )?;
     trace.seen("files-on-the-node.txt", &seen);
     are_the_files(&seen)?;
+    trace.say("CHECKED: the fetch followed Hugging Face to where the files are, and wrote them into the volume as its own user");
+    Ok(())
+}
+
+/// The policy of the fetches: from their pods to names and to port 443,
+/// wherever that is, and to them from nowhere. It is the whole of the
+/// object's `spec`.
+fn fetch_policy() -> Value {
+    json!({
+        "podSelector": { "matchLabels": { FETCH_JOB_LABEL.0: FETCH_JOB_LABEL.1 } },
+        "policyTypes": ["Ingress", "Egress"],
+        "egress": [
+            { "ports": [{ "protocol": "UDP", "port": 53 }, { "protocol": "TCP", "port": 53 }] },
+            { "ports": [{ "protocol": "TCP", "port": 443 }] },
+        ],
+    })
+}
+
+/// The policy of the fetches is on the cluster as it should be, and a pod
+/// feels it: before it has the label of a fetch it reaches the suite's Git
+/// server at a port that the policy does not name, and with the label no
+/// more, while it still reaches Hugging Face. The keeper stands still
+/// meanwhile, so it never sees that pod.
+async fn fetches_reach_the_hub_alone(
+    cluster: &Cluster,
+    trace: &Trace,
+    namespace: &str,
+) -> anyhow::Result<()> {
+    const HUB: &str = "https://huggingface.co/";
     let policy = cluster.kubectl(&[
         "-n",
-        &models_namespace(&Name::new(TEAM)?),
+        namespace,
         "get",
         "networkpolicy",
         tenir_packs::render::model_fetch::FETCH_ACCOUNT,
@@ -1219,19 +1563,66 @@ fn files_on_the_node(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     ])?;
     let policy: Value = serde_json::from_str(&policy)?;
     trace.seen("fetch-policy.json", &policy.to_string());
-    let ports: Vec<u64> = policy["spec"]["egress"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|rule| rule["ports"].as_array())
-        .flatten()
-        .filter_map(|port| port["port"].as_u64())
-        .collect();
     ensure!(
-        ports == [53, 53, 443],
-        "the fetch's policy lets it out at {ports:?}"
+        policy["spec"] == fetch_policy(),
+        "the policy of the fetches is {}, and not {}",
+        policy["spec"],
+        fetch_policy()
     );
-    trace.say("CHECKED: under a policy that lets it out at 53 and 443 alone, the fetch followed Hugging Face to where the files are, and wrote them into the volume as its own user");
+    let pod = Caller::with_curl_alone(cluster, trace, namespace, "suite-fetch")?;
+    let within = ["-n", namespace];
+    // 0 is curl's word for any answer, 7 for a connection that was refused
+    // and 28 for a try that ran out of time.
+    let reaches = |url: &'static str| {
+        let tried = pod.reach(url).map_err(|e| format!("{e:#}"));
+        tried.and_then(|(code, _)| match code {
+            0 => Ok(()),
+            code => Err(format!("curl ended with {code} at {url}")),
+        })
+    };
+    wait_until(
+        "a pod without a policy reaches the Git server",
+        minutes(1),
+        || async { Ok(reaches(IN_CLUSTER_URL)) },
+    )
+    .await?;
+    let label = format!("{}={}", FETCH_JOB_LABEL.0, FETCH_JOB_LABEL.1);
+    cluster.kubectl(&[&within[..], &["label", "pod", &pod.name, &label]].concat())?;
+    let held = wait_until(
+        "the policy of the fetches holds the pod",
+        minutes(1),
+        || async {
+            let (code, _) = pod.reach(IN_CLUSTER_URL)?;
+            Ok(match code {
+                7 | 28 => Ok(()),
+                code => Err(format!("curl ended with {code} at {IN_CLUSTER_URL}")),
+            })
+        },
+    )
+    .await;
+    if held.is_ok() {
+        wait_until(
+            "a pod with the policy of the fetches reaches Hugging Face",
+            minutes(2),
+            || async { Ok(reaches(HUB)) },
+        )
+        .await?;
+    } else {
+        // Only a network that holds no policy at all explains it.
+        ensure!(
+            reaches(IN_CLUSTER_URL).is_ok(),
+            "a pod with the policy of the fetches neither reaches {IN_CLUSTER_URL} nor is kept from it: {held:?}"
+        );
+    }
+    cluster.kubectl(&[&within[..], &["delete", "pod", &pod.name, "--wait=true"]].concat())?;
+    trace.say(match held {
+        Ok(()) => format!(
+            "CHECKED: the policy of the fetches is as it should be, and holds: a pod reached {IN_CLUSTER_URL} until it had the label of a fetch, and with it only {HUB}"
+        ),
+        Err(why) => format!(
+            "CHECKED: the policy of the fetches is as it should be, as an object alone. NOT SHOWN: that it holds, since the network of this cluster holds none: {why:#}"
+        ),
+    });
     Ok(())
 }
 
@@ -1292,10 +1683,67 @@ async fn everything_left(cluster: &Cluster, trace: &Trace, namespace: &str) -> a
     .await?;
     let held = gpus_held(&all_pods(cluster)?);
     ensure!(held == 0, "{held} GPUs are still held");
-    trace.say(
-        "CHECKED: the model's server, router, volume and Services are gone, and no GPU is held",
-    );
+    // The namespace takes with it the policies, roles, accounts and Secrets
+    // that are in it. The guard is of the whole cluster.
+    let guard = fetch_guard(&Name::new(TEAM)?);
+    let theirs = [
+        format!("namespace/{namespace}"),
+        format!("validatingadmissionpolicy.admissionregistration.k8s.io/{guard}"),
+        format!("validatingadmissionpolicybinding.admissionregistration.k8s.io/{guard}"),
+    ];
+    let theirs: Vec<&str> = theirs.iter().map(String::as_str).collect();
+    // And whatever else has the team's name on it, anywhere.
+    let kinds = cluster.kubectl(&["api-resources", "--verbs=list", "-o", "name"])?;
+    let kinds = kinds.split_whitespace().collect::<Vec<_>>().join(",");
+    let label = format!("tenir.dev/team={TEAM}");
+    const NAMES: &str =
+        "jsonpath={range .items[*]}{.kind} {.metadata.namespace}/{.metadata.name}{\"\\n\"}{end}";
+    wait_until(
+        "nothing of the team's models is left",
+        minutes(5),
+        || async {
+            let named = [&["get"], &theirs[..], &["--ignore-not-found", "-o", "name"]].concat();
+            let labelled = ["get", &kinds, "-A", "-l", &label, "-o", NAMES];
+            let left = cluster
+                .kubectl(&named)
+                .and_then(|named| Ok(named + &cluster.kubectl(&labelled)?));
+            Ok(match left {
+                Ok(left) if left.trim().is_empty() => Ok(()),
+                Ok(left) => Err(one_line(&left)),
+                Err(e) => Err(format!("{e:#}")),
+            })
+        },
+    )
+    .await?;
+    let stay = ["cert-manager", "kserve", "tenir-models", "tenir-prometheus"];
+    cluster.kubectl(&[&["get", "namespace"], &stay[..], &["-o", "name"]].concat())?;
+    let volume = cluster.kubectl(&[
+        "get",
+        "persistentvolume",
+        CLASS,
+        "-o",
+        "jsonpath={.status.phase}",
+    ])?;
+    trace.say(format!(
+        "CHECKED: nothing of the model is left, neither its server, router, volume claim and Services nor the namespace {namespace} with its policies, roles, accounts and Secrets, the guard {guard} and its binding, or anything else with the label {label}; and no GPU is held"
+    ));
+    trace.say(format!(
+        "WHAT STAYS: what models run on, in {}, until ops let it go; the volume {CLASS}, {volume}, with the files on the node, since the suite's class keeps its volumes; and the namespace of the suite's own callers",
+        stay.join(", ")
+    ));
     Ok(())
+}
+
+/// The titles that the keeper opened more than once.
+fn opened_again(titles: &[String]) -> Vec<String> {
+    let mut times: BTreeMap<&str, usize> = BTreeMap::new();
+    for title in titles {
+        *times.entry(title).or_default() += 1;
+    }
+    let again = times.into_iter().filter(|(_, times)| *times > 1);
+    again
+        .map(|(title, times)| format!("\"{title}\" was opened {times} times"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1321,6 +1769,47 @@ mod tests {
         let up = include_str!("../../cluster/models-up.sh");
         assert!(up.contains(&format!("metadata: {{ name: {CLASS} }}")));
         assert!(up.contains(ON_THE_NODE));
+    }
+
+    /// What Kubernetes itself refuses would never come to the guard.
+    #[test]
+    fn each_other_job_is_a_job_and_differs_from_the_fetch() {
+        let container = json!({
+            "name": "fetch", "image": "tenir", "args": ["--source", SOURCE],
+            "resources": { "limits": { "memory": "4Gi" } },
+            "securityContext": { "allowPrivilegeEscalation": false },
+        });
+        let job = json!({
+            "metadata": { "name": "fetch" },
+            "spec": {
+                "podFailurePolicy": { "rules": [
+                    { "action": "FailJob" }, { "action": "Ignore" },
+                ] },
+                "template": {
+                    "metadata": { "labels": {} },
+                    "spec": {
+                        "securityContext": { "runAsUser": FETCHES_AS },
+                        "containers": [container],
+                        "volumes": [{ "name": "v", "persistentVolumeClaim": { "claimName": "c" } }],
+                    },
+                },
+            },
+        });
+        let mut seen = BTreeSet::new();
+        for (what, _, other) in others(&job) {
+            assert_ne!(other, job, "{what}");
+            serde_json::from_value::<k8s_openapi::api::batch::v1::Job>(other.clone())
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(seen.insert(other.to_string()), "{what} is there twice");
+        }
+        assert_eq!(seen.len(), 17);
+    }
+
+    #[test]
+    fn a_title_that_was_opened_twice_is_named() {
+        let titles = ["a", "b", "a"].map(str::to_owned);
+        assert_eq!(opened_again(&titles), ["\"a\" was opened 2 times"]);
+        assert!(opened_again(&titles[..2]).is_empty());
     }
 
     #[test]

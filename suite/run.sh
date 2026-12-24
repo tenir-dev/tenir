@@ -10,7 +10,8 @@
 # kind, with nothing for agents (suite/cluster/models-up.sh), so a run names
 # them alone. A run that names nothing leaves them out: Tenir ships with
 # models off, and model-first asks for a checkout that
-# suite/cluster/models-on.sh has changed. Each of them starts on an empty
+# suite/cluster/models-on.sh has changed. Whatever is named with it then runs
+# with models on too. Each of them starts on an empty
 # cluster, so several in one run get one each, after the other: what was built
 # and the registry with its images are used again.
 set -euo pipefail
@@ -56,7 +57,9 @@ if ((models > 1)) && [[ -z "${TENIR_SUITE_REUSE:-}" ]]; then
     first=
     code=0
     "${target}/suite/tenir-suite" "${name}" || code=$?
-    if ((code > status)); then status="${code}"; fi
+    # As the suite does within one run: a scenario that failed is the news,
+    # and one that could not run here (3) is only when none failed.
+    if ((code != 0 && (status == 0 || status == 3))); then status="${code}"; fi
   done
 else
   "${target}/suite/tenir-suite" "$@" || status=$?

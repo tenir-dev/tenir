@@ -105,6 +105,46 @@ const WORDS: [(State, &str, &[&str]); 10] = [
     (State::Gone, "its file is gone from the record", &[]),
 ];
 
+/// What a team may read while Hugging Face, or the cluster, gives the keeper
+/// no answer: true, of no state of its own, and gone once there is one.
+const PASSING: [&str; 8] = [
+    "Tenir has not read it yet in #*: Hugging Face gave no answer about *",
+    "Hugging Face does not answer now; what Tenir last said in #* holds",
+    "accepted: Tenir could not read the model yet, and asks again by itself: Hugging Face gave no answer about *",
+    NO_FILES_FROM_THE_HUB,
+    SLOW_DOWN,
+    "placed on lab: its files are being fetched. The cluster does not say now how far that is, and Tenir asks again by itself",
+    "no longer accepted: Tenir takes it off lab once it knows that no fetch of its files runs. The cluster does not say so now, and Tenir asks again by itself",
+    "placed on lab: its files are there. Tenir cannot see its server now, and asks again by itself",
+];
+const SLOW_DOWN: &str =
+    "placed on lab: its files are not all there: Hugging Face asks Tenir to slow down*";
+const NO_FILES_FROM_THE_HUB: &str =
+    "placed on lab: its files are not all there: Hugging Face gave no answer*";
+
+/// What Tenir comments while Hugging Face gives it no answer about a declared
+/// model. Its answer comes in another comment.
+const NOT_READ_YET: &str = "Tenir could not read the model on Hugging Face, so it cannot say yet whether it fits. It asks again by itself.";
+
+/// Whether a line of the status only says that somebody does not answer now.
+pub fn passes(line: &str) -> bool {
+    PASSING.iter().any(|words| fits(words, line))
+}
+
+/// Whether a comment of Tenir's only says that it asks again.
+pub fn asks_again(comment: &str) -> bool {
+    comment.contains(NOT_READ_YET)
+}
+
+/// Whether `line` is the sentence that has to be read of `state`, or, with
+/// `any`, one that may be read of it.
+pub fn is_of(state: State, any: bool, line: &str) -> bool {
+    WORDS
+        .iter()
+        .filter(|(of, ..)| *of == state)
+        .any(|(_, own, others)| fits(own, line) || (any && others.iter().any(|o| fits(o, line))))
+}
+
 /// Whether `line` is `words`, with anything at all but nothing where they
 /// have a `*`.
 pub fn fits(words: &str, line: &str) -> bool {
@@ -137,6 +177,17 @@ struct Heard {
     at: Instant,
 }
 
+/// What a new sentence is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    /// One of the state that the model is in, or of a later one.
+    OfItsState,
+    /// One that passes by itself: somebody did not answer.
+    Passes,
+    /// One that no team should read, or not now.
+    Wrong,
+}
+
 /// What was read of one model, one sentence after the other.
 #[derive(Debug, Default)]
 pub struct Words {
@@ -147,12 +198,17 @@ pub struct Words {
     said: Vec<State>,
     now: Option<State>,
     wrong: Vec<String>,
+    /// The last sentence only said that somebody did not answer.
+    passes: bool,
+    /// Hugging Face gave a fetch no answer.
+    fetched_again: bool,
 }
 
 impl Words {
-    /// Takes in what the status says now. Gives it back when it says something
-    /// new.
-    pub fn hear(&mut self, line: &str) -> Option<String> {
+    /// Takes in what the status says now, and says what it is when it is new.
+    /// With `unread`, the keeper found no answer to a question of its own in
+    /// this tick, which can take the status back for a moment.
+    pub fn hear(&mut self, line: &str, unread: bool) -> Option<Told> {
         let at = Instant::now();
         self.last = Some(at);
         if self.heard.last().is_some_and(|last| last.line == line) {
@@ -162,6 +218,12 @@ impl Words {
             line: line.to_owned(),
             at,
         });
+        let after = std::mem::replace(&mut self.passes, passes(line));
+        if self.passes {
+            let of_the_files = [NO_FILES_FROM_THE_HUB, SLOW_DOWN];
+            self.fetched_again |= of_the_files.iter().any(|words| fits(words, line));
+            return Some(Told::Passes);
+        }
         let known: Vec<_> = WORDS
             .iter()
             .filter(|(_, own, others)| fits(own, line) || others.iter().any(|o| fits(o, line)))
@@ -178,15 +240,33 @@ impl Words {
                     self.said.push(*state);
                 }
             }
-            (None, Some((state, ..))) => self.wrong.push(format!(
-                "after {:?} it went back to {state:?}: \"{line}\"",
-                self.now
-            )),
-            (None, None) => self.wrong.push(format!(
-                "a team would not know what this says, or the suite does not: \"{line}\""
-            )),
+            // Without an answer the keeper says what it knew before, or
+            // begins again.
+            (None, Some(_)) if unread || after => {
+                self.passes = after;
+                return Some(Told::Passes);
+            }
+            (None, Some((state, ..))) => {
+                self.wrong.push(format!(
+                    "after {:?} it went back to {state:?}: \"{line}\"",
+                    self.now
+                ));
+                return Some(Told::Wrong);
+            }
+            (None, None) => {
+                self.wrong.push(format!(
+                    "a team would not know what this says, or the suite does not: \"{line}\""
+                ));
+                return Some(Told::Wrong);
+            }
         }
-        Some(line.to_owned())
+        Some(Told::OfItsState)
+    }
+
+    /// Whether Hugging Face gave a fetch no answer, so that Tenir may have had
+    /// to start another.
+    pub fn fetched_again(&self) -> bool {
+        self.fetched_again
     }
 
     /// Whether the sentence of `state` was read, or that of a later one.
@@ -251,9 +331,54 @@ mod tests {
     fn read(lines: &[&str]) -> Words {
         let mut words = Words::default();
         for line in lines {
-            words.hear(line);
+            words.hear(line, false);
         }
         words
+    }
+
+    /// While somebody does not answer, a team reads that, and then where the
+    /// model is, which may be a step back.
+    #[test]
+    fn what_passes_by_itself_is_no_fault() {
+        let mut lines = WHOLE_WAY.to_vec();
+        lines.insert(1, "Tenir has not read it yet in #1: Hugging Face gave no answer about `Qwen/Qwen3-1.7B` that Tenir can use");
+        let at = lines
+            .iter()
+            .position(|l| l.contains("3.1 of 4.0"))
+            .expect("a line");
+        lines.splice(at..at, [
+            "placed on lab: its files are not all there: Hugging Face gave no answer about `Qwen/Qwen3-1.7B` that Tenir can use (the hub answered 503). Tenir fetches again within 10 minutes",
+            "placed on lab: the fetch of its files is starting",
+        ]);
+        let words = read(&lines);
+        assert!(words.wrong().is_empty(), "{:#?}", words.wrong());
+        assert!(words.fetched_again() && !read(&WHOLE_WAY).fetched_again());
+
+        let mut words = read(&WHOLE_WAY[..12]);
+        assert_eq!(
+            words.hear("placed on lab: the fetch of its files is starting", true),
+            Some(Told::Passes)
+        );
+        assert_eq!(
+            words.hear(
+                "placed on lab: its files are being fetched, 3.2 of 4.0 GB so far",
+                false
+            ),
+            Some(Told::OfItsState)
+        );
+        assert_eq!(
+            words.hear("placed on lab: its files are not all there: a try of the fetch ended without saying why. The next try starts by itself", false),
+            Some(Told::Wrong)
+        );
+    }
+
+    #[test]
+    fn a_line_is_of_a_state_by_its_own_sentence_or_by_any() {
+        let far = "placed on lab: its files are being fetched, 0.4 of 4.0 GB so far";
+        let near = "placed on lab: its files are being fetched";
+        assert!(is_of(State::Fetching, false, far) && !is_of(State::Fetching, false, near));
+        assert!(is_of(State::Fetching, true, near));
+        assert!(!is_of(State::Fetching, true, WHOLE_WAY[17]));
     }
 
     #[test]
