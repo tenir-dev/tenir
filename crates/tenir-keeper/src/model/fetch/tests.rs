@@ -553,7 +553,10 @@ async fn a_try_that_is_stopped_is_gone_on_with() {
         let fetch = stand.fetch();
         tokio::pin!(fetch);
         let part = async {
-            while Progress::read(&stand.log()).is_none_or(|p| p.there < MIB as u64) {
+            let config = stand.folder().join("config.json");
+            while !config.exists()
+                || Progress::read(&stand.log()).is_none_or(|p| p.there < MIB as u64)
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
