@@ -5446,7 +5446,10 @@ where
             paused: false,
             wrapped: BTreeMap::new(),
             switched: false,
-            from: Some(self.host.head().await?.0),
+            from: match &before {
+                Some(before) => before.from.clone(),
+                None => Some(self.host.head().await?.0),
+            },
             rerun: false,
         };
         let first_action = self.packs.get(component.pack.as_str()).and_then(|pack| {
@@ -7637,6 +7640,9 @@ pub(crate) struct Before {
     pub withdraws: Option<(Id, tenir_record::Decision)>,
     /// What the pull request says of it first.
     pub words: String,
+    /// The commit that one began from. It goes on in the same place of the
+    /// platform file, and that commit stays.
+    pub from: Option<String>,
 }
 
 /// What a step's time to be applied runs from.
