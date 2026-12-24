@@ -91,6 +91,11 @@ pub fn agent_first_files() -> anyhow::Result<Files> {
     fixture(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/records/agent-first"))
 }
 
+/// The charter and the accepted model of fixtures/records/model-served.
+pub fn model_served_files() -> anyhow::Result<Files> {
+    fixture(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/records/model-served"))
+}
+
 pub fn inputs() -> anyhow::Result<Inputs> {
     Ok(Inputs {
         keeper_image: std::env::var("TENIR_SUITE_IMAGE").context("TENIR_SUITE_IMAGE is not set")?,
@@ -192,6 +197,13 @@ pub enum ArgoImages {
 /// `tenir install` for a cluster without a GitOps engine, applied twice as
 /// it says, without what [`install_objects`] leaves out.
 pub fn install_tenir(cluster: &Cluster, image: &str, argo: ArgoImages) -> anyhow::Result<()> {
+    install_tenir_alone(cluster, image, argo)?;
+    put_snapshot_keys(cluster)
+}
+
+/// [`install_tenir`] without the keys of the store that Agent Substrate
+/// keeps its snapshots in: for a cluster that has neither.
+pub fn install_tenir_alone(cluster: &Cluster, image: &str, argo: ArgoImages) -> anyhow::Result<()> {
     let mut objects = install_objects(image)?;
     if argo == ArgoImages::Running {
         let running: Value = serde_json::from_str(&cluster.kubectl(&[
@@ -228,7 +240,7 @@ pub fn install_tenir(cluster: &Cluster, image: &str, argo: ArgoImages) -> anyhow
             "--timeout=10m",
         ])?;
     }
-    put_snapshot_keys(cluster)
+    Ok(())
 }
 
 /// The keys of the suite's S3 store, `tenir-any-s3`, in the Secret both
@@ -336,7 +348,7 @@ fn keep_running_images(objects: &mut [Value], running: &Value) {
 /// `localhost:5001` is the pod itself, and the nodes' mapping of that name
 /// does not apply. The address is one that this machine, the nodes' runtime
 /// and a worker's fetch all reach (`suite/cluster/registry-address.sh`).
-fn charters_at_the_cluster_registry(files: Files) -> anyhow::Result<Files> {
+pub fn charters_at_the_cluster_registry(files: Files) -> anyhow::Result<Files> {
     Ok(charters_renamed(
         files,
         &crate::images::registry(),
