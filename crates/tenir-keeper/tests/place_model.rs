@@ -27,7 +27,7 @@ use tenir_keeper::declare::Declaration;
 use tenir_keeper::execute::{Checker, platform_files};
 use tenir_keeper::for_models::ReadForModels;
 use tenir_keeper::model::fetch::{Failed, Kind, Progress};
-use tenir_keeper::model::on_cluster::{Answer, Fetches, OnCluster, Server};
+use tenir_keeper::model::on_cluster::{Answer, Fetches, OnCluster, Server, Shown};
 use tenir_keeper::model::reads::{CannotRead, Found, Reading, Reads, Wanted};
 use tenir_keeper::model::{CacheType, Checkpoint, Kept, KvCache, Refusal};
 use tenir_keeper::plan::{ForModels, Inputs, plan};
@@ -389,7 +389,11 @@ impl OnCluster for OnLab {
             Ok(if ready {
                 Server::Ready
             } else {
-                Server::Starting(None)
+                // KServe has it, and has made nothing yet.
+                Server::Starting(Box::new(Shown {
+                    kserve: Some(Vec::new()),
+                    ..Shown::default()
+                }))
             })
         })
     }

@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn a_server_that_the_keeper_may_not_see_ends_it_at_once() {
         let refusals = Refusals::default();
-        refusals.server(&Ok(Server::Starting(None)));
+        refusals.server(&Ok(Server::Starting(Box::default())));
         assert_eq!(refusals.fatal(), None);
         refusals.server(&Ok(Server::Refused(NO_RIGHT.into())));
         assert!(refusals.fatal().is_some());

@@ -183,7 +183,7 @@ impl OnCluster for Quiet {
     }
 
     fn server<'a>(&'a self, _: &'a Name, _: &'a str, _: u32) -> Answer<'a, Server> {
-        Box::pin(async { Ok(Server::Starting(None)) })
+        Box::pin(async { Ok(Server::Starting(Box::default())) })
     }
 }
 

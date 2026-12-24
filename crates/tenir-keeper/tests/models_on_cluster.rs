@@ -232,22 +232,17 @@ async fn a_server_is_ready_once_its_own_pods_are() {
     let router = of_server(NAME, true, "True");
     let mut leaves = up.clone();
     leaves["metadata"]["deletionTimestamp"] = json!("2026-12-24T11:11:51Z");
-    let starts = Ok(Server::Starting(None));
+    let (starts, is_ready) = (false, true);
     for (kserve, pods, copies, says) in [
         // As it was on a cluster: the router was up, and the server had no pod.
-        ("True", vec![router.clone()], 1, starts.clone()),
-        ("True", vec![router.clone(), down], 1, starts.clone()),
-        ("True", vec![router.clone(), leaves], 1, starts.clone()),
-        ("True", vec![up.clone()], 1, starts.clone()),
-        ("True", vec![router.clone(), up.clone()], 2, starts.clone()),
-        ("False", vec![router.clone(), up.clone()], 1, starts.clone()),
-        (
-            "True",
-            vec![router.clone(), up.clone()],
-            1,
-            Ok(Server::Ready),
-        ),
-        ("True", vec![router, up.clone(), up], 2, Ok(Server::Ready)),
+        ("True", vec![router.clone()], 1, starts),
+        ("True", vec![router.clone(), down], 1, starts),
+        ("True", vec![router.clone(), leaves], 1, starts),
+        ("True", vec![up.clone()], 1, starts),
+        ("True", vec![router.clone(), up.clone()], 2, starts),
+        ("False", vec![router.clone(), up.clone()], 1, starts),
+        ("True", vec![router.clone(), up.clone()], 1, is_ready),
+        ("True", vec![router, up.clone(), up], 2, is_ready),
     ] {
         let (server, on) = cluster().await;
         service(&server, NAME, kserve).await;
@@ -260,8 +255,15 @@ async fn a_server_is_ready_once_its_own_pods_are() {
             .respond_with(list("Pod", &pods))
             .mount(&server)
             .await;
-        let found = on.server(&growth(), NAME, copies).await;
-        assert_eq!(found, says, "{kserve}, {copies}: {pods:?}");
+        let found = on.server(&growth(), NAME, copies).await.unwrap();
+        match found {
+            Server::Ready => assert!(says, "{kserve}, {copies}: {pods:?}"),
+            Server::Starting(shown) => {
+                assert!(!says, "{kserve}, {copies}: {pods:?}");
+                assert_eq!(shown.there.pods.len(), pods.len());
+            }
+            Server::Refused(why) => panic!("{why}"),
+        }
     }
 }
 
@@ -275,8 +277,16 @@ async fn a_server_that_cannot_be_seen_is_not_one_that_starts() {
     gets(&server, &at("to-come"), refused(404, "NotFound")).await;
     gets(&server, &at("unseen"), refused(403, "Forbidden")).await;
     gets(&server, &at("unsaid"), refused(500, "InternalError")).await;
-    let found = on.server(&team, "to-come", 1).await;
-    assert_eq!(found, Ok(Server::Starting(None)));
+    let pods = Mock::given(method("GET")).and(path(format!("{CORE}/pods")));
+    let pods = pods.and(query_param(
+        "labelSelector",
+        "app.kubernetes.io/name in (to-come,to-come-router)",
+    ));
+    pods.respond_with(list("Pod", &[])).mount(&server).await;
+    match on.server(&team, "to-come", 1).await {
+        Ok(Server::Starting(shown)) => assert!(shown.is_gone(), "{shown:?}"),
+        found => panic!("{found:?}"),
+    }
     let found = on.server(&team, "unseen", 1).await;
     assert!(matches!(found, Ok(Server::Refused(_))), "{found:?}");
     assert!(on.server(&team, "unsaid", 1).await.is_err());
@@ -285,6 +295,89 @@ async fn a_server_that_cannot_be_seen_is_not_one_that_starts() {
     gets(&server, &format!("{CORE}/pods"), refused(403, "Forbidden")).await;
     let found = on.server(&team, "alone", 1).await;
     assert!(matches!(found, Ok(Server::Refused(_))), "{found:?}");
+}
+
+/// Why a server is not ready is read with it: the nodes only while a pod has
+/// none, and the log of the run that ended and not of the one that began since.
+#[tokio::test]
+async fn what_a_server_waits_for_is_read_with_it() {
+    const NAME: &str = "answers-c285ef87";
+    let answers = async |pod: Value| {
+        let (server, on) = cluster().await;
+        service(&server, NAME, "False").await;
+        gets(&server, &format!("{CORE}/pods"), list("Pod", &[pod])).await;
+        for (kind, at) in [
+            ("Event", format!("{CORE}/events")),
+            ("Node", "/api/v1/nodes".to_owned()),
+            (
+                "PersistentVolumeClaim",
+                format!("{CORE}/persistentvolumeclaims"),
+            ),
+        ] {
+            let one = json!({ "metadata": { "name": "one" }, "involvedObject": {} });
+            gets(&server, &at, list(kind, &[one])).await;
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("{CORE}/pods/{NAME}/log")))
+            .and(query_param("container", "main"))
+            .and(query_param("previous", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("KeyError: 'rope'\n"))
+            .mount(&server)
+            .await;
+        match on.server(&growth(), NAME, 1).await {
+            Ok(Server::Starting(shown)) => shown,
+            found => panic!("{found:?}"),
+        }
+    };
+    let mut waits = of_server(NAME, false, "False");
+    waits["status"] = json!({ "phase": "Pending", "conditions": [{
+        "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+        "message": "0/3 nodes are available: 3 Insufficient nvidia.com/gpu.",
+    }] });
+    let shown = answers(waits).await;
+    assert_eq!(shown.kserve.as_ref().map(Vec::len), Some(1));
+    assert_eq!(shown.there.events.len(), 1);
+    assert_eq!(shown.there.claims.len(), 1);
+    assert_eq!(shown.nodes.as_ref().map(Vec::len), Some(1));
+    assert_eq!((&shown.log, &shown.door), (&None, &None));
+
+    let mut ended = of_server(NAME, false, "False");
+    ended["status"]["containerStatuses"] = json!([{
+        "name": "main", "image": "x", "imageID": "", "ready": false, "started": false,
+        "restartCount": 1, "state": { "running": { "startedAt": "2026-12-24T11:12:40Z" } },
+        "lastState": { "terminated": { "exitCode": 1, "reason": "Error" } },
+    }]);
+    let shown = answers(ended).await;
+    assert_eq!(shown.log.as_deref(), Some("KeyError: 'rope'\n"));
+    assert_eq!(shown.nodes, None);
+}
+
+/// A server that is ready can be called only through the door in front of all
+/// models.
+#[tokio::test]
+async fn a_server_behind_a_door_that_is_not_ready_is_not_ready_yet() {
+    const NAME: &str = "answers-c285ef87";
+    let pods = [
+        of_server(NAME, false, "True"),
+        of_server(NAME, true, "True"),
+    ];
+    for (door, is_ready) in [
+        (Some(vec![of_server("door", false, "True")]), true),
+        (Some(vec![of_server("door", false, "False")]), false),
+        (Some(vec![]), false),
+        // The door could not be read: what is known of the server stands.
+        (None, true),
+    ] {
+        let (server, on) = cluster().await;
+        service(&server, NAME, "True").await;
+        gets(&server, &format!("{CORE}/pods"), list("Pod", &pods)).await;
+        if let Some(door) = &door {
+            let at = "/api/v1/namespaces/tenir-models/pods";
+            gets(&server, at, list("Pod", door)).await;
+        }
+        let found = on.server(&growth(), NAME, 1).await.unwrap();
+        assert_eq!(found == Server::Ready, is_ready, "{found:?}");
+    }
 }
 
 /// The end of the log, a new Job, and a Job that goes with its pods.

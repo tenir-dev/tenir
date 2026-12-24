@@ -6,7 +6,8 @@
 //!
 //! - `system/tenir-models-<team>/models.yaml`: the namespace of a team's
 //!   models with its quota, the right of KServe's controller to write there,
-//!   and the account that proves a version.
+//!   the account that proves a version, and the keeper's right to read why a
+//!   server did not come up.
 //! - `system/tenir-models-<team>/fetch.yaml` and `keeper-fetch.yaml`: what is
 //!   around the Job that fetches the files of the team's models, where the
 //!   charter names a class of volumes for them ([`super::model_fetch`]).
@@ -21,7 +22,8 @@
 //!   model's files, where the charter names a class of volumes for them.
 //!
 //! A version whose files are being fetched has no server and no router: only
-//! the volume and what is around its fetch are there, and no GPU is held.
+//! the volume and what is around its fetch are there, and no GPU is held. Nor
+//! has a model that is stopped, until its team says how it goes on.
 //!
 //! The door in front of models ([`super::model_door`]) calls these by the
 //! names that its functions give.
@@ -101,13 +103,23 @@ pub const STOP_GRACE_SECONDS: u64 = model_door::STOP_MOST_SECONDS + 5;
 /// server's pre-stop takes 15 seconds of it.
 pub const FROZEN_GRACE_SECONDS: u64 = 30;
 
-/// How many times a server is asked whether it started, once every ten
-/// seconds, before it is started again: an hour, since a large model is read
-/// from a volume first.
-const STARTUP_TRIES: u32 = 360;
+/// The Role and the RoleBinding of the keeper's right to read the log of a
+/// server.
+const LOGS_ROLE: &str = "tenir-keeper-logs";
+
+/// How long a server has to start before the kubelet starts it again from the
+/// beginning: an hour, since a large model is read from a volume first. One
+/// that takes longer never comes up.
+pub const STARTUP_SECONDS: u32 = 60 * 60;
+/// How often it is asked meanwhile whether it started.
+const STARTUP_PERIOD_SECONDS: u32 = 10;
+/// The container of a version's server.
+pub const SERVER: &str = "main";
+/// The one before it that waits until the volume holds the model's files.
+pub const WAITER: &str = "wait-for-checkpoint";
 
 /// The label of a node's GPUs, as the device plugin counts them.
-const GPU: &str = "nvidia.com/gpu";
+pub const GPU: &str = "nvidia.com/gpu";
 /// The preset's volume at `/dev/shm`, which it gives [`SHARED_MI`].
 const SHARED_VOLUME: &str = "dshm";
 /// The files of `/dev/shm` that hold a CPU tier. The server names a new one at
@@ -117,7 +129,7 @@ const TIER_FILES: &str = "/dev/shm/vllm_offload_*";
 /// does not add again: one pod mounts one claim once.
 const SOURCE_VOLUME: &str = "kserve-pvc-source";
 /// The container by which KServe fetches a source itself.
-const FETCHER: &str = "storage-initializer";
+pub const FETCHER: &str = "storage-initializer";
 /// The annotation by which KServe finds the Secret that a source is read
 /// with.
 const SECRET_ANNOTATION: &str = "serving.kserve.io/secretName";
@@ -505,7 +517,7 @@ fn server(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
         "tolerations": [{ "key": GPU, "operator": "Exists", "effect": "NoSchedule" }],
         "terminationGracePeriodSeconds": STOP_GRACE_SECONDS,
         "containers": [{
-            "name": "main",
+            "name": SERVER,
             "args": arguments(version)?,
             "env": [
                 { "name": "HF_HUB_OFFLINE", "value": "1" },
@@ -519,8 +531,8 @@ fn server(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
                 "limits": { "memory": memory_all, GPU: gpus },
             },
             "startupProbe": {
-                "periodSeconds": 10,
-                "failureThreshold": STARTUP_TRIES,
+                "periodSeconds": STARTUP_PERIOD_SECONDS,
+                "failureThreshold": STARTUP_SECONDS / STARTUP_PERIOD_SECONDS,
                 "terminationGracePeriodSeconds": FROZEN_GRACE_SECONDS,
             },
             "livenessProbe": { "terminationGracePeriodSeconds": FROZEN_GRACE_SECONDS },
@@ -549,7 +561,7 @@ fn server(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
             // root, and the fetch could not write into it: the server's
             // container, which mounts it, starts only once the fetch is done.
             pod["initContainers"] = json!([{
-                "name": "wait-for-checkpoint",
+                "name": WAITER,
                 "image": making.fetch_image,
                 "command": ["/bin/sh", "-c", wait_for(&format!("/checkpoints/{folder}/{FETCH_DONE}"))],
                 "resources": { "requests": { "cpu": "10m", "memory": "32Mi" }, "limits": { "memory": "32Mi" } },
@@ -854,6 +866,7 @@ fn team_objects(
     gpus: &BTreeMap<Name, u32>,
     charter: &Charter,
     own: Own,
+    keeper_namespace: &str,
 ) -> Vec<Value> {
     let namespace = models_namespace(team);
     let managed =
@@ -908,6 +921,21 @@ fn team_objects(
             } },
         }),
         proof,
+        // The keeper says why a server did not come up, which only the end of
+        // its log tells.
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": metadata(LOGS_ROLE),
+            "rules": [{ "apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"] }],
+        }),
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": metadata(LOGS_ROLE),
+            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": LOGS_ROLE },
+            "subjects": [{ "kind": "ServiceAccount", "name": "tenir-keeper", "namespace": keeper_namespace }],
+        }),
     ];
     if own.kserve {
         objects.insert(2, json!({
@@ -1013,9 +1041,9 @@ pub(super) fn render(
                 ("router", router(&of, &making)),
             ] {
                 match objects {
-                    // It runs nothing yet. What could not run is told before
+                    // It runs nothing now. What could not run is told before
                     // its files are fetched, and not after.
-                    Ok(_) if fetching => {}
+                    Ok(_) if !model.runs(version) => {}
                     Ok(objects) => files.push((
                         Tree::Models,
                         0,
@@ -1061,7 +1089,13 @@ pub(super) fn render(
                 Tree::System,
                 WAVE,
                 format!("{}/models.yaml", models_namespace(team)),
-                team_objects(team, &allocation.gpus, charter, own),
+                team_objects(
+                    team,
+                    &allocation.gpus,
+                    charter,
+                    own,
+                    system::keeper_namespace(platform, packs),
+                ),
             )),
             _ => errors.push(RenderError::new(
                 format!("charter/{cluster}.yaml: allocations"),
