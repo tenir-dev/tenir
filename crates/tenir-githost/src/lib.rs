@@ -6,8 +6,12 @@
 //! hosts: GitHub, and a local one for the suite.
 
 pub mod drafted;
+mod gate_look;
+pub mod gate_run;
 pub mod github;
 pub mod local;
+pub mod patience;
+mod person_branch;
 pub mod repo;
 
 use std::collections::BTreeMap;
@@ -146,6 +150,41 @@ pub enum Error {
     /// aborted.
     #[error("{0} cannot be merged without a conflict")]
     Conflict(String),
+    /// What a person asks for is open already, from the same branch: nothing
+    /// was opened beside it.
+    #[error("{0}")]
+    AlreadyOpen(Box<AlreadyOpen>),
+    /// The branch holds commits that no pull request has, and that are not
+    /// what the person asks for now: it was left as it is.
+    #[error(
+        "the branch {branch} holds commits that are in no pull request, so it was left as it is{}. Open a pull request from it, or rename or delete it, then ask again",
+        .url.as_ref().map(|url| format!(" ({url})")).unwrap_or_default()
+    )]
+    HoldsWork { branch: String, url: Option<String> },
+}
+
+/// The open pull request that a person's request meets on its own branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlreadyOpen {
+    pub number: u64,
+    /// Where to see it, on GitHub.
+    pub url: Option<String>,
+    pub title: String,
+    pub author: String,
+    pub head: Revision,
+    /// What the files that the request writes are at its head, as far as
+    /// they could be read.
+    pub files: Files,
+}
+
+impl std::fmt::Display for AlreadyOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{}, {}, is open already", self.number, self.title)?;
+        match &self.url {
+            Some(url) => write!(f, ": {url}"),
+            None => Ok(()),
+        }
+    }
 }
 
 pub trait GitHost {
@@ -216,6 +255,30 @@ pub trait GitHost {
     /// Asks the gate to judge a pull request again. An approval alone
     /// starts no run of it, so its last verdict stands until then.
     fn run_gate(&self, change: &ChangeRef) -> impl Future<Output = Result<(), Error>> + Send;
+    /// Asks the gate to judge every open pull request again, in one run
+    /// where the host can.
+    fn run_gate_for_all(&self) -> impl Future<Output = Result<(), Error>> + Send
+    where
+        Self: Sync,
+    {
+        async {
+            for open in self.all_open_changes().await? {
+                self.run_gate(&open.change).await?;
+            }
+            Ok(())
+        }
+    }
+    /// How the gate's run on an open pull request stands, while its head has
+    /// no verdict, or while the gate was asked for another. `None` when
+    /// there is nothing to say of it: a host whose gate is no workflow never
+    /// has.
+    fn gate_run(
+        &self,
+        change: &ChangeStatus,
+    ) -> impl Future<Output = Result<Option<gate_run::GateRun>, Error>> + Send {
+        let _ = change;
+        async { Ok(None) }
+    }
     /// Closes a pull request without a merge. Its branch stays.
     fn close_change(&self, change: &ChangeRef) -> impl Future<Output = Result<(), Error>> + Send;
     /// Adds a comment of at most [`COMMENT_CHARS_MAX`] characters.

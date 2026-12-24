@@ -23,6 +23,10 @@ use tenir_record::values::Timestamp;
 use tokio::sync::Mutex;
 
 use crate::drafted;
+use crate::gate_look::{FRESH, Look, Seen};
+use crate::gate_run::{AskedRun, GateRun};
+use crate::patience::{Missed, Outage, why_unanswered};
+use crate::person_branch::{self, Start};
 use crate::repo::{Identity, Workdir};
 use crate::{
     Brought, ChangeRef, ChangeStatus, Comment, Error, Files, Gate, GitHost, NewChange, Revision,
@@ -71,6 +75,8 @@ pub struct GitHub {
     token: Mutex<Option<(String, SystemTime)>>,
     limit: std::time::Duration,
     rate_limit: RateLimit,
+    /// What was read of the gate's runs, and asked of them.
+    runs: Mutex<Seen>,
 }
 
 /// Until when the installation's requests wait for GitHub's reset, once
@@ -101,6 +107,7 @@ impl GitHub {
             token: Mutex::new(None),
             limit: CALL_LIMIT,
             rate_limit: RateLimit::default(),
+            runs: Mutex::new(Seen::default()),
         }
     }
 
@@ -170,6 +177,11 @@ impl GitHub {
     }
 
     async fn client(&self) -> Result<Octocrab, Error> {
+        self.client_with(waits_for_the_reset(&self.rate_limit))
+            .await
+    }
+
+    async fn client_with(&self, again: RetryConfig) -> Result<Octocrab, Error> {
         let token = self.token().await?;
         Octocrab::builder()
             .base_uri(self.config.api.as_str())
@@ -178,7 +190,7 @@ impl GitHub {
             .set_connect_timeout(Some(self.limit))
             .set_read_timeout(Some(self.limit))
             .set_write_timeout(Some(self.limit))
-            .add_retry_config(waits_for_the_reset(&self.rate_limit))
+            .add_retry_config(again)
             .build()
             .map_err(host)
     }
@@ -263,6 +275,21 @@ impl GitHub {
             }
             compared.ahead_by.map(|by| by == 0)
         }))
+    }
+
+    /// Asks for a run of the gate on one pull request, or on every open one,
+    /// and keeps which run that is, so that its end is read as theirs.
+    async fn ask_the_gate(&self, number: Option<u64>) -> Result<(), Error> {
+        // Asked once: GitHub may have started a run that it did not answer.
+        let asked = run_workflow(
+            &self.client_with(RetryConfig::None).await?,
+            &self.base(),
+            &self.config.workflow,
+            number,
+        )
+        .await?;
+        self.runs.lock().await.asked(number, asked);
+        Ok(())
     }
 
     async fn status(&self, number: u64) -> Result<ChangeStatus, Error> {
@@ -669,20 +696,32 @@ impl GitHost for GitHub {
     /// Starts the gate's workflow from the main branch for one pull request,
     /// as `gh workflow run` does: the app's right on Actions allows it.
     async fn run_gate(&self, change: &ChangeRef) -> Result<(), Error> {
-        run_workflow(
-            &self.client().await?,
-            &self.base(),
-            &self.config.workflow,
-            change.number,
+        self.ask_the_gate(Some(change.number)).await
+    }
+
+    async fn run_gate_for_all(&self) -> Result<(), Error> {
+        self.ask_the_gate(None).await
+    }
+
+    async fn gate_run(&self, change: &ChangeStatus) -> Result<Option<GateRun>, Error> {
+        let client = self.client().await?;
+        let mut seen = self.runs.lock().await;
+        Look {
+            client: &client,
+            base: &self.base(),
+            workflow: &self.config.workflow,
+            fresh: FRESH,
+        }
+        .at(
+            &mut seen,
+            change.change.number,
+            &change.head.0,
+            change.gate != Gate::Pending,
         )
         .await
     }
 }
 
-/// Opens a pull request in a person's name, with their own token, through
-/// the REST API alone: a branch from the main branch, each file as a commit
-/// on it, and the pull request. `tenir declare` uses it until Tenir signs
-/// people in. Gives the pull request and its address.
 /// A file on the main branch, read with a person's own token; nothing when
 /// it is not there.
 pub async fn read_as_person(
@@ -764,6 +803,11 @@ pub fn noreply(id: u64, login: &str) -> String {
 /// person's, such as a workflow's, names nobody, and GitHub signs the
 /// commit as it does for that token.
 async fn signature(client: &Octocrab) -> Option<Value> {
+    person(client).await.map(|(_, signature)| signature)
+}
+
+/// Whose token it is, with their [`signature`].
+async fn person(client: &Octocrab) -> Option<(String, Value)> {
     let me: Value = client.get("/user", None::<&()>).await.ok()?;
     let (id, login) = (me["id"].as_u64()?, me["login"].as_str()?);
     let name = me["name"]
@@ -771,7 +815,10 @@ async fn signature(client: &Octocrab) -> Option<Value> {
         .map(str::trim)
         .filter(|n| !n.is_empty())
         .unwrap_or(login);
-    Some(json!({ "name": name, "email": noreply(id, login) }))
+    Some((
+        login.to_owned(),
+        json!({ "name": name, "email": noreply(id, login) }),
+    ))
 }
 
 /// A body for GitHub's contents API, with whom its commit names.
@@ -910,6 +957,15 @@ async fn merge_signed(
     Ok(())
 }
 
+/// Opens a pull request in a person's name, with their own token, through
+/// the REST API alone: a branch from the main branch, each file as a commit
+/// on it, and the pull request. The command line, Slack and the console all
+/// open through here. Gives the pull request and its address.
+///
+/// A branch of that name that is there already is dealt with as
+/// [`crate::person_branch`] says: what is open is answered with
+/// [`Error::AlreadyOpen`], what a pull request that is over left makes way,
+/// and commits that are nowhere else are never deleted.
 pub async fn open_as_person(
     api: &str,
     owner: &str,
@@ -917,28 +973,25 @@ pub async fn open_as_person(
     token: &str,
     change: &NewChange,
 ) -> Result<(ChangeRef, String), Error> {
-    let client = Octocrab::builder()
-        .base_uri(api)
-        .map_err(host)?
-        .personal_token(token.to_owned())
-        .build()
-        .map_err(host)?;
-    let signature = signature(&client).await;
+    let client = person_s_client(api, token)?;
+    let once = person_s_client_once(api, token)?;
+    let (login, signature) = person(&client).await.unzip();
     let base = format!("/repos/{owner}/{repo}");
-    let main: Value = client
-        .get(format!("{base}/git/ref/heads/{MAIN}"), None::<&()>)
-        .await
-        .map_err(host)?;
-    let sha = main["object"]["sha"]
-        .as_str()
-        .ok_or_else(|| Error::Host("the main branch has no commit".into()))?;
-    let _: Value = client
-        .post(
-            format!("{base}/git/refs"),
-            Some(&json!({ "ref": format!("refs/heads/{}", change.branch), "sha": sha })),
-        )
-        .await
-        .map_err(host)?;
+    let way = || person_branch::make_way(&client, &once, &base, owner, change, login.as_deref());
+    let goes_on = match branch(&client, &once, &base, &change.branch).await {
+        Ok(()) => false,
+        Err(e) if person_branch::is_there_already(&e) => match way().await? {
+            Start::New => {
+                branch(&client, &once, &base, &change.branch)
+                    .await
+                    .map_err(host)?;
+                false
+            }
+            Start::Made => false,
+            Start::GoOn => true,
+        },
+        Err(e) => return Err(host(e)),
+    };
     for (path, content) in &change.files {
         // A file that is there already is changed or deleted by its sha.
         let sha = client
@@ -949,6 +1002,14 @@ pub async fn open_as_person(
             .await
             .ok()
             .and_then(|v| v["sha"].as_str().map(str::to_owned));
+        if goes_on
+            && let Some(bytes) = content
+            && let Ok(Some((has, _))) = read_at(&client, &base, path, &change.branch).await
+            && has == *bytes
+        {
+            // Committed the first time.
+            continue;
+        }
         match content {
             Some(bytes) => {
                 let mut body = signed(
@@ -962,7 +1023,7 @@ pub async fn open_as_person(
                 if let Some(sha) = &sha {
                     body["sha"] = json!(sha);
                 }
-                let _: Value = client
+                let _: Value = once
                     .put(format!("{base}/contents/{path}"), Some(&body))
                     .await
                     .map_err(host)?;
@@ -971,7 +1032,7 @@ pub async fn open_as_person(
                 let Some(sha) = sha else {
                     continue;
                 };
-                let _: Value = client
+                let _: Value = once
                     .delete(
                         format!("{base}/contents/{path}"),
                         Some(&signed(
@@ -988,13 +1049,21 @@ pub async fn open_as_person(
             }
         }
     }
-    let pull: Value = client
+    let pull: Result<Value, _> = once
         .post(
             format!("{base}/pulls"),
             Some(&json!({ "title": change.title, "head": change.branch, "base": MAIN, "body": change.body })),
         )
-        .await
-        .map_err(host)?;
+        .await;
+    let pull = match pull {
+        Ok(pull) => pull,
+        // Asked twice at once: the other one opened it.
+        Err(e) if person_branch::is_there_already(&e) => {
+            way().await?;
+            return Err(host(e));
+        }
+        Err(e) => return Err(host(e)),
+    };
     let number = pull["number"]
         .as_u64()
         .ok_or_else(|| Error::Host("GitHub gave no pull request number".into()))?;
@@ -1005,6 +1074,157 @@ pub async fn open_as_person(
         },
         pull["html_url"].as_str().unwrap_or_default().to_owned(),
     ))
+}
+
+/// Makes `name` from the main branch as it is.
+async fn branch(
+    client: &Octocrab,
+    once: &Octocrab,
+    base: &str,
+    name: &str,
+) -> Result<(), octocrab::Error> {
+    let main: Value = client
+        .get(format!("{base}/git/ref/heads/{MAIN}"), None::<&()>)
+        .await?;
+    let sha = main["object"]["sha"].as_str().unwrap_or_default();
+    let _: Value = once
+        .post(
+            format!("{base}/git/refs"),
+            Some(&json!({ "ref": format!("refs/heads/{name}"), "sha": sha })),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Makes way for `change` on its branch before it is opened, for a caller
+/// that has long work to do before that: what [`open_as_person`] would
+/// refuse is refused here.
+pub async fn make_way_as_person(
+    api: &str,
+    owner: &str,
+    repo: &str,
+    token: &str,
+    change: &NewChange,
+) -> Result<(), Error> {
+    let client = person_s_client(api, token)?;
+    let once = person_s_client_once(api, token)?;
+    let login = person(&client).await.map(|(login, _)| login);
+    let base = format!("/repos/{owner}/{repo}");
+    person_branch::make_way(&client, &once, &base, owner, change, login.as_deref())
+        .await
+        .map(drop)
+}
+
+/// A client with a person's token, each call having [`CALL_LIMIT`], for
+/// what only reads: a call that got no answer is made again at once.
+fn person_s_client(api: &str, token: &str) -> Result<Octocrab, Error> {
+    person_s_client_with(api, token, RetryConfig::Simple(3))
+}
+
+/// The same for what changes something: each call is made once, since GitHub
+/// may have done what it did not answer.
+fn person_s_client_once(api: &str, token: &str) -> Result<Octocrab, Error> {
+    person_s_client_with(api, token, RetryConfig::None)
+}
+
+fn person_s_client_with(api: &str, token: &str, again: RetryConfig) -> Result<Octocrab, Error> {
+    Octocrab::builder()
+        .base_uri(api)
+        .map_err(host)?
+        .personal_token(token.to_owned())
+        .set_connect_timeout(Some(CALL_LIMIT))
+        .set_read_timeout(Some(CALL_LIMIT))
+        .set_write_timeout(Some(CALL_LIMIT))
+        .add_retry_config(again)
+        .build()
+        .map_err(host)
+}
+
+/// A pull request that waits for its verdict.
+#[derive(Debug, Clone, Copy)]
+pub struct Waiting<'a> {
+    pub number: u64,
+    pub head: &'a Revision,
+    /// When the caller first saw that head, if it did before: that no run
+    /// started for it is told only after a while.
+    pub since: Option<Timestamp>,
+}
+
+/// How the gate's run on a pull request stands at its head, read with a
+/// person's token, while the gate's `check` has said nothing there.
+pub async fn gate_run_as_person(
+    api: &str,
+    owner: &str,
+    repo: &str,
+    token: &str,
+    gate: &GateAt<'_>,
+    waiting: Waiting<'_>,
+) -> Result<Option<GateRun>, Error> {
+    let Waiting {
+        number,
+        head,
+        since,
+    } = waiting;
+    let client = person_s_client(api, token)?;
+    let base = format!("/repos/{owner}/{repo}");
+    let checks: Value = client
+        .get(
+            format!(
+                "{base}/commits/{}/check-runs?check_name={}",
+                head.0, gate.check
+            ),
+            None::<&()>,
+        )
+        .await
+        .map_err(host)?;
+    let judged = checks["check_runs"]
+        .as_array()
+        .is_some_and(|runs| runs.iter().any(|r| r["status"] == "completed"));
+    if judged {
+        return Ok(None);
+    }
+    let mut seen = Seen::default();
+    if let Some(since) = since {
+        seen.sees(&head.0, since);
+    }
+    Look {
+        client: &client,
+        base: &base,
+        workflow: gate.workflow,
+        fresh: FRESH,
+    }
+    .at(&mut seen, number, &head.0, false)
+    .await
+}
+
+/// What keeps the gate from judging anything on the record now, read with a
+/// person's token: its workflow is off, or its latest run never started.
+/// `None` when nothing says so.
+pub async fn gate_stands_still(
+    api: &str,
+    owner: &str,
+    repo: &str,
+    token: &str,
+    gate: &GateAt<'_>,
+) -> Result<Option<GateRun>, Error> {
+    let client = person_s_client(api, token)?;
+    Look {
+        client: &client,
+        base: &format!("/repos/{owner}/{repo}"),
+        workflow: gate.workflow,
+        fresh: FRESH,
+    }
+    .for_anyone(&mut Seen::default())
+    .await
+}
+
+/// The gate, as the record's repository has it.
+#[derive(Debug, Clone, Copy)]
+pub struct GateAt<'a> {
+    /// Its check, `tenir/verify`.
+    pub check: &'a str,
+    /// Its workflow's file, `tenir-verify.yml`.
+    pub workflow: &'a str,
 }
 
 /// Approves a pull request in a person's name, with their token. Whether
@@ -1018,13 +1238,8 @@ pub async fn approve_as_person(
     number: u64,
     body: &str,
 ) -> Result<bool, Error> {
-    let client = Octocrab::builder()
-        .base_uri(api)
-        .map_err(host)?
-        .personal_token(token.to_owned())
-        .build()
-        .map_err(host)?;
-    let approved: Result<Value, _> = client
+    let once = person_s_client_once(api, token)?;
+    let approved: Result<Value, _> = once
         .post(
             format!("/repos/{owner}/{repo}/pulls/{number}/reviews"),
             Some(&json!({ "event": "APPROVE", "body": body })),
@@ -1049,12 +1264,8 @@ pub async fn merge_as_person(
     token: &str,
     number: u64,
 ) -> Result<(), Error> {
-    let client = Octocrab::builder()
-        .base_uri(api)
-        .map_err(host)?
-        .personal_token(token.to_owned())
-        .build()
-        .map_err(host)?;
+    let client = person_s_client(api, token)?;
+    let once = person_s_client_once(api, token)?;
     let signature = signature(&client).await;
     let pull: Value = client
         .get(format!("/repos/{owner}/{repo}/pulls/{number}"), None::<&()>)
@@ -1063,7 +1274,7 @@ pub async fn merge_as_person(
     let id = pull["node_id"]
         .as_str()
         .ok_or_else(|| Error::Host(format!("GitHub gave pull request #{number} no node id")))?;
-    merge_signed(&client, id, "SQUASH", signature.as_ref(), None)
+    merge_signed(&once, id, "SQUASH", signature.as_ref(), None)
         .await
         .map_err(host)
 }
@@ -1109,15 +1320,11 @@ pub async fn accept_as_person(
     token: &str,
     acceptance: &Acceptance<'_>,
 ) -> Result<u64, Error> {
-    let client = Octocrab::builder()
-        .base_uri(api)
-        .map_err(host)?
-        .personal_token(token.to_owned())
-        .build()
-        .map_err(host)?;
+    let client = person_s_client(api, token)?;
+    let once = person_s_client_once(api, token)?;
     let signature = signature(&client).await;
     let base = format!("/repos/{owner}/{repo}");
-    let prepared = prepare(&client, &base, owner, acceptance, signature.as_ref()).await?;
+    let prepared = prepare(&client, &once, &base, owner, acceptance, signature.as_ref()).await?;
     let number = prepared.number;
     let checks = check_runs(
         &client,
@@ -1126,7 +1333,8 @@ pub async fn accept_as_person(
         acceptance.check,
         prepared.app,
     )
-    .await?;
+    .await
+    .map_err(host)?;
     match gate(&checks, prepared.app) {
         Gate::Passed => {}
         Gate::Pending => {
@@ -1145,7 +1353,7 @@ pub async fn accept_as_person(
             });
         }
     }
-    merge_prepared(&client, &prepared, signature.as_ref()).await?;
+    merge_prepared(&once, &prepared, signature.as_ref()).await?;
     Ok(number)
 }
 
@@ -1191,18 +1399,11 @@ pub async fn accept_as_person_waiting(
     acceptance: &Acceptance<'_>,
     wait: &Wait<'_>,
 ) -> Result<Accepted, Error> {
-    let client = Octocrab::builder()
-        .base_uri(api)
-        .map_err(host)?
-        .personal_token(token.to_owned())
-        .set_connect_timeout(Some(CALL_LIMIT))
-        .set_read_timeout(Some(CALL_LIMIT))
-        .set_write_timeout(Some(CALL_LIMIT))
-        .build()
-        .map_err(host)?;
+    let client = person_s_client(api, token)?;
+    let once = person_s_client_once(api, token)?;
     let signature = signature(&client).await;
     let base = format!("/repos/{owner}/{repo}");
-    let prepared = prepare(&client, &base, owner, acceptance, signature.as_ref()).await?;
+    let prepared = prepare(&client, &once, &base, owner, acceptance, signature.as_ref()).await?;
     let number = prepared.number;
     if prepared.committed {
         (wait.say)(&format!(
@@ -1216,35 +1417,77 @@ pub async fn accept_as_person_waiting(
     let until = tokio::time::Instant::now() + wait.within;
     // The failing verdict that the gate was asked to look past.
     let mut stale: Option<u64> = None;
+    let mut outage = Outage::default();
+    let mut runs = Seen::default();
+    let look = Look {
+        client: &client,
+        base: &base,
+        workflow: wait.workflow,
+        fresh: wait.every * 3,
+    };
+    // Whether a run that came to nothing was asked for again already, and
+    // whether a wait that a person can end was said.
+    let (mut again, mut told) = (false, false);
     loop {
-        let checks = check_runs(
+        let began = tokio::time::Instant::now();
+        let read = check_runs(
             &client,
             &base,
             &prepared.head,
             acceptance.check,
             prepared.app,
         )
-        .await?;
+        .await;
+        let checks = match read {
+            Ok(checks) => {
+                outage.answered();
+                checks
+            }
+            // A drop of the network is no answer of GitHub's: the pull
+            // request is approved, and this only reads.
+            Err(e) if went_unanswered(&e) => match outage.missed(began, &why_unanswered(&e)) {
+                Missed::Again { after, line } => {
+                    if let Some(line) = line {
+                        (wait.say)(&line);
+                    }
+                    tokio::time::sleep(after).await;
+                    continue;
+                }
+                Missed::GiveUp(why) => {
+                    return Err(Error::NotMergeable {
+                        number,
+                        why: format!(
+                            "{}it is approved, and its verdict cannot be read. {why}. Run tenir accept again once GitHub answers",
+                            committed(&prepared)
+                        ),
+                    });
+                }
+            },
+            Err(e) => return Err(host(e)),
+        };
         if let Some(run) = latest(&checks, prepared.app)
             && (stale.is_none() || run["id"].as_u64() != stale)
         {
             match verdict(run) {
                 Gate::Passed => {
-                    merge_prepared(&client, &prepared, signature.as_ref()).await?;
+                    merge_prepared(&once, &prepared, signature.as_ref()).await?;
                     return Ok(Accepted::Merged(number));
                 }
                 Gate::Failed { .. } if prepared.approved && stale.is_none() => {
                     (wait.say)(
                         "the gate's verdict may be from before your approval, so the gate is asked to judge the pull request again",
                     );
-                    if let Err(e) = run_workflow(&client, &base, wait.workflow, number).await {
-                        return Ok(Accepted::Failed {
-                            number,
-                            report: format!(
-                                "{}\n\nThe gate may have judged it before your approval, and asking it to run again failed: {e}",
-                                report(run)
-                            ),
-                        });
+                    match run_workflow(&once, &base, wait.workflow, Some(number)).await {
+                        Ok(asked) => runs.asked(Some(number), asked),
+                        Err(e) => {
+                            return Ok(Accepted::Failed {
+                                number,
+                                report: format!(
+                                    "{}\n\nThe gate may have judged it before your approval, and asking it to run again failed: {e}",
+                                    report(run)
+                                ),
+                            });
+                        }
                     }
                     stale = Some(run["id"].as_u64().unwrap_or_default());
                 }
@@ -1257,6 +1500,42 @@ pub async fn accept_as_person_waiting(
                 Gate::Pending => {}
             }
         }
+        // No verdict yet: whether one is coming, the gate's run says. That
+        // it cannot be read stops no wait.
+        if let Ok(Some(run)) = look
+            .at(&mut runs, number, &prepared.head, stale.is_some())
+            .await
+            && run.is_worth_a_word(Timestamp::now())
+        {
+            if run.may_ask_again() && !again {
+                (wait.say)(&format!(
+                    "{}. The gate is asked for another run",
+                    run.words()
+                ));
+                if let Ok(asked) = run_workflow(&once, &base, wait.workflow, Some(number)).await {
+                    runs.asked(Some(number), asked);
+                }
+                again = true;
+            } else if matches!(run, GateRun::Queued { .. } | GateRun::AwaitsReview { .. }) {
+                if !told {
+                    (wait.say)(&format!("{}. {}", run.words(), run.next(None)));
+                    told = true;
+                }
+            } else {
+                let to_do = run
+                    .to_do()
+                    .map(|what| format!(". {what}"))
+                    .unwrap_or_default();
+                return Err(Error::NotMergeable {
+                    number,
+                    why: format!(
+                        "{}it is approved, and {}{to_do}. Run tenir accept again once the gate has passed",
+                        committed(&prepared),
+                        run.words(),
+                    ),
+                });
+            }
+        }
         if tokio::time::Instant::now() + wait.every > until {
             return Err(Error::NotMergeable {
                 number,
@@ -1267,6 +1546,16 @@ pub async fn accept_as_person_waiting(
             });
         }
         tokio::time::sleep(wait.every).await;
+    }
+}
+
+/// Whether a request got no answer of GitHub's to go by: none at all, or an
+/// error of its servers.
+fn went_unanswered(error: &octocrab::Error) -> bool {
+    match error {
+        octocrab::Error::GitHub { source, .. } => source.status_code.is_server_error(),
+        octocrab::Error::Service { .. } | octocrab::Error::Hyper { .. } => true,
+        _ => false,
     }
 }
 
@@ -1309,6 +1598,7 @@ fn committed(prepared: &Prepared) -> &'static str {
 /// holds and its head lacks, approves it, and names the gate's app.
 async fn prepare(
     client: &Octocrab,
+    once: &Octocrab,
     base: &str,
     owner: &str,
     acceptance: &Acceptance<'_>,
@@ -1396,7 +1686,7 @@ async fn prepare(
         .unwrap_or_default()
         .to_owned();
     let pull = if behind > 0 {
-        let updated: Result<Value, _> = client
+        let updated: Result<Value, _> = once
             .put(
                 format!("{base}/pulls/{number}/update-branch"),
                 Some(&serde_json::json!({ "expected_head_sha": head })),
@@ -1445,7 +1735,7 @@ async fn prepare(
             .as_str()
             .unwrap_or("the person who accepts")
             .to_owned();
-        let _: Value = client
+        let _: Value = once
             .post(
                 format!("{base}/issues/{number}/comments"),
                 Some(&serde_json::json!({ "body": crate::drafted::brought_main_words(&login) })),
@@ -1532,11 +1822,11 @@ async fn prepare(
             .map_err(|what| Error::Host(what.words(number, &paths)))?;
         }
     }
-    let committed = commit_draft(client, base, &pull, &head, acceptance, signature).await?;
+    let committed = commit_draft(client, once, base, &pull, &head, acceptance, signature).await?;
     if let Some(committed) = &committed {
         head.clone_from(committed);
     }
-    let approved: Result<Value, _> = client
+    let approved: Result<Value, _> = once
         .post(
             format!("{base}/pulls/{number}/reviews"),
             Some(&json!({ "event": "APPROVE", "body": "Accepted with tenir accept." })),
@@ -1585,14 +1875,13 @@ async fn check_runs(
     head: &str,
     check: &str,
     app: u64,
-) -> Result<Value, Error> {
+) -> Result<Value, octocrab::Error> {
     client
         .get(
             format!("{base}/commits/{head}/check-runs?check_name={check}&app_id={app}"),
             None::<&()>,
         )
         .await
-        .map_err(host)
 }
 
 /// Merges the prepared pull request, in the person's name, while its head
@@ -1614,15 +1903,19 @@ async fn merge_prepared(
         })
 }
 
-/// Starts the gate's workflow from the main branch for one pull request, as
-/// `gh workflow run` does.
+/// Starts the gate's workflow from the main branch, for one pull request or
+/// for every open one, as `gh workflow run` does. GitHub answers with the
+/// run's id; one that does not, as GitHub did before, has its run found by
+/// when it was asked for.
 async fn run_workflow(
     client: &Octocrab,
     base: &str,
     workflow: &str,
-    number: u64,
-) -> Result<(), Error> {
-    let body = json!({ "ref": MAIN, "inputs": { "pr": number.to_string() } });
+    number: Option<u64>,
+) -> Result<AskedRun, Error> {
+    let inputs = number.map_or_else(|| json!({}), |n| json!({ "pr": n.to_string() }));
+    let body = json!({ "ref": MAIN, "inputs": inputs });
+    let at = Timestamp::now();
     let response = client
         ._post(
             format!("{base}/actions/workflows/{workflow}/dispatches"),
@@ -1630,14 +1923,19 @@ async fn run_workflow(
         )
         .await
         .map_err(host)?;
-    if response.status().is_success() {
-        Ok(())
-    } else {
-        Err(Error::Host(format!(
-            "asking the gate's workflow to run: {}",
-            response.status()
-        )))
+    let status = response.status();
+    if !status.is_success() {
+        return Err(Error::Host(format!(
+            "asking the gate's workflow to run: {status}"
+        )));
     }
+    let id = client
+        .body_to_string(response)
+        .await
+        .ok()
+        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+        .and_then(|run| run["workflow_run_id"].as_u64());
+    Ok(AskedRun { id, at })
 }
 
 /// Commits to the pull request, in the person's name, the files of Tenir's
@@ -1650,6 +1948,7 @@ async fn run_workflow(
 /// after the card is theirs.
 async fn commit_draft(
     client: &Octocrab,
+    once: &Octocrab,
     base: &str,
     pull: &Value,
     head: &str,
@@ -1753,7 +2052,7 @@ async fn commit_draft(
         if let Some(sha) = sha {
             body["sha"] = json!(sha);
         }
-        let put: Value = client
+        let put: Value = once
             .put(format!("{base}/contents/{path}"), Some(&body))
             .await
             .map_err(host)?;
@@ -1837,7 +2136,7 @@ async fn files_at(
 
 /// A file at a revision, with its blob's sha, or `None` where the revision
 /// does not have it.
-async fn read_at(
+pub(crate) async fn read_at(
     client: &Octocrab,
     base: &str,
     path: &str,
@@ -2042,7 +2341,7 @@ fn key(pem: &str) -> Result<RsaKeyPair, Error> {
 /// A call to GitHub that failed, in words. Octocrab names an answer of
 /// GitHub's own only "GitHub", so its status, its message and the details
 /// it lists are added here: they say why nothing was done.
-fn host(error: octocrab::Error) -> Error {
+pub(crate) fn host(error: octocrab::Error) -> Error {
     Error::Host(said(&error))
 }
 

@@ -50,6 +50,9 @@ pub struct Seen<'a> {
     /// The engine's reading of why a workload's run failed, where it gave
     /// one.
     pub likely: &'a BTreeMap<WorkloadRef, String>,
+    /// What is said of each pull request that no verdict of the gate is
+    /// coming for.
+    pub unjudged: &'a BTreeMap<u64, String>,
 }
 
 impl Seen<'_> {
@@ -120,13 +123,23 @@ pub fn seen(seen: &Seen<'_>) -> Vec<Matter> {
         if waits_for.is_empty() {
             continue;
         }
+        // Approved, and not judged since: the approval is not what lacks.
+        let unjudged = seen.unjudged.get(&change.change.number);
         matters.push(Matter {
             key: change_key(change.change.number),
             kind: MatterKind::Change,
             cluster: seen.cluster.to_string(),
             workload: None,
             since: seen.now.to_string(),
-            what: "Tenir opened a change that it may not make alone.".into(),
+            what: unjudged.map_or_else(
+                || "Tenir opened a change that it may not make alone.".into(),
+                |words| {
+                    format!(
+                        "Tenir opened a change that it may not make alone. It is approved by {}, and {words}.",
+                        change.approvals.join(", ")
+                    )
+                },
+            ),
             likely_cause: None,
             doing: None,
             meanwhile: None,
@@ -134,7 +147,10 @@ pub fn seen(seen: &Seen<'_>) -> Vec<Matter> {
             waiting: Some(Waiting {
                 change: change.change.number,
                 title: change.title.clone(),
-                waits_for: waits_for.join("; "),
+                waits_for: unjudged.map_or_else(
+                    || waits_for.join("; "),
+                    |_| tenir_chat::words::THE_VERDICT.into(),
+                ),
                 kind: crate::decisions::kinds(summary),
             }),
             link: seen.link(&format!("pull/{}", change.change.number)),
@@ -767,6 +783,7 @@ mod tests {
         waiting: Vec<ChangeStatus>,
         now: &'static str,
         likely: BTreeMap<WorkloadRef, String>,
+        unjudged: BTreeMap<u64, String>,
     }
 
     impl Tick {
@@ -777,6 +794,7 @@ mod tests {
                 waiting: Vec::new(),
                 now,
                 likely: BTreeMap::new(),
+                unjudged: BTreeMap::new(),
             }
         }
 
@@ -789,6 +807,7 @@ mod tests {
                 record_url: Some(URL),
                 now: Timestamp::parse(self.now).unwrap(),
                 likely: &self.likely,
+                unjudged: &self.unjudged,
             }
         }
 

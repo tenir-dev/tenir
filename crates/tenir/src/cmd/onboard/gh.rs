@@ -5,15 +5,21 @@
 //! probe of `discover` has its own client, which only reads. An error names
 //! the call and GitHub's message, never the token.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use reqwest::Method;
 use serde_json::Value;
+use tenir_githost::patience::{Missed, Outage, why_unanswered};
+use tenir_record::values::Timestamp;
+use tokio::time::Instant;
 
 use super::exec::{self, Read};
 
-/// The waits before a request that got no answer is sent again.
+/// The waits before a request that got no answer is sent again, in a step
+/// that acts. A step that only waits is patient for longer:
+/// [`GitHub::patiently`].
 const WAITS: &[Duration] = &[
     Duration::from_secs(1),
     Duration::from_secs(2),
@@ -22,7 +28,7 @@ const WAITS: &[Duration] = &[
     Duration::from_secs(20),
 ];
 
-pub struct GitHub {
+pub struct GitHub<'a> {
     http: reqwest::Client,
     base: String,
     token: std::sync::Mutex<String>,
@@ -30,6 +36,26 @@ pub struct GitHub {
     /// call so that a wait of hours never uses one that has ended.
     signed_in: bool,
     waits: &'static [Duration],
+    /// When the head of each pull request that waits was first asked about.
+    heads: std::sync::Mutex<BTreeMap<String, Timestamp>>,
+    /// Set while a step only waits: a read that got no answer is then made
+    /// again for as long as [`Outage`] bears it.
+    patient: Option<Patient<'a>>,
+}
+
+/// The outage that a wait is in, when it is in one, and who hears of it.
+struct Patient<'a> {
+    outage: std::sync::Mutex<Outage>,
+    tell: &'a (dyn Fn(&str) + Sync),
+}
+
+/// Why a request got no answer to go on with.
+struct Unanswered {
+    /// Whether it may be sent again.
+    again: bool,
+    /// The cause in a few words, and in full.
+    why: String,
+    whole: String,
 }
 
 /// GitHub's answer: its status and body.
@@ -60,7 +86,7 @@ impl Answer {
     }
 }
 
-impl GitHub {
+impl GitHub<'_> {
     /// With the token `gh auth token` gives, kept in memory.
     pub async fn from_gh(api: &str) -> anyhow::Result<Self> {
         let output = exec::run(&Read::GhToken, Duration::from_secs(15)).await?;
@@ -81,7 +107,30 @@ impl GitHub {
             token: std::sync::Mutex::new(token.to_owned()),
             signed_in: false,
             waits: WAITS,
+            heads: std::sync::Mutex::default(),
+            patient: None,
         })
+    }
+
+    /// The same client for a step that only waits. While the network is
+    /// away, its reads are made again for ten minutes, and `tell` hears of
+    /// it once. A request that changes something is no more patient than in
+    /// any other step.
+    pub fn patiently<'b>(&self, tell: &'b (dyn Fn(&str) + Sync)) -> GitHub<'b> {
+        GitHub {
+            http: self.http.clone(),
+            base: self.base.clone(),
+            token: std::sync::Mutex::new(
+                self.token.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            ),
+            signed_in: self.signed_in,
+            waits: self.waits,
+            heads: std::sync::Mutex::default(),
+            patient: Some(Patient {
+                outage: std::sync::Mutex::default(),
+                tell,
+            }),
+        }
     }
 
     /// With the person's sign-in, renewed whenever it is due.
@@ -117,20 +166,87 @@ impl GitHub {
     ) -> anyhow::Result<Answer> {
         let mut waits = self.waits.iter();
         loop {
-            let token = self.token().await?;
-            let error = match self.once(&method, path, body, &token).await {
-                Ok(answer) => return Ok(answer),
-                Err(error) => error,
+            let began = Instant::now();
+            let missed = match self.tried(&method, path, body).await? {
+                Ok(answer) => {
+                    if let Some(patient) = &self.patient {
+                        patient.outage().answered();
+                    }
+                    return Ok(answer);
+                }
+                Err(missed) => missed,
             };
-            let again = method == Method::GET || error.is_connect();
+            let gave_up =
+                || anyhow::anyhow!("{method} {path}: GitHub did not answer: {}", missed.whole);
+            if !missed.again {
+                return Err(gave_up());
+            }
+            if method == Method::GET
+                && let Some(patient) = &self.patient
+            {
+                let next = patient.outage().missed(began, &missed.why);
+                match next {
+                    Missed::Again { after, line } => {
+                        if let Some(line) = line {
+                            (patient.tell)(&line);
+                        }
+                        tokio::time::sleep(after).await;
+                        continue;
+                    }
+                    Missed::GiveUp(why) => anyhow::bail!("{method} {path}: {why}"),
+                }
+            }
             match waits.next() {
-                Some(wait) if again => tokio::time::sleep(*wait).await,
-                _ => anyhow::bail!(
-                    "{method} {path}: GitHub did not answer: {}",
-                    with_causes(&error.without_url())
-                ),
+                Some(wait) => tokio::time::sleep(*wait).await,
+                None => return Err(gave_up()),
             }
         }
+    }
+
+    /// One try, with the sign-in renewed first when it is due: GitHub's
+    /// answer, or why there was none.
+    async fn tried(
+        &self,
+        method: &Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> anyhow::Result<Result<Answer, Unanswered>> {
+        let token = match self.token().await {
+            Ok(token) => token,
+            Err(error) => {
+                let Some(unreached) = error.downcast_ref::<tenir_api::signin::Unreached>() else {
+                    return Err(error);
+                };
+                return Ok(Err(Unanswered {
+                    again: unreached.never_sent,
+                    why: unreached.why.clone(),
+                    whole: unreached.to_string(),
+                }));
+            }
+        };
+        let answer = match self.once(method, path, body, &token).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                let again = *method == Method::GET || error.is_connect();
+                let error = error.without_url();
+                return Ok(Err(Unanswered {
+                    again,
+                    why: why_unanswered(&error),
+                    whole: with_causes(&error),
+                }));
+            }
+        };
+        // GitHub's own trouble passes as the network's does. Only a wait
+        // asks again: another step says what GitHub answered.
+        if *method == Method::GET && self.patient.is_some() && (500..600).contains(&answer.status) {
+            let why = format!("it answers {}", answer.status);
+            return Ok(Err(Unanswered {
+                again: true,
+                whole: why.clone(),
+                why,
+            }));
+        }
+        Ok(Ok(answer))
     }
 
     async fn once(
@@ -152,12 +268,55 @@ impl GitHub {
         }
         let response = request.send().await?;
         let status = response.status().as_u16();
-        let body = response.json().await.unwrap_or(Value::Null);
+        // A read whose answer was cut off read nothing. A change was made
+        // all the same, and its status says so.
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            Err(error) if *method == Method::GET => return Err(error),
+            Err(_) => Default::default(),
+        };
+        let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
         Ok(Answer { status, body })
     }
 
     pub async fn get(&self, path: &str) -> anyhow::Result<Answer> {
         self.call(Method::GET, path, None).await
+    }
+
+    /// How the gate's run on pull request `number` of `repository` stands at
+    /// `head`, while the gate says nothing there. `None` too when that
+    /// cannot be read, which stops no wait.
+    pub async fn gate_run(
+        &self,
+        repository: &str,
+        number: u64,
+        head: &str,
+    ) -> Option<tenir_githost::gate_run::GateRun> {
+        let (owner, repo) = repository.split_once('/')?;
+        let token = self.token().await.ok()?;
+        let since = *self
+            .heads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(head.to_owned())
+            .or_insert_with(Timestamp::now);
+        tenir_githost::github::gate_run_as_person(
+            &self.base,
+            owner,
+            repo,
+            &token,
+            &tenir_githost::github::GateAt {
+                check: super::pulls::CHECK,
+                workflow: "tenir-verify.yml",
+            },
+            tenir_githost::github::Waiting {
+                number,
+                head: &tenir_githost::Revision(head.to_owned()),
+                since: Some(since),
+            },
+        )
+        .await
+        .ok()?
     }
 
     /// A call that must end with one of `expected`, or an error that names
@@ -181,6 +340,12 @@ impl GitHub {
             );
         }
         Ok(answer.body)
+    }
+}
+
+impl Patient<'_> {
+    fn outage(&self) -> std::sync::MutexGuard<'_, Outage> {
+        self.outage.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -210,7 +375,7 @@ mod tests {
 
     /// An API that drops its first `dropped` connections once it has read
     /// the request, and answers `status` after that. Counts its requests.
-    async fn api(dropped: usize, status: u16) -> (GitHub, Arc<AtomicUsize>) {
+    async fn api(dropped: usize, status: u16) -> (GitHub<'static>, Arc<AtomicUsize>) {
         // rustls 0.23.48 deprecates ring for its lack of post-quantum key exchange; Tenir keeps ring.
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -288,6 +453,47 @@ mod tests {
         let body = serde_json::json!({});
         let sent = github.call(Method::POST, "/user/repos", Some(&body)).await;
         assert_eq!(sent.unwrap().status, 201);
+    }
+
+    /// A step that only waits says once that GitHub cannot be read, and goes
+    /// on when it can.
+    #[tokio::test]
+    async fn a_wait_outlasts_a_drop_that_would_end_a_step_that_acts() {
+        let (github, asked) = api(3, 200).await;
+        let said = std::sync::Mutex::new(Vec::new());
+        let tell = |line: &str| said.lock().unwrap().push(line.to_owned());
+        let waiting = github.patiently(&tell);
+        assert_eq!(waiting.get("/user").await.unwrap().status, 200);
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+        assert!(github.get("/user").await.is_ok(), "the step's own client");
+        let said = said.lock().unwrap();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("GitHub cannot be read right now (")
+                && said[0].ends_with("gives up after 10 minutes."),
+            "{said:?}"
+        );
+    }
+
+    /// GitHub's own trouble is no answer to a wait either; a request that
+    /// changes something is sent once all the same.
+    #[tokio::test]
+    async fn a_wait_asks_again_after_github_s_own_trouble_but_only_to_read() {
+        let (github, asked) = api(0, 502).await;
+        let tell = |_: &str| ();
+        let waiting = github.patiently(&tell);
+        let read = tokio::time::timeout(Duration::from_millis(1500), waiting.get("/user")).await;
+        assert!(read.is_err(), "still waiting");
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        let body = serde_json::json!({});
+        let sent = waiting.call(Method::POST, "/user/repos", Some(&body)).await;
+        assert_eq!(sent.unwrap().status, 502);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        let (github, asked) = api(1, 201).await;
+        let waiting = github.patiently(&tell);
+        let sent = waiting.call(Method::POST, "/user/repos", Some(&body)).await;
+        assert!(sent.is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

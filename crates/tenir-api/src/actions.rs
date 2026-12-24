@@ -443,7 +443,7 @@ pub fn retirement(
         .cloned()
         .collect();
     if paths.is_empty() {
-        bail!("{workload} has no files on main");
+        bail!("{workload} is not on main: it is retired already, or was never accepted");
     }
     let body = if serves_placed(record, workload) {
         format!(

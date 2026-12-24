@@ -146,9 +146,7 @@ pub fn run(args: &Declare) -> anyhow::Result<ExitCode> {
         tenir_api::actions::declare(&record, &session.login, &args.image, &team, &name)?
     };
     let title = change.title.clone();
-    let opened = session
-        .open_only(change)
-        .context("opening the declaration")?;
+    let opened = session.open_only(change)?;
     println!("{title} is {opened}");
     Ok(ExitCode::SUCCESS)
 }

@@ -5,10 +5,19 @@
 //! own token, or Tenir's local Git host, as the suite keeps it, where the
 //! change merges once its gate has passed.
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
+use tenir_githost::github::{GateAt, Waiting};
 use tenir_githost::local::LocalHost;
-use tenir_githost::{Gate, GitHost, NewChange};
+use tenir_githost::{AlreadyOpen, Error, Gate, GitHost, NewChange};
 use tenir_record::Snapshot;
+
+use crate::said;
+
+/// The record's gate: its check, and its workflow's file.
+const GATE: GateAt<'static> = GateAt {
+    check: "tenir/verify",
+    workflow: "tenir-verify.yml",
+};
 
 /// A change opened in a person's name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +27,24 @@ pub struct Opened {
     pub url: Option<String>,
     /// Whether it merged, on the local host.
     pub merged: bool,
+}
+
+/// Why nothing was opened, in the words of what the person asked for where
+/// it waits already.
+fn not_opened(error: Error, change: &NewChange, login: &str) -> anyhow::Error {
+    match error {
+        Error::AlreadyOpen(open) => anyhow!(said::waits_already(change, &open, login)),
+        other => other.into(),
+    }
+}
+
+/// Opens the change on the local host in the person's name, and leaves it
+/// open.
+pub fn open_only_local(host: &LocalHost, login: &str, change: NewChange) -> anyhow::Result<u64> {
+    let asked = change.clone();
+    host.open_change_as(change, login)
+        .map(|opened| opened.number)
+        .map_err(|e| not_opened(e, &asked, login))
 }
 
 /// The record at the head of the local host's main branch.
@@ -34,7 +61,10 @@ pub async fn open_local(
     login: &str,
     change: NewChange,
 ) -> anyhow::Result<Opened> {
-    let opened = host.open_change_as(change, login)?;
+    let asked = change.clone();
+    let opened = host
+        .open_change_as(change, login)
+        .map_err(|e| not_opened(e, &asked, login))?;
     let status = host.change(&opened).await?;
     if status.gate != Gate::Passed {
         let why = match status.gate {
@@ -170,21 +200,89 @@ impl GitHub {
         Ok(record)
     }
 
-    /// Opens the change in the person's name. It waits for the gate, and the
-    /// person merges it then: Tenir merges only its own pull requests.
-    pub async fn open(&self, change: &NewChange) -> anyhow::Result<Opened> {
-        let (opened, url) = tenir_githost::github::open_as_person(
+    /// Opens the change in the name of `login`, whose token this is. It waits
+    /// for the gate, and the person merges it then: Tenir merges only its own
+    /// pull requests. What waits already is said as such, with why its gate
+    /// says nothing when no verdict is coming.
+    pub async fn open(&self, login: &str, change: &NewChange) -> anyhow::Result<Opened> {
+        let opened = tenir_githost::github::open_as_person(
             &self.api,
             &self.owner,
             &self.repo,
             &self.token,
             change,
         )
-        .await?;
+        .await;
+        let (opened, url) = match opened {
+            Ok(opened) => opened,
+            Err(Error::AlreadyOpen(open)) => {
+                let still = self.why_unjudged(&open).await;
+                let said = said::waits_already(change, &open, login);
+                bail!(
+                    "{said}{}",
+                    still.map(|why| format!("\n{why}")).unwrap_or_default()
+                );
+            }
+            Err(e) => return Err(e.into()),
+        };
         Ok(Opened {
             number: opened.number,
             url: Some(url),
             merged: false,
         })
+    }
+
+    /// Makes way for the change on its branch, for a caller that has long
+    /// work to do before it opens it: what [`Self::open`] would refuse is
+    /// refused now.
+    pub async fn make_way(&self, login: &str, change: &NewChange) -> anyhow::Result<()> {
+        tenir_githost::github::make_way_as_person(
+            &self.api,
+            &self.owner,
+            &self.repo,
+            &self.token,
+            change,
+        )
+        .await
+        .map_err(|e| not_opened(e, change, login))
+    }
+
+    /// Why the gate says nothing of an open pull request, when no verdict is
+    /// coming. A person's token may not read the gate's runs: then nothing is
+    /// said of them.
+    async fn why_unjudged(&self, open: &AlreadyOpen) -> Option<String> {
+        let run = tenir_githost::github::gate_run_as_person(
+            &self.api,
+            &self.owner,
+            &self.repo,
+            &self.token,
+            &GATE,
+            Waiting {
+                number: open.number,
+                head: &open.head,
+                since: None,
+            },
+        )
+        .await
+        .ok()??;
+        run.is_worth_a_word(tenir_record::values::Timestamp::now())
+            .then(|| said::stands_still(&run))?
+    }
+
+    /// Why the gate judges nothing on this record now, when its workflow is
+    /// off or its latest run never started.
+    pub async fn gate_stands_still(&self) -> Option<String> {
+        let run = tenir_githost::github::gate_stands_still(
+            &self.api,
+            &self.owner,
+            &self.repo,
+            &self.token,
+            &GATE,
+        )
+        .await
+        .ok()??;
+        // It is another pull request's run.
+        said::stands_still(&run)
+            .map(|said| said.replacen("The gate's run ", "The gate's latest run ", 1))
     }
 }

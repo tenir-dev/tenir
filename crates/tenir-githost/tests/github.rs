@@ -636,12 +636,12 @@ async fn a_refusal_says_what_github_answered() {
     let invalid = refused_with(ResponseTemplate::new(422).set_body_json(json!({
         "message": "Validation Failed",
         "errors": [{ "resource": "Reference", "code": "custom",
-                     "message": "Reference already exists" }],
+                     "message": "Reference name is not valid" }],
         "documentation_url": "https://docs.github.com/rest/git/refs#create-a-reference" })))
     .await;
     assert_eq!(
         invalid,
-        "GitHub answered 422 Unprocessable Entity: Validation Failed; Reference already exists"
+        "GitHub answered 422 Unprocessable Entity: Validation Failed; Reference name is not valid"
     );
 }
 

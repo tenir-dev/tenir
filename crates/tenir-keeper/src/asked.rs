@@ -74,6 +74,10 @@ pub struct Standing {
     pub state: String,
     /// `passed`, `pending`, or what the gate said.
     pub gate: String,
+    /// While no verdict is coming: how the gate's run stands, and what
+    /// follows, as the keeper's last tick saw it. It has no full stop.
+    #[serde(default, rename = "gateRun", skip_serializing_if = "Option::is_none")]
+    pub gate_run: Option<String>,
 }
 
 /// The endpoints: `POST /prepare` and `GET /change/<number>`.
@@ -274,9 +278,21 @@ where
         number,
         branch: String::new(),
     };
+    // The keeper's tick reads the gate's runs, so this asks GitHub for none.
+    let gate_run = desk
+        .shared
+        .0
+        .read()
+        .await
+        .changes
+        .iter()
+        .find(|c| c.number == number)
+        .and_then(|c| c.gate_run.clone());
     match desk.host.change(&change).await {
         Ok(status) => axum::Json(Standing {
             number,
+            gate_run: gate_run
+                .filter(|_| status.state == Landed::Open && crate::gate_watch::waits(&status)),
             title: status.title,
             state: match status.state {
                 Landed::Open => "open",

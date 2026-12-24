@@ -1633,7 +1633,7 @@ where
                             open.change.number,
                             crate::draft::shown_within(summary, 300)
                         ),
-                        _ => format!("its proof waits in #{} for the gate", open.change.number),
+                        _ => self.gate.proof_waits(open.change.number),
                     },
                 );
                 return Ok(Beside::Holds(None));

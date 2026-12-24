@@ -1,0 +1,129 @@
+---
+source: crates/tenir/tests/evening.rs
+expression: read
+---
+$ tenir status
+lab: Tenir [version], waiting on #2, growth/notes passes its scenarios on lab; 2 ticks, the last at [time]
+1 decision waits for an answer.
+#2 is not judged yet: the gate's run never started. GitHub says: "The job was not started because your spending limit needs to be increased". That is to be put right on GitHub, not in Tenir. Tenir asks for another run by itself, next at [hour] UTC.
+
+Components
+  NAME             VERSION       WHY
+  agent-substrate  v1.0.1        Tasks run in gVisor sandboxes on Agent Substrate.
+  tenir-workers    v1.0.1        The accepted workloads' runs, and AX's canary task.
+  ax               28c414720e32  Tasks are AX tasks.
+
+Open decisions
+  20261120-growth-memory for team growth: release-notes needs 3Gi per run, and growth has 1Gi of its 8Gi left.
+    raise-allocation: Ask ops for 2Gi more for growth. (2Gi of the cluster, and a decision for ops.)
+      tenir decide 20261120-growth-memory raise-allocation
+    retire-other: Retire changelog-digest, which holds 2Gi. (changelog-digest stops running.)
+      tenir decide 20261120-growth-memory retire-other
+    keep-limit: Keep 1Gi per run. (Runs end close to the limit and may fail.)
+      tenir decide 20261120-growth-memory keep-limit
+    Until it is answered: The last accepted version of release-notes keeps running.
+
+Workloads
+  NAME          STATE  WHY
+  growth/notes  unmet  its scenarios ran at dddddddddddd, and its proof waits in #2, which is not judged yet
+[exit 0]
+
+$ tenir declare ghcr.io/acme/agents/echo:2.0 --team growth --name echo
+Declare growth/echo is pull request #3: https://github.com/acme/record/pull/3
+The gate's latest run never started. GitHub says: "The job was not started because your spending limit needs to be increased". That is to be put right on GitHub, not in Tenir. Tenir asks for another run by itself.
+[exit 0]
+
+$ tenir declare ghcr.io/acme/agents/echo:2.0 --team growth --name echo
+tenir: growth/echo is already declared in #3: https://github.com/acme/record/pull/3
+It waits for its team to accept Tenir's draft: tenir accept growth/echo
+The gate's run never started. GitHub says: "The job was not started because your spending limit needs to be increased". That is to be put right on GitHub, not in Tenir. Tenir asks for another run by itself.
+[exit 2]
+
+$ tenir decide 20261120-growth-memory raise-allocation
+20261120-growth-memory is not answered yet. To answer it with raise-allocation, merge #4: https://github.com/acme/record/pull/4
+Until then Tenir does not act on it. Merge #4 yourself once the gate has passed.
+The gate's latest run never started. GitHub says: "The job was not started because your spending limit needs to be increased". That is to be put right on GitHub, not in Tenir. Tenir asks for another run by itself.
+[exit 0]
+
+$ tenir decide 20261120-growth-memory keep-limit
+tenir: your answer to 20261120-growth-memory is already waiting in #4, and it is raise-allocation, not keep-limit: https://github.com/acme/record/pull/4
+To answer keep-limit instead, close #4 and answer again.
+The gate's run never started. GitHub says: "The job was not started because your spending limit needs to be increased". That is to be put right on GitHub, not in Tenir. Tenir asks for another run by itself.
+[exit 2]
+
+$ tenir decide 20261120-growth-memory raise-allocation
+tenir: your answer to 20261120-growth-memory, raise-allocation, is already waiting in #4: https://github.com/acme/record/pull/4
+Merge #4 yourself once the gate has passed.
+The gate's run never started. GitHub says: "The job was not started because your spending limit needs to be increased". That is to be put right on GitHub, not in Tenir. Tenir asks for another run by itself.
+[exit 2]
+
+$ tenir retire growth/notes
+growth/notes is not retired yet. To retire it, merge #5: https://github.com/acme/record/pull/5
+Until then it stays as it is. Merge #5 yourself once the gate has passed.
+The gate's latest run never started. GitHub says: "The job was not started because your spending limit needs to be increased". That is to be put right on GitHub, not in Tenir. Tenir asks for another run by itself.
+[exit 0]
+
+$ tenir retire growth/notes
+tenir: the retirement of growth/notes is already waiting in #5: https://github.com/acme/record/pull/5
+Merge #5 yourself once the gate has passed.
+The gate's run never started. GitHub says: "The job was not started because your spending limit needs to be increased". That is to be put right on GitHub, not in Tenir. Tenir asks for another run by itself.
+[exit 2]
+
+$ tenir status
+lab: Tenir [version], waiting on #2, growth/notes passes its scenarios on lab; 3 ticks, the last at [time]
+1 decision waits for an answer.
+#2, #3, #4 and #5 are not judged yet: the gate's run never started. GitHub says: "The job was not started because your spending limit needs to be increased". That is to be put right on GitHub, not in Tenir. Tenir asks for another run by itself, next at [hour] UTC.
+
+Components
+  NAME             VERSION       WHY
+  agent-substrate  v1.0.1        Tasks run in gVisor sandboxes on Agent Substrate.
+  tenir-workers    v1.0.1        The accepted workloads' runs, and AX's canary task.
+  ax               28c414720e32  Tasks are AX tasks.
+
+Open decisions
+  20261120-growth-memory for team growth: release-notes needs 3Gi per run, and growth has 1Gi of its 8Gi left.
+    An answer waits in #4. It counts once #4 is merged; to give another, close #4 first.
+    raise-allocation: Ask ops for 2Gi more for growth. (2Gi of the cluster, and a decision for ops.)
+      tenir decide 20261120-growth-memory raise-allocation
+    retire-other: Retire changelog-digest, which holds 2Gi. (changelog-digest stops running.)
+      tenir decide 20261120-growth-memory retire-other
+    keep-limit: Keep 1Gi per run. (Runs end close to the limit and may fail.)
+      tenir decide 20261120-growth-memory keep-limit
+    Until it is answered: The last accepted version of release-notes keeps running.
+
+Workloads
+  NAME          STATE     WHY
+  growth/echo   proposed  Tenir is drafting it in #3, which is not judged yet
+  growth/notes  unmet     its scenarios ran at dddddddddddd, and its proof waits in #2, which is not judged yet
+[exit 0]
+
+$ tenir status
+lab: Tenir [version], with nothing to do on its own at [commit]; 5 ticks, the last at [time]
+1 decision waits for an answer and 1 workload is unmet.
+
+Components
+  NAME             VERSION       WHY
+  agent-substrate  v1.0.1        Tasks run in gVisor sandboxes on Agent Substrate.
+  tenir-workers    v1.0.1        The accepted workloads' runs, and AX's canary task.
+  ax               28c414720e32  Tasks are AX tasks.
+
+Open decisions
+  20261120-growth-memory for team growth: release-notes needs 3Gi per run, and growth has 1Gi of its 8Gi left.
+    An answer waits in #4. It counts once #4 is merged; to give another, close #4 first.
+    raise-allocation: Ask ops for 2Gi more for growth. (2Gi of the cluster, and a decision for ops.)
+      tenir decide 20261120-growth-memory raise-allocation
+    retire-other: Retire changelog-digest, which holds 2Gi. (changelog-digest stops running.)
+      tenir decide 20261120-growth-memory retire-other
+    keep-limit: Keep 1Gi per run. (Runs end close to the limit and may fail.)
+      tenir decide 20261120-growth-memory keep-limit
+    Until it is answered: The last accepted version of release-notes keeps running.
+
+Workloads
+  NAME          STATE     WHY
+  growth/echo   proposed  Tenir is drafting it in #3
+  growth/notes  unmet     a decision is open: release-notes needs 3Gi per run, and growth has 1Gi of its 8Gi left.
+[exit 0]
+
+$ tenir retire growth/notes
+tenir: growth/notes is not on main: it is retired already, or was never accepted
+[exit 2]

@@ -84,6 +84,11 @@ impl Repository {
                     "head": { "sha": "beef" },
                 }))
             }
+            // The gate goes about its work.
+            ("GET", "actions/workflows/tenir-verify.yml") => ok(json!({ "state": "active" })),
+            ("GET", "actions/workflows/tenir-verify.yml/runs") => {
+                ok(json!({ "workflow_runs": [] }))
+            }
             (method, at) => {
                 let file = at
                     .strip_prefix("contents/")

@@ -29,6 +29,7 @@ pub mod engine_jobs;
 pub mod evidence;
 pub mod execute;
 pub mod expiry;
+pub mod gate_watch;
 pub mod images;
 pub mod issuer;
 mod leftover;
@@ -297,6 +298,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// neither the record nor an open change holds it
     /// ([`Self::room_said`]).
     room_said: Mutex<Option<(Id, String)>>,
+    /// The open pull requests as this tick read them, once it looked at the
+    /// gate's runs on them.
+    change_lines: Mutex<Option<Vec<state::ChangeLine>>>,
     /// What the build under way waits for, as this tick saw it
     /// ([`Self::build_waits`]).
     build_waits: Mutex<Option<state::BuildWaits>>,
@@ -398,6 +402,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// For each of Tenir's pull requests, the head and the approvals at
     /// which the keeper last asked the gate to judge it again.
     asked: Mutex<BTreeMap<u64, (Revision, Vec<String>)>>,
+    /// How the gate's runs stand while a pull request waits for a verdict,
+    /// and when the gate is asked again.
+    gate: gate_watch::GateWatch,
     /// The steps of a first build under way that passed their checks, by
     /// the build's entry and the step: what the pull request that ends the
     /// build writes. A cache the keeper can make again by checking anew.
@@ -496,6 +503,7 @@ impl<H, S> Keeper<H, S> {
             driver_pass: served::DRIVER_PASS,
             trial_read_within: agent_trial::TRIAL_READ_WITHIN,
             room_said: Mutex::new(None),
+            change_lines: Mutex::new(None),
             build_waits: Mutex::new(None),
             serving: Mutex::new(served::Serving::default()),
             serving_trial: Mutex::new(serving_trial::Serving::default()),
@@ -546,6 +554,7 @@ impl<H, S> Keeper<H, S> {
             issuer_kept: Mutex::new(issuer::Kept::default()),
             issuer_within: ISSUER_WAIT,
             asked: Mutex::new(BTreeMap::new()),
+            gate: gate_watch::GateWatch::default(),
             build_checks: Mutex::new(BTreeMap::new()),
             open_read: Mutex::new(None),
             judge: None,
@@ -646,6 +655,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             driver_pass: self.driver_pass,
             trial_read_within: self.trial_read_within,
             room_said: self.room_said,
+            change_lines: self.change_lines,
             build_waits: self.build_waits,
             serving: self.serving,
             serving_trial: self.serving_trial,
@@ -685,6 +695,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             issuer_kept: self.issuer_kept,
             issuer_within: self.issuer_within,
             asked: self.asked,
+            gate: self.gate,
             build_checks: self.build_checks,
             open_read: Mutex::new(None),
             judge: self.judge,
@@ -1016,6 +1027,54 @@ where
     }
 
     pub async fn tick(&self) -> Status {
+        if let Ok(mut last) = self.change_lines.lock() {
+            *last = None;
+        }
+        let status = self.step().await;
+        // A proof that runs, or a commit on main that the gate refused, ends
+        // a tick before it looks at the pull requests. Their verdicts are
+        // waited on all the same.
+        let looked = self.change_lines.lock().is_ok_and(|l| l.is_some());
+        if !looked {
+            self.forget_open();
+            if let Ok(changes) = self.open_now().await {
+                self.watch_gate(&changes).await;
+            }
+        }
+        status
+    }
+
+    /// The open pull requests as the last tick read them, once.
+    pub fn last_changes(&self) -> Option<Vec<state::ChangeLine>> {
+        self.change_lines.lock().ok().and_then(|mut l| l.take())
+    }
+
+    /// Looks at the gate's runs on the open pull requests, asks for another
+    /// where one is due, and keeps how each pull request stands.
+    async fn watch_gate(&self, changes: &[ChangeStatus]) -> Vec<state::ChangeLine> {
+        self.gate.look(&self.host, changes, Timestamp::now()).await;
+        let unjudged = self.gate.words();
+        let lines: Vec<state::ChangeLine> = changes
+            .iter()
+            .map(|c| state::ChangeLine {
+                number: c.change.number,
+                title: c.title.clone(),
+                author: c.author.clone(),
+                gate: match &c.gate {
+                    Gate::Passed => "passed".into(),
+                    Gate::Pending => "pending".into(),
+                    Gate::Failed { summary } => summary.clone(),
+                },
+                gate_run: unjudged.get(&c.change.number).cloned(),
+            })
+            .collect();
+        if let Ok(mut last) = self.change_lines.lock() {
+            *last = Some(lines.clone());
+        }
+        lines
+    }
+
+    async fn step(&self) -> Status {
         if let Ok(mut waits) = self.build_waits.lock() {
             *waits = None;
         }
@@ -2863,19 +2922,12 @@ where
         let Ok(changes) = read else {
             return;
         };
-        let change_lines: Vec<state::ChangeLine> = changes
+        let change_lines = self.watch_gate(&changes).await;
+        let branches: Vec<(String, u64)> = changes
             .iter()
-            .map(|c| state::ChangeLine {
-                number: c.change.number,
-                title: c.title.clone(),
-                author: c.author.clone(),
-                gate: match &c.gate {
-                    Gate::Passed => "passed".into(),
-                    Gate::Pending => "pending".into(),
-                    Gate::Failed { summary } => summary.clone(),
-                },
-            })
+            .map(|c| (c.change.branch.clone(), c.change.number))
             .collect();
+        let unjudged = self.gate.words();
         let mut entries: Vec<_> = record
             .changelog
             .iter()
@@ -2910,6 +2962,34 @@ where
                         change: c.change.number,
                         closed: false,
                     })
+            })
+            .collect();
+        // A task's proof that is in a pull request has run: its view, made
+        // from main, would say that it has not.
+        let proofs: Vec<(String, String)> = record
+            .platforms
+            .get(&self.cluster)
+            .into_iter()
+            .flat_map(|platform| &platform.workloads)
+            .filter_map(|placed| {
+                let branch = checks::scenario::branch(&self.branch_prefix, placed);
+                let open = changes.iter().find(|c| c.change.branch == branch)?;
+                let number = open.change.number;
+                let proof = match &open.gate {
+                    Gate::Pending => self.gate.proof_waits(number),
+                    Gate::Passed => format!("its proof merges from #{number}"),
+                    Gate::Failed { summary } => format!(
+                        "#{number}, which brings its proof, failed its gate: {}",
+                        draft::shown_within(summary, 300)
+                    ),
+                };
+                Some((
+                    placed.workload.to_string(),
+                    format!(
+                        "its scenarios ran at {}, and {proof}",
+                        checks::scenario::short(&placed.image)
+                    ),
+                ))
             })
             .collect();
         let mut open = Vec::new();
@@ -2999,9 +3079,11 @@ where
                 .await;
             }
         }
-        let matters = self.matters(record, &runs, &waiting).await;
+        let matters = self.matters(record, &runs, &waiting, &unjudged).await;
         let mut workloads = state::workload_views(record, &self.cluster, &open, &runs);
         state::name_placements(&mut workloads, record, &self.cluster, &placements);
+        state::name_proofs(&mut workloads, &proofs);
+        state::name_gate(&mut workloads, &unjudged);
         if let Ok(mut bases) = self.view_bases.lock() {
             *bases = workloads
                 .iter()
@@ -3011,6 +3093,13 @@ where
         if let Ok(said) = self.agents_said.lock() {
             state::name_agent_waits(&mut workloads, &said);
         }
+        // No approval moves a change that the gate does not judge.
+        let judged: Vec<_> = waiting
+            .into_iter()
+            .filter(|c| !unjudged.contains_key(&c.change.number))
+            .collect();
+        let mut decisions = decisions::list(record, &self.cluster, &judged);
+        decisions::name_answers(&mut decisions, &branches);
         let views = state::Views {
             matters,
             slack: record
@@ -3024,7 +3113,7 @@ where
             workloads,
             components: state::component_views(record, &self.cluster),
             moves: moves.into_iter().map(|(_, _, line)| line).collect(),
-            decisions: decisions::list(record, &self.cluster, &waiting),
+            decisions,
             blocked: plan::plan(record, &self.cluster, &self.packs, &self.inputs_now()).blocked,
             changes: change_lines,
             changelog: changelog_lines,
@@ -3040,6 +3129,7 @@ where
         record: &Snapshot,
         runs: &[checks::run::RunCheck],
         waiting: &[tenir_githost::ChangeStatus],
+        unjudged: &BTreeMap<u64, String>,
     ) -> Vec<tenir_chat::Matter> {
         // A reading is good for the stretch it was made in.
         let likely = match self.likely.lock() {
@@ -3070,6 +3160,7 @@ where
             record_url: self.notifier.as_ref().map(|n| n.record_url.as_str()),
             now: tenir_record::values::Timestamp::now(),
             likely: &likely,
+            unjudged,
         };
         let seen = matters::seen(&look);
         match self.matters.lock() {
