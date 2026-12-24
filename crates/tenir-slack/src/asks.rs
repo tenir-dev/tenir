@@ -292,7 +292,11 @@ pub async fn follow_round(
                     ),
                     _ => {
                         let stage = format!("gate {}", standing.gate);
-                        if stage == follow.last || standing.gate == "pending" {
+                        if let Some(said) = standing.not_judged() {
+                            let stage = unjudged_stage(&said);
+                            let new = stage != follow.last;
+                            (new.then_some((stage, said)), age > CHANGE_FOR)
+                        } else if stage == follow.last || standing.gate == "pending" {
                             (None, age > CHANGE_FOR)
                         } else if standing.gate == "passed" {
                             (
@@ -332,6 +336,17 @@ pub async fn follow_round(
     }
     kept.extend(new);
     ledger.follows = kept;
+}
+
+/// What stays the same of why a pull request is not judged while Tenir asks
+/// the gate again and again: without the runs' addresses, and without when
+/// it asks next.
+fn unjudged_stage(said: &str) -> String {
+    let (why, _) = said.split_once(". Tenir ").unwrap_or((said, ""));
+    why.split_whitespace()
+        .filter(|word| !word.contains("://"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Says a stage of what is followed: in the request's own message, changed
@@ -750,6 +765,79 @@ mod tests {
                 .into()
         );
         assert!(desk.inbox.lock().unwrap().is_empty());
+    }
+
+    /// While Tenir asks the gate again and again, the thread hears why no
+    /// verdict comes once, not once for every time.
+    #[tokio::test]
+    async fn why_no_verdict_comes_is_said_once() {
+        let never = |next: &str| {
+            format!(
+                "the gate's run never started. GitHub says: \"The spending limit is reached\". That is to be put right on GitHub, not in Tenir. Tenir asks for another run by itself, next at {next} UTC"
+            )
+        };
+        let again = format!(
+            "{}21:20 UTC: the gate is judging it now",
+            tenir_chat::words::ASKED_AGAIN
+        );
+        let keeper = MockServer::start().await;
+        for (n, (gate, run)) in [
+            ("pending", None),
+            ("pending", Some(never("21:20"))),
+            ("pending", Some(again)),
+            ("pending", Some(never("21:30"))),
+            ("passed", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut standing = json!({ "number": 31, "title": "t", "state": "open", "gate": gate });
+            if let Some(run) = run {
+                standing["gateRun"] = json!(run);
+            }
+            Mock::given(path("/change/31"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(standing))
+                .up_to_n_times(1)
+                .with_priority(u8::try_from(n + 1).unwrap())
+                .mount(&keeper)
+                .await;
+        }
+        let server = MockServer::start().await;
+        Mock::given(path("/chat.postMessage"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "ok": true, "channel": "C1", "ts": "2" })),
+            )
+            .mount(&server)
+            .await;
+        let slack = Slack::new(reqwest::Client::new(), Token::new("xoxb"), None).at(&server.uri());
+        let mut ledger = Ledger::default();
+        ledger.follows.push(Follow {
+            channel: "C1".into(),
+            thread: "1700000000.000100".into(),
+            what: Followed::Change {
+                number: 31,
+                title: "t".into(),
+            },
+            last: String::new(),
+            since: jiff::Timestamp::now().to_string(),
+            message: None,
+        });
+        let desk = desk(&keeper);
+        for _ in 0..5 {
+            let now = jiff::Timestamp::now();
+            follow_round(&slack, &desk.keeper, &desk.inbox, &mut ledger, now).await;
+        }
+        let requests = server.received_requests().await.unwrap();
+        let lines: Vec<String> = requests
+            .iter()
+            .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap()["text"].to_string())
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(
+            lines[0].contains("#31 is not judged yet: the gate's run never started. GitHub says: ")
+        );
+        assert!(lines[1].contains("The gate passed #31."));
     }
 
     #[tokio::test]

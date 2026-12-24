@@ -5,12 +5,12 @@
 # directory (keep.files), and so `saveEvery` too, which a file that keeps
 # no directory may not name. The suite takes this file out of the record, and
 # appends it to the declaration's file as alice's push. Its sessions'
-# settings are short, for agent-sessions, which runs on the platform
-# agent-first leaves: an idle session is suspended after 45 s, and at most 3
-# sessions exist and 2 run at once, so a third makes room. One left alone is
-# deleted an hour after its last request, longer than agent-first's steps
-# may take between two requests of a session; agent-first ends by placing
-# notes again with 2 minutes, for agent-sessions' expiry.
+# settings are short, for the scenarios of a session's life: an idle session
+# is suspended after 45 s, and at most 3 sessions exist and 2 run at once, so
+# a third makes room. One left alone is deleted an hour after its last
+# request, longer than agent-first's steps may take between two requests of a
+# session; a scenario that waits for an expiry has notes placed with
+# 2 minutes.
   per: session
   resumeWithin: 5s
   answerWithin: 1m

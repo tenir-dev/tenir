@@ -738,6 +738,16 @@ pub(crate) fn short(image: &ImageRef) -> String {
     hex[..hex.len().min(12)].to_owned()
 }
 
+/// The branch of the change that brings a workload's proof.
+pub(crate) fn branch(branch_prefix: &str, placed: &Placed) -> String {
+    format!(
+        "{branch_prefix}prove/{}/{}-{}",
+        placed.workload.team,
+        placed.workload.name,
+        short(&placed.image)
+    )
+}
+
 /// The stem of a workload's proof entry, the same for one wrapped image.
 pub fn stem(placed: &Placed) -> String {
     format!(
@@ -823,12 +833,7 @@ pub async fn prove<H: GitHost + Sync>(
         if !has_scenarios || proven(record, cluster, placed) {
             continue;
         }
-        let branch = format!(
-            "{branch_prefix}prove/{}/{}-{}",
-            placed.workload.team,
-            placed.workload.name,
-            short(&placed.image)
-        );
+        let branch = branch(branch_prefix, placed);
         match closed.branch(host, &branch).await? {
             // A proof merged before that the record no longer holds, since
             // main was reset or the proof reverted, is made again: the

@@ -187,6 +187,16 @@ pub async fn renewed(sign_in: SignIn) -> anyhow::Result<SignIn> {
     renewed_with(sign_in, None).await
 }
 
+/// GitHub gave no answer to a renewal: nothing is wrong with the sign-in.
+#[derive(Debug, thiserror::Error)]
+#[error("the sign-in is due for renewal, but GitHub could not be reached: {why}")]
+pub struct Unreached {
+    /// Whether the request never left, so that it may be made again: a
+    /// refresh token works once.
+    pub never_sent: bool,
+    pub why: String,
+}
+
 /// The same, with the app's client secret when there is one. GitHub renews
 /// a sign-in that the app's own page made, through its install, only with
 /// the secret, as it exchanged its first code.
@@ -194,7 +204,10 @@ pub async fn renewed_with(sign_in: SignIn, secret: Option<&str>) -> anyhow::Resu
     let Some(refresh) = sign_in.refresh_token.clone().filter(|_| is_due(&sign_in)) else {
         return Ok(sign_in);
     };
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(60))
+        .build()?;
     let mut form = vec![
         ("client_id", sign_in.client_id.as_str()),
         ("grant_type", "refresh_token"),
@@ -211,11 +224,9 @@ pub async fn renewed_with(sign_in: SignIn, secret: Option<&str>) -> anyhow::Resu
         .body(encoded(&form))
         .send()
         .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "the sign-in is due for renewal, but GitHub could not be reached: {}",
-                e.without_url()
-            )
+        .map_err(|e| Unreached {
+            never_sent: e.is_connect(),
+            why: tenir_githost::patience::why_unanswered(&e.without_url()),
         })?;
     let status = response.status();
     // An answer that is not JSON, such as a 401 page, is a refusal too.

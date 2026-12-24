@@ -27,7 +27,7 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use tenir_api::said::{ACCEPT_IT, MERGE_IT_YOURSELF, Said};
-use tenir_chat::Request;
+use tenir_chat::{Request, words};
 use tenir_githost::NewChange;
 use tenir_record::Snapshot;
 use tenir_record::values::{Login, Timestamp, WorkloadRef};
@@ -43,7 +43,12 @@ pub trait Hands: Send + Sync {
     /// The record as the person reads it.
     fn record<'a>(&'a self, token: &'a str) -> Done<'a, Snapshot>;
     /// Opens a change as the person: its number and its address.
-    fn open<'a>(&'a self, token: &'a str, change: &'a NewChange) -> Done<'a, (u64, String)>;
+    fn open<'a>(
+        &'a self,
+        token: &'a str,
+        login: &'a str,
+        change: &'a NewChange,
+    ) -> Done<'a, (u64, String)>;
     /// Whether GitHub took the approval: it takes none on a person's own
     /// pull request.
     fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, bool>;
@@ -81,11 +86,18 @@ impl Hands for GitHubHands {
         })
     }
 
-    fn open<'a>(&'a self, token: &'a str, change: &'a NewChange) -> Done<'a, (u64, String)> {
+    fn open<'a>(
+        &'a self,
+        token: &'a str,
+        login: &'a str,
+        change: &'a NewChange,
+    ) -> Done<'a, (u64, String)> {
         Box::pin(async move {
-            tenir_githost::github::open_as_person(&self.api, &self.owner, &self.repo, token, change)
+            tenir_api::host::GitHub::new(&self.api, &format!("{}/{}", self.owner, self.repo), token)
+                .map_err(|e| e.to_string())?
+                .open(login, change)
                 .await
-                .map(|(change, url)| (change.number, url))
+                .map(|opened| (opened.number, opened.url.unwrap_or_default()))
                 .map_err(|e| e.to_string())
         })
     }
@@ -449,6 +461,9 @@ pub async fn standing(console: &Console, number: u64) -> Option<(String, String)
     let said = match (standing.state.as_str(), standing.gate.as_str()) {
         ("merged", _) => format!("#{number} is merged."),
         ("closed", _) => format!("#{number} was closed without a merge."),
+        (_, gate) if let Some(why) = &standing.gate_run => {
+            words::not_judged(&[number], gate != "pending", why)
+        }
         (_, "pending") => format!("#{number} is open and waits for the gate's checks."),
         (_, "passed") => {
             format!("#{number} is open, and the gate passed it. It is not merged yet.")
@@ -939,7 +954,7 @@ async fn in_own_name(
             .await;
         }
     };
-    let (number, url) = match hands.open(token.expose(), &change).await {
+    let (number, url) = match hands.open(token.expose(), login.as_str(), &change).await {
         Ok(opened) => opened,
         Err(e) => {
             return said(
@@ -947,7 +962,7 @@ async fn in_own_name(
                 reader,
                 StatusCode::BAD_GATEWAY,
                 "Not done",
-                vec![not(e)],
+                not(e).lines().map(str::to_owned).collect(),
                 vec![onward_to(back)],
                 None,
             )

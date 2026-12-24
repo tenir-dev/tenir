@@ -147,6 +147,9 @@ pub async fn run<H, S, G, C, L, F>(
         if let Some(views) = keeper.last_views() {
             shared.record_views(views).await;
         }
+        if let Some(changes) = keeper.last_changes() {
+            shared.record_changes(changes).await;
+        }
         if let Some(record) = keeper.last_record() {
             shared.record_snapshot(record).await;
         }

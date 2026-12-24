@@ -359,7 +359,7 @@ impl Steps for Release<'_> {
     }
 }
 
-impl Release<'_> {
+impl<'a> Release<'a> {
     /// The charter's `registry` from what is chosen: where wrapped images
     /// go, the mirror, and the Secrets by their names.
     fn registry(state: &State) -> anyhow::Result<tenir_record::charter::Registry> {
@@ -879,9 +879,16 @@ impl Release<'_> {
 
     /// What the steps from the build to "kept" read the record with: the
     /// person's own sign-in, the gate's app, and Tenir's bot.
-    async fn to_kept(&self, state: &State) -> anyhow::Result<super::approve::Ctx> {
+    async fn to_kept(&self, state: &State) -> anyhow::Result<super::approve::Ctx<'a>> {
         let chosen = &self.plan.chosen;
-        super::approve::Ctx::of(state, &self.env.api, &chosen.cluster, &chosen.team).await
+        super::approve::Ctx::of(
+            state,
+            &self.env.api,
+            &chosen.cluster,
+            &chosen.team,
+            Some(self.env.say),
+        )
+        .await
     }
 
     /// The person's cluster, read through their context with preflight,

@@ -68,9 +68,11 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     );
     println!("  both workloads are kept with AX {old_commit}");
 
-    // The new release is out: the keeper runs with its packs from now on.
+    // The new release is out: the keeper runs with its packs from now on, and
+    // its images are in the registry first.
     crate::packs::forget("ax");
     setup.keeper.packs = common::packs()?;
+    super::substrate_upgrade::copy_release(&setup.keeper.packs, &built)?;
     setup.wrap_with(None);
     let new_commit = setup
         .keeper

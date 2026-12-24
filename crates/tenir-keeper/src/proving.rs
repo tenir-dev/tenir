@@ -507,7 +507,7 @@ where
                             found.change.number,
                             crate::draft::shown_within(summary, 300)
                         ),
-                        _ => format!("its proof waits in #{} for the gate", found.change.number),
+                        _ => self.gate.proof_waits(found.change.number),
                     };
                     say(w, words);
                     waiting.get_or_insert(Status::Waiting {

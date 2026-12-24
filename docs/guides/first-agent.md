@@ -236,7 +236,7 @@ While a proof is under way, the status says `its proof runs`, or `its proof wait
 
 **The limit.** The proof's Job may run for two hours, and Tenir plans for 118 minutes of them, keeping the last two for ending sessions. It adds up each run's worst case: the opening of the session, each request, each suspend and each end of a session, at the agent's `answerWithin`. A plan whose runs cannot fit is refused, and the agent stays unmet. The status says so, once to the team, with what would fit: at most so many runs in all at this `answerWithin`, or an `answerWithin` of its own of at most so many seconds with these runs. Lower `runs`, or `serve.answerWithin`, in a pull request.
 
-In the scenario `agent-first`, notes has a scenario that keeps a note, suspends its session and reads the note back, with `pass: 3 of 3`: its proof shows a suspend and a measured resume, and notes is kept. A second agent, run from the same image, has a scenario that asks a fresh session's first note to be numbered 2, which the sample never does: that agent is unmet, with the run that failed.
+In the scenario `agent-first`, notes has a scenario that keeps a note, suspends its session and reads the note back, with `pass: 3 of 3`: its proof shows a suspend and a measured resume, and notes is kept. In `agent-refused`, a second agent, run from the same image, has a scenario that asks a fresh session's first note to be numbered 2, which the sample never does: that agent is unmet, with the run that failed.
 
 ## 5. Call it
 
@@ -307,7 +307,7 @@ A caller's own redirects are its own business: the door does not police an agent
 Who can call an agent:
 
 - **A pod**, with its projected token, as shown above.
-- **An agent that names it in `reach.agents`.** One of its sessions calls the agent through the door. The suite shows it on a cluster: in `agent-first`, a session of one agent calls another, which answers `200` and opens a session of its own, and answers `403` once it drops the caller.
+- **An agent that names it in `reach.agents`.** One of its sessions calls the agent through the door. The suite shows it on a cluster: in `agent-calls-agent`, a session of one agent calls another, which answers `200` and opens a session of its own, and answers `403` once it drops the caller.
 - **A task that names it in `reach.agents`.** A task's run calls the agent the same way. The suite shows it in `agent-called-by-task`: the run reads `status 200`, and `403` once the agent drops the task.
 
 ### Let a task or an agent call an agent
