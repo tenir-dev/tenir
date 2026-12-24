@@ -1,0 +1,187 @@
+---
+source: crates/tenir-packs/tests/model_proof.rs
+expression: "serde_saphyr::to_string(job).unwrap()"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  annotations:
+    tenir.dev/proof-of: sha256:85f5c8810c19d752b85a640c05155874765a8110cbe63e1e50164957495e1571
+  labels:
+    app.kubernetes.io/managed-by: tenir
+    tenir.dev/job: model-proof
+    tenir.dev/model: triage
+    tenir.dev/team: support
+  name: triage-9667cf89-chat-1
+  namespace: tenir-models-support
+spec:
+  activeDeadlineSeconds: 6912
+  backoffLimit: 0
+  podFailurePolicy:
+    rules:
+    - action: Ignore
+      onPodConditions:
+      - status: "True"
+        type: DisruptionTarget
+  podReplacementPolicy: Failed
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/managed-by: tenir
+        tenir.dev/job: model-proof
+        tenir.dev/model: triage
+        tenir.dev/team: support
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - args:
+        - model-proof
+        - --version
+        - support/triage@9667cf89
+        - --plan
+        - "{\"of\":\"sha256:85f5c8810c19d752b85a640c05155874765a8110cbe63e1e50164957495e1571\",\"number\":1,\"model\":\"triage\",\"maxModelLen\":32768,\"alone\":\"chat\",\"classes\":[{\"name\":\"chat\",\"traffic\":{\"shape\":{\"prompt\":2000,\"output\":300},\"slo\":{\"ttft\":\"1s\",\"tpot\":\"50ms\",\"goodput\":\"99%\"}},\"stages\":[{\"requests\":100,\"seconds\":1595,\"within\":32,\"flight\":100,\"tokens\":200000},{\"requests\":100,\"seconds\":798,\"within\":32,\"flight\":200,\"tokens\":200000},{\"requests\":100,\"seconds\":399,\"within\":32,\"flight\":400,\"tokens\":200000},{\"requests\":100,\"seconds\":200,\"within\":32,\"flight\":798,\"tokens\":200000},{\"requests\":100,\"seconds\":100,\"within\":32,\"flight\":1595,\"tokens\":200000},{\"requests\":160,\"seconds\":80,\"within\":32,\"flight\":3190,\"tokens\":320000},{\"requests\":321,\"seconds\":80,\"within\":32,\"flight\":6400,\"tokens\":642000},{\"requests\":642,\"seconds\":80,\"within\":32,\"flight\":12800,\"tokens\":1284000}]}]}"
+        env:
+        - name: TENIR_DOOR_CA
+          value: |
+            -----BEGIN CERTIFICATE-----
+            MII
+            -----END CERTIFICATE-----
+        image: ghcr.io/tenir-dev/tenir:0.9.0
+        name: proof
+        resources:
+          limits:
+            memory: 256Mi
+          requests:
+            cpu: 100m
+            memory: 256Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        volumeMounts:
+        - mountPath: /proof
+          name: work
+        - mountPath: /token
+          name: token
+          readOnly: true
+      enableServiceLinks: false
+      initContainers:
+      - command:
+        - /bin/sh
+        - -c
+        - |
+          trap 'exit 143' TERM
+          cd "$1" || exit 1
+          ended() { echo "$2" > "$1.part" && mv "$1.part" "$1.exit"; }
+          n=1
+          while :; do
+            until [ -e "$n/_go" ]; do sleep 1 & wait $!; done
+            if mkdir "$n/_begun" 2>/dev/null; then
+              for config in "$n"/*.json; do
+                one=${config%.json}
+                {
+                  python -P -c "$2" --config_file "$config" > "$one.log" 2>&1
+                  ended "$one" $?
+                } &
+              done
+              wait
+            else
+              for config in "$n"/*.json; do
+                one=${config%.json}
+                [ -e "$one.exit" ] || ended "$one" 137
+              done
+            fi
+            n=$((n + 1))
+          done
+        - load
+        - /proof
+        - |
+          import glob, os, signal, sys, time
+
+          config = sys.argv[-1]
+          with open(os.path.join(os.path.dirname(config), "_go")) as go:
+              signal.alarm(int(go.read()))
+
+          from inference_perf import main
+
+          run = main.InferencePerfRunner.run
+
+
+          def ready(config):
+              one = config.removesuffix(".json")
+              return os.path.exists(one + ".made") or os.path.exists(one + ".exit")
+
+
+          def at_once(self):
+              signal.alarm(0)
+              open(config.removesuffix(".json") + ".made", "w").close()
+              while not all(map(ready, glob.glob(os.path.dirname(config) + "/*.json"))):
+                  time.sleep(0.1)
+              run(self)
+
+
+          main.InferencePerfRunner.run = at_once
+          main.main_cli()
+        env:
+        - name: HF_HUB_OFFLINE
+          value: "1"
+        - name: HOME
+          value: /proof
+        - name: PYTHONDONTWRITEBYTECODE
+          value: "1"
+        - name: SSL_CERT_FILE
+          value: /proof/ca.pem
+        - name: TMPDIR
+          value: /proof
+        image: >-
+          quay.io/inference-perf/inference-perf:v0.7.1@sha256:ed4a98fe7d5e183dbe8959248e26e7ea66ad45551d1aa3cb56481b1305a7e890
+        name: load
+        resources:
+          limits:
+            memory: 8Gi
+          requests:
+            cpu: "1"
+            memory: 8Gi
+        restartPolicy: Always
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        volumeMounts:
+        - mountPath: /proof
+          name: work
+        - mountPath: /tokenizer
+          name: tokenizer
+          readOnly: true
+          subPath: e74c602cff10
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      restartPolicy: Never
+      securityContext:
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: tenir-proof
+      volumes:
+      - emptyDir:
+          sizeLimit: 1Gi
+        name: work
+      - name: token
+        projected:
+          sources:
+          - serviceAccountToken:
+              audience: https://door.tenir-models.svc
+              expirationSeconds: 9735
+              path: token
+      - name: tokenizer
+        persistentVolumeClaim:
+          claimName: triage-checkpoints
+          readOnly: true

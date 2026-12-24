@@ -13,4 +13,9 @@ steps:
     startedAt: 2026-11-21T08:00:00Z
     finishedAt: 2026-11-21T08:20:00Z
     result: passed
+  - id: all-classes-at-the-same-time
+    summary: "every class keeps its promise while all are sent"
+    startedAt: 2026-11-21T08:20:00Z
+    finishedAt: 2026-11-21T08:40:00Z
+    result: passed
 outcome: done

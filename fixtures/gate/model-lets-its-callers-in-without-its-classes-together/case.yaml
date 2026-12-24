@@ -1,0 +1,10 @@
+# The proof has a passed step for the class chat, and none that says how it did beside the class batch.
+base: models-proving
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "model growth/answers lets its callers in to its version 5e4673b0 on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }
+  - { change: "changelog lab/prove-growth-answers-5e4673b0-1 added", outcome: allowed, why: "Tenir writes the changelog" }
+errors: ["lets the callers of growth/answers in to version 5e4673b0, and its proof prove-growth-answers-5e4673b0-1 has no step called all-classes-at-the-same-time"]

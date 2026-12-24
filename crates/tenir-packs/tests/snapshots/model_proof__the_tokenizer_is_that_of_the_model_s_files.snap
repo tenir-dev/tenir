@@ -1,0 +1,35 @@
+---
+source: crates/tenir-packs/tests/model_proof.rs
+expression: "serde_saphyr::to_string(&fetcher.unwrap()).unwrap()"
+---
+args:
+- hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+- /tokenizer
+env:
+- name: STORAGE_ALLOW_PATTERNS
+  value: "[\"*.json\",\"*.txt\",\"*.jinja\",\"*.model\"]"
+- name: HF_TOKEN
+  valueFrom:
+    secretKeyRef:
+      key: HF_TOKEN
+      name: hf-token
+      optional: true
+image: >-
+  docker.io/kserve/storage-initializer:v0.21.0@sha256:3a3a6a8053478c8d8d90f96fc5e54c1892c07784102dda70104374d4f89a3672
+name: tokenizer
+resources:
+  limits:
+    memory: 1Gi
+  requests:
+    cpu: 500m
+    memory: 1Gi
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+    - ALL
+  readOnlyRootFilesystem: false
+  runAsUser: 1000
+volumeMounts:
+- mountPath: /tokenizer
+  name: tokenizer

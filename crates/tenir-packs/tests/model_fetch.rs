@@ -141,9 +141,13 @@ fn a_version_that_is_fetched_holds_no_gpu() {
     );
     let volume = "platform/lab/models/support/triage/checkpoints.yaml";
     // Its files stay as they are when it goes on to its proof.
-    for path in paths(&tree) {
+    // The guard on a proof alone changes: it names what is being proven.
+    let guard = "platform/lab/system/tenir-models-support/proof.yaml";
+    for path in paths(&tree).into_iter().filter(|p| p != guard) {
         assert_eq!(text(&tree, &path), text(&proving, &path), "{path}");
     }
+    assert!(text(&proving, guard).contains("triage-9667cf89"));
+    assert!(!text(&tree, guard).contains("triage-9667cf89"));
     assert!(paths(&tree).contains(&volume.to_owned()));
 }
 
@@ -623,13 +627,17 @@ fn the_guard_holds_the_keeper_s_jobs() {
             }],
         })
     );
+    // A proof has a guard of its own: `model_proof.rs` holds the two together.
+    let conditions = spec["matchConditions"].as_array().unwrap();
+    assert_eq!(conditions.len(), 2);
     assert_eq!(
-        spec["matchConditions"],
-        json!([{
+        conditions[0],
+        json!({
             "name": "the-keeper",
             "expression": "request.userInfo.username == 'system:serviceaccount:tenir-system:tenir-keeper'",
-        }])
+        })
     );
+    assert_eq!(conditions[1]["name"], "no-proof");
     let binding: ValidatingAdmissionPolicyBinding =
         typed(&object(&tree, FETCH, "ValidatingAdmissionPolicyBinding"));
     let binding = binding.spec;
