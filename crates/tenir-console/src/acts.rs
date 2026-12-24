@@ -26,6 +26,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use tenir_api::actions::Edit;
 use tenir_api::said::{ACCEPT_IT, MERGE_IT_YOURSELF, Said};
 use tenir_chat::{Request, words};
 use tenir_githost::NewChange;
@@ -825,29 +826,30 @@ async fn in_own_name(
         }
     };
     let workload = |w: &str| WorkloadRef::parse(w).map_err(|e| format!("{w}: {e}"));
-    let built: Result<(NewChange, bool), String> = match action {
+    // Whether the console merges it once the gate has passed it.
+    let built: Result<(Edit, bool), String> = match action {
         Action::Request(Request::Decide { decision, option }) => {
             tenir_api::actions::decide(&record, &login, decision, option, Timestamp::now())
-                .map(|c| (c, true))
+                .map(|c| (Edit::Change(c), true))
                 .map_err(|e| e.to_string())
         }
         Action::Request(Request::Hold) => tenir_api::actions::hold(&record, &login)
-            .map(|c| (c, true))
+            .map(|asked| (asked, true))
             .map_err(|e| e.to_string()),
         Action::Request(Request::Release) => tenir_api::actions::release(&record, &login)
-            .map(|c| (c, true))
+            .map(|asked| (asked, true))
             .map_err(|e| e.to_string()),
         Action::Pin(pin) => tenir_api::actions::pin(&record, &login, pin)
-            .map(|c| (c, true))
+            .map(|asked| (asked, true))
             .map_err(|e| e.to_string()),
         Action::Request(Request::NewVersion { workload: w, image }) => workload(w).and_then(|w| {
             tenir_api::actions::new_version(&record, &login, &w, image)
-                .map(|c| (c, false))
+                .map(|c| (Edit::Change(c), false))
                 .map_err(|e| e.to_string())
         }),
         Action::Request(Request::Retire { workload: w }) => workload(w).and_then(|w| {
             tenir_api::actions::retire(&record, &login, &w)
-                .map(|c| (c, false))
+                .map(|c| (Edit::Change(c), false))
                 .map_err(|e| e.to_string())
         }),
         Action::Request(Request::Declare { image, team, name }) => {
@@ -857,7 +859,7 @@ async fn in_own_name(
             ) {
                 (Ok(team), Ok(name)) => {
                     tenir_api::actions::declare(&record, &login, image, &team, &name)
-                        .map(|c| (c, false))
+                        .map(|c| (Edit::Change(c), false))
                         .map_err(|e| e.to_string())
                 }
                 _ => Err(format!("{team}/{name} is not a workload's name")),
@@ -940,7 +942,20 @@ async fn in_own_name(
         }
     };
     let (change, merge) = match built {
-        Ok(built) => built,
+        Ok((Edit::Change(change), merge)) => (change, merge),
+        // Nothing is opened: the page says what is so.
+        Ok((Edit::Already(so), _)) => {
+            return said(
+                console,
+                reader,
+                StatusCode::OK,
+                "Nothing to do",
+                vec![so],
+                vec![onward_to(back)],
+                None,
+            )
+            .await;
+        }
         Err(why) => {
             return said(
                 console,

@@ -35,6 +35,7 @@ use super::plan::{self, StepId};
 use super::state::State;
 use super::{Options, install, print, registry_secrets, resolve, run, waits};
 use crate::cmd::install::{POD_CERTIFICATES, Part, RECORD_SECRET, UNINSTALLING};
+use crate::cmd::known::Clusters;
 use crate::cmd::registry_secrets as registry;
 use crate::cmd::snapshot_storage::shell_word;
 
@@ -101,6 +102,8 @@ struct Recorded {
 /// What `down` knows when it speaks.
 struct Facts<'a> {
     cluster: &'a str,
+    /// The command that onboards this cluster again.
+    again: String,
     context: &'a str,
     /// `kubectl` with the kubeconfig and the context.
     kubectl: String,
@@ -121,6 +124,13 @@ struct Facts<'a> {
 /// Exits with 2 when it waits on the person's word.
 pub async fn down(options: &Options) -> anyhow::Result<ExitCode> {
     let resolved = resolve(options)?;
+    if options.cluster.is_none() && resolved.others.len() > 1 {
+        // What comes off is named, never picked.
+        anyhow::bail!(
+            "nothing was removed: this machine has onboarded {}, so say which one Tenir comes off: tenir onboard down --cluster <name>",
+            all(&resolved.others)
+        );
+    }
     let cluster = resolved.cluster.clone();
     let Some(mut state) = resolved.state.clone() else {
         print(&format!(
@@ -142,6 +152,7 @@ pub async fn down(options: &Options) -> anyhow::Result<ExitCode> {
         state.is_done(StepId::Install) || state.keeper.is_some() || state.agreed.cluster.is_some();
     let mut facts = Facts {
         cluster: &cluster,
+        again: super::again(&resolved),
         context: &context,
         kubectl: kubectl(kubeconfig.as_deref(), &context),
         namespace,
@@ -188,7 +199,8 @@ pub async fn down(options: &Options) -> anyhow::Result<ExitCode> {
         let interactive = !options.json && std::io::IsTerminal::is_terminal(&std::io::stdin());
         if !interactive {
             print(&format!(
-                "{question}\nNothing was removed yet: run tenir onboard down --yes once you agree.\n"
+                "{question}\nNothing was removed yet: run {} down --yes once you agree.\n",
+                super::again(&resolved)
             ));
             return Ok(waits());
         }
@@ -219,6 +231,7 @@ pub async fn down(options: &Options) -> anyhow::Result<ExitCode> {
     // the placement it holds.
     state.images = None;
     state.keeper = None;
+    state.taken_off = Some(jiff::Timestamp::now());
     for step in [
         StepId::Images,
         StepId::Install,
@@ -228,17 +241,46 @@ pub async fn down(options: &Options) -> anyhow::Result<ExitCode> {
         state.undo(step);
     }
     resolved.store.save(&state)?;
-    if let Some(mut login_context) = crate::cmd::login::context()?
-        && login_context.keeper.is_some()
+    // Another cluster's context keeps its keeper.
+    let clusters = Clusters::read()?;
+    if clusters.is_current(&cluster)
+        && let Some(mut context) = crate::cmd::login::context()?
+        && context.keeper.is_some()
     {
-        login_context.keeper = None;
-        crate::cmd::login::save_context(&login_context)?;
+        context.cluster = Some(cluster.clone());
+        context.keeper = None;
+        crate::cmd::login::save_context(&context)?;
     }
     // What stays, as it is now: the person may have taken their time to
     // answer.
     facts.standing = look(kubeconfig.as_deref(), &context, &facts.namespace).await;
     print(&facts.account(&gone, left));
+    print(&goes_to(&cluster, &clusters));
     Ok(ExitCode::SUCCESS)
+}
+
+/// Where a command goes that names no cluster, once Tenir is off `cluster`,
+/// when this machine knows another.
+fn goes_to(cluster: &str, clusters: &Clusters) -> String {
+    let others: Vec<&str> = clusters
+        .all()
+        .filter_map(|k| k.cluster.as_deref())
+        .filter(|name| *name != cluster)
+        .collect();
+    match (clusters.current(), others.as_slice()) {
+        (_, []) => String::new(),
+        (Some(current), _) if current.cluster.as_deref() != Some(cluster) => format!(
+            "A command that names no cluster still goes to {}.\n",
+            current.words()
+        ),
+        (_, [one]) => format!(
+            "A command that names no cluster still goes to {cluster}, where no keeper answers now. To send it to {one}: tenir use {one}\n"
+        ),
+        (_, several) => format!(
+            "A command that names no cluster still goes to {cluster}, where no keeper answers now. To send it to another: tenir use <name>, with {}\n",
+            several.join(" or ")
+        ),
+    }
 }
 
 /// Why the step `install` waits for Tenir's namespace that Kubernetes is
@@ -566,6 +608,7 @@ impl Facts<'_> {
     /// What the person should know before they answer: what only Tenir can
     /// finish or mend. Empty when nothing is wrong.
     fn first(&self) -> String {
+        let again = &self.again;
         let mut lines = Vec::new();
         match &self.record {
             Err(why) => lines.push(format!(
@@ -574,14 +617,15 @@ impl Facts<'_> {
             Ok(record) => {
                 if let Some((number, url)) = &record.undo {
                     lines.push(format!(
-                        "The platform's first build failed, and #{number}, which undoes it, has not merged: {url}. Without Tenir nothing undoes it, and what was built stays, half installed. To have it undone first: run tenir onboard, approve #{number}, and come back once it has merged."
+                        "The platform's first build failed, and #{number}, which undoes it, has not merged: {url}. Without Tenir nothing undoes it, and what was built stays, half installed. To have it undone first: run {again}, approve #{number}, and come back once it has merged."
                     ));
                 } else if record.building {
-                    lines.push("The platform's first build is under way. Without Tenir it stops where it is: nothing finishes it, checks it or undoes it. To have it finished first: run tenir onboard, and come back once the build is done.".to_owned());
+                    lines.push(format!("The platform's first build is under way. Without Tenir it stops where it is: nothing finishes it, checks it or undoes it. To have it finished first: run {again}, and come back once the build is done."));
                 }
                 for change in &record.changes {
                     lines.push(format!(
-                        "{change} is under way. Without Tenir it stops where it is: nothing finishes it, checks it or undoes it. To have it finished first, come back once tenir status no longer shows it."
+                        "{change} is under way. Without Tenir it stops where it is: nothing finishes it, checks it or undoes it. To have it finished first, come back once tenir status{} no longer shows it.",
+                        crate::cmd::known::flag_for(Some(self.cluster))
                     ));
                 }
                 if record.paused {
@@ -785,6 +829,7 @@ impl Facts<'_> {
 
     /// The one thing to do next, then the way to an empty cluster.
     fn next(&self, left: bool) -> String {
+        let again = &self.again;
         let record = self.record.as_ref().ok();
         let troubled = self
             .standing
@@ -793,25 +838,24 @@ impl Facts<'_> {
             .and_then(|s| s.not_ready.first());
         let mut text = if left {
             format!(
-                "wait until it is gone; {} get namespace {} -o yaml says what holds it. Then tenir onboard puts Tenir back.",
+                "wait until it is gone; {} get namespace {} -o yaml says what holds it. Then {again} puts Tenir back.",
                 self.kubectl, self.namespace
             )
         } else if let Some((number, _)) = record.and_then(|r| r.undo.as_ref()) {
             format!(
-                "run tenir onboard. It puts Tenir back, and asks you to approve #{number}, which undoes the failed build."
+                "run {again}. It puts Tenir back, and asks you to approve #{number}, which undoes the failed build."
             )
         } else if record.is_some_and(|r| r.building) {
-            "run tenir onboard. It puts Tenir back, which goes on with the build.".to_owned()
+            format!("run {again}. It puts Tenir back, which goes on with the build.")
         } else if record.is_some_and(|r| !r.changes.is_empty()) {
-            "run tenir onboard. It puts Tenir back, which goes on with what was under way."
-                .to_owned()
+            format!("run {again}. It puts Tenir back, which goes on with what was under way.")
         } else if let Some(first) = troubled {
             format!(
-                "{} -n {} get pods shows what is wrong. tenir onboard puts Tenir back.",
+                "{} -n {} get pods shows what is wrong. {again} puts Tenir back.",
                 self.kubectl, first.namespace
             )
         } else {
-            "nothing needs doing. tenir onboard puts Tenir back.".to_owned()
+            format!("nothing needs doing. {again} puts Tenir back.")
         };
         if !self.registry.is_empty() {
             let one = self.registry.len();
@@ -848,6 +892,7 @@ impl Facts<'_> {
 
     fn nothing_removed(&self) -> String {
         let cluster = self.cluster;
+        let again = &self.again;
         let standing = match &self.standing {
             Ok(standing) => standing,
             Err(why) => {
@@ -869,11 +914,11 @@ impl Facts<'_> {
         }
         if self.platform().is_empty() {
             return format!(
-                "Nothing was removed: Tenir is not on {cluster}.\nNext: tenir onboard installs it.\n"
+                "Nothing was removed: Tenir is not on {cluster}.\nNext: {again} installs it.\n"
             );
         }
         format!(
-            "Nothing was removed: Tenir is not on {cluster}.\nStays: {}\nNext: tenir onboard puts Tenir back. To remove what stays too: {UNINSTALLING}\n",
+            "Nothing was removed: Tenir is not on {cluster}.\nStays: {}\nNext: {again} puts Tenir back. To remove what stays too: {UNINSTALLING}\n",
             self.stays()
         )
     }

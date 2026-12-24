@@ -7,22 +7,35 @@
 //! token when it expires. What they may do comes from the charter, by the
 //! login GitHub gives.
 //!
-//! Beside the sign-in, `tenir onboard` keeps its context: the record
-//! repository, Tenir's app's Client ID and the file of its client secret,
-//! the `tenir-verify` app's ID, and the keeper's address. Each command takes
-//! what its flag and its variable leave out from there, so that nothing has
-//! to be exported. The context holds no secret.
+//! A sign-in belongs to the app of one onboarding, so a machine that knows
+//! two clusters can hold two: `login.json` is the current cluster's, and the
+//! others are in `sign-ins/`, each under its app's Client ID. One is moved
+//! and never copied, since a refresh token works once.
+//!
+//! Beside the sign-in, `tenir onboard` keeps its context: the cluster, the
+//! record repository, Tenir's app's Client ID and the file of its client
+//! secret, the `tenir-verify` app's ID, and the keeper's address. Each
+//! command takes what its flag and its variable leave out from there, so
+//! that nothing has to be exported. The context holds no secret.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, bail};
 
+use super::known::{Clusters, Known};
+
 #[derive(Debug, clap::Args)]
 pub struct Login {
-    /// The client ID of the `tenir` GitHub App. Without it, the one that
-    /// `tenir onboard` keeps beside the sign-in.
-    #[arg(long, env = "TENIR_GITHUB_CLIENT_ID")]
+    /// The cluster to sign in for, by its name in the record: each
+    /// onboarding has an app of its own. Without it, the one that a command
+    /// goes to when it names none.
+    #[arg(long)]
+    pub cluster: Option<String>,
+    /// The Client ID of the `tenir` GitHub App. Without it,
+    /// TENIR_GITHUB_CLIENT_ID, else the one that `tenir onboard` keeps for
+    /// the cluster.
+    #[arg(long, value_name = "ID")]
     pub client_id: Option<String>,
     /// GitHub, where the device flow runs.
     #[arg(long, default_value = "https://github.com")]
@@ -31,6 +44,9 @@ pub struct Login {
     #[arg(long, default_value = "https://api.github.com")]
     pub api: String,
 }
+
+/// The variable that names the app's Client ID.
+const CLIENT_ID: &str = "TENIR_GITHUB_CLIENT_ID";
 
 pub use tenir_api::signin::SignIn;
 
@@ -44,17 +60,16 @@ pub fn path() -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(home).join(".config/tenir/login.json"))
 }
 
-/// Keeps the sign-in where only its owner can read it. It is written whole
-/// beside the file and moved over it, so that a failure in between leaves
-/// the sign-in that was there: a refresh token works once, and the new one
-/// must not be lost.
-pub fn save(sign_in: &SignIn) -> anyhow::Result<()> {
+/// Writes a file that only its owner can read. It is written whole beside
+/// the file and moved over it, so that a failure in between leaves what was
+/// there: a refresh token works once, and the new one must not be lost.
+pub fn write_private(path: &Path, what: &impl serde::Serialize) -> anyhow::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    let path = path()?;
-    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let part = dir.join(format!(".login.json.{}", std::process::id()));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let part = dir.join(format!(".{name}.{}", std::process::id()));
     let _ = std::fs::remove_file(&part);
     let written = (|| -> std::io::Result<()> {
         let mut file = std::fs::OpenOptions::new()
@@ -62,13 +77,127 @@ pub fn save(sign_in: &SignIn) -> anyhow::Result<()> {
             .create_new(true)
             .mode(0o600)
             .open(&part)?;
-        file.write_all(serde_json::to_string_pretty(sign_in)?.as_bytes())?;
+        file.write_all(serde_json::to_string_pretty(what)?.as_bytes())?;
         file.sync_all()?;
-        std::fs::rename(&part, &path)
+        std::fs::rename(&part, path)
     })();
     if let Err(e) = written {
         let _ = std::fs::remove_file(&part);
         return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
+}
+
+/// The folder of the sign-ins made with the apps of the clusters that are
+/// not current.
+fn aside_dir() -> anyhow::Result<PathBuf> {
+    Ok(path()?.with_file_name("sign-ins"))
+}
+
+fn aside(client_id: &str) -> anyhow::Result<PathBuf> {
+    // GitHub's are letters, digits and dots; nothing else reaches a path.
+    let name: String = client_id
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '-' | '_' => c,
+            _ => '_',
+        })
+        .collect();
+    Ok(aside_dir()?.join(format!("{}.json", name.trim_start_matches('.'))))
+}
+
+fn read_sign_in(path: &Path) -> anyhow::Result<Option<SignIn>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(
+            serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?,
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// The sign-in made with the app `client_id`, wherever it is kept.
+fn made_with(client_id: &str) -> anyhow::Result<Option<SignIn>> {
+    if let Some(sign_in) = read_sign_in(&path()?)?
+        && sign_in.client_id == client_id
+    {
+        return Ok(Some(sign_in));
+    }
+    Ok(read_sign_in(&aside(client_id)?)?.filter(|s| s.client_id == client_id))
+}
+
+/// Moves the sign-in of `login.json` to its app's own file.
+fn put_aside() -> anyhow::Result<()> {
+    let main = path()?;
+    if let Some(sign_in) = read_sign_in(&main)? {
+        super::onboard::private_dir(&aside_dir()?)?;
+        let to = aside(&sign_in.client_id)?;
+        std::fs::rename(&main, &to).with_context(|| format!("writing {}", to.display()))?;
+    }
+    Ok(())
+}
+
+/// Keeps a sign-in in the place of its app: `login.json` for the current
+/// cluster's, and for one that no cluster here has. `aside` keeps it beside
+/// that one, unless it is there already.
+fn keep(sign_in: &SignIn, beside: bool, clusters: &Clusters) -> anyhow::Result<()> {
+    let main = path()?;
+    let there = read_sign_in(&main).ok().flatten();
+    if there.as_ref().map(|s| s.client_id.as_str()) != Some(sign_in.client_id.as_str()) {
+        if beside {
+            super::onboard::private_dir(&aside_dir()?)?;
+            return write_private(&aside(&sign_in.client_id)?, sign_in);
+        }
+        if there.is_some_and(|s| clusters.knows_app(&s.client_id)) {
+            put_aside()?;
+        }
+    }
+    write_private(&main, sign_in)?;
+    // The one in `login.json` counts; an older one of the app's is spent.
+    let _ = std::fs::remove_file(aside(&sign_in.client_id)?);
+    Ok(())
+}
+
+/// Keeps a sign-in: the current cluster's in `login.json`, another known
+/// cluster's beside it.
+pub fn save(sign_in: &SignIn) -> anyhow::Result<()> {
+    let clusters = Clusters::read()?;
+    let id = sign_in.client_id.as_str();
+    let current = clusters
+        .current()
+        .and_then(|c| c.context.client_id.as_deref());
+    let beside = current.is_some_and(|c| c != id) && clusters.knows_app(id);
+    keep(sign_in, beside, &clusters)
+}
+
+/// Keeps the sign-in that an onboarding's app just made. While another
+/// cluster is current, that one's stays where it is.
+pub fn save_from_onboarding(sign_in: &SignIn) -> anyhow::Result<()> {
+    let clusters = Clusters::read()?;
+    let current = clusters
+        .current()
+        .and_then(|c| c.context.client_id.as_deref());
+    let beside = current.is_some_and(|c| c != sign_in.client_id);
+    keep(sign_in, beside, &clusters)
+}
+
+/// Makes `context` the current one, with its sign-in in `login.json`. Each
+/// sign-in is found by its app wherever this stops.
+pub fn keep_current(context: &Context) -> anyhow::Result<()> {
+    let main = path()?;
+    if let Some(id) = &context.client_id
+        && let Some(there) = read_sign_in(&main)?
+        && there.client_id != *id
+    {
+        put_aside()?;
+    }
+    save_context(context)?;
+    if let Some(id) = &context.client_id
+        && !main.exists()
+        && made_with(id)?.is_some()
+    {
+        std::fs::rename(aside(id)?, &main)
+            .with_context(|| format!("writing {}", main.display()))?;
     }
     Ok(())
 }
@@ -82,6 +211,9 @@ pub const DEFAULT_KEEPER: &str = "http://127.0.0.1:8080";
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Context {
+    /// The cluster, by its name in the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<String>,
     /// The record repository, `owner/name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<String>,
@@ -116,11 +248,38 @@ pub enum Keeper {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeeperService {
+    /// The kubeconfig that holds the context, when it is not the one
+    /// `kubectl` would use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubeconfig: Option<PathBuf>,
     /// The kubeconfig's context of the cluster.
     pub context: String,
     pub namespace: String,
     pub service: String,
     pub port: u16,
+}
+
+impl Keeper {
+    /// Whether the two are one keeper, wherever its kubeconfig is.
+    pub fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Service(one), Self::Service(other)) => {
+                (&one.context, &one.namespace, &one.service, one.port)
+                    == (&other.context, &other.namespace, &other.service, other.port)
+            }
+            _ => self == other,
+        }
+    }
+
+    /// The keeper, through `kubeconfig` when it names none itself.
+    pub fn through(mut self, kubeconfig: Option<&Path>) -> Self {
+        if let Self::Service(service) = &mut self
+            && service.kubeconfig.is_none()
+        {
+            service.kubeconfig = kubeconfig.map(Path::to_owned);
+        }
+        self
+    }
 }
 
 impl std::fmt::Display for Keeper {
@@ -181,9 +340,15 @@ pub async fn reach(keeper: &Keeper) -> anyhow::Result<Reached> {
             forward: None,
         }),
         Keeper::Service(s) => {
-            let forward = super::forward::open(&s.context, &s.namespace, &s.service, s.port)
-                .await
-                .with_context(|| format!("a port-forward to the keeper, {keeper}"))?;
+            let forward = super::forward::open(
+                s.kubeconfig.as_deref(),
+                &s.context,
+                &s.namespace,
+                &s.service,
+                s.port,
+            )
+            .await
+            .with_context(|| format!("a port-forward to the keeper, {keeper}"))?;
             Ok(Reached {
                 address: forward.address().to_owned(),
                 forward: Some(forward),
@@ -210,69 +375,106 @@ pub fn context() -> anyhow::Result<Option<Context>> {
 
 /// Keeps the context where only its owner can read it.
 pub fn save_context(context: &Context) -> anyhow::Result<PathBuf> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let path = context_path()?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    let _ = std::fs::remove_file(&path);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .with_context(|| format!("writing {}", path.display()))?;
-    file.write_all(serde_json::to_string_pretty(context)?.as_bytes())?;
+    write_private(&path, context)?;
     Ok(path)
 }
 
-/// The record repository: the one given, else the context's.
-pub fn record(given: Option<&str>) -> anyhow::Result<String> {
-    if let Some(given) = given {
-        return Ok(given.to_owned());
-    }
-    context()?
-        .and_then(|c| c.record)
-        .context("--repo or TENIR_RECORD_REPOSITORY names the record repository, as owner/name")
-}
-
-/// The `tenir-verify` app's ID: the one given, else the context's.
-pub fn verify_app(given: Option<u64>) -> anyhow::Result<Option<u64>> {
-    if given.is_some() {
-        return Ok(given);
-    }
-    Ok(context()?.and_then(|c| c.verify_app))
-}
-
-/// The keeper: the address given, else the context's address or Service. A
-/// context without one yet says so; with no context, the port-forward's
-/// address.
-pub fn keeper(given: Option<&str>) -> anyhow::Result<Keeper> {
-    if let Some(given) = given {
-        return Ok(Keeper::Address(given.to_owned()));
-    }
-    match context()? {
-        Some(Context {
-            keeper: Some(keeper),
-            ..
-        }) => Ok(keeper),
-        Some(_) => bail!(
-            "the keeper's address is not known yet: tenir onboard keeps it in {} once it has installed Tenir; until then give --keeper or TENIR_KEEPER",
-            context_path()?.display()
-        ),
-        None => Ok(Keeper::Address(DEFAULT_KEEPER.to_owned())),
-    }
-}
-
+/// The sign-in in `login.json`.
 pub fn load() -> anyhow::Result<Option<SignIn>> {
-    let path = path()?;
-    match std::fs::read_to_string(&path) {
-        Ok(text) => Ok(Some(
-            serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?,
-        )),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    read_sign_in(&path()?)
+}
+
+/// Every sign-in on this machine.
+pub fn all() -> anyhow::Result<Vec<SignIn>> {
+    let mut all: Vec<SignIn> = load()?.into_iter().collect();
+    for file in aside_files()? {
+        all.extend(read_sign_in(&file)?);
+    }
+    Ok(all)
+}
+
+fn aside_files() -> anyhow::Result<Vec<PathBuf>> {
+    let dir = aside_dir()?;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    Ok(entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect())
+}
+
+/// Whose sign-in a command needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Whose {
+    /// The one a command has when it names no cluster.
+    Current,
+    /// The one made with this app, for the cluster named.
+    App { client_id: String, cluster: String },
+}
+
+impl Whose {
+    /// The one for a cluster this machine knows.
+    pub fn of(known: &Known, clusters: &Clusters) -> Self {
+        let is_current = clusters.current() == Some(known);
+        match (&known.context.client_id, &known.cluster) {
+            (Some(client_id), Some(cluster)) if !is_current => Self::App {
+                client_id: client_id.clone(),
+                cluster: cluster.clone(),
+            },
+            _ => Self::Current,
+        }
+    }
+
+    /// The one for the cluster that an onboarding makes, with its app
+    /// `client_id`, whether that cluster is current by now or not.
+    pub fn of_onboarding(cluster: &str, client_id: &str) -> anyhow::Result<Self> {
+        Ok(if Clusters::read()?.is_current(cluster) {
+            Self::Current
+        } else {
+            Self::App {
+                client_id: client_id.to_owned(),
+                cluster: cluster.to_owned(),
+            }
+        })
+    }
+
+    /// The sign-in, as it is kept.
+    pub fn load(&self) -> anyhow::Result<Option<SignIn>> {
+        let client_id = match self {
+            Self::App { client_id, .. } => client_id.clone(),
+            Self::Current => {
+                let there = load()?;
+                let clusters = Clusters::read()?;
+                let own = clusters
+                    .current()
+                    .and_then(|c| c.context.client_id.as_deref());
+                // One made with another app is the person's own choice,
+                // unless it is another cluster's.
+                match (&there, own) {
+                    (Some(s), Some(own))
+                        if s.client_id != own && clusters.knows_app(&s.client_id) =>
+                    {
+                        own.to_owned()
+                    }
+                    (None, Some(own)) => own.to_owned(),
+                    _ => return Ok(there),
+                }
+            }
+        };
+        made_with(&client_id)
+    }
+
+    /// The command that signs the person in for it.
+    pub fn sign_in_with(&self) -> String {
+        match self {
+            Self::Current => "tenir login".to_owned(),
+            Self::App { cluster, .. } => format!("tenir login --cluster {cluster}"),
+        }
     }
 }
 
@@ -293,8 +495,8 @@ pub async fn device_flow(
 
 /// The sign-in with a fresh token, renewed with its refresh token when it
 /// has expired or is about to: with the app's client secret, read from its
-/// file, when the context names the app that made the sign-in.
-pub async fn renewed(sign_in: SignIn) -> anyhow::Result<SignIn> {
+/// file, when this machine knows the app that made the sign-in.
+async fn renewed(sign_in: SignIn, whose: &Whose) -> anyhow::Result<SignIn> {
     let secret = if tenir_api::signin::is_due(&sign_in) {
         secret_for(&sign_in)?
     } else {
@@ -307,25 +509,21 @@ pub async fn renewed(sign_in: SignIn) -> anyhow::Result<SignIn> {
                 // Signing in anew would not reach GitHub either.
                 return e;
             }
-            anyhow::anyhow!("{e}; run tenir login, or the onboard step tenir-install")
+            anyhow::anyhow!(
+                "{e}; run {}, or the onboard step tenir-install",
+                whose.sign_in_with()
+            )
         })
 }
 
-/// The client secret of the app that made `sign_in`, from the file that the
-/// context names; never kept anywhere else.
+/// The client secret of the app that made `sign_in`, from the file that a
+/// known cluster's context names; never kept anywhere else.
 fn secret_for(sign_in: &SignIn) -> anyhow::Result<Option<String>> {
-    let Some(Context {
-        client_id: Some(client_id),
-        client_secret_file: Some(file),
-        ..
-    }) = context()?
-    else {
+    let clusters = Clusters::read()?;
+    let Some(file) = clusters.secret_file(&sign_in.client_id) else {
         return Ok(None);
     };
-    if client_id != sign_in.client_id {
-        return Ok(None);
-    }
-    let secret = std::fs::read_to_string(&file)
+    let secret = std::fs::read_to_string(file)
         .with_context(|| format!("reading the client secret's file {}", file.display()))?;
     Ok(Some(secret.trim().to_owned()))
 }
@@ -337,17 +535,25 @@ static RENEWING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// The person's sign-in for a command, renewed and kept before it is used
 /// when it needed it; without one, how to get one. Every command and every
 /// step that needs the token comes here, and nowhere else reads it to use it.
-pub async fn identity() -> anyhow::Result<SignIn> {
+pub async fn identity(whose: &Whose) -> anyhow::Result<SignIn> {
     let _one_at_a_time = RENEWING.lock().await;
-    let Some(sign_in) = load()? else {
-        bail!("you are not signed in: run tenir login");
+    let Some(sign_in) = whose.load()? else {
+        match whose {
+            Whose::Current => bail!("you are not signed in: run tenir login"),
+            Whose::App { cluster, .. } => {
+                bail!(
+                    "you are not signed in for {cluster}: run {}",
+                    whose.sign_in_with()
+                )
+            }
+        }
     };
-    let fresh = match renewed(sign_in.clone()).await {
+    let fresh = match renewed(sign_in.clone(), whose).await {
         Ok(fresh) => fresh,
         Err(refused) => {
             // Another tenir may have renewed it since: a refresh token works
             // once, so its new sign-in is in the file.
-            match load()? {
+            match whose.load()? {
                 Some(kept) if kept != sign_in && !tenir_api::signin::has_ended(&kept) => {
                     return Ok(kept);
                 }
@@ -358,7 +564,12 @@ pub async fn identity() -> anyhow::Result<SignIn> {
         }
     };
     if fresh != sign_in {
-        save(&fresh).context("the sign-in was renewed, but could not be kept; run tenir login")?;
+        save(&fresh).with_context(|| {
+            format!(
+                "the sign-in was renewed, but could not be kept; run {}",
+                whose.sign_in_with()
+            )
+        })?;
     }
     Ok(fresh)
 }
@@ -368,10 +579,19 @@ pub fn run(args: &Login) -> anyhow::Result<ExitCode> {
         .enable_all()
         .build()
         .context("starting the async runtime")?;
-    let client_id = match &args.client_id {
-        Some(id) => id.clone(),
-        None => context()?
-            .and_then(|c| c.client_id)
+    let clusters = Clusters::read()?;
+    let of = match &args.cluster {
+        Some(cluster) => Some(clusters.named(cluster)?),
+        None => clusters.current(),
+    };
+    let its = of.and_then(|k| k.context.client_id.clone());
+    let client_id = match (&args.cluster, args.client_id.clone()) {
+        (_, Some(given)) => given,
+        (Some(cluster), None) => its.with_context(|| {
+            format!("this machine does not know the app that signs people in on {cluster}: --client-id names its Client ID")
+        })?,
+        (None, None) => super::known::variable(CLIENT_ID)
+            .or(its)
             .context("--client-id or TENIR_GITHUB_CLIENT_ID names the tenir app's Client ID")?,
     };
     let sign_in = runtime.block_on(device_flow(
@@ -383,30 +603,146 @@ pub fn run(args: &Login) -> anyhow::Result<ExitCode> {
         },
     ))?;
     save(&sign_in)?;
-    println!("Signed in as {}.", sign_in.login);
-    Ok(ExitCode::SUCCESS)
-}
-
-pub fn logout() -> anyhow::Result<ExitCode> {
-    let path = path()?;
-    match std::fs::remove_file(&path) {
-        Ok(()) => println!("Signed out."),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("You were not signed in."),
-        Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+    let on: Vec<&str> = clusters
+        .all()
+        .filter(|k| k.context.client_id.as_deref() == Some(client_id.as_str()))
+        .filter_map(|k| k.cluster.as_deref())
+        .collect();
+    if on.is_empty() {
+        println!("Signed in as {}.", sign_in.login);
+    } else {
+        println!("Signed in as {}, for {}.", sign_in.login, on.join(" and "));
     }
     Ok(ExitCode::SUCCESS)
 }
 
+#[derive(Debug, clap::Args)]
+pub struct Logout {
+    /// The cluster to sign out of. Without it, every one.
+    #[arg(long)]
+    pub cluster: Option<String>,
+}
+
+pub fn logout(args: &Logout) -> anyhow::Result<ExitCode> {
+    // Clusters of one record share its app, and so a sign-in.
+    let mut of = Vec::new();
+    let files = match &args.cluster {
+        None => {
+            let mut files = aside_files()?;
+            files.push(path()?);
+            files
+        }
+        Some(cluster) => {
+            let clusters = Clusters::read()?;
+            let client_id = clusters.named(cluster)?.context.client_id.clone();
+            of = clusters
+                .all()
+                .filter(|k| client_id.is_some() && k.context.client_id == client_id)
+                .filter_map(|k| k.cluster.clone())
+                .collect();
+            let own = client_id.unwrap_or_default();
+            let mut files = vec![aside(&own)?];
+            files.extend(
+                load()?
+                    .filter(|s| s.client_id == own)
+                    .map(|_| path())
+                    .transpose()?,
+            );
+            files
+        }
+    };
+    let mut out = false;
+    for file in files {
+        match std::fs::remove_file(&file) {
+            Ok(()) => out = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {}", file.display())),
+        }
+    }
+    println!(
+        "{}",
+        match (&args.cluster, out) {
+            (None, true) => "Signed out.".to_owned(),
+            (None, false) => "You were not signed in.".to_owned(),
+            (Some(cluster), true) if of.len() < 2 => format!("Signed out of {cluster}."),
+            (Some(_), true) => format!("Signed out of {}, which share one app.", of.join(" and ")),
+            (Some(cluster), false) => format!("You were not signed in for {cluster}."),
+        }
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 /// `tenir whoami`: who this machine is signed in as, renewing the sign-in
-/// when it has expired.
+/// when it has expired, which clusters it knows, and where a command goes
+/// that names none.
 pub fn whoami() -> anyhow::Result<ExitCode> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("starting the async runtime")?;
-    let sign_in = runtime.block_on(identity())?;
-    println!("Signed in as {}.", sign_in.login);
+    let signed_in = runtime.block_on(identity(&Whose::Current));
+    if let Ok(sign_in) = &signed_in {
+        println!("Signed in as {}.", sign_in.login);
+    }
+    // The clusters are listed for someone who is not signed in too.
+    let clusters = Clusters::read()?;
+    print!("{}", listed(&clusters)?);
+    signed_in?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// The clusters this machine knows, and where a command goes that names
+/// none.
+fn listed(clusters: &Clusters) -> anyhow::Result<String> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let mut rows = vec![
+        ["CLUSTER", "RECORD", "KEEPER", "SIGNED IN"]
+            .map(str::to_owned)
+            .to_vec(),
+    ];
+    for known in clusters.all() {
+        let whose = Whose::of(known, clusters);
+        rows.push(vec![
+            known.cluster.clone().unwrap_or_else(|| "-".to_owned()),
+            known
+                .context
+                .record
+                .clone()
+                .unwrap_or_else(|| "-".to_owned()),
+            match (&known.context.keeper, known.taken_off) {
+                (Some(Keeper::Address(address)), _) => address.clone(),
+                (Some(Keeper::Service(s)), _) => format!("through the context {}", s.context),
+                (None, Some(_)) => "Tenir was taken off".to_owned(),
+                (None, None) => "not installed yet".to_owned(),
+            },
+            whose.load()?.map_or_else(
+                || format!("no: {}", whose.sign_in_with()),
+                |s| format!("as {}", s.login),
+            ),
+        ]);
+    }
+    match clusters.current() {
+        Some(current) => {
+            let _ = writeln!(
+                out,
+                "A command that names no cluster goes to {}.",
+                current.words()
+            );
+        }
+        None if rows.len() > 1 => out.push_str(
+            "A command needs --cluster: this machine has no cluster of its own yet, and tenir use names one.\n",
+        ),
+        None => out.push_str("This machine knows no cluster yet: tenir onboard sets one up.\n"),
+    }
+    for line in super::known::variables() {
+        let _ = writeln!(out, "{line}");
+    }
+    if rows.len() > 1 {
+        out.push('\n');
+        super::status::table(&mut out, &rows);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -151,7 +151,7 @@ pub fn files(
         volume,
     } = named;
     let args = Init {
-        repo: ".".into(),
+        dir: ".".into(),
         cluster: cluster.to_owned(),
         ops: vec![login.to_owned()],
         bot: format!("{}[bot]", plan::app_names(owner).tenir),

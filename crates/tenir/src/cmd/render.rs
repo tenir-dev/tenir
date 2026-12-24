@@ -14,9 +14,9 @@ use tenir_record::{Name, RecordPath, Snapshot};
 
 #[derive(Debug, clap::Args)]
 pub struct Render {
-    /// The record repository.
-    #[arg(long, default_value = ".")]
-    pub repo: PathBuf,
+    /// The folder that holds the record: a clone of its repository.
+    #[arg(long, value_name = "FOLDER", default_value = ".", alias = "repo")]
+    pub dir: PathBuf,
     /// The cluster whose tree to render.
     #[arg(long)]
     pub cluster: String,
@@ -30,18 +30,18 @@ pub struct Render {
     pub copies: bool,
 }
 
-/// Exits with 0 when the tree is written, 1 when it cannot be rendered, and
-/// 2 when the record cannot be read.
+/// Exits with 0 when the tree is written, and 1 when it is not.
 pub fn run(args: &Render) -> anyhow::Result<ExitCode> {
+    super::on::folder(&args.dir)?;
     let cluster =
         Name::new(args.cluster.as_str()).map_err(|e| anyhow::anyhow!("--cluster: {e}"))?;
-    let (record, errors) = Snapshot::from_dir(&args.repo)
-        .with_context(|| format!("reading the record at {}", args.repo.display()))?;
+    let (record, errors) = Snapshot::from_dir(&args.dir)
+        .with_context(|| format!("reading the record at {}", args.dir.display()))?;
     if !errors.is_empty() {
         for error in &errors {
             eprintln!("{error}");
         }
-        return Ok(ExitCode::from(2));
+        return Ok(ExitCode::from(super::exit::FAILED));
     }
     let packs = super::packs()?;
     if args.copies {
@@ -63,10 +63,10 @@ pub fn run(args: &Render) -> anyhow::Result<ExitCode> {
             for error in &errors {
                 eprintln!("{error}");
             }
-            return Ok(ExitCode::from(1));
+            return Ok(ExitCode::from(super::exit::FAILED));
         }
     };
-    let root = args.out.as_deref().unwrap_or(&args.repo);
+    let root = args.out.as_deref().unwrap_or(&args.dir);
     if args.out.is_none() {
         remove_stale(&record, &cluster, &tree.files, root)?;
     }

@@ -17,6 +17,8 @@ use tenir_oci::check::{self, Check};
 use tenir_oci::registry::CredentialSource;
 use tenir_oci::wrap::{self, Endpoint, Wrap as Request};
 
+use super::exit::OrUnread as _;
+
 #[derive(Debug, clap::Args)]
 pub struct Wrap {
     /// The owner's image, such as ghcr.io/acme/agent:1.4.
@@ -161,7 +163,13 @@ pub fn run_stage(args: &Stage) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Exits with 0 when the image is its original plus the runner layer, 1
+/// when it is not, and 66 when an image cannot be read.
 pub fn run_check(args: &CheckWrap) -> anyhow::Result<ExitCode> {
+    judge(args).or_unread()
+}
+
+fn judge(args: &CheckWrap) -> anyhow::Result<ExitCode> {
     let (architecture, credentials) = (args.common.architecture(), args.common.credentials());
     let report = runtime()?
         .block_on(check::check(&Check {
@@ -192,6 +200,6 @@ pub fn run_check(args: &CheckWrap) -> anyhow::Result<ExitCode> {
     Ok(if report.holds() {
         ExitCode::SUCCESS
     } else {
-        ExitCode::from(1)
+        ExitCode::from(super::exit::FAILED)
     })
 }

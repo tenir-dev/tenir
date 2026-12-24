@@ -1,0 +1,442 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! One day with two clusters, on a machine that an earlier release onboarded
+//! `lab` on: what a person reads at each step, and the status it ends with.
+//! GitHub here is an API over a real Git repository for each record.
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use hub::Hub;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tenir_githost::Files;
+use tenir_githost::drafted::Draft;
+use wiremock::matchers::{any, method, path};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+mod hub;
+
+/// The record of `cluster`, whose ops, avery, is in the team too.
+fn record(cluster: &str) -> Files {
+    hub::record()
+        .into_iter()
+        .map(|(path, bytes)| {
+            let path = path.replace("/lab/", &format!("/{cluster}/"));
+            let path = path.replace("charter/lab.yaml", &format!("charter/{cluster}.yaml"));
+            let bytes = bytes.map(|bytes| match String::from_utf8(bytes) {
+                Ok(text) if path.starts_with("charter/") => text
+                    .replace("cluster: lab", &format!("cluster: {cluster}"))
+                    .replace("growth: [alice, bob]", "growth: [alice, bob, avery]")
+                    .into_bytes(),
+                Ok(text) => text.into_bytes(),
+                Err(other) => other.into_bytes(),
+            });
+            (path, bytes)
+        })
+        .collect()
+}
+
+/// A cluster with Tenir on it: its record on GitHub, and its keeper.
+struct Cluster {
+    hub: Arc<Mutex<Hub>>,
+    github: MockServer,
+    keeper: MockServer,
+}
+
+impl Cluster {
+    async fn new(dir: &Path, cluster: &str, repo: &str) -> Self {
+        let dir = dir.join(cluster);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = Arc::new(Mutex::new(Hub::new(&dir, repo, &record(cluster))));
+        let github = MockServer::start().await;
+        let answers = hub.clone();
+        Mock::given(any())
+            .respond_with(move |request: &Request| answers.lock().unwrap().answer(request))
+            .mount(&github)
+            .await;
+        Self {
+            hub,
+            github,
+            keeper: keeper(cluster).await,
+        }
+    }
+
+    fn hub<T>(&self, look: impl FnOnce(&mut Hub) -> T) -> T {
+        look(&mut self.hub.lock().unwrap())
+    }
+
+    /// Tenir's card on the declaration, with its draft of the file.
+    fn drafts(&self, number: usize) {
+        self.hub(|hub| {
+            let file =
+                "../../fixtures/gate/owner-declares/head/workloads/growth/summarizer/workload.yaml";
+            let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+            let draft = Draft {
+                on: tenir_githost::Revision(hub.sha("declare/growth/summarizer").unwrap()),
+                files: [(
+                    "workloads/growth/summarizer/workload.yaml".to_owned(),
+                    std::fs::read(file).unwrap(),
+                )]
+                .into(),
+            };
+            hub.comment(
+                number,
+                &format!("The card.\n\n{}", draft.section().unwrap()),
+            );
+        });
+    }
+}
+
+async fn keeper(cluster: &str) -> MockServer {
+    let server = MockServer::start().await;
+    let answers = [
+        (
+            "GET",
+            "/status",
+            json!({ "cluster": cluster, "version": "0.9.0", "ticks": 3, "at": "2026-12-24T09:00:00Z" }),
+        ),
+        (
+            "GET",
+            "/workloads/growth/notes",
+            json!({
+                "workload": {
+                    "workload": "growth/notes", "state": "kept",
+                    "because": format!("its latest proof on {cluster} passed"),
+                },
+                "runs": [],
+            }),
+        ),
+        ("GET", "/runs/growth/notes", json!([])),
+        (
+            "POST",
+            "/runs/growth/notes",
+            json!({ "job": format!("notes-manual-{cluster}") }),
+        ),
+    ];
+    for (verb, at, body) in answers {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    server
+}
+
+/// The state of an onboarding, as it is once Tenir keeps its sample.
+fn onboarded(home: &Path, cluster: &str, repo: &str, on: &Cluster) -> Value {
+    let at = json!({ "at": "2026-11-28T00:00:00Z" });
+    let app = |id: u64, name: &str| {
+        json!({
+            "id": id, "slug": name, "clientId": format!("Iv1.{name}"), "installationId": 7,
+            "keyFile": home.join("onboard").join(cluster).join(format!("{name}.pem")),
+        })
+    };
+    let state = json!({
+        "version": 1, "cluster": cluster,
+        "chosen": { "owner": "acme", "repository": repo.split_once('/').unwrap().1, "team": "growth",
+                    "context": format!("kind-{cluster}"), "registry": "registry.example.com/acme" },
+        "done": { "record": at, "install": at, "context": at, "kept": at },
+        "apps": { "verify": app(42, &format!("verify-{cluster}")), "tenir": app(43, &format!("tenir-{cluster}")) },
+        "record": { "repository": repo, "defaultBranch": "main", "commit": "c0ffee" },
+        "keeper": on.keeper.uri(),
+        "agreed": { "cluster": "2026-11-28T00:00:00Z", "github": "2026-11-28T00:00:00Z" },
+    });
+    std::fs::create_dir_all(home.join("onboard")).unwrap();
+    std::fs::write(
+        home.join("onboard").join(format!("{cluster}.json")),
+        state.to_string(),
+    )
+    .unwrap();
+    state
+}
+
+fn sign_in(cluster: &str) -> String {
+    json!({ "login": "avery", "clientId": format!("Iv1.tenir-{cluster}"),
+            "github": "https://github.com", "token": "avery-token" })
+    .to_string()
+}
+
+struct Machine {
+    home: TempDir,
+    /// What was read, in order.
+    read: Mutex<String>,
+}
+
+/// What a command ended with.
+struct Said {
+    status: i32,
+    out: String,
+    err: String,
+}
+
+impl Machine {
+    fn path(&self, file: &str) -> std::path::PathBuf {
+        self.home.path().join(file)
+    }
+
+    fn read(&self, file: &str) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(self.path(file)).unwrap()).unwrap()
+    }
+
+    /// Types a command, with GitHub at `github` for one that asks it.
+    async fn types(&self, args: &str, github: Option<&Cluster>) -> Said {
+        self.types_with(args, github, &[]).await
+    }
+
+    async fn types_with(
+        &self,
+        args: &str,
+        github: Option<&Cluster>,
+        shell: &[(&str, &str)],
+    ) -> Said {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tenir"));
+        command
+            .args(args.split(' '))
+            .env("TENIR_HOME", self.home.path())
+            .env_remove("TENIR_RECORD_REPOSITORY")
+            .env_remove("TENIR_KEEPER")
+            .env_remove("TENIR_GITHUB_TOKEN")
+            .env_remove("TENIR_GITHUB_CLIENT_ID")
+            .envs(shell.iter().copied());
+        if let Some(on) = github {
+            command.args(["--api", &on.github.uri()]);
+        }
+        let out = tokio::task::spawn_blocking(move || command.output().unwrap())
+            .await
+            .unwrap();
+        let said = Said {
+            status: out.status.code().unwrap(),
+            out: String::from_utf8(out.stdout).unwrap(),
+            err: String::from_utf8(out.stderr).unwrap(),
+        };
+        // The two outputs one after the other: a person sees them mixed.
+        let set: String = shell.iter().map(|(k, v)| format!("{k}={v} ")).collect();
+        self.read.lock().unwrap().push_str(&format!(
+            "$ {set}tenir {args}\n{}{}[{}]\n\n",
+            said.err, said.out, said.status
+        ));
+        said
+    }
+
+    fn note(&self, what: &str) {
+        self.read.lock().unwrap().push_str(&format!("# {what}\n\n"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_day_with_two_clusters() {
+    let dir = TempDir::new().unwrap();
+    let lab = Cluster::new(dir.path(), "lab", "acme/record").await;
+    let prod = Cluster::new(dir.path(), "prod", "acme/prod").await;
+    let machine = Machine {
+        home: TempDir::new().unwrap(),
+        read: Mutex::default(),
+    };
+    let home = machine.home.path().to_owned();
+
+    machine.note("One cluster, which an earlier release onboarded.");
+    onboarded(&home, "lab", "acme/record", &lab);
+    let earlier = json!({
+        "record": "acme/record", "clientId": "Iv1.tenir-lab", "verifyApp": 42,
+        "keeper": lab.keeper.uri(),
+    });
+    std::fs::write(machine.path("context.json"), earlier.to_string()).unwrap();
+    std::fs::write(machine.path("login.json"), sign_in("lab")).unwrap();
+    assert_eq!(machine.types("whoami", None).await.status, 0);
+    assert!(
+        machine
+            .types("status", None)
+            .await
+            .out
+            .starts_with("lab: Tenir")
+    );
+    // Reading changed nothing: the earlier release goes on from here.
+    assert_eq!(machine.read("context.json"), earlier);
+
+    machine.note("A second one is onboarded.");
+    onboarded(&home, "prod", "acme/prod", &prod);
+    let whoami = machine.types("whoami", None).await;
+    assert!(
+        whoami.out.contains("no: tenir login --cluster prod"),
+        "{}",
+        whoami.out
+    );
+    std::fs::create_dir_all(machine.path("sign-ins")).unwrap();
+    std::fs::write(
+        machine.path("sign-ins/Iv1.tenir-prod.json"),
+        sign_in("prod"),
+    )
+    .unwrap();
+    machine.types("whoami", None).await;
+
+    machine.note("A bare status, and one of each.");
+    for (typed, starts) in [
+        ("status", "lab: Tenir"),
+        ("status --cluster lab", "lab: Tenir"),
+        ("status --cluster prod", "prod: Tenir"),
+    ] {
+        let said = machine.types(typed, None).await;
+        assert!(said.out.starts_with(starts), "{}", said.out);
+    }
+    machine
+        .types("status growth/notes --cluster prod", None)
+        .await;
+    let other = machine.types("status --cluster staging", None).await;
+    assert_eq!((other.status, other.out.as_str()), (1, ""));
+
+    machine.note("A run on each.");
+    let run = machine.types("run growth/notes", None).await;
+    assert!(run.out.contains("notes-manual-lab"), "{}", run.out);
+    let run = machine.types("run growth/notes --cluster prod", None).await;
+    assert!(run.out.contains("notes-manual-prod"), "{}", run.out);
+    machine.types("runs growth/notes", None).await;
+
+    machine.note("A declaration and an accept on each.");
+    for (on, flag) in [(&lab, ""), (&prod, " --cluster prod")] {
+        let declare = format!("declare ghcr.io/acme/agents/summarizer:1 --team growth{flag}");
+        let said = machine.types(&declare, Some(on)).await;
+        assert_eq!(said.status, 0, "{}", said.err);
+        let accept = format!("accept growth/summarizer{flag}");
+        let said = machine.types(&accept, Some(on)).await;
+        assert_eq!(said.status, 1, "no card yet: {}", said.err);
+        on.drafts(1);
+        let said = machine.types(&accept, Some(on)).await;
+        assert_eq!(said.status, 0, "{}", said.err);
+        on.hub(|hub| assert_eq!(hub.pulls[0].state, "merged"));
+    }
+
+    machine.note("A hold, asked twice while it waits, then once it is merged.");
+    for _ in 0..2 {
+        let said = machine.types("hold --cluster lab", Some(&lab)).await;
+        assert_eq!(said.status, 2, "{}", said.err);
+        lab.hub(|hub| assert_eq!(hub.pulls.len(), 2));
+    }
+    lab.hub(|hub| hub.merge(2));
+    let said = machine.types("hold --cluster lab", Some(&lab)).await;
+    assert_eq!(said.status, 0, "{}", said.err);
+    assert_eq!(said.out, "Tenir is held on lab already.\n");
+
+    machine.note("A release of a cluster that is not held.");
+    let said = machine.types("release --cluster prod", Some(&prod)).await;
+    assert_eq!(said.status, 0, "{}", said.err);
+    lab.hub(|hub| assert_eq!(hub.pulls.len(), 2));
+    prod.hub(|hub| assert_eq!(hub.pulls.len(), 1));
+
+    machine.note("A pin, then another version of it, then the same once it is merged.");
+    let pin = |version: &str| format!("pin ax {version} --cluster prod --until 2027-01-31");
+    let said = machine.types(&pin("28c414720e32"), Some(&prod)).await;
+    assert_eq!(said.status, 2, "{}", said.err);
+    let said = machine.types(&pin("68877621f9e2"), Some(&prod)).await;
+    assert_eq!(said.status, 1, "{}", said.err);
+    prod.hub(|hub| hub.merge(2));
+    let said = machine.types(&pin("28c414720e32"), Some(&prod)).await;
+    assert_eq!(said.status, 0, "{}", said.err);
+    prod.hub(|hub| assert_eq!(hub.pulls.len(), 2));
+
+    machine.note("A script with last month's flags.");
+    let old = "release --cluster lab --repo acme/record --as avery";
+    let said = machine
+        .types_with(old, Some(&lab), &[("TENIR_GITHUB_TOKEN", "avery-token")])
+        .await;
+    assert_eq!(said.status, 2, "{}", said.err);
+    assert_eq!(said.err.matches("--repo is --record now").count(), 1);
+
+    machine.note("Never on a cluster that was not meant.");
+    let said = machine
+        .types("hold --cluster prod --record acme/record", Some(&lab))
+        .await;
+    assert_eq!(said.status, 1);
+    let uri = lab.keeper.uri();
+    let said = machine
+        .types(
+            &format!("run growth/notes --cluster prod --keeper {uri}"),
+            None,
+        )
+        .await;
+    assert_eq!((said.status, said.out.as_str()), (1, ""));
+    let runs = lab.keeper.received_requests().await.unwrap();
+    let asked = runs.iter().filter(|r| r.method.as_str() == "POST").count();
+    assert_eq!(asked, 1, "the run of before alone");
+    let said = machine
+        .types_with("status", None, &[("TENIR_KEEPER", &prod.keeper.uri())])
+        .await;
+    assert!(said.out.starts_with("prod: Tenir"), "{}", said.out);
+
+    machine.note("prod is made the one that a command goes to, and back.");
+    machine.types("use prod", None).await;
+    let said = machine.types("status", None).await;
+    assert!(said.out.starts_with("prod: Tenir"), "{}", said.out);
+    // Each keeps its own sign-in, and the earlier release's files are those
+    // of the current cluster.
+    assert_eq!(machine.read("context.json")["record"], "acme/prod");
+    assert_eq!(machine.read("login.json")["clientId"], "Iv1.tenir-prod");
+    assert_eq!(
+        machine.read("sign-ins/Iv1.tenir-lab.json")["clientId"],
+        "Iv1.tenir-lab"
+    );
+    machine.types("use lab", None).await;
+    for (key, value) in earlier.as_object().unwrap() {
+        assert_eq!(&machine.read("context.json")[key], value, "{key}");
+    }
+    assert_eq!(machine.read("login.json")["clientId"], "Iv1.tenir-lab");
+
+    machine.note("Tenir is taken off lab, and a bare command after that.");
+    let mut state = machine.read("onboard/lab.json");
+    let left = state.as_object_mut().unwrap();
+    left.remove("keeper");
+    left.insert("takenOff".into(), json!("2026-12-24T18:00:00Z"));
+    std::fs::write(machine.path("onboard/lab.json"), state.to_string()).unwrap();
+    let mut context = machine.read("context.json");
+    context.as_object_mut().unwrap().remove("keeper");
+    std::fs::write(machine.path("context.json"), context.to_string()).unwrap();
+    let said = machine.types("status", None).await;
+    assert_eq!((said.status, said.out.as_str()), (1, ""));
+    machine.types("whoami", None).await;
+    let said = machine.types("onboard down", None).await;
+    assert_eq!(said.status, 1, "which one is not picked");
+
+    machine.note("Signed out of one, then of all.");
+    machine.types("logout --cluster prod", None).await;
+    let said = machine.types("whoami", None).await;
+    assert_eq!(said.status, 0);
+    machine.types("logout", None).await;
+    let said = machine.types("whoami", None).await;
+    assert_eq!(said.status, 1);
+    assert!(said.out.contains("prod"), "{}", said.out);
+
+    let read = machine.read.lock().unwrap().clone();
+    insta::with_settings!({ filters => vec![
+        (r"http://127\.0\.0\.1:\d+", "http://[address]"),
+        (r"--api http://\S+", ""),
+        (r"\b[0-9a-f]{7}\b", "[commit]"),
+    ] }, {
+        insta::assert_snapshot!("day", read);
+    });
+}
+
+/// `context.json` as an earlier release leaves it, where nothing else says
+/// which cluster it is for: the first keeper that answers names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_context_without_a_name_takes_it_from_its_keeper() {
+    let keeper = keeper("lab").await;
+    let machine = Machine {
+        home: TempDir::new().unwrap(),
+        read: Mutex::default(),
+    };
+    let earlier = json!({ "record": "acme/record", "clientId": "Iv1.lab", "keeper": keeper.uri() });
+    std::fs::write(machine.path("context.json"), earlier.to_string()).unwrap();
+    let said = machine.types("whoami", None).await;
+    assert_eq!(said.status, 1, "not signed in");
+    assert!(said.out.contains("acme/record"), "{}", said.out);
+    let said = machine.types("status --cluster lab", None).await;
+    assert_eq!(said.status, 0, "{}", said.err);
+    let said = machine.types("status --cluster prod", None).await;
+    assert_eq!((said.status, said.out.as_str()), (1, ""));
+    assert!(said.err.contains("keeps lab, not prod"), "{}", said.err);
+    assert_eq!(machine.types("status", None).await.status, 0);
+    assert_eq!(machine.read("context.json")["cluster"], "lab");
+}

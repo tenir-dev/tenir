@@ -13,11 +13,12 @@ use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail};
+use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 use tenir_record::name::Name;
 
 use super::plan::StepId;
+use crate::cmd::login::Context;
 
 /// The state's format; a newer one is refused, not overwritten.
 pub const VERSION: u32 = 1;
@@ -52,6 +53,9 @@ pub struct State {
     /// When the person agreed to the changes onboarding asks about first.
     #[serde(default, skip_serializing_if = "Agreed::is_empty")]
     pub agreed: Agreed,
+    /// When `down` took Tenir off the cluster, until it is installed again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_off: Option<jiff::Timestamp>,
 }
 
 /// The person's word before the first change on each side, given once:
@@ -254,7 +258,29 @@ impl State {
             images: None,
             keeper: None,
             agreed: Agreed::default(),
+            taken_off: None,
         }
+    }
+
+    /// What the other commands need to know of the cluster, once the record
+    /// and both apps are made.
+    pub fn context(&self) -> Option<Context> {
+        let (record, verify, tenir) = (
+            self.record.as_ref()?,
+            self.apps.verify.as_ref()?,
+            self.apps.tenir.as_ref()?,
+        );
+        Some(Context {
+            cluster: Some(self.cluster.clone()),
+            record: Some(record.repository.clone()),
+            client_id: Some(tenir.client_id.clone()),
+            client_secret_file: tenir.client_secret_file.clone(),
+            verify_app: Some(verify.id),
+            keeper: self
+                .keeper
+                .clone()
+                .map(|keeper| keeper.through(self.chosen.kubeconfig.as_deref())),
+        })
     }
 
     pub fn is_done(&self, step: StepId) -> bool {
@@ -398,6 +424,33 @@ impl Store {
     fn private_dir(&self) -> anyhow::Result<()> {
         private_dir(&self.dir)
     }
+}
+
+/// A cluster that an onboarding on this machine knows.
+#[derive(Debug, Clone)]
+pub struct KnownState {
+    pub cluster: String,
+    pub context: Context,
+    pub taken_off: Option<jiff::Timestamp>,
+}
+
+/// The clusters that the onboardings on this machine know, and the names of
+/// the onboardings that could not be read, with why.
+pub fn known_states() -> anyhow::Result<(Vec<KnownState>, Vec<(String, String)>)> {
+    let store = Store::beside_login()?;
+    let (mut known, mut unread) = (Vec::new(), Vec::new());
+    for cluster in store.clusters()? {
+        match store.load(&cluster) {
+            Ok(Some(state)) => known.extend(state.context().map(|context| KnownState {
+                cluster,
+                context,
+                taken_off: state.taken_off,
+            })),
+            Ok(None) => {}
+            Err(e) => unread.push((cluster, format!("{e:#}"))),
+        }
+    }
+    Ok((known, unread))
 }
 
 /// A folder made, or found, and left readable by the person alone: a

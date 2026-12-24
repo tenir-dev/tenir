@@ -10,14 +10,12 @@
 
 use std::process::ExitCode;
 
-use anyhow::bail;
-use tenir_api::actions::{self, PinTo};
+use tenir_api::actions::{self, Edit, PinTo};
 use tenir_api::said::Said;
-use tenir_githost::NewChange;
 use tenir_record::Snapshot;
 use tenir_record::values::Login;
 
-use super::on::{On, Session};
+use super::on::On;
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct Where {
@@ -35,7 +33,7 @@ pub struct Pin {
     /// The version or commit it stays at.
     pub version: String,
     /// The last day it stays there, as YYYY-MM-DD.
-    #[arg(long)]
+    #[arg(long, value_name = "DAY")]
     pub until: Option<String>,
     /// Why.
     #[arg(long)]
@@ -52,18 +50,17 @@ pub struct Hold {
 
 fn change(
     at: &Where,
-    action: impl Fn(&Snapshot, &Login) -> anyhow::Result<NewChange>,
+    action: impl Fn(&Snapshot, &Login) -> anyhow::Result<Edit>,
     said: impl Fn(&Snapshot) -> Said,
 ) -> anyhow::Result<ExitCode> {
-    let session: Session = at.on.session()?;
-    let record = session.record()?;
-    let cluster = actions::charter(&record)?.cluster.clone();
-    if cluster.as_str() != at.cluster {
-        bail!("the record's charter is {cluster}'s, not {}'s", at.cluster);
+    let session = at.on.session(Some(&at.cluster))?;
+    match action(&session.record, &session.login)? {
+        Edit::Already(so) => {
+            println!("{so}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Edit::Change(change) => session.open(change, &said(&session.record)),
     }
-    let change = action(&record, &session.login)?;
-    println!("{}", session.open(change, &said(&record))?);
-    Ok(ExitCode::SUCCESS)
 }
 
 pub fn pin(args: &Pin) -> anyhow::Result<ExitCode> {

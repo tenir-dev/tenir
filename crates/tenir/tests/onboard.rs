@@ -1739,7 +1739,7 @@ async fn a_repository_with_anything_but_tenir_s_beginning_is_refused_and_left() 
             assert_eq!(output.status.code(), Some(2), "{what}: {}", both(&output));
             for words in [
                 "alice/tenir-record is there and holds no charter of tenir.",
-                "choose another name with --repository: onboarding writes a new record, never into a repository that holds other files",
+                "choose another name with --record: onboarding writes a new record, never into a repository that holds other files",
             ] {
                 assert!(both(&output).contains(words), "{what}: {}", both(&output));
             }
@@ -5147,6 +5147,7 @@ async fn after_onboarding_whoami_status_and_accept_need_no_variable_in_a_new_she
     assert_eq!(
         context,
         json!({
+            "cluster": "lab",
             "record": "alice/tenir-record",
             "clientId": "Iv23liTenir",
             "clientSecretFile": secret_file.display().to_string(),
@@ -5195,6 +5196,69 @@ async fn after_onboarding_whoami_status_and_accept_need_no_variable_in_a_new_she
     }
 }
 
+/// A second cluster onboarded beside a first one leaves the commands where
+/// they were, says so, and gives the line that moves them and the one that
+/// goes back.
+#[tokio::test]
+async fn a_second_cluster_leaves_the_commands_on_the_first_and_says_so() {
+    let keeper = keeper_of_lab().await;
+    let sample = Sample::new(KeepWrong {
+        from: From::Declared,
+        ..KeepWrong::default()
+    })
+    .await;
+    sample.change_state(|state| {
+        state["done"]
+            .as_object_mut()
+            .expect("done")
+            .remove("context");
+        state["keeper"] = json!(keeper.uri());
+    });
+    let first = json!({
+        "cluster": "home", "record": "alice/home-record", "clientId": "Iv23liHome",
+        "keeper": "http://127.0.0.1:9",
+    });
+    let machine = &sample.host.machine;
+    std::fs::write(machine.path("tenir/context.json"), first.to_string()).expect("context");
+    let output = sample.run(&["--stop-after", "context"]);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    for line in [
+        "A command that names no cluster still goes to home. For lab, name it: tenir status --cluster lab.",
+        "To make lab that one: tenir use lab. To go back: tenir use home.",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    let kept = || -> Value {
+        let text = std::fs::read_to_string(machine.path("tenir/context.json")).expect("context");
+        serde_json::from_str(&text).expect("JSON")
+    };
+    assert_eq!(kept(), first, "untouched");
+    let status = sample.shell(&["status", "--cluster", "lab"]);
+    assert!(
+        stdout(&status).starts_with("lab: Tenir"),
+        "{}",
+        both(&status)
+    );
+
+    // Each has its own sign-in, through its own app.
+    let moved = sample.shell(&["use", "lab"]);
+    assert_eq!(
+        stdout(&moved),
+        "A command that names no cluster goes to lab now, with the record alice/tenir-record.\nTo go back: tenir use home\n"
+    );
+    assert_eq!(kept()["record"], "alice/tenir-record");
+    let whoami = sample.shell(&["whoami"]);
+    assert!(
+        stdout(&whoami).starts_with("Signed in as alice.\n"),
+        "{}",
+        both(&whoami)
+    );
+    let back = sample.shell(&["use", "home"]);
+    assert_eq!(back.status.code(), Some(0), "{}", both(&back));
+    assert_eq!(kept(), first, "as it was");
+}
+
 #[tokio::test]
 async fn status_says_in_one_line_that_the_keeper_s_address_is_missing_until_it_is_kept() {
     let keeper = keeper_of_lab().await;
@@ -5223,8 +5287,7 @@ async fn status_says_in_one_line_that_the_keeper_s_address_is_missing_until_it_i
     assert_eq!(
         String::from_utf8_lossy(&status.stderr),
         format!(
-            "tenir: the keeper's address is not known yet: tenir onboard keeps it in {} once it has installed Tenir; until then give --keeper or TENIR_KEEPER\n",
-            sample.host.machine.path("tenir/context.json").display()
+            "tenir: Tenir is not installed on lab yet, so its keeper's address is not known: tenir onboard --cluster lab goes on with it, or give --keeper or TENIR_KEEPER\n"
         )
     );
     assert!(!status.status.success());

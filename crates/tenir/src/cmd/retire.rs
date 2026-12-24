@@ -14,22 +14,20 @@ use anyhow::anyhow;
 use tenir_api::said::Said;
 use tenir_record::values::WorkloadRef;
 
-use super::on::On;
+use super::on::Anywhere;
 
 #[derive(Debug, clap::Args)]
 pub struct Retire {
     /// The workload, as <team>/<name>.
     pub workload: String,
     #[command(flatten)]
-    pub on: On,
+    pub at: Anywhere,
 }
 
 pub fn run(args: &Retire) -> anyhow::Result<ExitCode> {
     let workload = WorkloadRef::parse(&args.workload).map_err(|e| anyhow!("{e}"))?;
-    let session = args.on.session()?;
-    let record = session.record()?;
-    let change = tenir_api::actions::retire(&record, &session.login, &workload)?;
-    let said = Said::retire(&record, &workload);
-    println!("{}", session.open(change, &said)?);
-    Ok(ExitCode::SUCCESS)
+    let session = args.at.session()?;
+    let change = tenir_api::actions::retire(&session.record, &session.login, &workload)?;
+    let said = Said::retire(&session.record, &workload);
+    session.open(change, &said)
 }

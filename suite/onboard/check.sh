@@ -1669,7 +1669,7 @@ events = [{"reason": "Saved", "message": said.replace("{actor}", "notes--ab12").
            "series": {"lastObservedTime": "2026-12-18T10:07:00.000000Z"}}]
 json.dump({"items": events}, open(os.path.join(out, "events.json"), "w"))
 # crates/tenir/src/cmd/run.rs: what tenir run prints.
-runs_as = found("crates/tenir/src/cmd/run.rs", r'"(\{\} runs as \{\}; see it with tenir runs \{\})",')
+runs_as = found("crates/tenir/src/cmd/run.rs", r'"(\{\} runs as \{\}; see it with tenir runs \{\})\{\}",')
 write("run.txt", runs_as.replace("{}", "growth/caller", 1).replace("{}", "caller-manual-x7k2p", 1).replace("{}", "growth/caller", 1) + "\n")
 # Tenir's card with its drafted file, as the product's own test of the card
 # writes one (crates/tenir-keeper/src/snapshots/tenir_keeper__draft__tests__the_card.snap),

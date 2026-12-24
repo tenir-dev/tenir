@@ -71,7 +71,7 @@ pub fn hold_kept(state: Option<&State>) {
             }
         }
     }
-    if let Ok(Some(sign_in)) = crate::cmd::login::load() {
+    for sign_in in crate::cmd::login::all().unwrap_or_default() {
         hold("token", &sign_in.token);
         if let Some(refresh) = &sign_in.refresh_token {
             hold("refresh-token", refresh);

@@ -36,6 +36,7 @@ use tenir_packs::{Finding, Index, Observations, Pack, Status, evaluate, platform
 use tenir_record::Name;
 use tenir_record::charter::{Charter, DRAFT, DatabaseVolume, SnapshotStorage, WorkloadType};
 
+use super::exit::OrUnread as _;
 use super::snapshot_storage::SnapshotStorageArgs;
 
 #[derive(Debug, clap::Args)]
@@ -265,9 +266,13 @@ struct Component {
     ready: usize,
 }
 
-/// Exits with 0 when nothing is not met, 1 when something is, and 2 when the
-/// cluster or the observations cannot be read.
+/// Exits with 0 when nothing is not met, 1 when something is, and 66 when
+/// the cluster or the observations cannot be read.
 pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
+    verdict(args).or_unread()
+}
+
+fn verdict(args: &Preflight) -> anyhow::Result<ExitCode> {
     let charter = args.charter.as_deref().map(read_charter).transpose()?;
     let volume = match &charter {
         Some(charter) => charter.database_volume.clone(),
@@ -328,7 +333,7 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
         print!("{}", text(&report));
     }
     Ok(if report.summary.not_met > 0 {
-        ExitCode::from(1)
+        ExitCode::from(super::exit::FAILED)
     } else {
         ExitCode::SUCCESS
     })

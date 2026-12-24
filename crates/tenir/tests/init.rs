@@ -451,7 +451,7 @@ fn init_refuses_bad_names_and_bot_ops() {
         ),
     ] {
         let out = init(repo.path(), &args);
-        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(stderr.contains(message), "{args:?}: {stderr}");
     }

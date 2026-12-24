@@ -41,6 +41,8 @@ pub(crate) use sample::append_here as sample_here;
 mod shown;
 mod state;
 
+pub(crate) use state::{KnownState, known_states, private_dir};
+
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -108,9 +110,10 @@ pub struct Options {
     /// repositories, your account first.
     #[arg(long, global = true)]
     pub owner: Option<String>,
-    /// The record repository's name. Default: `tenir-record`.
-    #[arg(long, global = true)]
-    pub repository: Option<String>,
+    /// The record repository on GitHub, which onboarding makes: its name, or
+    /// its owner and its name. Default: `tenir-record`.
+    #[arg(long, global = true, value_name = "OWNER/NAME", alias = "repository")]
+    pub record: Option<String>,
     /// The first team, which the sample task is for. Default: `growth`.
     #[arg(long, global = true)]
     pub team: Option<String>,
@@ -258,11 +261,37 @@ pub struct Options {
     pub github: String,
     /// Run the steps up to this one, and stop once it is done, such as
     /// `record`.
-    #[arg(long, global = true, value_name = "STEP")]
-    pub until: Option<String>,
+    #[arg(long, global = true, value_name = "STEP", alias = "until")]
+    pub stop_after: Option<String>,
     /// Print JSON.
     #[arg(long, global = true)]
     pub json: bool,
+}
+
+impl Options {
+    /// The options with the owner that `--record` names beside the record's
+    /// name in its own place.
+    fn with_owner_apart(&self) -> anyhow::Result<Self> {
+        let mut options = self.clone();
+        let Some(given) = &self.record else {
+            return Ok(options);
+        };
+        if !given.contains('/') {
+            return Ok(options);
+        }
+        let whole = crate::cmd::on::repository(given)?;
+        let (owner, name) = whole.split_once('/').unwrap_or_default();
+        if let Some(other) = self
+            .owner
+            .as_ref()
+            .filter(|o| !o.eq_ignore_ascii_case(owner))
+        {
+            bail!("--record {given} names the owner {owner}, and --owner names {other}");
+        }
+        options.owner = Some(owner.to_owned());
+        options.record = Some(name.to_owned());
+        Ok(options)
+    }
 }
 
 /// Exits with 0 once done, 1 when something failed, and 2 when it waits on
@@ -277,16 +306,23 @@ pub fn run(args: &Onboard) -> anyhow::Result<ExitCode> {
         .enable_all()
         .build()
         .context("starting the async runtime")?;
+    let options = match args.options.with_owner_apart() {
+        Ok(options) => options,
+        Err(e) => {
+            tell_error(&format!("{e:#}"));
+            return Ok(failed());
+        }
+    };
     let ran = match args.command {
-        Some(Command::Discover) => runtime.block_on(discover(&args.options)),
-        Some(Command::Down) => runtime.block_on(down::down(&args.options)),
-        Some(Command::Next) => runtime.block_on(next::next(&args.options)),
-        Some(Command::Status) => runtime.block_on(next::status(&args.options)),
+        Some(Command::Discover) => runtime.block_on(discover(&options)),
+        Some(Command::Down) => runtime.block_on(down::down(&options)),
+        Some(Command::Next) => runtime.block_on(next::next(&options)),
+        Some(Command::Status) => runtime.block_on(next::status(&options)),
         Some(Command::Guide) => {
             guide::print();
             Ok(ExitCode::SUCCESS)
         }
-        None => runtime.block_on(go(&args.options)),
+        None => runtime.block_on(go(&options)),
     };
     Ok(ran.unwrap_or_else(|e| {
         tell_error(&format!("{e:#}"));
@@ -301,12 +337,26 @@ fn tell_error(why: &str) {
 
 /// Something failed.
 fn failed() -> ExitCode {
-    ExitCode::from(1)
+    ExitCode::from(super::exit::FAILED)
 }
 
 /// The run waits on the person: an answer, a click, or a fix of theirs.
 fn waits() -> ExitCode {
-    ExitCode::from(2)
+    ExitCode::from(super::exit::WAITS)
+}
+
+/// The command that goes on with this onboarding: it names the cluster on a
+/// machine that has onboarded another.
+fn again(resolved: &Resolved) -> String {
+    let another = resolved
+        .store
+        .clusters()
+        .is_ok_and(|all| all.iter().any(|c| *c != resolved.cluster));
+    if another {
+        format!("tenir onboard --cluster {}", resolved.cluster)
+    } else {
+        "tenir onboard".to_owned()
+    }
 }
 
 /// What the person chose, the state, and where it is kept.
@@ -462,8 +512,8 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
     if let Some(owner) = &options.owner {
         Login::parse(owner).map_err(|e| anyhow::anyhow!("--owner: {e}"))?;
     }
-    if let Some(repository) = &options.repository {
-        repository_name(repository).context("--repository")?;
+    if let Some(repository) = &options.record {
+        repository_name(repository).context("--record")?;
     }
     if let Some(registry) = &options.registry {
         RegistryPath::parse(registry).map_err(|e| anyhow::anyhow!("--registry: {e}"))?;
@@ -478,14 +528,7 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
         (Some(cluster), _) => (cluster.clone(), Vec::new()),
         (None, []) => (plan::DEFAULT_CLUSTER.to_owned(), Vec::new()),
         (None, [one]) => (one.clone(), Vec::new()),
-        (None, many) => {
-            let cluster = if many.iter().any(|c| c == plan::DEFAULT_CLUSTER) {
-                plan::DEFAULT_CLUSTER.to_owned()
-            } else {
-                many[0].clone()
-            };
-            (cluster, many.to_vec())
-        }
+        (None, many) => (goes_on(&store, many)?, many.to_vec()),
     };
     let mut state = store.load(&cluster)?;
     // The secrets kept beside the state, hidden from here on in all that is shown.
@@ -555,7 +598,7 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
         others,
         owner: options.owner.clone().or(kept.owner),
         repository: options
-            .repository
+            .record
             .clone()
             .or(kept.repository)
             .unwrap_or_else(|| plan::DEFAULT_REPOSITORY.to_owned()),
@@ -583,6 +626,34 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
         registry_endpoint,
         state,
     })
+}
+
+/// Which of several onboardings a run without `--cluster` goes on with: the
+/// only one that has steps left, else the cluster that a command goes to
+/// when it names none.
+fn goes_on(store: &Store, many: &[String]) -> anyhow::Result<String> {
+    let mut left = many.iter().filter(|cluster| {
+        // One that cannot be read says so once it is named.
+        store
+            .load(cluster)
+            .ok()
+            .flatten()
+            .is_some_and(|state| state.taken_off.is_none() && !state.is_done(StepId::Kept))
+    });
+    if let (Some(one), None) = (left.next(), left.next()) {
+        return Ok(one.clone());
+    }
+    let clusters = super::known::Clusters::read()?;
+    let current = clusters.current().and_then(|c| c.cluster.clone());
+    Ok(current
+        .filter(|c| many.contains(c))
+        .or_else(|| {
+            many.iter()
+                .find(|c| *c == plan::DEFAULT_CLUSTER)
+                .or(many.first())
+                .cloned()
+        })
+        .unwrap_or_else(|| plan::DEFAULT_CLUSTER.to_owned()))
 }
 
 /// A repository's name as GitHub allows it.
@@ -613,8 +684,8 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
         ),
         (
             StepId::Repository,
-            "--repository",
-            options.repository.as_ref(),
+            "--record",
+            options.record.as_ref(),
             state.chosen.repository.clone(),
             StepId::Record,
         ),
@@ -665,14 +736,15 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
     if context_given {
         if state.is_done(StepId::Install) {
             bail!(
-                "--context {}: Tenir is installed on {} through the context {}; tenir onboard down removes it, to install it through another",
+                "--context {}: Tenir is installed on {} through the context {}; to install it through another, take it off first: tenir onboard down --cluster {}. Another cluster has a name of its own: tenir onboard --cluster <name> --context <context>",
                 options
                     .context
                     .as_deref()
                     .or(state.chosen.context.as_deref())
                     .unwrap_or_default(),
                 state.cluster,
-                state.chosen.context.as_deref().unwrap_or_default()
+                state.chosen.context.as_deref().unwrap_or_default(),
+                state.cluster
             );
         }
         state.undo(StepId::Cluster);
@@ -831,7 +903,7 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
             "cluster.onboarding",
             Probe::Cluster,
             format!(
-                "Onboardings under way on this machine: {}. This reads {}.",
+                "The clusters onboarded on this machine: {}. This reads {}.",
                 resolved.others.join(", "),
                 resolved.cluster
             ),
@@ -862,6 +934,7 @@ fn chosen(resolved: &Resolved, observed: &Observed) -> Chosen {
             .or_else(|| observed.github.owner.clone()),
         repository: resolved.repository.clone(),
         cluster: resolved.cluster.clone(),
+        again: again(resolved),
         team: resolved.team.clone(),
         context: resolved
             .context
@@ -1129,6 +1202,7 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
     let env = run::Env {
         yes: options.yes,
         approve: options.approve.clone(),
+        again: plan.chosen.again.clone(),
         interactive: !json && std::io::IsTerminal::is_terminal(&std::io::stdin()),
         store: &resolved.store,
         api: options.api.clone(),
@@ -1137,12 +1211,12 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
         tell: &tell,
         say: &say,
     };
-    let until = match &options.until {
+    let until = match &options.stop_after {
         Some(name) => Some(
             StepId::ALL
                 .into_iter()
                 .find(|id| id.name() == name)
-                .ok_or_else(|| anyhow::anyhow!("--until {name}: no step has that name"))?,
+                .ok_or_else(|| anyhow::anyhow!("--stop-after {name}: no step has that name"))?,
         ),
         None => None,
     };
@@ -1219,16 +1293,22 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
     if json {
         print(&format!("{}\n", serde_json::to_string_pretty(&ran)?));
     } else {
+        let again = again(&resolved);
         match &ran.stopped {
             None if until.is_some() => {
                 let _ = writeln!(
                     out,
-                    "Done up to the step {}, as asked. tenir onboard goes on from there.",
-                    options.until.as_deref().unwrap_or_default()
+                    "Done up to the step {}, as asked. {again} goes on from there.",
+                    options.stop_after.as_deref().unwrap_or_default()
                 );
             }
             None => {
                 let _ = writeln!(out, "Every step is done.");
+                if let Some(beside) = super::known::beside(&resolved.cluster)? {
+                    for line in beside.lines() {
+                        let _ = writeln!(out, "{line}");
+                    }
+                }
             }
             Some(stopped) => {
                 let _ = writeln!(
@@ -1244,7 +1324,7 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
                 } else if stopped.reason == "failed" {
                     let _ = writeln!(
                         out,
-                        "  It failed, with the error above. Once that is fixed, run tenir onboard again."
+                        "  It failed, with the error above. Once that is fixed, run {again} again."
                     );
                 } else {
                     let _ = writeln!(out, "  It waits on you: {}.", stopped.why);
@@ -1255,11 +1335,11 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
                             let _ = writeln!(out, "    fix: {fix}");
                         }
                     }
-                    let _ = writeln!(out, "  Then run tenir onboard again.");
+                    let _ = writeln!(out, "  Then run {again} again.");
                 }
                 let _ = writeln!(
                     out,
-                    "The steps done are kept in {}; tenir onboard goes on from there.",
+                    "The steps done are kept in {}; {again} goes on from there.",
                     ran.state.path
                 );
             }

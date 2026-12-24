@@ -339,6 +339,6 @@ fn the_snapshot_settings_are_confirmed_and_no_store_is_judged() {
 #[test]
 fn unreadable_observations_exit_with_2() {
     let output = preflight(&json!({ "collection": "nothing" }), false);
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(66));
     assert!(String::from_utf8_lossy(&output.stderr).contains("reading observations"));
 }

@@ -204,6 +204,9 @@ pub struct Env<'a> {
     pub yes: bool,
     /// `--approve`: the approvals the person gave beforehand.
     pub approve: Vec<Approval>,
+    /// The command that goes on with this onboarding, for the lines that
+    /// name it.
+    pub again: String,
     /// Whether a question can be asked at a prompt.
     pub interactive: bool,
     pub store: &'a Store,
@@ -246,7 +249,8 @@ impl Env<'_> {
         };
         if !yes {
             return Ok(Some(format!(
-                "it asks first: {question} Run tenir onboard --yes once you agree"
+                "it asks first: {question} Run {} --yes once you agree",
+                self.again
             )));
         }
         let now = Some(jiff::Timestamp::now());
@@ -283,10 +287,12 @@ impl Env<'_> {
         let about = about.join(" ");
         Ok(Some(match what {
             Some(what) => format!(
-                "{about} It asks first: {question} Run tenir onboard --approve {what} once you agree, or approve it on GitHub yourself"
+                "{about} It asks first: {question} Run {} --approve {what} once you agree, or approve it on GitHub yourself",
+                self.again
             ),
             None => format!(
-                "{about} It is asked at a prompt alone: {question} Run tenir onboard in a terminal, or approve it on GitHub yourself"
+                "{about} It is asked at a prompt alone: {question} Run {} in a terminal, or approve it on GitHub yourself",
+                self.again
             ),
         }))
     }
@@ -324,10 +330,10 @@ impl Steps for Release<'_> {
             StepId::Owner => match &chosen.owner {
                 Some(owner) => state.chosen.owner = Some(owner.clone()),
                 None => {
-                    return Ok(Outcome::Waits(
-                        "GitHub could not be read, so there is no owner to choose: run tenir onboard discover"
-                            .to_owned(),
-                    ));
+                    return Ok(Outcome::Waits(format!(
+                        "GitHub could not be read, so there is no owner to choose: run {} discover",
+                        self.env.again
+                    )));
                 }
             },
             StepId::Repository => state.chosen.repository = Some(chosen.repository.clone()),
@@ -420,7 +426,7 @@ impl<'a> Release<'a> {
                     signed_in: None,
                     error: None,
                 },
-                keep_sign_in: Box::new(crate::cmd::login::save),
+                keep_sign_in: Box::new(crate::cmd::login::save_from_onboarding),
             })
             .await?;
             state.apps.port = Some(listener.port());
@@ -520,10 +526,10 @@ impl<'a> Release<'a> {
     async fn record(&self, state: &mut State) -> anyhow::Result<Outcome> {
         let chosen = &self.plan.chosen;
         let Some(owner) = chosen.owner.clone() else {
-            return Ok(Outcome::Waits(
-                "GitHub could not be read, so there is no owner: run tenir onboard discover"
-                    .to_owned(),
-            ));
+            return Ok(Outcome::Waits(format!(
+                "GitHub could not be read, so there is no owner: run {} discover",
+                self.env.again
+            )));
         };
         let (Some(context), Some(registry)) =
             (state.chosen.context.clone(), state.chosen.registry.clone())
@@ -784,6 +790,7 @@ impl<'a> Release<'a> {
         };
         let (note, keeper) = super::install::make(&inputs).await?;
         state.keeper = Some(keeper);
+        state.taken_off = None;
         Ok(Outcome::Done(Some(note)))
     }
 
@@ -797,19 +804,24 @@ impl<'a> Release<'a> {
         ) else {
             anyhow::bail!("the record repository and the two apps are not made yet");
         };
-        let path = crate::cmd::login::save_context(&crate::cmd::login::Context {
-            record: Some(record.repository.clone()),
-            client_id: Some(tenir.client_id.clone()),
-            client_secret_file: tenir.client_secret_file.clone(),
-            verify_app: Some(verify.id),
-            keeper: state.keeper.clone(),
-        })?;
+        let whose = crate::cmd::login::Whose::of_onboarding(&state.cluster, &tenir.client_id)?;
+        let sign_in = whose.load()?;
+        let made = state
+            .context()
+            .ok_or_else(|| anyhow::anyhow!("the record and the two apps are not made yet"))?;
+        let path = match crate::cmd::known::onboarded(&made)? {
+            None => crate::cmd::login::context_path()?,
+            Some(beside) => {
+                for line in beside.lines() {
+                    (self.env.tell)(&line);
+                }
+                self.env.store.path(&state.cluster)
+            }
+        };
         // Anyone else signs in with `tenir login`, whose device flow an app
         // made from a manifest has off: one box on the app's own page.
         let owner = record.repository.split('/').next().unwrap_or_default();
-        let person = crate::cmd::login::load()?
-            .map(|s| s.login)
-            .unwrap_or_default();
+        let person = sign_in.map(|s| s.login).unwrap_or_default();
         let settings = if person.eq_ignore_ascii_case(owner) {
             format!("{}/settings/apps/{}", self.env.web, tenir.slug)
         } else {
@@ -836,14 +848,13 @@ impl<'a> Release<'a> {
 
     async fn sample(&self, state: &mut State) -> anyhow::Result<Outcome> {
         let chosen = &self.plan.chosen;
-        let (Some(record), Some(registry), Some(verify)) = (
+        let (Some(record), Some(registry), Some(verify), Some(tenir)) = (
             state.record.clone(),
             state.chosen.registry.clone(),
             state.apps.verify.clone(),
+            state.apps.tenir.clone(),
         ) else {
-            anyhow::bail!(
-                "the record repository, the registry and the app tenir-verify are not there yet"
-            );
+            anyhow::bail!("the record repository, the registry and the two apps are not there yet");
         };
         let Some(context) = state.chosen.context.clone() else {
             anyhow::bail!("preflight has not read the cluster {} yet", chosen.cluster);
@@ -872,6 +883,7 @@ impl<'a> Release<'a> {
             pull_secret: named.pull_secret.as_ref().map(tenir_record::Name::as_str),
             endpoints: &self.env.sample_endpoints,
             verify_app: verify.id,
+            whose: crate::cmd::login::Whose::of_onboarding(&state.cluster, &tenir.client_id)?,
             say: self.env.say,
         };
         Ok(Outcome::Done(Some(super::sample::make(&inputs).await?)))
@@ -1112,6 +1124,7 @@ mod tests {
             owner: Some("alice".into()),
             repository: plan::DEFAULT_REPOSITORY.into(),
             cluster: plan::DEFAULT_CLUSTER.into(),
+            again: "tenir onboard".into(),
             team: plan::DEFAULT_TEAM.into(),
             context: None,
             kubeconfig: None,
@@ -1136,6 +1149,7 @@ mod tests {
         Env {
             yes: false,
             approve: Vec::new(),
+            again: "tenir onboard".to_owned(),
             interactive: false,
             store,
             api: "http://127.0.0.1:9".to_owned(),

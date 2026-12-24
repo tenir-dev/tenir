@@ -283,8 +283,9 @@ impl<'a> Ctx<'a> {
         else {
             anyhow::bail!("the record repository and the two apps are not made yet");
         };
-        let sign_in = crate::cmd::login::identity().await?;
-        let github = super::gh::GitHub::signed_in(api, &sign_in).await?;
+        let whose = login::Whose::of_onboarding(&state.cluster, &tenir.client_id)?;
+        let sign_in = login::identity(&whose).await?;
+        let github = super::gh::GitHub::signed_in(api, &sign_in, &whose)?;
         Ok(Self {
             record: Record {
                 github: match waits {

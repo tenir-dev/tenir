@@ -58,15 +58,16 @@ impl Drop for Forward {
 }
 
 /// Opens a port-forward to `port` of the Service `namespace/service`, through
-/// the context `context` of the person's kubeconfig, `$KUBECONFIG` or
+/// the context `context` of `kubeconfig`, or of `$KUBECONFIG` or
 /// `~/.kube/config` as kubectl reads them.
 pub async fn open(
+    kubeconfig: Option<&std::path::Path>,
     context: &str,
     namespace: &str,
     service: &str,
     port: u16,
 ) -> anyhow::Result<Forward> {
-    let (client, _) = super::apply::client(None, context).await?;
+    let (client, _) = super::apply::client(kubeconfig, context).await?;
     open_with(client, namespace, service, port).await
 }
 
@@ -392,9 +393,15 @@ mod tests {
         let (context, rest) = given.split_once('/').expect("a context");
         let (namespace, rest) = rest.split_once('/').expect("a namespace");
         let (service, port) = rest.split_once(':').expect("a port");
-        let forward = open(context, namespace, service, port.parse().expect("a port"))
-            .await
-            .expect("a forward");
+        let forward = open(
+            None,
+            context,
+            namespace,
+            service,
+            port.parse().expect("a port"),
+        )
+        .await
+        .expect("a forward");
         // The Service's own answer, not where it sends to: Argo CD's server,
         // for one, answers plain HTTP with a redirect to HTTPS.
         let client = reqwest::Client::builder()

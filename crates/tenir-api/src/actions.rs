@@ -394,6 +394,31 @@ pub struct PinTo {
     pub reason: Option<String>,
 }
 
+impl PinTo {
+    /// Where it keeps the component: "at 1.4 until 2027-01-31".
+    pub fn at(&self) -> String {
+        pinned_at(&self.version, self.until.as_deref())
+    }
+}
+
+fn pinned_at(version: &str, until: Option<&str>) -> String {
+    match until {
+        Some(until) => format!("at {version} until {until}"),
+        None => format!("at {version}"),
+    }
+}
+
+/// Where a charter's text pins a component, in the same words.
+pub(crate) fn pinned(text: &str, component: &str) -> Option<String> {
+    let charter = parsed(text).ok()?;
+    let pin = charter
+        .pins
+        .iter()
+        .find(|p| p.component.as_str() == component)?;
+    let until = pin.until.as_ref().map(ToString::to_string);
+    Some(pinned_at(&pin.version, until.as_deref()))
+}
+
 fn parsed(text: &str) -> anyhow::Result<Charter> {
     from_yaml(text).map_err(|errors| {
         let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
@@ -419,14 +444,12 @@ pub fn with_state(text: &str, state: &str) -> anyhow::Result<String> {
 /// The charter's text with a pin for the component added.
 pub fn with_pin(text: &str, pin: &PinTo) -> anyhow::Result<String> {
     let charter: Charter = parsed(text)?;
-    if charter
-        .pins
-        .iter()
-        .any(|p| p.component.as_str() == pin.component)
-    {
+    if let Some(at) = pinned(text, &pin.component) {
         bail!(
-            "{} is pinned already; release that pin in the charter first",
-            pin.component
+            "{} is pinned {at}, not {}: change or delete that pin in charter/{}.yaml first",
+            pin.component,
+            pin.at(),
+            charter.cluster
         );
     }
     let mut fields = vec![
@@ -461,16 +484,43 @@ fn own_branch(kind: &str) -> String {
     format!("{kind}/{:x}{:08x}", at.as_secs(), at.subsec_nanos())
 }
 
-/// A change to the cluster's charter, which only ops make.
+/// What a person's change to a charter comes to.
+#[derive(Debug, Clone)]
+pub enum Edit {
+    /// The record says so already, in these words: nothing is opened.
+    Already(String),
+    /// The pull request that makes it so.
+    Change(NewChange),
+}
+
+impl Edit {
+    /// The pull request, for a caller that knows the record does not say so
+    /// yet.
+    pub fn change(self) -> anyhow::Result<NewChange> {
+        match self {
+            Self::Change(change) => Ok(change),
+            Self::Already(so) => bail!(so),
+        }
+    }
+}
+
+/// A change to the cluster's charter, which only ops make. `kind` starts the
+/// branch, which carries the person's name: who asks for the same again,
+/// while the first request waits, meets that one. `already` says, from the
+/// charter on main, that it is so already.
 fn charter_change(
     record: &Snapshot,
     login: &Login,
-    branch: &str,
+    kind: &str,
     title: String,
-    edit: &dyn Fn(&str) -> anyhow::Result<String>,
-) -> anyhow::Result<NewChange> {
+    already: impl Fn(&Charter) -> Option<String>,
+    edit: impl Fn(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<Edit> {
     let charter = charter(record)?;
     may(charter, &Crew::Ops, login, &title.to_lowercase())?;
+    if let Some(so) = already(charter) {
+        return Ok(Edit::Already(so));
+    }
     let path = format!("charter/{}.yaml", charter.cluster);
     let text = record
         .files
@@ -478,50 +528,69 @@ fn charter_change(
         .with_context(|| format!("{path} is not on main"))?;
     let changed = edit(&String::from_utf8_lossy(text))?;
     parsed(&changed)?;
-    Ok(NewChange {
-        branch: own_branch(&format!("{branch}/{login}")),
+    Ok(Edit::Change(NewChange {
+        branch: format!("{kind}/{login}"),
         title: title.clone(),
         body: format!(
             "{login} changes the charter of {}: {title}.",
             charter.cluster
         ),
         files: [(path, Some(changed.into_bytes()))].into(),
-    })
+    }))
 }
 
 /// Pin a component at a version.
-pub fn pin(record: &Snapshot, login: &Login, pin: &PinTo) -> anyhow::Result<NewChange> {
-    let until = pin
-        .until
-        .as_ref()
-        .map(|u| format!(" until {u}"))
-        .unwrap_or_default();
+pub fn pin(record: &Snapshot, login: &Login, pin: &PinTo) -> anyhow::Result<Edit> {
+    let cluster = &charter(record)?.cluster;
+    let already = |charter: &Charter| {
+        let there = charter
+            .pins
+            .iter()
+            .find(|p| p.component.as_str() == pin.component)?;
+        let until = there.until.as_ref().map(ToString::to_string);
+        (there.version == pin.version && until == pin.until)
+            .then(|| format!("{} is pinned {} already.", pin.component, pin.at()))
+    };
     charter_change(
         record,
         login,
-        &format!("pin/{}", pin.component),
-        format!("Pin {} at {}{until}", pin.component, pin.version),
-        &|text| with_pin(text, pin),
+        &format!("pin/{cluster}/{}", pin.component),
+        format!("Pin {} {}", pin.component, pin.at()),
+        already,
+        |text| with_pin(text, pin),
     )
 }
 
 /// Hold the cluster: Tenir makes no change until it is released.
-pub fn hold(record: &Snapshot, login: &Login) -> anyhow::Result<NewChange> {
-    let cluster = charter(record)?.cluster.clone();
-    charter_change(record, login, "hold", format!("Hold {cluster}"), &|text| {
-        with_state(text, "held")
-    })
-}
-
-/// Release a held cluster.
-pub fn release(record: &Snapshot, login: &Login) -> anyhow::Result<NewChange> {
-    let cluster = charter(record)?.cluster.clone();
+pub fn hold(record: &Snapshot, login: &Login) -> anyhow::Result<Edit> {
+    let cluster = &charter(record)?.cluster;
     charter_change(
         record,
         login,
-        "release",
+        &format!("hold/{cluster}"),
+        format!("Hold {cluster}"),
+        |charter| {
+            charter
+                .is_held()
+                .then(|| format!("Tenir is held on {cluster} already."))
+        },
+        |text| with_state(text, "held"),
+    )
+}
+
+/// Release a held cluster.
+pub fn release(record: &Snapshot, login: &Login) -> anyhow::Result<Edit> {
+    let cluster = &charter(record)?.cluster;
+    charter_change(
+        record,
+        login,
+        &format!("release/{cluster}"),
         format!("Release {cluster}"),
-        &|text| with_state(text, "active"),
+        |charter| {
+            (!charter.is_held())
+                .then(|| format!("Tenir is not held on {cluster}, so there is nothing to release."))
+        },
+        |text| with_state(text, "active"),
     )
 }
 

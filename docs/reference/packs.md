@@ -927,7 +927,7 @@ This applies to `{{ images.<name> }}` in templates, to the images the renderer p
 Copying the images in is your step, not Tenir's, and they must be in the mirror before the components that use them are built. `tenir render --copies` prints the copies a cluster's components need, as `from to` on each line:
 
 ```bash
-tenir render --repo . --cluster lab --copies
+tenir render --dir . --cluster lab --copies
 ```
 
 `tenir copy-images --to <mirror>` copies every image the release runs, Tenir's own included, with your Docker credentials, by digest; a second run copies nothing. Any other tool that copies by digest does the same. Before an upgrade, the keeper opens no move of a component until the mirror holds every image the plan pins, and `tenir status` names those missing. Without a mirror, the keeper waits for no copy. [How the upstream projects behave](upstream.md#private-images-on-kind) says why, on kind, the mirror must be one that workers can read without signing in.

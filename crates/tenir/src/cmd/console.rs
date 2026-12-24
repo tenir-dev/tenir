@@ -41,8 +41,13 @@ pub struct Console {
     pub cluster: String,
     /// The record repository, such as `https://github.com/acme/record`.
     /// Only a person who can read it gets a session.
-    #[arg(long, env = "TENIR_REPOSITORY")]
-    pub repository: String,
+    #[arg(
+        long,
+        value_name = "URL",
+        alias = "repository",
+        env = "TENIR_REPOSITORY"
+    )]
+    pub record: String,
     /// The keeper, inside the cluster.
     #[arg(long, env = "TENIR_KEEPER", default_value = "http://tenir-keeper:8080")]
     pub keeper: String,
@@ -96,8 +101,8 @@ fn secret(dir: &Path, file: &str, variable: &str) -> anyhow::Result<Option<Secre
 pub fn run(args: &Console) -> anyhow::Result<ExitCode> {
     let address = ConsoleAddress::parse(&args.address)
         .map_err(|e| anyhow::anyhow!("TENIR_CONSOLE_ADDRESS: {e}"))?;
-    let repository = Repository::parse(&args.repository)
-        .map_err(|e| anyhow::anyhow!("TENIR_REPOSITORY: {e}"))?;
+    let repository =
+        Repository::parse(&args.record).map_err(|e| anyhow::anyhow!("TENIR_REPOSITORY: {e}"))?;
     let Some(client_secret) = secret(&args.tokens, "client-secret", "TENIR_CONSOLE_CLIENT_SECRET")?
     else {
         bail!(

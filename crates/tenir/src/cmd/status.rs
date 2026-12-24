@@ -19,59 +19,45 @@ use tenir_keeper::runs::RunSummary;
 use tenir_keeper::state::{BuildWaits, ComponentView, WorkloadState, WorkloadView};
 use tenir_record::values::WorkloadRef;
 
+use super::reach::At;
+
 #[derive(Debug, clap::Args)]
 pub struct Status {
     /// The workload, as <team>/<name>. Without it, the platform.
     pub workload: Option<String>,
-    /// The keeper's address, through a port-forward. Without it, the keeper
-    /// that `tenir onboard` keeps beside the sign-in, reached through a
-    /// port-forward of its own, else http://127.0.0.1:8080.
-    #[arg(long, env = "TENIR_KEEPER")]
-    pub keeper: Option<String>,
+    #[command(flatten)]
+    pub at: At,
     /// Print the keeper's answer as JSON.
     #[arg(long)]
     pub json: bool,
 }
 
 pub fn run(args: &Status) -> anyhow::Result<ExitCode> {
-    let keeper = super::login::keeper(args.keeper.as_deref())?;
+    let meant = args.at.meant()?;
     let at = match &args.workload {
         Some(workload) => {
             let w = WorkloadRef::parse(workload).map_err(|e| anyhow!("{e}"))?;
-            format!("/workloads/{}/{}", w.team, w.name)
+            Some(format!("/workloads/{}/{}", w.team, w.name))
         }
-        None => "/status".to_owned(),
+        None => None,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("starting the async runtime")?;
-    let (status, body, platform_too): (reqwest::StatusCode, Value, Value) =
-        runtime.block_on(async {
-            // The port-forward, when there is one, stays open until the answer
-            // is read.
-            let reached = super::login::reach(&keeper).await?;
-            let url = format!("{}{at}", reached.address().trim_end_matches('/'));
-            let answer = reqwest::Client::new()
-                .get(&url)
-                .send()
-                .await
-                .with_context(|| super::login::unreached(&keeper, &reached))?;
-            let status = answer.status();
-            let body: Value = answer.json().await.unwrap_or(Value::Null);
-            // A workload's answer names its open decisions without their
-            // options: those are in the platform's.
-            let asks = !args.json
-                && body["workload"]["decisions"]
-                    .as_array()
-                    .is_some_and(|d| !d.is_empty());
-            let platform = if asks {
-                options_of(reached.address()).await
-            } else {
-                Value::Null
-            };
-            anyhow::Ok((status, body, platform))
-        })?;
+    // The port-forward, when there is one, stays open until the answer is
+    // read.
+    let (asked, status, body) = runtime.block_on(async {
+        let asked = meant.reach().await?;
+        let (status, body) = match &at {
+            None if !asked.report.is_null() => (reqwest::StatusCode::OK, asked.report.clone()),
+            _ => {
+                let at = at.as_deref().unwrap_or("/status");
+                asked.ask(reqwest::Method::GET, at).await?
+            }
+        };
+        anyhow::Ok((asked, status, body))
+    })?;
     if !status.is_success() {
         let why = body["error"].as_str().unwrap_or("no reason given");
         return Err(anyhow!("the keeper refused it ({status}): {why}"));
@@ -80,24 +66,19 @@ pub fn run(args: &Status) -> anyhow::Result<ExitCode> {
         println!("{}", serde_json::to_string_pretty(&body)?);
         return Ok(ExitCode::SUCCESS);
     }
-    print!(
-        "{}",
-        match &args.workload {
-            Some(_) => workload(&body, &platform_too)?,
-            None => platform(&body)?,
+    let flag = super::known::flag_for(asked.cluster.as_deref());
+    match &args.workload {
+        // A workload's answer names its open decisions without their
+        // options: those are in the platform's.
+        Some(_) => {
+            let text = workload(&body, &asked.report, &flag)?;
+            // Its first line stays the state, for whoever reads that alone.
+            let (state, rest) = text.split_once('\n').unwrap_or((&text, ""));
+            print!("{state}\nOn {}.\n{rest}", asked.on());
         }
-    );
-    Ok(ExitCode::SUCCESS)
-}
-
-/// The keeper's report on the platform, for its decisions' options. Without
-/// it, the status names the command and where the options are.
-async fn options_of(address: &str) -> Value {
-    let url = format!("{}/status", address.trim_end_matches('/'));
-    match reqwest::Client::new().get(&url).send().await {
-        Ok(answer) => answer.json().await.unwrap_or(Value::Null),
-        Err(_) => Value::Null,
+        None => print!("{}", platform(&body, &flag)?),
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// A time to the second: the keeper's clock gives it with nine decimals.
@@ -109,18 +90,19 @@ fn to_the_second(at: &str) -> String {
 }
 
 /// A decision's options, each with the command that takes it under it. An
-/// option reads `<option>: <what it does> (<what it costs>)`.
-fn options(out: &mut String, id: &str, options: &[String]) {
+/// option reads `<option>: <what it does> (<what it costs>)`. `flag` names
+/// the cluster in a command that would go to another one without it.
+fn options(out: &mut String, id: &str, options: &[String], flag: &str) {
     for option in options {
         let _ = writeln!(out, "    {option}");
         if let Some((name, _)) = option.split_once(':') {
-            let _ = writeln!(out, "      tenir decide {id} {name}");
+            let _ = writeln!(out, "      tenir decide {id} {name}{flag}");
         }
     }
     if options.is_empty() {
         let _ = writeln!(
             out,
-            "    Answer it: tenir decide {id} <option>. `tenir status` lists its options."
+            "    Answer it: tenir decide {id} <option>{flag}. `tenir status{flag}` lists its options."
         );
     }
 }
@@ -291,7 +273,7 @@ fn unjudged_lines(unjudged: &[(u64, bool, String)]) -> Vec<String> {
 }
 
 /// Rows in columns as wide as their widest cell, with two spaces between.
-fn table(out: &mut String, rows: &[Vec<String>]) {
+pub(super) fn table(out: &mut String, rows: &[Vec<String>]) {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let widths: Vec<usize> = (0..columns)
         .map(|c| {
@@ -316,7 +298,7 @@ fn table(out: &mut String, rows: &[Vec<String>]) {
 }
 
 /// The platform, from the keeper's report.
-pub fn platform(report: &Value) -> anyhow::Result<String> {
+pub fn platform(report: &Value, flag: &str) -> anyhow::Result<String> {
     let components: Vec<ComponentView> =
         serde_json::from_value(report["components"].clone()).unwrap_or_default();
     let workloads: Vec<WorkloadView> =
@@ -447,7 +429,7 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
                             "    An answer waits in #{number}. It counts once #{number} is merged; to give another, close #{number} first."
                         );
                     }
-                    options(&mut out, id, choices);
+                    options(&mut out, id, choices, flag);
                     let _ = writeln!(out, "    Until it is answered: {fallback}");
                 }
             }
@@ -491,7 +473,7 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
 
 /// One workload, from the keeper's answer, and its decisions' options from
 /// the platform's report.
-pub fn workload(body: &Value, platform: &Value) -> anyhow::Result<String> {
+pub fn workload(body: &Value, platform: &Value, flag: &str) -> anyhow::Result<String> {
     let view: WorkloadView =
         serde_json::from_value(body["workload"].clone()).context("the keeper's answer")?;
     let mut out = String::new();
@@ -588,7 +570,7 @@ pub fn workload(body: &Value, platform: &Value) -> anyhow::Result<String> {
             Item::Choice { id, options, .. } if *id == d.id => Some(options.as_slice()),
             _ => None,
         });
-        options(&mut out, &d.id, choices.unwrap_or_default());
+        options(&mut out, &d.id, choices.unwrap_or_default(), flag);
         let _ = writeln!(out, "    Until it is answered: {}", d.fallback);
     }
     Ok(out)
@@ -617,7 +599,7 @@ mod tests {
     /// says until when, under its first line; otherwise it says nothing of it.
     #[test]
     fn the_wait_for_github_s_reset_is_named() {
-        let out = platform(&report(Some("2026-11-30T10:37:12Z"))).unwrap();
+        let out = platform(&report(Some("2026-11-30T10:37:12Z")), "").unwrap();
         assert_eq!(
             out.lines().nth(1),
             Some(
@@ -625,7 +607,7 @@ mod tests {
             ),
             "{out}"
         );
-        assert!(!platform(&report(None)).unwrap().contains("rate limit"));
+        assert!(!platform(&report(None), "").unwrap().contains("rate limit"));
     }
 
     /// What a build waits for has a line of its own, under the first, which
@@ -642,7 +624,7 @@ mod tests {
             "toDo": "Its log says why: `kubectl -n ax-system logs ax-server-0 -c server --previous`",
             "cure": "mayPass",
         });
-        let out = platform(&report).unwrap();
+        let out = platform(&report, "").unwrap();
         assert_eq!(
             out.lines().take(2).collect::<Vec<_>>(),
             [
@@ -655,14 +637,14 @@ mod tests {
         report["workloads"] = json!([
             { "workload": "growth/echo", "state": "unmet", "because": "its scenarios failed" },
         ]);
-        let out = platform(&report).unwrap();
+        let out = platform(&report, "").unwrap();
         let lines: Vec<&str> = out.lines().take(3).collect();
         assert!(lines[1].starts_with("The build waits: "), "{out}");
         assert_eq!(lines[2], "1 workload is unmet.", "{out}");
         report.as_object_mut().unwrap().remove("workloads");
         report.as_object_mut().unwrap().remove("buildWaits");
         assert!(
-            platform(&report).unwrap().starts_with(
+            platform(&report, "").unwrap().starts_with(
                 "lab: Tenir 0.6.2, applying aba5d6d: ax-server: the same words; 3 ticks"
             )
         );
@@ -699,7 +681,7 @@ mod tests {
             change(199, "pending", None),
             change(200, "waits for approval from ops (avery)", Some(why)),
         ]);
-        let out = platform(&report).unwrap();
+        let out = platform(&report, "").unwrap();
         let lines: Vec<&str> = out.lines().take(3).collect();
         assert_eq!(
             lines,
@@ -718,7 +700,7 @@ mod tests {
         assert!(!out.contains("Approve #199"), "{out}");
         // A tick that read nothing knows nothing new of them.
         report["last"] = json!({ "status": "failed", "error": "no route to host" });
-        assert!(!platform(&report).unwrap().contains("#198"));
+        assert!(!platform(&report, "").unwrap().contains("#198"));
     }
 
     /// A workload kept with no run of its own names its proof among its
@@ -744,7 +726,7 @@ mod tests {
                 }],
             },
         });
-        let out = workload(&body, &Value::Null).unwrap();
+        let out = workload(&body, &Value::Null, "").unwrap();
         assert!(
             out.contains("  It has not run on its own yet. Its proof passed on 2026-11-30 at 09:29:21Z: says-its-goal, 2 of 2 runs.\n"),
             "{out}"
@@ -752,7 +734,7 @@ mod tests {
         let mut alone = body.clone();
         alone.as_object_mut().unwrap().remove("proof");
         assert!(
-            workload(&alone, &Value::Null)
+            workload(&alone, &Value::Null, "")
                 .unwrap()
                 .contains("  It has not run yet.\n")
         );
@@ -770,7 +752,7 @@ mod tests {
             { "number": 7, "title": "Build the platform on lab: done", "wayBack": tenir_keeper::branch::way_back(7) },
             { "title": "ax v1: the server step", "wayBack": tenir_keeper::branch::way_back_from_record("changelog/lab/install-ax-v1.yaml", None) },
         ]);
-        let out = platform(&report).unwrap();
+        let out = platform(&report, "").unwrap();
         let back = "#7 was closed without a merge. To let Tenir go on, reopen it. If GitHub cannot, because its branch was deleted, use \"Restore branch\" on the pull request first.";
         assert!(
             out.contains("declined: #7, Build the platform on lab: done; 3 ticks"),
@@ -783,7 +765,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            !platform(&super::tests::report(None))
+            !platform(&super::tests::report(None), "")
                 .unwrap()
                 .contains("Closed without")
         );
@@ -800,7 +782,7 @@ mod tests {
             if let Some(last) = last {
                 report["last"] = last;
             }
-            let out = platform(&report).unwrap();
+            let out = platform(&report, "").unwrap();
             out.lines().next().unwrap().to_owned()
         };
         let line = |number: Option<u64>, title: &str| json!({ "number": number, "title": title, "wayBack": "To let Tenir go on, reopen it." });
@@ -876,7 +858,7 @@ mod tests {
             "runs": [],
         });
         assert!(
-            workload(&body, &Value::Null).unwrap().ends_with(
+            workload(&body, &Value::Null, "").unwrap().ends_with(
                 "Open decisions\n  d-1 for ops, opened 2026-11-30T09:28:58Z\n    Raise it?\n    Answer it: tenir decide d-1 <option>. `tenir status` lists its options.\n    Until it is answered: Runs continue.\n"
             )
         );
