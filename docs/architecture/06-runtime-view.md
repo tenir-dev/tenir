@@ -76,7 +76,7 @@ Every change after the first build is a pull request for each step. A component 
 5. The keeper runs the step's checks and any action the step names, such as waiting for runs to end or wrapping images again, and records each check with its evidence in the changelog entry.
 6. If every check passed, the keeper opens the next step, or closes the change with the outcome `done`. When the plan has another change to start, such as the next component, the change closes in that change's first pull request; otherwise in a pull request of its own. If one failed, it undoes the step, as [below](#how-a-failed-step-is-undone).
 
-An approval starts no run of the gate, so once ops approve, the keeper asks the gate's workflow to judge the pull request again.
+An approval starts no run of the gate, so once ops approve, the keeper asks the gate's workflow to judge the pull request again. While a pull request has no verdict, the keeper also reads how the gate's run on it stands. It says so wherever the wait is shown, and asks for another run, ever more rarely, when one never started, broke off or was cancelled.
 
 ```mermaid
 sequenceDiagram

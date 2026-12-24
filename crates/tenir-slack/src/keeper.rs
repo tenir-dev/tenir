@@ -170,6 +170,21 @@ pub struct Standing {
     pub state: String,
     /// `passed`, `pending`, or what the gate said.
     pub gate: String,
+    /// While no verdict is coming: how the gate's run stands, and what
+    /// follows, in the keeper's words.
+    #[serde(default, rename = "gateRun")]
+    pub gate_run: Option<String>,
+}
+
+impl Standing {
+    /// That no verdict is coming for it as things are, with why. Of a run
+    /// that Tenir asked for again and that is under way, nothing is said.
+    pub fn not_judged(&self) -> Option<String> {
+        self.gate_run
+            .as_deref()
+            .filter(|why| !why.starts_with(tenir_chat::words::ASKED_AGAIN))
+            .map(|why| tenir_chat::words::not_judged(&[self.number], self.gate != "pending", why))
+    }
 }
 
 /// The body of a keeper's answer, or its refusal in its own words.

@@ -44,7 +44,12 @@ pub trait Hands: Send + Sync {
     /// The record as the person reads it.
     fn record<'a>(&'a self, token: &'a str) -> Done<'a, Snapshot>;
     /// Opens a change as the person: its number and its address.
-    fn open<'a>(&'a self, token: &'a str, change: &'a NewChange) -> Done<'a, (u64, String)>;
+    fn open<'a>(
+        &'a self,
+        token: &'a str,
+        login: &'a str,
+        change: &'a NewChange,
+    ) -> Done<'a, (u64, String)>;
     fn approve<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, bool>;
     fn merge<'a>(&'a self, token: &'a str, number: u64) -> Done<'a, ()>;
     /// Accepts a declaration as `tenir accept` does: its number. `bot` is
@@ -80,11 +85,18 @@ impl Hands for GitHubHands {
         })
     }
 
-    fn open<'a>(&'a self, token: &'a str, change: &'a NewChange) -> Done<'a, (u64, String)> {
+    fn open<'a>(
+        &'a self,
+        token: &'a str,
+        login: &'a str,
+        change: &'a NewChange,
+    ) -> Done<'a, (u64, String)> {
         Box::pin(async move {
-            tenir_githost::github::open_as_person(&self.api, &self.owner, &self.repo, token, change)
+            tenir_api::host::GitHub::new(&self.api, &format!("{}/{}", self.owner, self.repo), token)
+                .map_err(|e| e.to_string())?
+                .open(login, change)
                 .await
-                .map(|(change, url)| (change.number, url))
+                .map(|opened| (opened.number, opened.url.unwrap_or_default()))
                 .map_err(|e| e.to_string())
         })
     }
@@ -606,7 +618,7 @@ impl People {
                 return Err("That is not done in a person's name.".into());
             }
         };
-        let (number, url) = self.hands.open(token, &change).await?;
+        let (number, url) = self.hands.open(token, login.as_str(), &change).await?;
         // Each reply about the pull request opens it from a button.
         let about = |text: String| Reply::to(text, "Open on GitHub", url.as_str());
         // The state comes first, in words that stay true in the thread. A
@@ -622,8 +634,10 @@ impl People {
         // An answer, a hold and a release are the person's to merge once
         // the gate has passed them.
         let deadline = tokio::time::Instant::now() + self.patience;
+        let mut unjudged = None;
         loop {
             if let Ok(standing) = self.keeper.standing(number).await {
+                unjudged = standing.not_judged();
                 if standing.gate == "passed" {
                     self.hands.merge(token, number).await.map_err(|e| {
                         format!("{open} The gate passed it, and it could not be merged: {e}")
@@ -635,6 +649,8 @@ impl People {
                 }
             }
             if tokio::time::Instant::now() >= deadline {
+                let open = [Some(open), unjudged].into_iter().flatten();
+                let open = open.collect::<Vec<_>>().join("\n");
                 return Ok(about(format!("{open} {MERGE_IT_YOURSELF}")));
             }
             tokio::time::sleep(Duration::from_secs(5).min(self.patience)).await;
@@ -755,7 +771,12 @@ mod tests {
                 Ok(record)
             })
         }
-        fn open<'a>(&'a self, token: &'a str, change: &'a NewChange) -> Done<'a, (u64, String)> {
+        fn open<'a>(
+            &'a self,
+            token: &'a str,
+            _: &'a str,
+            change: &'a NewChange,
+        ) -> Done<'a, (u64, String)> {
             Box::pin(async move {
                 self.done
                     .lock()
