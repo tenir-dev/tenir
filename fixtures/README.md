@@ -11,6 +11,7 @@ The data the tests read: records, gate cases, rendered trees and sample agents. 
 | [`render/`](render/) | Records in each phase of a component's life, for the renderer. |
 | [`agents/`](agents/) | The sample agents the suite turns into kept tasks: `echo`, and `chat`, which calls the model stand-in; and `notes`, an agent that serves HTTP and keeps notes in a directory, for the tests of agents that run as services. |
 | [`model-standin/`](model-standin/) | A stand-in for an OpenAI-compatible model API, for the suite and the engine's tests. |
+| [`model-proof/`](model-proof/) | Reports of inference-perf on a stand-in for a model, for the tests of what a model's proof says. See its README. |
 | [`secrets/`](secrets/) | Text for the secret filter's tests. Every secret in it is fake. |
 | [`console/`](console/) | The record that the console's page tests show through a stand-in keeper: workloads in each state, decisions open, answered and withdrawn, a build and a proof in the changelog. |
 

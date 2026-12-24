@@ -13,7 +13,8 @@
 //!   after its guard.
 //!
 //! The Job itself, [`fetch_job`], is in no file. The keeper creates it, and
-//! the guard admits that one alone.
+//! the guard admits that one alone. The Jobs that prove a version have a guard
+//! of their own ([`super::model_proof`]).
 
 use std::collections::BTreeSet;
 
@@ -29,6 +30,7 @@ use super::model::{
     restricted_pod,
 };
 use super::model_door::models_namespace;
+use super::model_proof::{PROOF_JOB_LABEL, labelled};
 
 /// The keeper's Role in the namespace of a team's models, and its
 /// RoleBinding. With the team's name after it, the guard on that right.
@@ -60,9 +62,9 @@ pub const FETCH_NOT_AGAIN: u8 = 78;
 /// What reads a model on Hugging Face, by its key in the Secret of
 /// `checkpoints.readSecret`, which is also its name in the fetch's
 /// environment.
-const HUGGING_FACE_KEYS: [(&str, Needed); 1] = [("HF_TOKEN", Needed::Always)];
+pub(super) const HUGGING_FACE_KEYS: [(&str, Needed); 1] = [("HF_TOKEN", Needed::Always)];
 /// And what reads one in an object store.
-const STORE_KEYS: [(&str, Needed); 4] = [
+pub(super) const STORE_KEYS: [(&str, Needed); 4] = [
     ("AWS_ACCESS_KEY_ID", Needed::Always),
     ("AWS_SECRET_ACCESS_KEY", Needed::Always),
     ("AWS_ENDPOINT_URL", Needed::WhenThere),
@@ -71,7 +73,7 @@ const STORE_KEYS: [(&str, Needed); 4] = [
 
 /// Whether a fetch starts without a key.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Needed {
+pub(super) enum Needed {
     Always,
     WhenThere,
 }
@@ -329,7 +331,7 @@ fn arguments(source: &ModelSource, into: &str, kept: &BTreeSet<String>) -> Vec<S
 }
 
 /// The keys that read a source which asks for a sign-in.
-fn keys(source: &ModelSource) -> &'static [(&'static str, Needed)] {
+pub(super) fn keys(source: &ModelSource) -> &'static [(&'static str, Needed)] {
     if source.as_str().starts_with("s3://") {
         &STORE_KEYS
     } else {
@@ -371,7 +373,7 @@ impl Around<'_> {
             .any(|(_, v)| self.charter.fetches(&v.source))
     }
 
-    fn versions(&self) -> impl Iterator<Item = (&PlacedModel, &ModelVersion)> {
+    pub(super) fn versions(&self) -> impl Iterator<Item = (&PlacedModel, &ModelVersion)> {
         self.models
             .iter()
             .flat_map(|model| model.versions.iter().map(move |v| (*model, v)))
@@ -429,10 +431,18 @@ pub(super) fn surroundings(on: &Around<'_>) -> Vec<Value> {
                         "resources": ["jobs"],
                     }],
                 },
-                "matchConditions": [{
-                    "name": "the-keeper",
-                    "expression": format!("request.userInfo.username == {}", quoted(&keeper)),
-                }],
+                "matchConditions": [
+                    {
+                        "name": "the-keeper",
+                        "expression": format!("request.userInfo.username == {}", quoted(&keeper)),
+                    },
+                    // Those have a guard of their own ([`super::model_proof`]),
+                    // wherever the team has a model.
+                    {
+                        "name": "no-proof",
+                        "expression": format!("!{}", labelled(PROOF_JOB_LABEL)),
+                    },
+                ],
                 "validations": validations,
             },
         }),
@@ -472,9 +482,10 @@ pub(super) fn keepers_right(on: &Around<'_>) -> Vec<Value> {
     ]
 }
 
-/// `text` as a string of CEL.
-fn quoted(text: &str) -> String {
-    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
+/// `text` as a string of CEL, which holds no line's end as it is.
+pub(super) fn quoted(text: &str) -> String {
+    let text = text.replace('\\', "\\\\").replace('\'', "\\'");
+    format!("'{}'", text.replace('\n', "\\n"))
 }
 
 /// What the guard admits of the keeper's Jobs in the namespace of a team's

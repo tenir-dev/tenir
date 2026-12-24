@@ -9,6 +9,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use tenir_packs::Index;
+use tenir_packs::render::model_proof::GENERATOR_IMAGE;
 use tenir_packs::render::{ArgoCd, Generated, render};
 use tenir_record::values::ImageRef;
 use tenir_record::{Name, Snapshot};
@@ -114,13 +115,23 @@ fn all_images(tree: &Generated) -> BTreeSet<String> {
     found
 }
 
+/// The images of a pack but the one that a model's proof alone runs: no object
+/// of the record has it, only the Job that the keeper starts, and
+/// `model_proof.rs` holds that one to its digest and to the mirror.
+fn rendered_images<'a>(packs: &'a Index, pack: &str) -> impl Iterator<Item = &'a ImageRef> {
+    let images = packs.get(pack).unwrap().images.iter();
+    images
+        .filter(|(name, _)| name.as_str() != GENERATOR_IMAGE)
+        .map(|(_, image)| image)
+}
+
 #[test]
 fn every_image_is_pinned_wherever_it_is_named() {
     let tree = rendered(|_| {});
     let packs = packs();
     let pinned: BTreeSet<String> = ["cert-manager", "kserve"]
         .iter()
-        .flat_map(|pack| packs.get(pack).unwrap().images.values())
+        .flat_map(|pack| rendered_images(&packs, pack))
         .map(ToString::to_string)
         .collect();
     assert_eq!(
@@ -183,7 +194,7 @@ fn with_a_mirror_every_image_comes_from_it() {
     let packs = packs();
     let listed: BTreeSet<&str> = ["cert-manager", "kserve"]
         .iter()
-        .flat_map(|pack| packs.get(pack).unwrap().images.values())
+        .flat_map(|pack| rendered_images(&packs, pack))
         .map(|image| image.digest().unwrap())
         .collect();
     assert_eq!(found.len(), listed.len(), "{found:#?}");

@@ -1,4 +1,4 @@
-# expect: traffic.questions-about-invoices | the name is 24 characters: the name of a class has at most 23
+# expect: traffic.questions-about-invoices | the name is 24 characters: the name of a class has at most 21
 kind: Workload
 version: v1alpha1
 type: model
