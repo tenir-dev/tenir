@@ -275,6 +275,26 @@ fn run_with(dir: &Path, args: &[&str], env: &[(&str, String)]) -> Result<String,
     }
 }
 
+/// The tree that `ours` and `theirs`, commits of the repository in `dir`, merge
+/// into, or nothing where they conflict. It changes no branch and no file.
+pub fn merged(dir: &Path, ours: &str, theirs: &str) -> Result<Option<Revision>, Error> {
+    let output = Command::new("git")
+        .args(["merge-tree", "--write-tree", "--name-only", ours, theirs])
+        .current_dir(dir)
+        .output()?;
+    let said = String::from_utf8_lossy(&output.stdout);
+    match output.status.code() {
+        Some(0) => Ok(Some(Revision(said.trim().to_owned()))),
+        // Git writes a tree for a conflict too, and says nothing here of a
+        // commit that it does not have.
+        Some(1) if !said.trim().is_empty() => Ok(None),
+        _ => Err(Error::Git {
+            args: "merge-tree".to_owned(),
+            message: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        }),
+    }
+}
+
 /// The git subcommand among its arguments: the first that is not an option
 /// before it, nor the value of `-c` or `-C`.
 fn subcommand<'a>(args: &[&'a str]) -> &'a str {

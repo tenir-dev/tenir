@@ -9,31 +9,24 @@ use serde_json::Value;
 
 use crate::cluster::{Cluster, wait_until};
 
-/// Argo CD's applications once what models need is in the record.
-pub const APPLICATIONS: [&str; 4] = ["tenir-system", "tenir-serving", "tenir-models", TASKS];
-
-/// The application of the tasks, and the one error that is taken from it. A
-/// record without tasks has no folder for them, and Argo CD says so for as
-/// long as there is none. When Tenir no longer leaves it that way, this goes,
-/// with [`has_no_tasks`] and [`Tasks`].
-pub const TASKS: &str = "tenir-apps";
-pub const NO_TASKS: &str = "platform/lab/apps: app path does not exist";
-
-/// How the application of the tasks is once the others settled.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Tasks {
-    Settled,
-    HaveNoFolder,
-}
+/// Argo CD's applications once what models need is in the record: that of the
+/// tasks and agents too, which has nothing to apply in a record of models
+/// alone, and is no fault there.
+pub const APPLICATIONS: [&str; 4] = [
+    "tenir-system",
+    "tenir-serving",
+    "tenir-models",
+    "tenir-apps",
+];
 
 /// Waits until Argo CD holds each of `applications` at `revision`, applied
-/// and healthy, but for the one exception of [`has_no_tasks`].
+/// and healthy.
 pub async fn settled(
     cluster: &Cluster,
     revision: &str,
     applications: &[&str],
     limit: Duration,
-) -> anyhow::Result<Tasks> {
+) -> anyhow::Result<()> {
     let what = format!("Argo CD settled at {}", &revision[..8.min(revision.len())]);
     wait_until(&what, limit, || async {
         let read = cluster
@@ -47,11 +40,32 @@ pub async fn settled(
     .await
 }
 
+/// What Argo CD holds against any application now: each error it shows on one,
+/// in its own words.
+pub fn errors(cluster: &Cluster) -> anyhow::Result<Vec<String>> {
+    let list = cluster.kubectl(&["-n", "argocd", "get", "applications", "-o", "json"])?;
+    Ok(errors_in(&serde_json::from_str(&list)?))
+}
+
+fn errors_in(list: &Value) -> Vec<String> {
+    let mut errors = Vec::new();
+    for application in list["items"].as_array().into_iter().flatten() {
+        let name = application["metadata"]["name"].as_str().unwrap_or("-");
+        let conditions = application["status"]["conditions"].as_array();
+        for condition in conditions.into_iter().flatten() {
+            let word = |field: &str| condition[field].as_str().unwrap_or("-").to_owned();
+            if word("type").ends_with("Error") {
+                errors.push(format!("{name}: {}: {}", word("type"), word("message")));
+            }
+        }
+    }
+    errors
+}
+
 /// Whether the applications are settled, or what keeps them from it, in Argo
 /// CD's own words.
-fn settled_in(list: &Value, revision: &str, applications: &[&str]) -> Result<Tasks, String> {
+fn settled_in(list: &Value, revision: &str, applications: &[&str]) -> Result<(), String> {
     let mut why = Vec::new();
-    let mut tasks = Tasks::Settled;
     for name in applications {
         let Some(status) = list["items"]
             .as_array()
@@ -63,10 +77,6 @@ fn settled_in(list: &Value, revision: &str, applications: &[&str]) -> Result<Tas
             why.push(format!("{name} is not there"));
             continue;
         };
-        if *name == TASKS && has_no_tasks(status) {
-            tasks = Tasks::HaveNoFolder;
-            continue;
-        }
         let (sync, health) = (&status["sync"], &status["health"]);
         let operation = &status["operationState"];
         if sync["status"] == "Synced"
@@ -93,22 +103,10 @@ fn settled_in(list: &Value, revision: &str, applications: &[&str]) -> Result<Tas
         why.push(line);
     }
     if why.is_empty() {
-        Ok(tasks)
+        Ok(())
     } else {
         Err(why.join("; "))
     }
-}
-
-/// Whether all that Argo CD holds against the application is that the record
-/// has no folder of tasks ([`NO_TASKS`]).
-fn has_no_tasks(status: &Value) -> bool {
-    let Some([only]) = status["conditions"].as_array().map(Vec::as_slice) else {
-        return false;
-    };
-    only["type"] == "ComparisonError"
-        && only["message"]
-            .as_str()
-            .is_some_and(|message| message.trim_end().ends_with(NO_TASKS))
 }
 
 #[cfg(test)]
@@ -128,7 +126,7 @@ mod tests {
         };
         let apps = ["tenir-system"];
         let done = one("Synced", "abc", "Healthy", "Succeeded");
-        assert_eq!(settled_in(&done, "abc", &apps), Ok(Tasks::Settled));
+        assert_eq!(settled_in(&done, "abc", &apps), Ok(()));
         for not_yet in [
             one("Synced", "before", "Healthy", "Succeeded"),
             one("OutOfSync", "abc", "Healthy", "Succeeded"),
@@ -147,38 +145,27 @@ mod tests {
         );
     }
 
-    /// The tasks' application may lack its folder, and nothing else; no other
-    /// application may.
+    /// An application that Argo CD cannot compare is not settled, whichever it
+    /// is, and its error is told in Argo CD's words.
     #[test]
-    fn only_the_tasks_may_have_no_folder() {
-        let list = |name: &str, conditions: Value| {
-            json!({ "items": [{ "metadata": { "name": name }, "status": {
+    fn what_argo_cd_cannot_compare_is_an_error_of_the_application() {
+        let message = "Failed to load target state: platform/lab/apps: app path does not exist";
+        let list = json!({ "items": [
+            { "metadata": { "name": "tenir-apps" }, "status": {
                 "sync": { "status": "Unknown" },
                 "health": { "status": "Healthy" },
-                "conditions": conditions,
-            } }] })
-        };
-        let error = |message: &str| json!({ "type": "ComparisonError", "message": message });
-        let missing = error(
-            "Failed to load target state: rpc error: code = Unknown desc = platform/lab/apps: app path does not exist",
-        );
-        let no_folder = json!([missing.clone()]);
+                "conditions": [
+                    { "type": "ComparisonError", "message": message },
+                    { "type": "OrphanedResourceWarning", "message": "2 orphaned resources" },
+                ],
+            } },
+            { "metadata": { "name": "tenir-system" }, "status": {} },
+        ] });
+        let why = settled_in(&list, "abc", &["tenir-apps"]).unwrap_err();
+        assert!(why.contains(message), "{why}");
         assert_eq!(
-            settled_in(&list(TASKS, no_folder.clone()), "abc", &[TASKS]),
-            Ok(Tasks::HaveNoFolder)
+            errors_in(&list),
+            [format!("tenir-apps: ComparisonError: {message}")]
         );
-        for other in [
-            json!([]),
-            json!([error("platform/lab/models: app path does not exist")]),
-            json!([error("the repository does not answer")]),
-            json!([missing.clone(), { "type": "SyncError", "message": "failed" }]),
-            json!([{ "type": "SyncError", "message": NO_TASKS }]),
-        ] {
-            let list = list(TASKS, other);
-            assert!(settled_in(&list, "abc", &[TASKS]).is_err(), "{list}");
-        }
-        let system = list("tenir-system", no_folder);
-        let why = settled_in(&system, "abc", &["tenir-system"]).unwrap_err();
-        assert!(why.ends_with(NO_TASKS), "{why}");
     }
 }

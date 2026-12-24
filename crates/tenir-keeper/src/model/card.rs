@@ -489,6 +489,13 @@ impl Cannot {
         format!("{out}\n\n{next}\n\n{mark}")
     }
 
+    /// The sentence alone, for a model whose pull request is merged: what its
+    /// file needs goes into another one.
+    pub fn once_accepted(&self) -> String {
+        self.sentence
+            .replace("in this pull request", "in a new pull request")
+    }
+
     /// For the status of the pull request `number`.
     pub fn status(&self, number: u64) -> String {
         let sentence = &self.sentence;

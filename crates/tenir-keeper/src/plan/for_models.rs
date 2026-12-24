@@ -88,7 +88,7 @@ pub(crate) fn of_models(entry: &str) -> bool {
 }
 
 /// What `pack` is called in a sentence.
-fn called(pack: &str) -> &str {
+pub(crate) fn called(pack: &str) -> &str {
     match pack {
         KSERVE => "KServe",
         MODEL_DOOR => "the door in front of models",

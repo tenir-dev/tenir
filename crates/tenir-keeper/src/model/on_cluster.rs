@@ -1,0 +1,212 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the keeper sees of models on the cluster, and the one thing that it
+//! starts there: the Job that fetches a model's files
+//! (`tenir_packs::render::model_fetch`).
+
+use std::future::Future;
+use std::pin::Pin;
+
+use k8s_openapi::api::batch::v1::Job;
+use k8s_openapi::api::core::v1::{Event, Node, PersistentVolumeClaim, Pod};
+use kube::api::{ApiResource, GroupVersionKind, ListParams, LogParams};
+use tenir_cluster::{Reader, Writer};
+use tenir_packs::render::model::SERVER_POD_LABEL;
+use tenir_packs::render::model_door::{models_namespace, router_of};
+use tenir_packs::render::model_fetch::FETCH_JOB_LABEL;
+use tenir_record::Name;
+
+use crate::checks::waits::Seen;
+
+pub type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
+
+/// The fetches in the namespace of a team's models.
+#[derive(Debug, Clone, Default)]
+pub struct Fetches {
+    pub jobs: Vec<Job>,
+    /// Their pods, and what tells why one of them does not start.
+    pub there: Seen,
+}
+
+/// What the cluster says of the server of one version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Server {
+    /// Every copy that the entry asks for answers, and so does the router.
+    Ready,
+    /// Not yet, and what it waits for, where that is known.
+    Starting(Option<String>),
+    /// The cluster does not let the keeper look, and what it says of that.
+    Refused(String),
+}
+
+/// The cluster, as far as models need it.
+pub trait OnCluster: Send + Sync {
+    /// The fetches of `team`'s models.
+    fn fetches<'a>(&'a self, team: &'a Name) -> Answer<'a, Fetches>;
+    /// The last lines of the log of a fetch's pod.
+    fn log<'a>(&'a self, team: &'a Name, pod: &'a str) -> Answer<'a, String>;
+    /// Creates a fetch's Job.
+    fn start<'a>(&'a self, team: &'a Name, job: &'a Job) -> Answer<'a, ()>;
+    /// Deletes a fetch's Job with its pods.
+    fn delete<'a>(&'a self, team: &'a Name, job: &'a str) -> Answer<'a, ()>;
+    /// Whether a node answers: nothing for one that is no longer there.
+    fn node_answers<'a>(&'a self, node: &'a str) -> Answer<'a, Option<bool>>;
+    /// The server of the version that is called `name` there, which has to
+    /// have `copies`.
+    fn server<'a>(&'a self, team: &'a Name, name: &'a str, copies: u32) -> Answer<'a, Server>;
+}
+
+/// The API server. The keeper reads with its own account, and writes only
+/// where that account may.
+pub struct Cluster {
+    pub reader: Reader,
+    pub writer: Writer,
+}
+
+/// How much of a fetch's log is read: it says how far it is every ten
+/// seconds, and why it failed at the end.
+const LINES: i64 = 20;
+
+/// The label with the name of the version, or of its router, on their pods.
+const POD_NAME_LABEL: &str = "app.kubernetes.io/name";
+
+/// Whether a pod runs now. One that has ended says nothing of the next.
+fn runs(pod: &Pod) -> bool {
+    let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+    phase == Some("Running")
+}
+
+/// Whether a pod answers, and is not on its way out.
+fn is_ready(pod: &Pod) -> bool {
+    let conditions = pod
+        .status
+        .iter()
+        .flat_map(|s| s.conditions.iter().flatten());
+    let mut ready = conditions.filter(|c| c.type_ == "Ready" && c.status == "True");
+    pod.metadata.deletion_timestamp.is_none() && ready.next().is_some()
+}
+
+fn label<'a>(pod: &'a Pod, key: &str) -> Option<&'a str> {
+    let labels = pod.metadata.labels.as_ref()?;
+    labels.get(key).map(String::as_str)
+}
+
+impl OnCluster for Cluster {
+    fn fetches<'a>(&'a self, team: &'a Name) -> Answer<'a, Fetches> {
+        Box::pin(async move {
+            let namespace = models_namespace(team);
+            let (key, value) = FETCH_JOB_LABEL;
+            let of_fetches = ListParams::default().labels(&format!("{key}={value}"));
+            let jobs = self.reader.list_in::<Job>(&namespace, &of_fetches).await;
+            let jobs = jobs.map_err(|e| e.to_string())?.items;
+            let pods = self.reader.list_in::<Pod>(&namespace, &of_fetches).await;
+            let pods = pods.map_err(|e| e.to_string())?.items;
+            let mut there = Seen {
+                pods,
+                ..Seen::default()
+            };
+            // Why one does not start is worth saying without them too.
+            if !jobs.is_empty() && !there.pods.iter().any(runs) {
+                let all = ListParams::default();
+                let claims = self
+                    .reader
+                    .list_in::<PersistentVolumeClaim>(&namespace, &all)
+                    .await;
+                there.claims = claims.map(|l| l.items).unwrap_or_default();
+                let events = self.reader.list_in::<Event>(&namespace, &all).await;
+                there.events = events.map(|l| l.items).unwrap_or_default();
+            }
+            Ok(Fetches { jobs, there })
+        })
+    }
+
+    fn log<'a>(&'a self, team: &'a Name, pod: &'a str) -> Answer<'a, String> {
+        Box::pin(async move {
+            let last = LogParams {
+                tail_lines: Some(LINES),
+                ..LogParams::default()
+            };
+            let namespace = models_namespace(team);
+            let log = self.reader.logs(&namespace, pod, &last).await;
+            log.map_err(|e| e.to_string())
+        })
+    }
+
+    fn start<'a>(&'a self, team: &'a Name, job: &'a Job) -> Answer<'a, ()> {
+        Box::pin(async move {
+            let started = self.writer.start_job(&models_namespace(team), job).await;
+            started.map(|_| ()).map_err(|e| e.to_string())
+        })
+    }
+
+    fn delete<'a>(&'a self, team: &'a Name, job: &'a str) -> Answer<'a, ()> {
+        Box::pin(async move {
+            let deleted = self.writer.delete_job(&models_namespace(team), job).await;
+            deleted.map_err(|e| e.to_string())
+        })
+    }
+
+    fn node_answers<'a>(&'a self, node: &'a str) -> Answer<'a, Option<bool>> {
+        Box::pin(async move {
+            let found = self.reader.get::<Node>(node).await;
+            Ok(found.map_err(|e| e.to_string())?.map(|node| {
+                let conditions = node.status.and_then(|s| s.conditions);
+                conditions
+                    .iter()
+                    .flatten()
+                    .any(|c| c.type_ == "Ready" && c.status == "True")
+            }))
+        })
+    }
+
+    /// KServe's word alone is not enough. It calls a service ready once its
+    /// Deployment is available, and one with a single copy is that before it
+    /// has a pod. The router is Tenir's own, which KServe does not look at.
+    fn server<'a>(&'a self, team: &'a Name, name: &'a str, copies: u32) -> Answer<'a, Server> {
+        Box::pin(async move {
+            let kind = ApiResource::from_gvk(&GroupVersionKind::gvk(
+                "serving.kserve.io",
+                "v1alpha2",
+                "LLMInferenceService",
+            ));
+            let namespace = models_namespace(team);
+            let found = match self.reader.get_dynamic(&kind, Some(&namespace), name).await {
+                Ok(found) => found,
+                Err(why) if why.refused() => return Ok(Server::Refused(why.to_string())),
+                Err(why) => return Err(why.to_string()),
+            };
+            let kserve_says_so = found.is_some_and(|server| {
+                let conditions = server.data["status"]["conditions"].as_array().cloned();
+                conditions
+                    .iter()
+                    .flatten()
+                    .any(|c| c["type"] == "Ready" && c["status"] == "True")
+            });
+            if !kserve_says_so {
+                return Ok(Server::Starting(None));
+            }
+            let router = router_of(name);
+            let both = format!("{POD_NAME_LABEL} in ({name},{router})");
+            let both = ListParams::default().labels(&both);
+            let pods = match self.reader.list_in::<Pod>(&namespace, &both).await {
+                Ok(pods) => pods.items,
+                Err(why) if why.refused() => return Ok(Server::Refused(why.to_string())),
+                Err(why) => return Err(why.to_string()),
+            };
+            let answer = |called: &str, also: Option<(&str, &str)>| {
+                let pods = pods.iter().filter(|p| is_ready(p));
+                pods.filter(|p| label(p, POD_NAME_LABEL) == Some(called))
+                    .filter(|p| also.is_none_or(|(key, value)| label(p, key) == Some(value)))
+                    .count()
+            };
+            let ready = answer(name, Some(SERVER_POD_LABEL)) >= copies.max(1) as usize
+                && answer(&router, None) > 0;
+            Ok(if ready {
+                Server::Ready
+            } else {
+                Server::Starting(None)
+            })
+        })
+    }
+}

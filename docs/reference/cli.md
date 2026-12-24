@@ -1046,7 +1046,7 @@ tenir help install
 
 ## Commands Tenir runs itself
 
-Eleven more commands are hidden from `tenir --help`. Tenir's own Jobs and pods run them; people do not.
+Twelve more commands are hidden from `tenir --help`. Tenir's own Jobs and pods run them; people do not.
 
 | Command | What runs it | What it does |
 | --- | --- | --- |
@@ -1058,7 +1058,7 @@ Eleven more commands are hidden from `tenir --help`. Tenir's own Jobs and pods r
 | `tenir key-relay --issuer <ISSUER> [OPTIONS]` | The door's pods, beside Envoy | Serves the API server's signing keys to the door's Envoy on the pod's loopback address, and nothing else. |
 | `tenir agent-trial --url <URL> --ready <PATH> [OPTIONS]` | A declared agent's trial Job, in the team's runs namespace | Calls the draft version's ready path once through the door's candidate route with the pod's token, again while the router says the session is still resuming or the door or the session driver answers in the agent's stead, ends the session, and prints what it saw as one line for the keeper: each answer's status, times, class and a short excerpt. |
 | `tenir agent-proof --url <URL> --plan <PLAN> [OPTIONS]` | A placed agent's proof Job, in the team's runs namespace | Proves the agent's version with its scenarios through the door's candidate route, as the team's scenario account with the pod's token, each run in a session of its own, and prints what it saw as one line for the keeper. |
-| `tenir model-fetch --source <SOURCE> --into <FOLDER> --keep <FOLDER>... [OPTIONS]` | A model's fetch Job, in the namespace of the team's models | Fetches a model's files from Hugging Face into its volume, after it removed those of versions that are gone, and goes on where an earlier try stopped. It checks each file against the size and the hash that Hugging Face lists, and logs how far it is. When it fails, its last line says why and its exit status whether a new try can work. Nothing starts it yet. |
+| `tenir model-fetch --source <SOURCE> --into <FOLDER> --keep <FOLDER>... [OPTIONS]` | A model's fetch Job, in the namespace of the team's models | Fetches a model's files from Hugging Face into its volume, after it removed those of versions that are gone, and goes on where an earlier try stopped. It checks each file against the size and the hash that Hugging Face lists, and logs how far it is. When it fails, its last line says why and its exit status whether a new try can work. The keeper starts it for a placed model. Models are not ready in this release, so it starts none yet. |
 | `tenir model-proof --version <VERSION> --plan <PLAN> [OPTIONS]` | A model's proof Job, in the namespace of the team's models | Tells the load generator beside it what to send to the version `<team>/<model>@<id>`, stage by stage, reads its reports, and stops after the first stage in which a class misses its promise. Its last line says what it measured, or why it says nothing of the model. Nothing starts it yet. |
 | `tenir restart-deployment --namespace <NAMESPACE> --name <NAME> --reason <REASON>` | The Job that follows a change of the credential provider's policy | Restarts a Deployment, stamping the reason on its pod template. |
 | `tenir engine-job --keeper <KEEPER> --job <JOB> --token <TOKEN> --key <KEY> --url <URL> --model <MODEL> [OPTIONS]` | A pod the keeper starts | Runs one engine job against the model, through OpenAI's API or Anthropic's, and hands its answer back to the keeper. |

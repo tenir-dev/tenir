@@ -441,7 +441,12 @@ pub fn version_name(model: &PlacedModel, version: &ModelVersion) -> String {
 
 /// The Service of a version's router, in the namespace of its team's models.
 pub fn router_service(model: &PlacedModel, version: &ModelVersion) -> String {
-    format!("{}-router", version_name(model, version))
+    router_of(&version_name(model, version))
+}
+
+/// What the router of the version called `version` is called.
+pub fn router_of(version: &str) -> String {
+    format!("{version}-router")
 }
 
 /// The headless Service of a version's pods, there too.
@@ -1043,7 +1048,7 @@ fn model_routes(model: &PlacedModel) -> Vec<Value> {
             (
                 "model_being_proven",
                 format!(
-                    "The model {at} serves nobody yet: its files are still being fetched, which can take hours, and its first version is proven after that. Its address answers once that version has passed its proof."
+                    "The model {at} serves nobody yet: its files are still being fetched, which can take hours, and its first version is proven after that. Its address answers once that version has passed its proof. The team {team} sees in `tenir status` how far the files are, and what stops them if something does."
                 ),
             )
         } else {

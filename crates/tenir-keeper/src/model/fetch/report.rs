@@ -122,6 +122,21 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Whether it ends once ops have mended something outside the record: a
+    /// Secret, an access or a volume.
+    pub fn is_for_ops(self) -> bool {
+        matches!(
+            self,
+            Self::TokenMissing
+                | Self::TokenRefused
+                | Self::NoAccess
+                | Self::Gone
+                | Self::VolumeFull
+                | Self::VolumeClosed
+                | Self::InTheWay
+        )
+    }
+
     /// Whether the same fetch can work when it is only tried again. When it
     /// is false, someone has to change something first.
     pub fn can_pass(self) -> bool {

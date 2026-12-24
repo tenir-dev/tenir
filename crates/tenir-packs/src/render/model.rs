@@ -387,6 +387,10 @@ fn labels(model: &PlacedModel) -> Value {
     })
 }
 
+/// The label that tells the pods of a version's server, which KServe makes,
+/// from the others that it may make for it.
+pub const SERVER_POD_LABEL: (&str, &str) = ("kserve.io/component", "workload");
+
 /// One version of a model, and what its objects share.
 struct Of<'a> {
     model: &'a PlacedModel,
@@ -405,10 +409,11 @@ impl Of<'_> {
 
     /// The labels that KServe gives the version's pods.
     fn pods(&self) -> Value {
+        let (component, workload) = SERVER_POD_LABEL;
         json!({
             "app.kubernetes.io/name": self.name,
             "app.kubernetes.io/part-of": "llminferenceservice",
-            "kserve.io/component": "workload",
+            component: workload,
         })
     }
 

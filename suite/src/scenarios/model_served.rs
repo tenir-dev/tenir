@@ -34,7 +34,6 @@
 //! What it saw is kept under `<work>/model-served`, whether it passes or not.
 
 use std::collections::BTreeMap;
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
@@ -48,8 +47,8 @@ use tenir_record::values::WorkloadRef;
 use tenir_record::{Name, Snapshot, Version};
 
 use super::common::{self, ArgoImages, lab};
-use super::model::argo::{APPLICATIONS, NO_TASKS, TASKS, Tasks, settled};
-use super::model::watch::{Load, Trace, pods, unsteady};
+use super::model::argo::{APPLICATIONS, settled};
+use super::model::watch::{Load, Trace, pods, unsteady, watched};
 use super::model::{self, APPLY, Callers, Served, minutes};
 use crate::cluster::{Cluster, wait_until};
 use crate::images;
@@ -72,16 +71,6 @@ const FOR_MODELS: [(&str, &str); 4] = [
     ("prometheus", "Tenir reads the models' numbers from it."),
 ];
 
-/// The namespaces and the kinds that only agents and tasks bring.
-const OF_AGENTS: [&str; 5] = [
-    "ate-system",
-    "ax-system",
-    "tenir-workers",
-    "tenir-door",
-    "tenir-install",
-];
-const KINDS_OF_AGENTS: &str = ".ate.dev";
-
 /// The priorities of the model's three classes at the router: two with a
 /// promise, and one without.
 const PRIORITIES: [i32; 3] = [100, 90, -10];
@@ -90,17 +79,10 @@ const PRIORITIES: [i32; 3] = [100, 90, -10];
 const QUIET: Duration = Duration::from_secs(60);
 
 pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
-    let trace = Trace::start(cluster, "model-served")?;
-    let load = Load::start(cluster);
-    let outcome = scenario(cluster, &trace, &load).await;
-    if let Err(e) = &outcome {
-        trace.say(format!("FAILED: {e:#}"));
-    }
-    trace.part("what is kept of the run");
-    load.told(&trace, "the whole scenario", Duration::ZERO);
-    trace.collect(cluster);
-    trace.times();
-    outcome
+    watched(cluster, "model-served", async |trace, load| {
+        scenario(cluster, trace, load).await
+    })
+    .await
 }
 
 async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Result<()> {
@@ -124,7 +106,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
         .and_then(|r| r.mirror())
         .context("the charter names no mirror")?;
     images::copy_all(&tenir_packs::mirror::copies(&packs, &whole, mirror))?;
-    load_tenir_image(cluster, &packs, trace)?;
+    model::load_tenir_image(cluster, &packs, trace)?;
 
     trace.part("Argo CD, from the record");
     let files = rendered(&charter, start, &packs)?;
@@ -137,6 +119,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
         cluster,
         &common::inputs()?.keeper_image,
         ArgoImages::Installed,
+        None,
     )?;
     settled(cluster, &head, &["tenir-system"], minutes(10)).await?;
 
@@ -150,25 +133,15 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     };
     let routes = model_door::routes_version(&whole, &packs);
     let head = step("2-what-models-need", whole, "Install what models need").await?;
-    let tasks = settled(cluster, &head, &APPLICATIONS, minutes(15)).await?;
+    settled(cluster, &head, &APPLICATIONS, minutes(15)).await?;
     model::door_holds(cluster, trace, &routes).await?;
-    let brought = brought_for_agents(cluster)?;
+    let brought = model::brought_for_agents(cluster)?;
     ensure!(
         brought.is_empty(),
         "the platform for models has what only agents need: {}",
         brought.join(", ")
     );
     trace.say("CHECKED: the platform settled with cert-manager, KServe, the models' door and Prometheus, and with nothing that only agents need");
-    trace.say(match tasks {
-        Tasks::HaveNoFolder => format!(
-            "EXCEPT: {TASKS}, which Argo CD cannot compare in a record without tasks: {NO_TASKS}"
-        ),
-        Tasks::Settled => {
-            format!(
-                "{TASKS} settled too, so the scenario need not make an exception of it any more"
-            )
-        }
-    });
 
     trace.part("the model, from its files to Ready");
     let place = async |name: &str, phase, weight, message: &str| -> anyhow::Result<_> {
@@ -195,13 +168,15 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     })
     .await?;
     cluster.kubectl_with(&APPLY, Some(claim(&served.namespace).as_bytes()))?;
-    wait_until("the model reads Ready", minutes(10), || async {
-        Ok(model::ready(cluster, &served))
-    })
+    wait_until(
+        "the model reads Ready and its pods too",
+        minutes(10),
+        || async { Ok(model::ready(cluster, &served)) },
+    )
     .await?;
     settled(cluster, &head, &APPLICATIONS, minutes(5)).await?;
     trace.say(format!(
-        "CHECKED: the model reads Ready, as {}",
+        "CHECKED: the model reads Ready, and so do its server's pods, as {}",
         served.names()
     ));
 
@@ -377,66 +352,6 @@ fn claim(namespace: &str) -> String {
     .to_string()
 }
 
-/// This checkout's image, loaded into the nodes under the name by which a
-/// platform without the `tenir` component asks for the release's: the door's
-/// key relay then runs this checkout, and no published image is read.
-fn load_tenir_image(cluster: &Cluster, packs: &Index, trace: &Trace) -> anyhow::Result<()> {
-    let named = tenir_packs::mirror::tenir_image(packs, tenir_packs::mirror::TENIR_REPOSITORY)
-        .context("the tenir pack pins no release")?;
-    let built = std::env::var("TENIR_SUITE_IMAGE").context("TENIR_SUITE_IMAGE is not set")?;
-    let docker = |args: &[&str]| -> anyhow::Result<()> {
-        let out = Command::new("docker").args(args).output()?;
-        ensure!(
-            out.status.success(),
-            "docker {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-        Ok(())
-    };
-    docker(&["pull", "--quiet", &built])?;
-    docker(&["tag", &built, &named])?;
-    let nodes = cluster.kubectl(&["get", "nodes", "-o", "jsonpath={.items[*].metadata.name}"])?;
-    for node in nodes.split_whitespace() {
-        let mut save = Command::new("docker")
-            .args(["save", &named])
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let import = Command::new("docker")
-            .args(["exec", "-i", node, "ctr", "--namespace=k8s.io"])
-            .args(["images", "import", "--all-platforms", "-"])
-            .stdin(save.stdout.take().context("docker save's output")?)
-            .output()?;
-        ensure!(
-            save.wait()?.success() && import.status.success(),
-            "loading {named} into {node}: {}",
-            String::from_utf8_lossy(&import.stderr).trim()
-        );
-    }
-    trace.say(format!("the nodes hold this checkout's {built} as {named}"));
-    Ok(())
-}
-
-/// The namespaces and the kinds on the cluster that only agents need.
-fn brought_for_agents(cluster: &Cluster) -> anyhow::Result<Vec<String>> {
-    let names = |kind: &str| -> anyhow::Result<Vec<String>> {
-        let out = cluster.kubectl(&["get", kind, "-o", "name"])?;
-        Ok(out
-            .lines()
-            .filter_map(|line| Some(line.rsplit_once('/')?.1.to_owned()))
-            .collect())
-    };
-    Ok(of_agents(&names("namespaces")?, &names("crds")?))
-}
-
-fn of_agents(namespaces: &[String], kinds: &[String]) -> Vec<String> {
-    let namespaces = namespaces
-        .iter()
-        .filter(|n| OF_AGENTS.contains(&n.as_str()) || n.starts_with("tenir-runs-"));
-    let kinds = kinds.iter().filter(|k| k.ends_with(KINDS_OF_AGENTS));
-    namespaces.chain(kinds).cloned().collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,24 +419,5 @@ mod tests {
             let server = format!("platform/lab/models/{TEAM}/{MODEL}/{}-server.yaml", id);
             assert_eq!(with_models, files.contains_key(&server), "{server}");
         }
-    }
-
-    #[test]
-    fn what_agents_need_is_told_from_what_models_need() {
-        let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
-        assert!(
-            of_agents(
-                &names(&["tenir-models", "tenir-models-support", "tenir-system"]),
-                &names(&["llminferenceservices.serving.kserve.io"])
-            )
-            .is_empty()
-        );
-        assert_eq!(
-            of_agents(
-                &names(&["ate-system", "tenir-runs-support"]),
-                &names(&["workerpools.ate.dev"])
-            ),
-            ["ate-system", "tenir-runs-support", "workerpools.ate.dev"]
-        );
     }
 }

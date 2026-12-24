@@ -29,6 +29,8 @@ use tenir_record::values::Timestamp;
 
 use crate::branch::Branch;
 use crate::execute::{self, Checker, Transition};
+use crate::in_turn::May;
+use crate::model::place;
 use crate::plan::{self, ForModels, Issuer, Part};
 use crate::{Before, Error, Keeper, RecordSource, Status, changelog, now, past, self_update};
 
@@ -178,11 +180,12 @@ where
     G: GitOpsEngine + Sync,
     C: Checker + Sync,
 {
-    /// Whether `branch` is of a change of a pack that only models need.
+    /// Whether `branch` is of a change that only models need: of a pack that
+    /// they run on, or of a model.
     pub(crate) fn of_models(&self, branch: &str) -> bool {
         branch
             .strip_prefix(&self.branch_prefix)
-            .is_some_and(plan::of_models)
+            .is_some_and(|rest| plan::of_models(rest) || place::of_a_model(rest))
     }
 
     /// Whether `found`, an open pull request on a branch of Tenir's, merges
@@ -192,7 +195,8 @@ where
     pub(crate) fn may_merge(&self, record: &Snapshot, found: &ChangeStatus) -> bool {
         found.gate == Gate::Passed
             && self.own(record, found)
-            && !(self.rebuilds(found) && self.of_models(&found.change.branch))
+            && !(self.of_models(&found.change.branch)
+                && (self.rebuilds(found) || self.models_are_held()))
     }
 
     /// Whether the time that a step of `entry` has to be applied in runs
@@ -205,10 +209,13 @@ where
                 .is_ok_and(|turn| turn.young(self.apply_within, at))
     }
 
-    /// The models' part of a tick: `open`, its pull request that waits, then
-    /// the change under way, then the plan's next. Nothing when there is
-    /// nothing to do. A failure is a status here, so that a tick goes on past
-    /// it with the rest.
+    /// The models' part of a tick. For what models run on: its pull request
+    /// that waits, of those in `open`, then the change under way, then the
+    /// plan's next. Then the models themselves, which wait for all of that.
+    /// Nothing when there is nothing to do. A failure is a status here, so
+    /// that a tick goes on past it with the rest. `others` are Tenir's other
+    /// open changes: while one of them has an approval to lose, nothing here
+    /// merges.
     ///
     /// No tick comes here while a change of the rest is under way or held
     /// back. Such a change may still go back whole, to the commit it began
@@ -218,22 +225,107 @@ where
         record: &Snapshot,
         head: &Revision,
         platform: &Platform,
-        open: Option<ChangeStatus>,
+        open: Vec<ChangeStatus>,
+        others: &[ChangeStatus],
     ) -> Option<Status> {
         if let Ok(mut turn) = self.models_turn.lock() {
             turn.reached(now());
         }
-        let done = self.carry_models(record, head, platform, open).await;
-        // What this part would build again is no business of the rest.
+        // What the rest of the tick builds again is no business of the
+        // models, and what they would build again is none of the rest's.
+        let of_the_rest = self.catching_up();
         self.catch_up(None);
+        let held = self.half_approved(record, others).await;
+        self.hold_models(held.is_some());
+        let (models, packs) = self.by_kind(open);
+        let packs = packs.into_iter().next();
+        let done = Box::pin(self.carry_models(record, head, platform, packs)).await;
+        self.hold_models(false);
+        self.catch_up(of_the_rest);
+        let done = self.or_failed("what models run on", done);
+        let may = held.map_or(May::Move, May::NotMerge);
+        let placed = self.place_models(record, head, platform, models, may, done.as_ref());
+        let placed = Box::pin(placed).await;
+        let placed = self.or_failed("the models", placed);
         match done {
-            Ok(status) => status,
-            Err(e) => {
-                let error = format!("what models run on: {e}");
-                self.say_once(error.clone());
-                Some(Status::Failed { error })
-            }
+            Some(done) if acted(&done) => Some(done),
+            done => placed.filter(|p| acted(p) || done.is_none()).or(done),
         }
+    }
+
+    fn hold_models(&self, held: bool) {
+        self.models_held
+            .store(held, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether no change for models merges in this tick
+    /// ([`Self::half_approved`]).
+    fn models_are_held(&self) -> bool {
+        self.models_held.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The changes of models in `open`, and those of what they run on.
+    pub(crate) fn by_kind(
+        &self,
+        open: Vec<ChangeStatus>,
+    ) -> (Vec<ChangeStatus>, Vec<ChangeStatus>) {
+        open.into_iter().partition(|c| {
+            let rest = c.change.branch.strip_prefix(&self.branch_prefix);
+            rest.is_some_and(place::of_a_model)
+        })
+    }
+
+    pub(crate) fn or_failed(
+        &self,
+        what: &str,
+        done: Result<Option<Status>, Error>,
+    ) -> Option<Status> {
+        done.unwrap_or_else(|e| {
+            let error = format!("{what}: {e}");
+            self.say_once(error.clone());
+            Some(Status::Failed { error })
+        })
+    }
+
+    /// The models' part of a tick that ends early, since `change`, the first
+    /// of `others`, is open and `waits`. While the gate judges it, main stays
+    /// where it is. Once the gate refused it, or it waits for a person, the
+    /// models go on, if it places a task or an agent. `None` where they do
+    /// not: they are then only looked at ([`Self::models_wait`]).
+    pub(crate) async fn models_beside(
+        &self,
+        record: &Snapshot,
+        head: &Revision,
+        others: &[ChangeStatus],
+        open: &[ChangeStatus],
+        waits: &Status,
+    ) -> Option<Status> {
+        let platform = record.platforms.get(&self.cluster)?;
+        let change = others.first()?;
+        let moves = |c: &Component| c.change.is_some() && !plan::is_for_models(c.pack.as_str());
+        if self.for_models.is_none()
+            || !matches!(change.gate, Gate::Failed { .. })
+            || !self.places_a_workload(change)
+            || platform.build.is_some()
+            || platform.components.iter().any(moves)
+        {
+            return None;
+        }
+        let done = self
+            .models_part(record, head, platform, open.to_vec(), others)
+            .await;
+        Some(done.filter(acted).unwrap_or_else(|| waits.clone()))
+    }
+
+    /// Whether `change` places a task or an agent, or takes one off. Tenir
+    /// can make such a change again from the record alone.
+    pub(crate) fn places_a_workload(&self, change: &ChangeStatus) -> bool {
+        let rest = change.change.branch.strip_prefix(&self.branch_prefix);
+        rest.is_some_and(|rest| {
+            ["place/", "place-again/", "unplace/"]
+                .iter()
+                .any(|kind| rest.starts_with(kind))
+        })
     }
 
     async fn carry_models(
@@ -266,7 +358,7 @@ where
                         ),
                     }));
                 }
-                Leads::Still if passed && !behind => {
+                Leads::Still if passed && !behind && !self.models_are_held() => {
                     let revision = self.host.merge(&change.change).await?;
                     return Ok(Some(Status::Merged {
                         change: change.change.number,
@@ -599,6 +691,7 @@ mod tests {
             ("settings-door-0a1b2c3d4e5f", false),
             ("build-lab-0-9-0", false),
             ("place/kserve-chat", false),
+            ("place-model/helpdesk/chat-0a1b2c3d4e5f", false),
         ] {
             assert_eq!(plan::of_models(entry), models, "{entry}");
         }

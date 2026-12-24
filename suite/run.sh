@@ -9,7 +9,11 @@
 # The scenarios whose names start with `model-` have a cluster of their own
 # kind, with nothing for agents (suite/cluster/models-up.sh), so a run names
 # them alone. A run that names nothing leaves them out: Tenir ships with
-# models off.
+# models off, and model-first asks for a checkout that
+# suite/cluster/models-on.sh has changed. Whatever is named with it then runs
+# with models on too. Each of them starts on an empty
+# cluster, so several in one run get one each, after the other: what was built
+# and the registry with its images are used again.
 set -euo pipefail
 
 suite="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,7 +47,23 @@ cargo build --quiet --locked --profile suite -p tenir -p tenir-suite
 target="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)"
 export TENIR_SUITE_TENIR="${target}/suite/tenir"
 status=0
-"${target}/suite/tenir-suite" "$@" || status=$?
+if ((models > 1)) && [[ -z "${TENIR_SUITE_REUSE:-}" ]]; then
+  first=1
+  for name in "$@"; do
+    if [[ -z "${first}" ]]; then
+      "${suite}/cluster/down.sh"
+      "${up}"
+    fi
+    first=
+    code=0
+    "${target}/suite/tenir-suite" "${name}" || code=$?
+    # As the suite does within one run: a scenario that failed is the news,
+    # and one that could not run here (3) is only when none failed.
+    if ((code != 0 && (status == 0 || status == 3))); then status="${code}"; fi
+  done
+else
+  "${target}/suite/tenir-suite" "$@" || status=$?
+fi
 if [[ -z "${TENIR_SUITE_REUSE:-}" && -z "${TENIR_SUITE_KEEP:-}" ]]; then
   "${suite}/cluster/down.sh"
 fi

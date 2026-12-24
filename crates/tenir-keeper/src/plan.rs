@@ -35,7 +35,9 @@ mod for_models;
 pub use for_models::{
     APPLICATIONS as FOR_MODELS, ForModels, NO_STORAGE_CLASS, may_want_models, taken_namespace,
 };
-pub(crate) use for_models::{brings_application, has_its_namespace, is_for_models, of_models};
+pub(crate) use for_models::{
+    brings_application, called, has_its_namespace, is_for_models, of_models,
+};
 
 /// The pack parameter that has a failed install Job tried again.
 const TRY_AGAIN: &str = "tryAgain";

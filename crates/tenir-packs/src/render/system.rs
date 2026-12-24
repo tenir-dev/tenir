@@ -557,6 +557,9 @@ pub(super) struct OnPlatform<'a> {
     installed: Vec<&'a str>,
     /// Whether the cluster can serve a model ([`serves_models`]).
     serves_models: bool,
+    /// Whether it can, and has no task and no agent placed, so that nothing
+    /// is rendered for `tenir-apps`.
+    models_alone: bool,
     /// The packs of every component on the platform, installed or not.
     packs: BTreeSet<&'a str>,
     /// While the cluster is empty or its first build is under way: the
@@ -587,6 +590,9 @@ impl<'a> OnPlatform<'a> {
         Self {
             installed: installed(platform, packs),
             serves_models: serves_models(platform, packs),
+            models_alone: serves_models(platform, packs)
+                && platform.workloads.is_empty()
+                && platform.agents.is_empty(),
             packs: on,
             building: platform.build.is_some() || tenir_charter::build::empty(Some(platform)),
             defined,
@@ -1124,6 +1130,7 @@ fn context(
         "params": params,
         "installed": on.installed,
         "servesModels": on.serves_models,
+        "modelsAlone": on.models_alone,
         "building": on.building,
         "keeperNamespace": on.keeper,
         "models": on.models(),

@@ -31,9 +31,7 @@ use tenir_record::model::PlacedModel;
 use tenir_record::snapshot::WorkloadDir;
 use tenir_record::values::WorkloadRef;
 use tenir_record::workload::{Completeness, ModelWorkload};
-use tenir_record::{RecordError, RecordPath, Snapshot};
-use tokio::task::JoinHandle;
-use tokio::time::Instant;
+use tenir_record::{Name, RecordError, RecordPath, Snapshot};
 
 use super::blanks::blanks;
 use super::card::{
@@ -41,17 +39,14 @@ use super::card::{
     without_what_it_rests_on,
 };
 use super::complete::complete;
-use super::reads::{CannotRead, Cure, Found, Reads, Wanted};
+use super::reading::{Read, Reading};
+use super::reads::{Reads, Wanted};
 use super::size::{Choice, choose};
 use crate::execute::Checker;
-use crate::{
-    DRAFT_AGAIN_AT_MOST, Error, HOLD_COMMENTS_MAX, Keeper, RecordSource, declare, draft, with_main,
-};
+use crate::{Error, HOLD_COMMENTS_MAX, Keeper, RecordSource, declare, draft, with_main};
 
 /// How long one tick waits for the checkpoints it reads, all together.
 pub(super) const WAIT: Duration = Duration::from_secs(5);
-/// How long what was read of a model is used, before it is read again.
-pub(super) const FRESH_FOR: Duration = Duration::from_secs(3600);
 
 /// Ends the last comment on one head, before its mark.
 const LAST: &str =
@@ -83,7 +78,6 @@ pub struct Declared {
     memory: Mutex<BTreeMap<u64, Memory>>,
 }
 
-type Read = Result<Found, CannotRead>;
 /// A record, and what of it does not read.
 type Record = (Snapshot, Vec<RecordError>);
 
@@ -98,60 +92,7 @@ pub(super) struct Memory {
     /// How many times it was answered again on this head since somebody edited
     /// the answer.
     edited: Option<(Revision, u32)>,
-    wanted: Option<Wanted>,
-    reading: Option<JoinHandle<Read>>,
-    /// The last answer of a read. One that got none leaves it as it is.
-    read: Option<Read>,
-    /// The head that the last read was for, and when it began.
-    began: Option<(Revision, Instant)>,
-    /// When it is read again.
-    again: Option<Instant>,
-    /// How many times in a row it was not read.
-    tries: u32,
-}
-
-impl Memory {
-    /// Whether it is time to read. A new head after a refusal is read at
-    /// once, since the refusal may have asked for what changed, but no
-    /// sooner than `at_least` after the read before.
-    fn is_due(&self, head: &Revision, at_least: Duration) -> bool {
-        let now = Instant::now();
-        let refused = matches!(&self.read, Some(Err(why)) if why.cure() != Cure::Time);
-        self.again.is_none_or(|again| now >= again)
-            || refused
-                && self
-                    .began
-                    .as_ref()
-                    .is_none_or(|(on, at)| on != head && now >= *at + at_least)
-    }
-
-    /// Keeps what a read gave, `None` when it broke off, and says when the
-    /// next one is.
-    fn take(&mut self, read: Option<Read>, again_after: Duration) {
-        let cure = match &read {
-            Some(Ok(_)) => None,
-            Some(Err(why)) => Some(why.cure()),
-            None => Some(Cure::Time),
-        };
-        let wait = match cure {
-            None | Some(Cure::TheFile | Cure::AnotherName) => {
-                self.tries = 0;
-                FRESH_FOR
-            }
-            Some(Cure::Elsewhere | Cure::Either | Cure::Time) => {
-                self.tries = self.tries.saturating_add(1);
-                again_after
-                    .saturating_mul(1 << (self.tries - 1).min(10))
-                    .min(DRAFT_AGAIN_AT_MOST)
-            }
-        };
-        self.again = Some(Instant::now() + wait);
-        let answered = matches!(&self.read, Some(Ok(_)))
-            || matches!(&self.read, Some(Err(why)) if why.cure() != Cure::Time);
-        if cure != Some(Cure::Time) || !answered {
-            self.read = read.or(self.read.take());
-        }
-    }
+    files: Reading,
 }
 
 impl Declared {
@@ -232,41 +173,10 @@ impl Declared {
     ) -> Option<Read> {
         let number = status.change.number;
         let mut memory = self.memory().remove(&number).unwrap_or_default();
-        if memory.wanted.as_ref() != Some(&wanted) {
-            if let Some(reading) = memory.reading.take() {
-                reading.abort();
-            }
-            memory = Memory {
-                said: memory.said,
-                comments: memory.comments,
-                edited: memory.edited,
-                wanted: Some(wanted.clone()),
-                ..Memory::default()
-            };
-        }
-        if memory.reading.is_none() && memory.is_due(&status.head, again_after) {
-            if memory
-                .began
-                .as_ref()
-                .is_some_and(|(on, _)| *on != status.head)
-            {
-                memory.tries = 0;
-            }
-            memory.began = Some((status.head.clone(), Instant::now()));
-            let reads = reads.clone();
-            memory.reading = Some(tokio::spawn(async move { reads.read(&wanted).await }));
-        }
-        if let Some(reading) = &mut memory.reading {
-            let since = Instant::now();
-            let ended = tokio::time::timeout(*left, reading).await;
-            *left = left.saturating_sub(since.elapsed());
-            if let Ok(ended) = ended {
-                memory.reading = None;
-                // A reading that broke off is one more try.
-                memory.take(ended.ok(), again_after);
-            }
-        }
-        let read = memory.read.clone();
+        let read = memory
+            .files
+            .of(reads, &status.head, wanted, again_after, left)
+            .await;
         self.memory().insert(number, memory);
         read
     }
@@ -372,8 +282,25 @@ fn in_a_few_letters(on: &str) -> String {
         .collect()
 }
 
-fn is_accepted(dir: &WorkloadDir) -> bool {
+pub(super) fn is_accepted(dir: &WorkloadDir) -> bool {
     dir.workload.completeness(dir.scenarios.len()) != Completeness::Declared
+}
+
+/// The other models of the team of `workload` that the record accepts.
+pub(super) fn others<'a>(record: &'a Snapshot, workload: &WorkloadRef) -> Vec<&'a ModelWorkload> {
+    record
+        .workloads
+        .iter()
+        .filter(|(w, dir)| w.team == workload.team && *w != workload && is_accepted(dir))
+        .filter_map(|(_, dir)| dir.workload.model.as_ref())
+        .collect()
+}
+
+/// Whether models are placed on `cluster` that download their own files. The
+/// gate lets the charter name no place for files while they are.
+pub(super) fn some_download(record: &Snapshot, cluster: &Name) -> bool {
+    let placed = record.platforms.get(cluster).map(|p| &p.models);
+    placed.is_some_and(|m| m.iter().any(PlacedModel::has_files_to_keep))
 }
 
 /// What stops a pull request that changes other workloads beside a model.
@@ -807,26 +734,15 @@ where
         if !tenir_api::actions::is_readable(&model.source) {
             return Ok(Answer::cannot(Cannot::elsewhere()));
         }
-        let source = model.source.as_str().trim_start_matches("hf://");
-        let checkpoints = charter.checkpoints.as_ref();
-        let wanted = Wanted {
-            model: source.split(':').next().unwrap_or(source).to_owned(),
-            revision: model.source.revision().unwrap_or("main").to_owned(),
-            secret: checkpoints
-                .and_then(|c| c.read_secret.as_ref())
-                .map(ToString::to_string),
-        };
+        let wanted = Wanted::of(&model.source, charter);
         let number = status.change.number;
-        // The gate lets no class come under models whose copies downloaded
-        // their own files.
         let keeps = charter.checkpoint_class().is_some();
-        let placed = main.platforms.get(&self.cluster).map(|p| &p.models);
-        let others = placed.is_some_and(|m| m.iter().any(PlacedModel::has_files_to_keep));
+        let downloads = some_download(main, &self.cluster);
         let on = rests_on(
             &wanted,
             model,
             charter,
-            !keeps && wanted.secret.is_some() && others,
+            !keeps && wanted.secret.is_some() && downloads,
         );
         let read = self
             .declared
@@ -845,17 +761,12 @@ where
         if found.signed_in && !keeps {
             return Ok(Answer::cannot_by(
                 &on,
-                Cannot::nowhere_to_keep(&found, charter, others),
+                Cannot::nowhere_to_keep(&found, charter, downloads),
             ));
         }
 
         let longest = Longest::of(&model.traffic);
-        let others: Vec<_> = main
-            .workloads
-            .iter()
-            .filter(|(w, dir)| w.team == workload.team && *w != workload && is_accepted(dir))
-            .filter_map(|(_, dir)| dir.workload.model.as_ref())
-            .collect();
+        let others = others(main, workload);
         // Before the team says what its calls are, the shortest one tells
         // whether the weights fit at all.
         let shortest = super::Traffic {

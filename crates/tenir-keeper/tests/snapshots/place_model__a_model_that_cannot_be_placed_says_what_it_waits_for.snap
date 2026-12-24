@@ -1,0 +1,9 @@
+---
+source: crates/tenir-keeper/tests/place_model.rs
+expression: "said.join(\"\\n\")"
+---
+accepted: Tenir first puts in place what models run on (cert-manager, KServe, the door in front of models, Tenir's Prometheus) after #2, which waits for ops (avery) to approve it
+accepted: Tenir first puts in place what models run on (cert-manager, KServe, the door in front of models, Tenir's Prometheus) in #1, which waits for ops (avery) to approve it
+accepted, and Tenir cannot place it on lab now: the longest prompt of 200,000 tokens and its answer of 300 are more than the 40,960 tokens that `Qwen/Qwen3-8B` can read; declare a shorter prompt or answer, or choose a model that reads more
+accepted: Tenir could not read the model yet, and asks again by itself: Hugging Face gave no answer about `Qwen/Qwen3-8B` that Tenir can use
+accepted, and Tenir cannot place it on lab now: the files of `Qwen/Qwen3-8B` ask for a sign-in, and Tenir needs a place in the cluster to keep them: ask ops to name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/lab.yaml`
