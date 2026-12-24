@@ -18,8 +18,8 @@ pub const KEEPER: &str = "TENIR_KEEPER";
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct At {
     /// The cluster, by its name in the record: one that this machine knows,
-    /// as tenir whoami lists them. Without it, the current one: the first
-    /// that tenir onboard set up here, or the one that tenir use named since.
+    /// as tenir whoami lists them. Without it, the current one, which tenir
+    /// whoami names and tenir use changes.
     #[arg(long)]
     pub cluster: Option<String>,
     /// The keeper's address, through a port-forward of yours. Without it,
@@ -42,7 +42,8 @@ pub struct Meant {
 
 impl At {
     pub fn meant(&self) -> anyhow::Result<Meant> {
-        self.with(super::known::variable(KEEPER), &Clusters::read()?)
+        let clusters = Clusters::read_unless(self.keeper.is_some())?;
+        self.with(super::known::variable(KEEPER), &clusters)
     }
 
     fn with(&self, variable: Option<String>, clusters: &Clusters) -> anyhow::Result<Meant> {

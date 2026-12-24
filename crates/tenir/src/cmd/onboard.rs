@@ -852,12 +852,14 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
     let apps_kept = resolved.state.as_ref().map_or((false, false), |s| {
         (kept(s.apps.verify.as_ref()), kept(s.apps.tenir.as_ref()))
     });
+    let others_apps = state::others_apps(&resolved.store, &resolved.cluster);
     let github = github::Inputs {
         api,
         owner: resolved.owner.as_deref(),
         repository: &resolved.repository,
         cluster: &resolved.cluster,
         apps_kept,
+        others_apps: &others_apps,
         made: resolved.state.as_ref().and_then(|s| s.record.as_ref()),
     };
     // Either the settings, or the bucket that a charter of 0.8.0 or 0.8.1 names.

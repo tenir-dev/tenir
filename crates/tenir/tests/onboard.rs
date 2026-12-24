@@ -1268,7 +1268,7 @@ async fn another_context_is_refused_once_tenir_is_installed_through_one() {
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     assert!(
         both(&output).contains(&format!(
-            "--context minikube: Tenir is installed on tenir through the context {CONTEXT}; tenir onboard down removes it, to install it through another"
+            "--context minikube: Tenir is installed on tenir through the context {CONTEXT}; to install it through another, take it off first: tenir onboard down --cluster tenir. Another cluster has a name of its own: tenir onboard --cluster <name> --context <context>"
         )),
         "{}",
         both(&output)
@@ -1427,7 +1427,13 @@ async fn the_record_asks_first_then_is_what_the_quickstart_makes_by_hand() {
 
     // With the person's word, the record.
     let output = host.tenir(&[
-        "onboard", "--json", "--yes", "--until", "record", "--api", &api,
+        "onboard",
+        "--json",
+        "--yes",
+        "--stop-after",
+        "record",
+        "--api",
+        &api,
     ]);
     let ran = parsed(&output);
     assert_eq!(output.status.code(), Some(0), "{ran:#}");
@@ -1649,7 +1655,13 @@ async fn a_run_stopped_before_the_record_s_first_commit_resumes() {
         .await;
     let api = github.uri();
     let args = [
-        "onboard", "--json", "--yes", "--until", "record", "--api", &api,
+        "onboard",
+        "--json",
+        "--yes",
+        "--stop-after",
+        "record",
+        "--api",
+        &api,
     ];
     let output = host.tenir(&args);
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
@@ -1731,7 +1743,7 @@ async fn a_repository_with_anything_but_tenir_s_beginning_is_refused_and_left() 
             let output = host.tenir(&[
                 "onboard",
                 "--yes",
-                "--until",
+                "--stop-after",
                 "record",
                 "--api",
                 &github.uri(),
@@ -1957,7 +1969,7 @@ impl Clicks {
                 "onboard",
                 "--json",
                 "--yes",
-                "--until",
+                "--stop-after",
                 "tenir-install",
                 "--api",
                 &uri,
@@ -2167,7 +2179,7 @@ async fn four_clicks_make_and_install_both_apps_with_nothing_copied() {
             "onboard",
             "--json",
             "--yes",
-            "--until",
+            "--stop-after",
             "tenir-install",
             "--api",
             &uri,
@@ -2733,8 +2745,14 @@ impl Gate {
     }
 
     fn run(&self) -> Output {
-        self.host
-            .tenir(&["onboard", "--json", "--until", "gate", "--api", &self.api])
+        self.host.tenir(&[
+            "onboard",
+            "--json",
+            "--stop-after",
+            "gate",
+            "--api",
+            &self.api,
+        ])
     }
 
     /// The state, changed by `change`.
@@ -5048,7 +5066,7 @@ async fn once_the_undo_has_merged_the_run_stops_at_its_decision() {
     let text = both(&output);
     assert_eq!(output.status.code(), Some(2), "{text}");
     assert!(
-        text.contains("the platform's first build build-lab-0-6-2 is undone, and its decision build-lab-0-6-2-ax-server-check asks you, as ops: The server step of ax 28c414720e32 failed its checks in the platform's first build, which is undone whole. Answer it with tenir decide build-lab-0-6-2-ax-server-check <option>, one of: retry, Build the platform again whole.; leave, Leave ax out of the next build."),
+        text.contains("the platform's first build build-lab-0-6-2 is undone, and its decision build-lab-0-6-2-ax-server-check asks you, as ops: The server step of ax 28c414720e32 failed its checks in the platform's first build, which is undone whole. Answer it with tenir decide build-lab-0-6-2-ax-server-check <option> --cluster lab, one of: retry, Build the platform again whole.; leave, Leave ax out of the next build."),
         "{text}"
     );
     assert!(sample.approvals().is_empty(), "{:?}", sample.approvals());
@@ -5125,7 +5143,7 @@ async fn after_onboarding_whoami_status_and_accept_need_no_variable_in_a_new_she
             .remove("context");
         state["keeper"] = json!(keeper.uri());
     });
-    let output = sample.run(&["--until", "context"]);
+    let output = sample.run(&["--stop-after", "context"]);
     let text = both(&output);
     assert_eq!(output.status.code(), Some(0), "{text}");
     assert!(
@@ -5157,9 +5175,8 @@ async fn after_onboarding_whoami_status_and_accept_need_no_variable_in_a_new_she
     );
     // A new shell, with no variable set.
     let whoami = sample.shell(&["whoami"]);
-    assert_eq!(
-        String::from_utf8_lossy(&whoami.stdout),
-        "Signed in as alice.\n",
+    assert!(
+        String::from_utf8_lossy(&whoami.stdout).starts_with("Signed in as alice.\n"),
         "{}",
         both(&whoami)
     );
@@ -5273,7 +5290,7 @@ async fn status_says_in_one_line_that_the_keeper_s_address_is_missing_until_it_i
             .expect("done")
             .remove("context");
     });
-    let output = sample.run(&["--until", "context"]);
+    let output = sample.run(&["--stop-after", "context"]);
     assert_eq!(output.status.code(), Some(0), "{}", both(&output));
     let note = sample.state()["done"]["context"]["note"]
         .as_str()
@@ -5335,9 +5352,8 @@ async fn an_expired_sign_in_is_renewed_with_the_app_s_client_secret_read_from_it
     .expect("context");
     let whoami = machine.tenir(&["whoami"], None);
     let text = both(&whoami);
-    assert_eq!(
-        String::from_utf8_lossy(&whoami.stdout),
-        "Signed in as alice.\n",
+    assert!(
+        String::from_utf8_lossy(&whoami.stdout).starts_with("Signed in as alice.\n"),
         "{text}"
     );
     for secret in [CLIENT_SECRET, "ghu_", "ghr_"] {
@@ -5425,9 +5441,8 @@ async fn an_ended_sign_in_is_renewed_once_and_two_commands_after_each_other_do_n
     ended_sign_in(&machine, &github, true);
     for _ in 0..2 {
         let whoami = machine.tenir(&["whoami"], None);
-        assert_eq!(
-            String::from_utf8_lossy(&whoami.stdout),
-            "Signed in as alice.\n",
+        assert!(
+            String::from_utf8_lossy(&whoami.stdout).starts_with("Signed in as alice.\n"),
             "{}",
             both(&whoami)
         );
@@ -5505,9 +5520,8 @@ async fn a_renewal_that_is_refused_before_the_token_ends_goes_on_with_the_token(
     let machine = Machine::new();
     sign_in_ending_at(&machine, &github, SIGN_IN, now_plus(600));
     let whoami = machine.tenir(&["whoami"], None);
-    assert_eq!(
-        String::from_utf8_lossy(&whoami.stdout),
-        "Signed in as alice.\n",
+    assert!(
+        String::from_utf8_lossy(&whoami.stdout).starts_with("Signed in as alice.\n"),
         "{}",
         both(&whoami)
     );
@@ -5551,9 +5565,8 @@ async fn a_refused_renewal_after_another_tenir_renewed_uses_the_sign_in_in_the_f
         .await;
     sign_in_ending_at(&machine, &github, SIGN_IN, 1);
     let whoami = machine.tenir(&["whoami"], None);
-    assert_eq!(
-        String::from_utf8_lossy(&whoami.stdout),
-        "Signed in as alice.\n",
+    assert!(
+        String::from_utf8_lossy(&whoami.stdout).starts_with("Signed in as alice.\n"),
         "{}",
         both(&whoami)
     );
@@ -5570,9 +5583,8 @@ async fn a_sign_in_without_a_refresh_token_is_used_as_it_is() {
     let machine = Machine::new();
     ended_sign_in(&machine, &github, false);
     let whoami = machine.tenir(&["whoami"], None);
-    assert_eq!(
-        String::from_utf8_lossy(&whoami.stdout),
-        "Signed in as alice.\n",
+    assert!(
+        String::from_utf8_lossy(&whoami.stdout).starts_with("Signed in as alice.\n"),
         "{}",
         both(&whoami)
     );
@@ -5704,7 +5716,7 @@ impl Images {
     }
 
     fn run(&self) -> Output {
-        self.sample.run(&["--json", "--until", "images"])
+        self.sample.run(&["--json", "--stop-after", "images"])
     }
 }
 
@@ -6052,7 +6064,7 @@ async fn another_image_repository_is_named_to_the_gate_which_is_set_up_again() {
     let output = gate.host.tenir(&[
         "onboard",
         "--json",
-        "--until",
+        "--stop-after",
         "gate",
         "--api",
         &gate.api,
@@ -6441,7 +6453,12 @@ async fn the_step_install_applies_tenir_with_the_keeper_s_real_secrets_and_keeps
     holding_the_install(&gate._cluster, &holds, &objects).await;
 
     let output = gate.host.tenir(&[
-        "onboard", "--json", "--until", "install", "--api", &gate.api,
+        "onboard",
+        "--json",
+        "--stop-after",
+        "install",
+        "--api",
+        &gate.api,
     ]);
     let ran = parsed(&output);
     assert_eq!(output.status.code(), Some(0), "{ran:#}\n{}", both(&output));
@@ -6603,7 +6620,7 @@ async fn tenir_is_installed_taken_off_and_installed_again() {
 
     for time in ["first", "second"] {
         with_images();
-        let output = tenir(&["onboard", "--yes", "--until", "install"]);
+        let output = tenir(&["onboard", "--yes", "--stop-after", "install"]);
         assert_eq!(output.status.code(), Some(0), "{time}: {}", both(&output));
         assert_eq!(holds.all().len(), all.len(), "{time}: all of it is there");
         assert!(read()["done"].get("install").is_some(), "{time}");
@@ -6645,7 +6662,7 @@ async fn a_new_shell_reaches_the_keeper_s_service_through_a_port_forward_of_its_
     // A new shell, without a kubeconfig of its own: the forward is asked for
     // through the context's kube context, and says why it cannot open.
     let output = sample.shell(&["status"]);
-    assert_eq!(output.status.code(), Some(2), "{}", both(&output));
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
         error.contains(
@@ -6670,7 +6687,7 @@ async fn a_declaration_merged_before_on_a_record_reset_since_is_declared_again()
         ..KeepWrong::default()
     })
     .await;
-    let output = sample.run(&["--json", "--until", "sample"]);
+    let output = sample.run(&["--json", "--stop-after", "sample"]);
     let ran = parsed(&output);
     assert_eq!(output.status.code(), Some(0), "{ran:#}\n{}", both(&output));
     let state = sample.state();
@@ -6711,7 +6728,7 @@ async fn a_branch_of_the_declaration_s_name_from_no_pull_request_is_left_and_nam
         ..KeepWrong::default()
     })
     .await;
-    let output = sample.run(&["--json", "--until", "sample"]);
+    let output = sample.run(&["--json", "--stop-after", "sample"]);
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     assert!(
         both(&output).contains(
@@ -7112,7 +7129,7 @@ async fn down_removes_only_what_tenir_installed_and_a_run_again_installs_it() {
         serde_json::from_str(&std::fs::read_to_string(&context).expect("context")).expect("JSON");
     assert_eq!(
         kept,
-        json!({ "record": "alice/tenir-record" }),
+        json!({ "cluster": "lab", "record": "alice/tenir-record" }),
         "the context names no keeper"
     );
 
@@ -7349,7 +7366,7 @@ async fn down_says_what_it_could_not_read() {
     assert!(
         said.starts_with(
             "Before you take Tenir off lab:\n\
-             - The record could not be read, so whether a build or an upgrade is under way is not known: you are not signed in: run tenir login.\n"
+             - The record could not be read, so whether a build or an upgrade is under way is not known: you are not signed in for lab: run tenir login --cluster lab.\n"
         ),
         "{said}"
     );
@@ -7595,7 +7612,7 @@ async fn a_leftover_branch_that_moved_after_its_pull_request_merged_is_left_and_
         ..KeepWrong::default()
     })
     .await;
-    let output = sample.run(&["--json", "--until", "sample"]);
+    let output = sample.run(&["--json", "--stop-after", "sample"]);
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     assert!(
         both(&output).contains(
@@ -7825,7 +7842,7 @@ async fn the_credential_files_flags_are_gone_and_a_secret_s_name_is_held_to_its_
         let output = gate.host.tenir(&[
             "onboard",
             "--json",
-            "--until",
+            "--stop-after",
             "gate",
             "--api",
             &gate.api,
@@ -7838,7 +7855,7 @@ async fn the_credential_files_flags_are_gone_and_a_secret_s_name_is_held_to_its_
     let output = gate.host.tenir(&[
         "onboard",
         "--json",
-        "--until",
+        "--stop-after",
         "gate",
         "--api",
         &gate.api,
@@ -7976,7 +7993,12 @@ async fn the_step_install_names_the_person_s_registry_secrets_and_writes_none() 
     // Not there yet: preflight, judged again on each run, holds the step
     // install back and names them; nothing is applied.
     let output = gate.host.tenir(&[
-        "onboard", "--json", "--until", "install", "--api", &gate.api,
+        "onboard",
+        "--json",
+        "--stop-after",
+        "install",
+        "--api",
+        &gate.api,
     ]);
     let ran = parsed(&output);
     assert_eq!(output.status.code(), Some(2), "{ran:#}\n{}", both(&output));
@@ -8013,7 +8035,7 @@ async fn the_step_install_names_the_person_s_registry_secrets_and_writes_none() 
     // Printed, each command starts under the first.
     let output = gate
         .host
-        .tenir(&["onboard", "--until", "install", "--api", &gate.api]);
+        .tenir(&["onboard", "--stop-after", "install", "--api", &gate.api]);
     assert_eq!(output.status.code(), Some(2), "{}", both(&output));
     assert!(
         stdout(&output).contains(&format!(
@@ -8030,7 +8052,12 @@ async fn the_step_install_names_the_person_s_registry_secrets_and_writes_none() 
 
     secrets_there(&gate._cluster, &names).await;
     let output = gate.host.tenir(&[
-        "onboard", "--json", "--until", "install", "--api", &gate.api,
+        "onboard",
+        "--json",
+        "--stop-after",
+        "install",
+        "--api",
+        &gate.api,
     ]);
     let printed = both(&output);
     assert_eq!(output.status.code(), Some(0), "{printed}");
@@ -8142,7 +8169,7 @@ async fn on_a_free_plan_the_record_s_workflow_names_no_environment() {
         "onboard",
         "--json",
         "--yes",
-        "--until",
+        "--stop-after",
         "record",
         "--api",
         &github.uri(),

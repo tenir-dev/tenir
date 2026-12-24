@@ -2285,8 +2285,8 @@ where
                 branch,
                 title: title.clone(),
                 body: format!(
-                    "{}\n\nMeanwhile: {}\n\nAnswer it with `tenir decide {id} <option>`.",
-                    decision.question, decision.fallback
+                    "{}\n\nMeanwhile: {}\n\nAnswer it with `tenir decide {id} <option>`. If your computer knows several clusters, add `--cluster {}`.",
+                    decision.question, decision.fallback, decision.cluster
                 ),
                 files: [(
                     RecordPath::Decision { id }.to_string(),

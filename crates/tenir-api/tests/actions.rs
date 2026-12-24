@@ -314,13 +314,14 @@ async fn what_is_so_already_opens_nothing() {
         already(actions::release(&record, &ops).unwrap()),
         "Tenir is not held on lab, so there is nothing to release."
     );
-    for asked in [
-        actions::hold(&record, &ops),
-        actions::pin(&record, &ops, &pin("68877621f9e2", Some("2027-01-31"))),
-    ] {
-        let change = asked.unwrap().change().unwrap();
-        host::open_local(&host, "avery", change).await.unwrap();
-    }
+    let hold = actions::hold(&record, &ops).unwrap().change().unwrap();
+    host::open_local(&host, "avery", hold).await.unwrap();
+    let record = host::local_record(&host).await.unwrap();
+    let kept = pin("68877621f9e2", Some("2027-01-31"));
+    let pinned = actions::pin(&record, &ops, &kept).unwrap();
+    host::open_local(&host, "avery", pinned.change().unwrap())
+        .await
+        .unwrap();
     let record = host::local_record(&host).await.unwrap();
     assert_eq!(
         already(actions::hold(&record, &ops).unwrap()),

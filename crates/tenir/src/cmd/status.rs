@@ -59,8 +59,7 @@ pub fn run(args: &Status) -> anyhow::Result<ExitCode> {
         anyhow::Ok((asked, status, body))
     })?;
     if !status.is_success() {
-        let why = body["error"].as_str().unwrap_or("no reason given");
-        return Err(anyhow!("the keeper refused it ({status}): {why}"));
+        return Err(super::run::refused(&asked.on(), status, &body));
     }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&body)?);

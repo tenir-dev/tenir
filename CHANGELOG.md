@@ -26,8 +26,10 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
   | --- | --- | --- |
   | A command fails, such as a keeper that does not answer or a record that cannot be read | `2` | `1` |
   | `hold`, `pin`, `release`, `decide` or `retire` opened your pull request on GitHub, and nothing changes until a person merges it | `0` | `2` |
-  | The same is asked again while that pull request is open | `2` | `2` |
-  | `hold`, `pin` or `release` asks for what `main` says already | `0`, with a pull request that changes nothing | `0`, and nothing is opened |
+  | `decide` or `retire` is asked again while that pull request is open | `2` | `2` |
+  | `hold`, `pin` or `release` is asked again while that pull request is open | `0`, with another pull request | `2`, and nothing is opened |
+  | `hold` or `release` asks for what `main` says already | `0`, with a pull request that changes nothing | `0`, and nothing is opened |
+  | `pin` asks for the pin that `main` has already | `2` | `0` |
   | `declare` finds the same declaration open already | `2` | `0` |
   | `accept` cannot accept the pull request | `2` | `1` |
   | `accept` got no verdict of the gate in time | `2` | `2` |
@@ -54,7 +56,7 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 
 ### Fixed
 
-- `tenir hold`, `release` and `pin` open nothing when `main` already says what they ask for, from the command line, Slack and the console alike: "Tenir is held on lab already." They opened an empty pull request, which stayed for someone to close ([#397](https://github.com/tenir-dev/tenir/issues/397)). While a hold waits in an open pull request, they go on saying that the cluster is not held yet.
+- `tenir hold`, `release` and `pin` open nothing when `main` already says what they ask for, from the command line, Slack and the console alike: "Tenir is held on lab already." `hold` and `release` opened an empty pull request, which stayed for someone to close, and `pin` failed ([#397](https://github.com/tenir-dev/tenir/issues/397)). While a hold waits in an open pull request, they go on saying that the cluster is not held yet.
 
 - `tenir preflight --charter` judges only the packs that the workload types in the charter's `mayRun` need: a charter that allows agents and no tasks is no longer refused for AX's volume or for its nodes' architecture, and AX's room is not counted. The registry is still judged for every type, since Tenir copies each one's images there.
 - A first build that cannot work says why, in the cluster's own words. While a step waits, `tenir status` and `tenir onboard` name the one thing that explains the wait, such as a volume refused for a quota, a pod that fits on no node, an image that cannot be pulled or a container that keeps crashing, with what to do about it; the pull request that undoes the build, and its decision, open with the same words, where they said only that Argo CD did not finish the step's wave ([#361](https://github.com/tenir-dev/tenir/issues/361)). `tenir preflight` reports a volume that a database will ask for as `unknown`, not `met`, since Tenir cannot know whether the quota on the cluster's disks allows it, and names `--database-volume-size`, the flag that asks for less; its last line names every requirement it could not check. `tenir onboard discover` shows the volume's size among the choices ([#295](https://github.com/tenir-dev/tenir/issues/295)).

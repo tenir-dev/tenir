@@ -283,7 +283,7 @@ impl<'a> Ctx<'a> {
         else {
             anyhow::bail!("the record repository and the two apps are not made yet");
         };
-        let whose = login::Whose::of_onboarding(&state.cluster, &tenir.client_id)?;
+        let whose = login::Whose::of_onboarding(&state.cluster, &tenir.client_id);
         let sign_in = login::identity(&whose).await?;
         let github = super::gh::GitHub::signed_in(api, &sign_in, &whose)?;
         Ok(Self {
@@ -361,9 +361,11 @@ pub async fn build(ctx: &Ctx<'_>, env: &Env<'_>, named: &mut Named) -> anyhow::R
                         .map(|o| format!("{}, {}", o.id, o.summary))
                         .collect();
                     return Ok(Outcome::Waits(format!(
-                        "the platform's first build {id} is undone, and its decision {did} asks you, as ops: {} Answer it with tenir decide {did} <option>, one of: {}. Then run tenir onboard again",
+                        "the platform's first build {id} is undone, and its decision {did} asks you, as ops: {} Answer it with tenir decide {did} <option>{}, one of: {}. Then run {} again",
                         decision.question,
-                        options.join("; ")
+                        crate::cmd::known::flag_for(Some(cluster.as_str())),
+                        options.join("; "),
+                        env.again
                     )));
                 }
                 if decisions.is_empty() {

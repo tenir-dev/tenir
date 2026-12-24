@@ -91,16 +91,10 @@ pub struct Session {
 /// The record repository as `owner/name`, from that or from its address on
 /// GitHub.
 pub fn repository(given: &str) -> anyhow::Result<String> {
-    let name = given
-        .trim_end_matches('/')
-        .trim_end_matches(".git")
-        .split_once("://")
-        .map_or(given, |(_, rest)| {
-            rest.trim_end_matches('/')
-                .trim_end_matches(".git")
-                .split_once('/')
-                .map_or(rest, |(_, name)| name)
-        });
+    let trimmed = given.trim_end_matches('/').trim_end_matches(".git");
+    let name = trimmed.split_once("://").map_or(trimmed, |(_, rest)| {
+        rest.split_once('/').map_or(rest, |(_, name)| name)
+    });
     let is_name = |part: &str| {
         !part.is_empty()
             && !part.starts_with('.')
@@ -188,7 +182,7 @@ impl On {
                 runtime,
             });
         }
-        let clusters = Clusters::read()?;
+        let clusters = Clusters::read_unless(self.record.is_some() && self.token.is_some())?;
         let mut places = self.places(cluster, &clusters)?.into_iter().peekable();
         while let Some(place) = places.next() {
             match self.at(&runtime, &place, cluster, &clusters) {
@@ -284,7 +278,7 @@ impl On {
                     .filter(|k| k.context.record.as_deref() == Some(place.record.as_str()))
                     .or_else(|| clusters.of_record(&place.record))
             })
-            .map_or(Whose::Current, |known| Whose::of(known, clusters));
+            .map_or(Whose::Current, Whose::of);
         let (login, token) = runtime.block_on(super::person::github(
             &self.api,
             self.login.as_deref(),
@@ -358,6 +352,11 @@ impl Session {
         }
     }
 
+    /// The cluster it is about: the record has its charter alone.
+    pub fn cluster(&self) -> Option<&str> {
+        self.record.charters.keys().next().map(|name| name.as_str())
+    }
+
     /// The local host, for what only it does.
     pub fn local(&self) -> Option<&LocalHost> {
         match &self.host {
@@ -370,6 +369,27 @@ impl Session {
         match &self.host {
             Host::GitHub(github) => Some(github),
             Host::Local(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repository_is_read_from_its_name_or_its_address() {
+        for given in [
+            "acme/record",
+            "acme/record/",
+            "acme/record.git",
+            "https://github.com/acme/record",
+            "https://github.com/acme/record.git/",
+        ] {
+            assert_eq!(repository(given).unwrap(), "acme/record", "{given}");
+        }
+        for given in ["record", "acme/record/more", "/srv/record", "../record", ""] {
+            repository(given).expect_err(given);
         }
     }
 }

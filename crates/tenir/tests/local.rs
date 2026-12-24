@@ -619,12 +619,13 @@ async fn accept_leaves_a_model_that_tenir_cannot_serve() {
     host.comment(&change, &card).await.unwrap();
     let out = tenir(&accept);
     let said = String::from_utf8_lossy(&out.stderr);
-    assert!(said.contains("waits on the gate"), "{said}");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(said.contains("is approved, and the gate failed"), "{said}");
 }
 
 /// With the gate failing the declaration, `tenir accept` ends with the
 /// gate's report and status 1, and the pull request stays open. Here it has
-/// no draft yet, so the gate refuses it. `--no-wait` says it as before.
+/// no draft yet, so the gate refuses it. `--no-wait` says that it failed too: nothing waits.
 #[tokio::test]
 async fn accept_ends_with_the_gate_s_report_when_the_gate_fails() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -700,11 +701,11 @@ async fn accept_ends_with_the_gate_s_report_when_the_gate_fails() {
         "--as",
         "alice",
     ]);
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(1));
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(
         error.contains(&format!(
-            "pull request #{number} is approved, and waits on the gate"
+            "pull request #{number} is approved, and the gate failed"
         )),
         "{error}"
     );

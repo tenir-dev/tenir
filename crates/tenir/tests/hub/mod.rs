@@ -221,6 +221,8 @@ impl Hub {
         let comment = json!({
             "body": body, "lastEditedAt": null, "editor": null,
             "author": { "__typename": "Bot", "login": "tenir" },
+            "user": { "login": "tenir[bot]" },
+            "created_at": "2026-12-24T09:00:00Z", "updated_at": "2026-12-24T09:00:00Z",
         });
         self.comments.push((number.to_string(), comment));
     }
@@ -373,6 +375,10 @@ impl Hub {
             ("POST", ["issues", number, "comments"]) => {
                 self.comment(number.parse().unwrap(), &text(&body["body"]));
                 made(json!({ "id": self.comments.len() }))
+            }
+            ("GET", ["issues", number, "comments"]) => {
+                let on = self.comments.iter().filter(|(on, _)| on == number);
+                ok(json!(on.map(|(_, c)| c).collect::<Vec<_>>()))
             }
             ("GET", ["commits", sha, "check-runs"]) => {
                 let checks = self.passed.contains(*sha).then(|| {

@@ -108,11 +108,9 @@ impl Install {
     /// GitHub's, and an address stays as it was given.
     fn address(&self) -> Option<String> {
         let given = self.record.as_ref()?;
-        let named = !given.contains("://") && super::on::repository(given).is_ok();
-        Some(if named {
-            format!("https://github.com/{given}.git")
-        } else {
-            given.clone()
+        Some(match super::on::repository(given) {
+            Ok(name) if !given.contains("://") => format!("https://github.com/{name}.git"),
+            _ => given.clone(),
         })
     }
 }

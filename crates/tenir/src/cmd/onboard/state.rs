@@ -453,6 +453,22 @@ pub fn known_states() -> anyhow::Result<(Vec<KnownState>, Vec<(String, String)>)
     Ok((known, unread))
 }
 
+/// The apps that the onboardings of other clusters than `cluster` made, with
+/// the cluster of each.
+pub fn others_apps(store: &Store, cluster: &str) -> Vec<(String, String)> {
+    let mut apps = Vec::new();
+    for other in store.clusters().unwrap_or_default() {
+        if other == cluster {
+            continue;
+        }
+        if let Ok(Some(state)) = store.load(&other) {
+            let made = [state.apps.verify, state.apps.tenir].into_iter().flatten();
+            apps.extend(made.map(|app| (app.slug, other.clone())));
+        }
+    }
+    apps
+}
+
 /// A folder made, or found, and left readable by the person alone: a
 /// folder another step made first is closed too.
 pub fn private_dir(dir: &Path) -> anyhow::Result<()> {

@@ -15,7 +15,7 @@ On a cluster that `tenir onboard` set up:
 tenir onboard down
 ```
 
-On a machine that has onboarded several clusters, name the one: `tenir onboard down --cluster lab`.
+On a machine that has onboarded several clusters, name the one in every `tenir onboard` command on this page: `tenir onboard down --cluster lab`, and `tenir onboard --cluster lab` to put Tenir back.
 
 It asks first, unless you pass `--yes`, and goes through the context that onboarding was given. Then it says what was removed, what stays, whether what stays is ready, and what to do next:
 

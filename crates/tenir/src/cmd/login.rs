@@ -132,15 +132,40 @@ fn put_aside() -> anyhow::Result<()> {
     if let Some(sign_in) = read_sign_in(&main)? {
         super::onboard::private_dir(&aside_dir()?)?;
         let to = aside(&sign_in.client_id)?;
-        std::fs::rename(&main, &to).with_context(|| format!("writing {}", to.display()))?;
+        if main.is_symlink() {
+            // Moved to another folder, a relative link would lead nowhere.
+            write_private(&to, &sign_in)?;
+            std::fs::remove_file(&main).with_context(|| format!("removing {}", main.display()))?;
+        } else {
+            std::fs::rename(&main, &to).with_context(|| format!("writing {}", to.display()))?;
+        }
     }
     Ok(())
 }
 
-/// Keeps a sign-in in the place of its app: `login.json` for the current
-/// cluster's, and for one that no cluster here has. `aside` keeps it beside
-/// that one, unless it is there already.
-fn keep(sign_in: &SignIn, beside: bool, clusters: &Clusters) -> anyhow::Result<()> {
+/// Holds the sign-ins and the current cluster for one command, until it is
+/// dropped: two at once could write over each other's sign-in, and each
+/// works once. Where the folder's file system has no locks, it goes on
+/// without one.
+pub fn held() -> anyhow::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let lock = path()?.with_file_name(".lock");
+    let dir = lock.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock)
+        .with_context(|| format!("opening {}", lock.display()))?;
+    Ok(file.lock().is_ok().then_some(file))
+}
+
+/// Keeps a sign-in in the place of its app: `login.json`, where another
+/// app's makes way for it, or with `beside` the app's own file, unless it is
+/// in `login.json` already.
+fn keep(sign_in: &SignIn, beside: bool) -> anyhow::Result<()> {
     let main = path()?;
     let there = read_sign_in(&main).ok().flatten();
     if there.as_ref().map(|s| s.client_id.as_str()) != Some(sign_in.client_id.as_str()) {
@@ -148,7 +173,7 @@ fn keep(sign_in: &SignIn, beside: bool, clusters: &Clusters) -> anyhow::Result<(
             super::onboard::private_dir(&aside_dir()?)?;
             return write_private(&aside(&sign_in.client_id)?, sign_in);
         }
-        if there.is_some_and(|s| clusters.knows_app(&s.client_id)) {
+        if there.is_some() {
             put_aside()?;
         }
     }
@@ -161,28 +186,41 @@ fn keep(sign_in: &SignIn, beside: bool, clusters: &Clusters) -> anyhow::Result<(
 /// Keeps a sign-in: the current cluster's in `login.json`, another known
 /// cluster's beside it.
 pub fn save(sign_in: &SignIn) -> anyhow::Result<()> {
+    let _held = held()?;
     let clusters = Clusters::read()?;
     let id = sign_in.client_id.as_str();
     let current = clusters
         .current()
         .and_then(|c| c.context.client_id.as_deref());
     let beside = current.is_some_and(|c| c != id) && clusters.knows_app(id);
-    keep(sign_in, beside, &clusters)
+    keep(sign_in, beside)
+}
+
+/// Keeps a sign-in that was renewed where the one before it is by now.
+fn save_renewed(sign_in: &SignIn) -> anyhow::Result<()> {
+    let held = held()?;
+    if aside(&sign_in.client_id)?.exists() {
+        return keep(sign_in, true);
+    }
+    drop(held);
+    save(sign_in)
 }
 
 /// Keeps the sign-in that an onboarding's app just made. While another
 /// cluster is current, that one's stays where it is.
 pub fn save_from_onboarding(sign_in: &SignIn) -> anyhow::Result<()> {
+    let _held = held()?;
     let clusters = Clusters::read()?;
     let current = clusters
         .current()
         .and_then(|c| c.context.client_id.as_deref());
     let beside = current.is_some_and(|c| c != sign_in.client_id);
-    keep(sign_in, beside, &clusters)
+    keep(sign_in, beside)
 }
 
 /// Makes `context` the current one, with its sign-in in `login.json`. Each
-/// sign-in is found by its app wherever this stops.
+/// sign-in is found by its app wherever this stops. Whoever calls it has
+/// [`held`] them.
 pub fn keep_current(context: &Context) -> anyhow::Result<()> {
     let main = path()?;
     if let Some(id) = &context.client_id
@@ -419,34 +457,36 @@ pub enum Whose {
 
 impl Whose {
     /// The one for a cluster this machine knows.
-    pub fn of(known: &Known, clusters: &Clusters) -> Self {
-        let is_current = clusters.current() == Some(known);
+    pub fn of(known: &Known) -> Self {
         match (&known.context.client_id, &known.cluster) {
-            (Some(client_id), Some(cluster)) if !is_current => Self::App {
-                client_id: client_id.clone(),
-                cluster: cluster.clone(),
-            },
+            (Some(client_id), Some(cluster)) => Self::of_onboarding(cluster, client_id),
             _ => Self::Current,
         }
     }
 
     /// The one for the cluster that an onboarding makes, with its app
     /// `client_id`, whether that cluster is current by now or not.
-    pub fn of_onboarding(cluster: &str, client_id: &str) -> anyhow::Result<Self> {
-        Ok(if Clusters::read()?.is_current(cluster) {
-            Self::Current
-        } else {
-            Self::App {
-                client_id: client_id.to_owned(),
-                cluster: cluster.to_owned(),
-            }
-        })
+    pub fn of_onboarding(cluster: &str, client_id: &str) -> Self {
+        Self::App {
+            client_id: client_id.to_owned(),
+            cluster: cluster.to_owned(),
+        }
     }
 
     /// The sign-in, as it is kept.
     pub fn load(&self) -> anyhow::Result<Option<SignIn>> {
         let client_id = match self {
-            Self::App { client_id, .. } => client_id.clone(),
+            Self::App { client_id, cluster } => {
+                if let Some(own) = made_with(client_id)? {
+                    return Ok(Some(own));
+                }
+                // The current cluster's app may be another by now than the
+                // one this machine was told of.
+                let clusters = Clusters::read()?;
+                return Ok(load()?.filter(|s| {
+                    clusters.is_current(cluster) && !clusters.knows_app(&s.client_id)
+                }));
+            }
             Self::Current => {
                 let there = load()?;
                 let clusters = Clusters::read()?;
@@ -564,7 +604,7 @@ pub async fn identity(whose: &Whose) -> anyhow::Result<SignIn> {
         }
     };
     if fresh != sign_in {
-        save(&fresh).with_context(|| {
+        save_renewed(&fresh).with_context(|| {
             format!(
                 "the sign-in was renewed, but could not be kept; run {}",
                 whose.sign_in_with()
@@ -680,7 +720,10 @@ pub fn whoami() -> anyhow::Result<ExitCode> {
         .enable_all()
         .build()
         .context("starting the async runtime")?;
-    let signed_in = runtime.block_on(identity(&Whose::Current));
+    let whose = Clusters::read()?
+        .current()
+        .map_or(Whose::Current, Whose::of);
+    let signed_in = runtime.block_on(identity(&whose));
     if let Ok(sign_in) = &signed_in {
         println!("Signed in as {}.", sign_in.login);
     }
@@ -702,7 +745,7 @@ fn listed(clusters: &Clusters) -> anyhow::Result<String> {
             .to_vec(),
     ];
     for known in clusters.all() {
-        let whose = Whose::of(known, clusters);
+        let whose = Whose::of(known);
         rows.push(vec![
             known.cluster.clone().unwrap_or_else(|| "-".to_owned()),
             known

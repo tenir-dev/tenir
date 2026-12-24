@@ -82,7 +82,7 @@ A status says the same on every command, so that a script can go by it:
 
 | Status | What it says | What to do |
 | --- | --- | --- |
-| `0` | Done. That includes a command that found nothing to do, because what you asked for is so already. | Nothing. |
+| `0` | Done. For `declare`, `hold`, `pin` and `release`, that includes that what you ask for is so already. | Nothing. |
 | `1` | It failed, and nothing waits on anyone. The reason is on standard error, after `tenir:`. | Put it right, then run it again. |
 | `2` | Nothing failed. It waits on a person, and the last lines say who does what. | Do what it says, such as merging the pull request. |
 | `64` | The command line does not parse, such as an unknown flag or a missing argument. | See `tenir <command> --help`. |
@@ -93,7 +93,7 @@ For these commands, a status says more:
 | Command | `1` also says | `2` says | `66` says |
 | --- | --- | --- | --- |
 | `accept` | The gate failed the pull request, or it cannot be accepted. | It is not merged yet: the gate gave no verdict in time, or, with `--no-wait`, has given none so far. | |
-| `decide`, `hold`, `pin`, `release`, `retire` | Another request of yours is in the way. | Your pull request is open, now or since you asked before, and nothing changes until a person merges it. | |
+| `decide`, `hold`, `pin`, `release`, `retire` | Another request of yours is in the way. For `decide` and `retire`, also: the decision is answered already, or the workload is gone already. | Your pull request is open, now or since you asked before, and nothing changes until a person merges it. | |
 | `declare` | Another image waits under that name already. | | |
 | `onboard` | A step failed. | A step waits on you. For `discover`, something missing is yours to fix; for `down`, your word. | |
 | `preflight` | A requirement is not met. | | The cluster, the charter or the saved observations could not be read. |
@@ -108,7 +108,7 @@ For these commands, a status says more:
 
 One machine can know several clusters. [`tenir onboard`](#tenir-onboard) adds one each time it sets one up, and [`tenir whoami`](#tenir-whoami) lists them. Each has its record, its keeper and its sign-in; two clusters whose records share Tenir's app share the sign-in too.
 
-A command that names no cluster goes to the current one: the first that `tenir onboard` set up on this machine, until [`tenir use`](#tenir-use) names another. Setting up a second cluster does not move it. The end of that onboarding says so, with the line that moves it and the line that goes back. Taking Tenir off a cluster does not move it either: `tenir status` then says that Tenir was taken off, and names the clusters this machine also knows.
+A command that names no cluster goes to the current one: the first that `tenir onboard` set up on this machine, until [`tenir use`](#tenir-use) names another. On a machine that onboarded several with 0.9.0 or earlier, it is the last of those. Setting up a second cluster does not move it. The end of that onboarding says so, with the line that moves it and the line that goes back. Taking Tenir off a cluster does not move it either: `tenir status` then says that Tenir was taken off, and names the clusters this machine also knows.
 
 `--cluster <CLUSTER>` names another cluster for one command. For `status`, `run`, `runs`, `accept`, `decide`, `declare` and `retire` it is optional; `hold`, `pin` and `release` always need it. These come first to last:
 
@@ -116,7 +116,7 @@ A command that names no cluster goes to the current one: the first that `tenir o
 2. The variables `TENIR_RECORD_REPOSITORY`, for the record, and `TENIR_KEEPER`, for the keeper. With `--cluster`, the keeper is the one this machine knows for that cluster, and the variable counts only for a cluster it does not know. The record in the variable counts when it holds that cluster's charter.
 3. What this machine knows of the current cluster.
 
-Every command says which cluster it is on. A command that changes something says it on standard error before it acts, with the record and your login:
+`status`, `run`, `runs` and the commands that act in your name say which cluster they are on; with `--json`, only the platform's `status` does. A command that changes something says it on standard error before it acts, with the record and your login:
 
 ```text
 On lab, in the record acme/record, as avery.
@@ -194,7 +194,7 @@ Everything is in `~/.config/tenir`, or in `$TENIR_HOME` when it is set, readable
 
 None of them but the sign-ins holds a secret: the client secret stays in its own file, and is read from there only to renew the sign-in that the install of Tenir's app made, which GitHub renews only with it.
 
-Tenir 0.9.0 and earlier kept `context.json` and `login.json` alone, and the last cluster onboarded was the current one. It stays the current one, and the clusters onboarded before it are known by their own files. You do nothing for that. A sign-in for one of those is asked for once, with `tenir login --cluster <name>`, since each onboarding replaced the sign-in before it. An earlier release that you go back to reads the same `context.json` and `login.json`, and acts on the current cluster.
+Tenir 0.9.0 and earlier kept `context.json` and `login.json` alone, and the last cluster onboarded was the current one. It stays the current one, and the clusters onboarded before it are known by their own files. You do nothing for that. A sign-in for one of those is asked for once, with `tenir login --cluster <name>`, since each onboarding replaced the sign-in before it. An earlier release that you go back to reads the same `context.json` and `login.json`, and acts on the current cluster. To go on with another cluster there, such as one whose onboarding is half done, run `tenir use <name>` before you go back.
 
 ## Through the keeper
 
@@ -235,9 +235,9 @@ Everyone who pushed to the pull request is then of the workload's team, so the g
 | --- | --- |
 | `<WORKLOAD>` | The workload, as `<team>/<name>`. |
 | `--pull <NUMBER>` | The declaration's pull request, by its number. Without it, the open pull request from `declare/<team>/<name>`. |
-| `--verify-app <ID>` | The ID of the `tenir-verify` app, whose check is the gate's. Without it, the one this machine knows for the cluster, else the record repository's variable `TENIR_VERIFY_APP_ID`. Env: `TENIR_VERIFY_APP_ID`. |
+| `--verify-app <ID>` | The ID of the `tenir-verify` app, whose check is the gate's. Without it, `TENIR_VERIFY_APP_ID` in the shell, else the one this machine knows for the cluster, else the record repository's variable of that name. With `--cluster`, the one this machine knows comes before the shell's. |
 | `--no-wait` | Do not wait for the gate's verdict. |
-| `--as`, `--record`, `--api`, `--token`, `--dir` | See [Acting in your name](#acting-in-your-name). |
+| `--cluster`, `--as`, `--record`, `--api`, `--token`, `--dir` | See [Acting in your name](#acting-in-your-name). |
 
 Who may use it: a member of the workload's team.
 
@@ -261,7 +261,7 @@ A decision is a file under `decisions/` that Tenir opens when it needs a crew to
 | --- | --- |
 | `<ID>` | The decision, as its file's name under `decisions/`, without `.yaml`. |
 | `<OPTION>` | The option to take. |
-| `--as`, `--record`, `--api`, `--token`, `--dir` | See [Acting in your name](#acting-in-your-name). |
+| `--cluster`, `--as`, `--record`, `--api`, `--token`, `--dir` | See [Acting in your name](#acting-in-your-name). |
 
 Who may use it: the crew that owns the decision, as its `owner` names it.
 
@@ -303,7 +303,7 @@ It opens a pull request from `declare/<team>/<name>` that adds a minimal `worklo
 | `--caller <CALLER>` | With `--agent` or `--model`: who may call it, `team/name` for a Tenir task or agent or `pod:namespace/account` for a pod's service account. Repeat it for each caller. Tenir does not guess callers: an agent or a model with none cannot be accepted. |
 | `--traffic <FILE>` | With `--model`: a file with the classes of its calls and what each is promised, as the workload file has them under `traffic:`. |
 | `--dry-run` | Print the file instead of opening the pull request. It needs no sign-in. |
-| `--as`, `--record`, `--api`, `--token`, `--dir` | See [Acting in your name](#acting-in-your-name). |
+| `--cluster`, `--as`, `--record`, `--api`, `--token`, `--dir` | See [Acting in your name](#acting-in-your-name). |
 
 Who may use it: a member of the team.
 
@@ -499,7 +499,7 @@ On lab, in the record acme/record, as avery.
 Tenir is held on lab already.
 ```
 
-`tenir status` says `held by ops` once the keeper has read it. On a cluster that is held already, the command says so, and that its pull request changes nothing.
+`tenir status` says `held by ops` once the keeper has read it. On a cluster that is held already, the command says so and opens nothing.
 
 ## `tenir keeper`
 
@@ -579,7 +579,7 @@ Each finding is `found`, `missing` or `choose`, or `unknown` when it could not b
 
 Then it prints the plan: the ordered steps to "kept", each marked `tenir`, which it does itself, `click`, one page on GitHub that it opens, or `choose`, a default from discovery that you may change with a flag: the owner, the repository's name, the cluster, as its context, and the team. On a machine with a signed-in `gh`, a context and a registry, the plan has 18 steps, four of them clicks. A step done is left out. This release can run every step of the plan.
 
-`tenir onboard` runs the plan's steps in order, from where the last run stopped, and records each one as it ends, so a run that is stopped goes on from the step after the last one done. It stops at a step that waits on you, naming the fix, and at a step that fails, after its error. Either way it names the step and the file that keeps the steps done, and a run again goes on from that step. It records the four choices, reads your cluster through its context with preflight, creates the record repository and the two apps, pins Tenir's own image by its digest and checks your mirror when you name one, sets up the gate, installs Tenir on the cluster, keeps the context, and takes the sample task to "kept". It creates no cluster, no registry and no runner. `--until` stops it after a step of your choice.
+`tenir onboard` runs the plan's steps in order, from where the last run stopped, and records each one as it ends, so a run that is stopped goes on from the step after the last one done. It stops at a step that waits on you, naming the fix, and at a step that fails, after its error. Either way it names the step and the file that keeps the steps done, and a run again goes on from that step. It records the four choices, reads your cluster through its context with preflight, creates the record repository and the two apps, pins Tenir's own image by its digest and checks your mirror when you name one, sets up the gate, installs Tenir on the cluster, keeps the context, and takes the sample task to "kept". It creates no cluster, no registry and no runner. `--stop-after` stops it after a step of your choice.
 
 Before its first change on each side, the cluster's, which is installing Tenir, and GitHub's, it asks, once: at a prompt, or with `--yes` given beforehand, which only the person's word should pass. Without a prompt and without `--yes`, it stops there and says what it asks.
 
@@ -609,7 +609,7 @@ The step `gate` does what the gate guide's steps 2, 3, 6 and 7 do by hand: the `
 
 The step `install` does what [step 7 of onboarding by hand](../guides/onboarding-by-hand.md#7-install-tenir-on-the-cluster) does, in your name, through the context of your kubeconfig that the step `preflight` read. It applies what `tenir install --charter` prints, with Tenir's image that the step `images` pinned, as `tenir install --apply` applies it, but with the real Secrets in place of the placeholders, from the state and the apps' key files: `tenir-github-app` for the keeper, which signs in as Tenir's app and counts the `tenir-verify` app's checks, and `tenir-record-repository` for Argo CD, which reads the record as the same app. It writes no registry Secret: the keeper reads the registry with the Secret you named with `--read-secret`, or else the push Secret, its Jobs push with the push Secret, and Tenir's service accounts in `tenir-system` name the one of `--pull-secret`, for kubelet's pulls of Tenir's own images. Before it applies anything, each of them must be there: preflight, judged again on each run, holds the step back until they are, as after `tenir onboard down`, and the fix of its finding `cluster.preflight` gives the `kubectl` commands that make each one missing. Agent Substrate's `atelet`, which pulls the tasks' images, never reads a pull secret: it pulls through the nodes' image credential provider, or anonymously, so a private registry needs the nodes' own credentials for the tasks. The step says in one line how the nodes pull. The keeper starts on them, and nothing is restarted by hand. It writes no Secret for the snapshot store: you made the one the settings name, and before it applies anything it waits until that Secret is there, in the same way, with the commands that make it. Any Secret that the cluster has already is left as it is. Then it waits, up to five minutes, until the keeper's Deployment is available, and keeps the keeper's Service, `tenir-system/tenir-keeper` on port 8080, for the step `context`.
 
-The step `context` writes [the context beside the sign-in](#the-context-beside-the-sign-in) from what the steps before made, so that `tenir whoami`, `tenir status`, `tenir accept` and the other commands need no variable afterwards. Without the keeper's Service yet, it writes the rest, and `tenir status` says what is missing. It also names the page of Tenir's app where Enable Device Flow is ticked, so that anyone else on the record can sign in with `tenir login`.
+The step `context` writes [the context beside the sign-in](#what-this-machine-keeps) from what the steps before made, so that `tenir whoami`, `tenir status`, `tenir accept` and the other commands need no variable afterwards. Without the keeper's Service yet, it writes the rest, and `tenir status` says what is missing. It also names the page of Tenir's app where Enable Device Flow is ticked, so that anyone else on the record can sign in with `tenir login`.
 
 The step `sample` does what [steps 9 and 10 of onboarding by hand](../guides/onboarding-by-hand.md#9-declare-a-task) do, in your name: it makes the image of Tenir's sample agent, `echo`, pushes it to your registry as `<registry>/echo:1.0`, from the cluster, and declares it as the first team's workload, as `tenir declare` does. A Job in `tenir-system` makes it, with Tenir's own image and your push Secret mounted, so no credential leaves the cluster and none reaches this machine. Tenir makes the image itself, with no Docker: it follows [the build file](../../fixtures/agents/echo/Dockerfile) that the release carries. It reads the base image from Docker Hub without credentials, for the architecture of the cluster's nodes, which must all be of one, and checks every part of it against its digest before it pushes anything. On top it adds one layer with the agent's file, the labels and the entrypoint. When the push Secret may not push there, the step fails, names the Secret, and a run again tries again. Then it waits for Tenir's card on the declaration, since the draft it accepts is in the card, and accepts it as `tenir accept` does, waiting for the gate's verdict. A run again goes on from the declaration it finds open. The task is accepted once the record's `main` holds its file, so a `main` reset to its base, or a declaration reverted since, is declared again; what becomes of a branch of the declaration's name that is there already is said under [A branch that is there already](#a-branch-that-is-there-already).
 
@@ -625,7 +625,7 @@ Run again, a step finds what it made and goes on. `tenir onboard down` removes f
 
 Before it removes anything, `down` reads the cluster and the record's open pull requests and `platform.yaml`. When a failed first build waits to be undone, or a build, an upgrade, a removal or a change of settings is under way, or something of the platform is not ready, it says so first, with `--yes` too, and what to do to have it finished. When it cannot read the record, it says that. None of these stops it. Afterwards it says what was removed, what stays and whether that is ready, and what to do next. When Kubernetes takes more than two minutes to delete the namespace, it says that it is not gone yet; `tenir onboard` waits for that too before it installs. When a removal is refused part way, it says what went, and running it again goes on.
 
-After `down`, the steps whose result lived in the cluster are undone: `images`, `install`, the keeper's Service that `context` kept, which leaves the context, and `kept`; `tenir onboard` then pins Tenir's image and installs Tenir again. The steps that the record shows stay done: the declaration, and the build and the placement it holds. The choices stay, among them the context and the registry. The record repository, its gate and the two apps stay on GitHub, for you to delete. A state that an earlier release left, when onboarding made a kind cluster and the gate's runner on this machine, is refused, with what to do: take them down with that release's `tenir onboard down`, move the state away, and onboard again with `--context`.
+After `down`, the steps whose result lived in the cluster are undone: `images`, `install`, the keeper's Service that `context` kept, which leaves the context, and `kept`; `tenir onboard`, with `--cluster` on a machine that has onboarded several, then pins Tenir's image and installs Tenir again. The steps that the record shows stay done: the declaration, and the build and the placement it holds. The choices stay, among them the context and the registry. The record repository, its gate and the two apps stay on GitHub, for you to delete. A state that an earlier release left, when onboarding made a kind cluster and the gate's runner on this machine, is refused, with what to do: take them down with that release's `tenir onboard down`, move the state away, and onboard again with `--context`.
 
 What is done and what was chosen are kept in `~/.config/tenir/onboard/<cluster>.json`, beside `login.json`, readable by you alone; `$TENIR_HOME/onboard/` when `TENIR_HOME` is set. The apps' keys go into files in `onboard/<cluster>/` beside it, and the state holds their paths: never a key, a token or a client secret, and it refuses to write a state that holds one. The registry's Secrets are kept by their names; Tenir reads none of them, so a Secret you replace serves the next step. A choice changes with its flag until the step that depends on it is done: the owner, the repository and the team until the record repository is created; the registry, its mirror, its Secrets and the settings for snapshots until the record's charter names them, then in a pull request to the charter; the nodes' image credential provider until the record repository is created; the context until Tenir is installed through it, then `tenir onboard down` first. Another `--image-repository` sets the gate up again and pins Tenir's image anew, until Tenir is installed.
 
@@ -807,7 +807,7 @@ An agent still tried before it serves comes off as a task does: once its files a
 | Argument or flag | Meaning |
 | --- | --- |
 | `<WORKLOAD>` | The workload, as `<team>/<name>`. |
-| `--as`, `--record`, `--api`, `--token`, `--dir` | See [Acting in your name](#acting-in-your-name). |
+| `--cluster`, `--as`, `--record`, `--api`, `--token`, `--dir` | See [Acting in your name](#acting-in-your-name). |
 
 Who may use it: a member of the workload's team.
 
@@ -866,7 +866,7 @@ Who this machine is signed in as, which clusters it knows, and where a command g
 tenir whoami
 ```
 
-A sign-in whose token has expired is renewed first, with its refresh token, and with the app's client secret when this machine knows its file. Without a sign-in it lists the clusters all the same, then fails with `you are not signed in: run tenir login`.
+A sign-in whose token has expired is renewed first, with its refresh token, and with the app's client secret when this machine knows its file. Without a sign-in it lists the clusters all the same, then fails with the command that signs you in, such as `tenir login --cluster lab`.
 
 ```console
 $ tenir whoami
@@ -932,7 +932,7 @@ A task's own runs come first: those its schedule starts, and those `tenir run` a
 A workload that Tenir has just kept may not have run on its own yet. Then the first line says so, and names its proof:
 
 ```text
-growth/echo has not run on its own yet. Its proof passed on 2026-11-30 at 09:29:21Z: says-its-goal, 2 of 2 runs.
+On lab, growth/echo has not run on its own yet. Its proof passed on 2026-11-30 at 09:29:21Z: says-its-goal, 2 of 2 runs.
 ```
 
 | Argument or flag | Meaning |

@@ -347,12 +347,15 @@ pub fn decide(
         let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
         anyhow!("{path} does not read: {}", lines.join("; "))
     })?;
-    may(
-        charter(record)?,
-        &decision.owner,
-        login,
-        &format!("answer {id}"),
-    )?;
+    let charter = charter(record)?;
+    if decision.cluster != charter.cluster {
+        bail!(
+            "{id} is a decision of {}, not of {}",
+            decision.cluster,
+            charter.cluster
+        );
+    }
+    may(charter, &decision.owner, login, &format!("answer {id}"))?;
     if let Some(answer) = &decision.answer {
         bail!(
             "{id} is answered already: {} by {}",

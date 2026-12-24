@@ -252,14 +252,32 @@ fn answered(files: &Files) -> Option<String> {
     })
 }
 
-/// The image a declaration names, in the workload's file.
-fn declared(files: &Files) -> Option<String> {
+/// The workload that a declaration's file holds.
+fn declared(files: &Files) -> Option<Workload> {
     files.iter().find_map(|(path, text)| {
         path.ends_with("/workload.yaml").then_some(())?;
-        let text = String::from_utf8_lossy(text.as_deref()?);
-        let workload: Workload = from_yaml(&text).ok()?;
-        Some(workload.image?.to_string())
+        from_yaml(&String::from_utf8_lossy(text.as_deref()?)).ok()
     })
+}
+
+/// Whether `waits` declares all that `asked` does. Its team may have written
+/// more in it since.
+fn holds(waits: &Workload, asked: &Workload) -> bool {
+    let callers = |w: &Workload| -> std::collections::BTreeSet<String> {
+        let of = match (&w.model, &w.serve) {
+            (Some(model), _) => model.callers.as_slice(),
+            (None, Some(serve)) => serve.callers.as_slice(),
+            (None, None) => &[],
+        };
+        of.iter().map(ToString::to_string).collect()
+    };
+    let source = |w: &Workload| w.model.as_ref().map(|m| m.source.to_string());
+    let traffic = |w: &Workload| w.model.as_ref().map(|m| m.traffic.clone());
+    waits.workload_type == asked.workload_type
+        && waits.image == asked.image
+        && source(waits) == source(asked)
+        && callers(asked).is_subset(&callers(waits))
+        && (traffic(asked) == Some(Default::default()) || traffic(waits) == traffic(asked))
 }
 
 /// Where a charter pins a component, in the file as a request writes it.
@@ -332,10 +350,23 @@ fn waiting_words(change: &NewChange, open: &AlreadyOpen, login: &str, same: &mut
         ),
         (Some("declare"), Some(team), Some(name)) => {
             match (declared(&open.files), declared(&change.files)) {
-                (Some(waits), Some(asked)) if waits != asked => {
+                (
+                    Some(Workload {
+                        image: Some(waits), ..
+                    }),
+                    Some(Workload {
+                        image: Some(asked), ..
+                    }),
+                ) if waits != asked => {
                     *same = false;
                     format!(
                         "{team}/{name} is already declared in #{number}{by}, with the image {waits}, not {asked}{at}\nTo declare {asked} instead, change the image in #{number}, or close it and declare again."
+                    )
+                }
+                (Some(waits), Some(asked)) if !holds(&waits, &asked) => {
+                    *same = false;
+                    format!(
+                        "{team}/{name} is already declared in #{number}{by}, and its file there does not say all that you ask for now{at}\nTo declare it so, change its file in #{number}, or close it and declare again."
                     )
                 }
                 _ => format!(
@@ -544,6 +575,22 @@ mod tests {
         );
         let declares = |image: &str| crate::actions::declaration(image, &team, &name).unwrap();
         let first = declares("ghcr.io/acme/notes:1.0");
+        // The same image, as an agent with a caller: that waits nowhere.
+        let caller = tenir_record::agent::Caller::parse("growth/release-notes").unwrap();
+        let agent = |callers: &[_]| {
+            crate::actions::agent_declaration("ghcr.io/acme/notes:1.0", &team, &name, callers)
+                .unwrap()
+        };
+        let (closed, called) = (agent(&[]), agent(&[caller]));
+        for (asked, waits, same) in [
+            (&closed, &first, false),
+            (&called, &closed, false),
+            (&closed, &called, true),
+            (&called, &called, true),
+        ] {
+            let said = waits_already(asked, &open(waits, "alice"), "alice");
+            assert_eq!(said.same, same, "{}", said.words);
+        }
         assert_eq!(
             waits_already(&first, &open(&first, "bob"), "alice").words,
             "growth/notes is already declared in #42, opened by bob: https://github.com/acme/record/pull/42\nIt waits for its team to accept Tenir's draft: tenir accept growth/notes"

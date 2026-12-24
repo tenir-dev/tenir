@@ -36,6 +36,8 @@ Every `tenir onboard` command ends with one of these:
 tenir onboard discover
 ```
 
+`tenir whoami` lists the clusters that this computer knows. To onboard another one, name it here already, as in `tenir onboard discover --cluster prod --context <its context>`: without `--cluster`, this can read one that was onboarded before.
+
 It changes nothing. Show the person what it found. Each finding is in one of four states:
 
 - `found`: there, and right.

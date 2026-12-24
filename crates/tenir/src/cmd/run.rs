@@ -166,9 +166,9 @@ fn listed(workload: &str, runs: &[RunSummary], proof: Option<&Proof>) -> String 
 }
 
 /// The end of a run's log, as `tenir runs --log` prints it.
-fn log_of(workload: &str, runs: &[RunSummary], run: &str) -> anyhow::Result<String> {
+fn log_of(workload: &str, runs: &[RunSummary], run: &str, flag: &str) -> anyhow::Result<String> {
     let found = runs.iter().find(|r| r.job == run).ok_or_else(|| {
-        anyhow!("{workload} has no run {run} of its own; tenir runs {workload} lists those it has, and a proof's runs keep no log")
+        anyhow!("{workload} has no run {run} of its own; tenir runs {workload}{flag} lists those it has, and a proof's runs keep no log")
     })?;
     match &found.result {
         Some(result) => Ok(result.log_tail.clone()),
@@ -210,9 +210,9 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 }
 
 /// The keeper's error, from its answer.
-fn refused(status: reqwest::StatusCode, body: &Value) -> anyhow::Error {
+pub(super) fn refused(on: &str, status: reqwest::StatusCode, body: &Value) -> anyhow::Error {
     let why = body["error"].as_str().unwrap_or("no reason given");
-    anyhow!("the keeper refused it ({status}): {why}")
+    anyhow!("the keeper of {on} refused it ({status}): {why}")
 }
 
 pub fn run(args: &Run) -> anyhow::Result<ExitCode> {
@@ -225,7 +225,7 @@ pub fn run(args: &Run) -> anyhow::Result<ExitCode> {
         anyhow::Ok((asked, status, body))
     })?;
     if !status.is_success() {
-        return Err(refused(status, &body));
+        return Err(refused(&asked.on(), status, &body));
     }
     println!(
         "{} runs as {}; see it with tenir runs {}{}",
@@ -245,7 +245,7 @@ pub fn runs(args: &Runs) -> anyhow::Result<ExitCode> {
         anyhow::Ok((asked, status, body, proof))
     })?;
     if !status.is_success() {
-        return Err(refused(status, &body));
+        return Err(refused(&asked.on(), status, &body));
     }
     if args.json {
         println!(
@@ -256,7 +256,8 @@ pub fn runs(args: &Runs) -> anyhow::Result<ExitCode> {
     }
     let runs: Vec<RunSummary> = serde_json::from_value(body).context("the keeper's answer")?;
     if let Some(run) = &args.log {
-        let log = log_of(&args.workload, &runs, run)?;
+        let flag = super::known::flag_for(asked.cluster.as_deref());
+        let log = log_of(&args.workload, &runs, run, &flag)?;
         eprintln!("On {}.", asked.on());
         if std::io::stdout().is_terminal() {
             println!("{}", for_terminal(&log));
@@ -348,11 +349,12 @@ mod tests {
         .unwrap();
         let out = listed("growth/echo", &[run], Some(&proof(true)));
         let lines: Vec<&str> = out.lines().collect();
-        assert!(lines[0].starts_with("RUN"), "{out}");
-        assert!(lines[1].starts_with("echo-29420580"), "{out}");
-        assert_eq!(lines[2], "", "{out}");
-        assert!(lines[3].starts_with("Its proof passed on"), "{out}");
-        assert!(lines[4].starts_with("PROOF'S RUN"), "{out}");
+        assert_eq!(lines[..2], ["growth/echo's runs:", ""], "{out}");
+        assert!(lines[2].starts_with("RUN"), "{out}");
+        assert!(lines[3].starts_with("echo-29420580"), "{out}");
+        assert_eq!(lines[4], "", "{out}");
+        assert!(lines[5].starts_with("Its proof passed on"), "{out}");
+        assert!(lines[6].starts_with("PROOF'S RUN"), "{out}");
     }
 
     /// `--log` prints the lines as the task printed them, and says why when
@@ -367,10 +369,14 @@ mod tests {
             { "job": "echo-2", "started": null, "state": "running", "result": null },
         ]))
         .unwrap();
-        let printed = log_of("growth/echo", &runs, "echo-1").unwrap();
+        let printed = log_of("growth/echo", &runs, "echo-1", "").unwrap();
         assert_eq!(printed, log);
         assert_eq!(for_terminal(&printed), log.replace('\u{1b}', "^["));
-        let why = |run| log_of("growth/echo", &runs, run).unwrap_err().to_string();
+        let why = |run| {
+            log_of("growth/echo", &runs, run, "")
+                .unwrap_err()
+                .to_string()
+        };
         assert_eq!(
             why("echo-2"),
             "echo-2 is running, and its log comes once it has ended"

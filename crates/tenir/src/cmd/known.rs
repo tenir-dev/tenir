@@ -82,6 +82,15 @@ impl Clusters {
         Self::from(current, states, kept()?, unread)
     }
 
+    /// As [`Self::read`]; for a command line that says all of it itself,
+    /// what cannot be read here is as nothing: automation may have no home.
+    pub fn read_unless(all_is_said: bool) -> anyhow::Result<Self> {
+        match Self::read() {
+            Err(_) if all_is_said => Ok(Self::default()),
+            read => read,
+        }
+    }
+
     fn from(
         current: Option<Context>,
         mut states: Vec<KnownState>,
@@ -272,6 +281,7 @@ fn kept() -> anyhow::Result<Vec<(String, Context)>> {
 /// says another. The one that was current stays known, and each cluster
 /// keeps its own sign-in.
 pub fn make_current(cluster: &str) -> anyhow::Result<Moved> {
+    let _held = login::held()?;
     let clusters = Clusters::read()?;
     let to = clusters.named(cluster)?.clone();
     if clusters.is_current(cluster) {
@@ -316,6 +326,7 @@ pub fn make_current(cluster: &str) -> anyhow::Result<Moved> {
 /// when there is none, or when it is that one. Another cluster that is
 /// current stays so, and what to say of it comes back.
 pub fn onboarded(context: &Context) -> anyhow::Result<Option<Beside>> {
+    let _held = login::held()?;
     let cluster = context
         .cluster
         .as_deref()
@@ -396,9 +407,19 @@ pub fn flag_for(cluster: Option<&str>) -> String {
         return String::new();
     };
     let goes_there = match Clusters::read() {
-        // For a cluster this machine does not know, the record given and
-        // the keeper given say where a command goes.
-        Ok(clusters) => clusters.is_current(cluster) || clusters.find(cluster).is_none(),
+        Ok(clusters) => match clusters.current() {
+            // The shell's variables may lead elsewhere.
+            Some(current) if current.cluster.as_deref() == Some(cluster) => {
+                let record = variable(super::on::RECORD);
+                let same = |r: &String| current.context.record.as_ref() == Some(r);
+                record.as_ref().is_none_or(same)
+                    && (clusters.others.is_empty() || variable(super::reach::KEEPER).is_none())
+            }
+            // One that this machine does not know is named too, so that the
+            // command stops where the current one is another.
+            Some(current) => current.cluster.is_none() && clusters.others.is_empty(),
+            None => clusters.find(cluster).is_none(),
+        },
         Err(_) => true,
     };
     if goes_there {
@@ -412,6 +433,7 @@ pub fn flag_for(cluster: Option<&str>) -> String {
 /// a context from before clusters had names here takes it.
 pub fn learned(cluster: &str) {
     let named = || -> anyhow::Result<()> {
+        let _held = login::held()?;
         let clusters = Clusters::read()?;
         let unnamed = clusters.current().is_some_and(|c| c.cluster.is_none());
         if unnamed
@@ -485,6 +507,12 @@ pub fn variables() -> Vec<String> {
         lines.push(format!(
             "{} is set in this shell: tenir status, run and runs go to {keeper}, unless they name another.",
             super::reach::KEEPER
+        ));
+    }
+    if let Some(app) = variable(super::accept::VERIFY_APP) {
+        lines.push(format!(
+            "{} is set in this shell: tenir accept counts the checks of the app {app}, unless --cluster names the cluster.",
+            super::accept::VERIFY_APP
         ));
     }
     lines

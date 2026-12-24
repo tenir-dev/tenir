@@ -215,6 +215,15 @@ impl What {
         }
     }
 
+    /// The workload, as `<team>/<name>`.
+    fn workload(&self) -> String {
+        let (team, name) = match self {
+            What::Task { team, name, .. } | What::Agent { team, name, .. } => (team, name),
+            What::Model(model) => (&model.team, &model.name),
+        };
+        format!("{team}/{name}")
+    }
+
     /// The pull request in `login`'s name, when the charter lets them.
     fn declare(&self, record: &Snapshot, login: &Login) -> anyhow::Result<NewChange> {
         match self {
@@ -263,7 +272,15 @@ pub fn run(args: &Declare) -> anyhow::Result<ExitCode> {
             let Some(already) = already else {
                 return Err(e);
             };
-            println!("{already}");
+            // It names the command that goes on, for the cluster meant.
+            let accept = format!("tenir accept {}", what.workload());
+            let flag = super::known::flag_for(session.cluster());
+            println!(
+                "{}",
+                already
+                    .to_string()
+                    .replace(&accept, &format!("{accept}{flag}"))
+            );
             return Ok(ExitCode::SUCCESS);
         }
     };

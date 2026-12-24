@@ -18,7 +18,7 @@ Decision for growth · release-notes ends close to its memory limit. Raise it? a
 growth/triage is a draft, and its time runs out · Its draft period ends on 2026-11-26.
 Waiting for others: 1 decision, for ops; 1 change waits for approval. decisions
 Declare a workload
-Declare a workload: that is done in your own name, which is off in this console. Run tenir declare <image> --team growth, or ask ops to let people act in their own name here.
+Declare a workload: that is done in your own name, which is off in this console. Run tenir declare <image> --team growth, with --cluster lab if your computer knows several clusters, or ask ops to let people act in their own name here.
 Workloads
 growth, your team
 release-notes kept its scenarios passed at 222222222222: weekly: 4 of 5 runs passed, 4 needed

@@ -199,8 +199,8 @@ enum Command {
     CopyImages(cmd::copy_images::CopyImages),
     /// Create a Secret with a random value when it is missing; run by a
     /// pack's Job.
-    #[command(hide = true)]
-    EnsureSecret(cmd::ensure_secret::EnsureSecret),
+    #[command(hide = true, name = "ensure-secret")]
+    Ensure(cmd::ensure_secret::Ensure),
     /// Make Tenir's sample agent and push it; run by the Job that onboarding
     /// starts on the cluster.
     #[command(hide = true)]
@@ -304,7 +304,7 @@ fn main() -> ExitCode {
         Some(Command::CopyImages(args)) => cmd::copy_images::run(&args),
         Some(Command::CheckWrap(args)) => cmd::wrap::run_check(&args),
         Some(Command::Stage(args)) => cmd::wrap::run_stage(&args),
-        Some(Command::EnsureSecret(args)) => cmd::ensure_secret::run(&args),
+        Some(Command::Ensure(args)) => cmd::ensure_secret::run(&args),
         Some(Command::RunDriver(args)) => cmd::run_driver::run(&args),
         Some(Command::SessionDriver(args)) => cmd::session_driver::run(&args),
         Some(Command::KeyRelay(args)) => cmd::key_relay::run(&args),

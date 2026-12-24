@@ -242,6 +242,7 @@ pub async fn down(options: &Options) -> anyhow::Result<ExitCode> {
     }
     resolved.store.save(&state)?;
     // Another cluster's context keeps its keeper.
+    let held = crate::cmd::login::held()?;
     let clusters = Clusters::read()?;
     if clusters.is_current(&cluster)
         && let Some(mut context) = crate::cmd::login::context()?
@@ -251,6 +252,7 @@ pub async fn down(options: &Options) -> anyhow::Result<ExitCode> {
         context.keeper = None;
         crate::cmd::login::save_context(&context)?;
     }
+    drop(held);
     // What stays, as it is now: the person may have taken their time to
     // answer.
     facts.standing = look(kubeconfig.as_deref(), &context, &facts.namespace).await;

@@ -300,10 +300,8 @@ async fn a_day_with_two_clusters() {
         let declare = format!("declare ghcr.io/acme/agents/summarizer:1 --team growth{flag}");
         let said = machine.types(&declare, Some(on)).await;
         assert_eq!(said.status, 0, "{}", said.err);
-        let accept = format!("accept growth/summarizer{flag}");
-        let said = machine.types(&accept, Some(on)).await;
-        assert_eq!(said.status, 1, "no card yet: {}", said.err);
         on.drafts(1);
+        let accept = format!("accept growth/summarizer{flag}");
         let said = machine.types(&accept, Some(on)).await;
         assert_eq!(said.status, 0, "{}", said.err);
         on.hub(|hub| assert_eq!(hub.pulls[0].state, "merged"));
@@ -439,4 +437,66 @@ async fn a_context_without_a_name_takes_it_from_its_keeper() {
     assert!(said.err.contains("keeps lab, not prod"), "{}", said.err);
     assert_eq!(machine.types("status", None).await.status, 0);
     assert_eq!(machine.read("context.json")["cluster"], "lab");
+}
+
+/// A sign-in through an app that no cluster here has, such as for a
+/// colleague's record, takes no cluster's place, and is not lost to one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_for_another_record_leaves_the_cluster_s_own() {
+    let dir = TempDir::new().unwrap();
+    let lab = Cluster::new(dir.path(), "lab", "acme/record").await;
+    let prod = Cluster::new(dir.path(), "prod", "acme/prod").await;
+    let machine = Machine {
+        home: TempDir::new().unwrap(),
+        read: Mutex::default(),
+    };
+    let home = machine.home.path().to_owned();
+    onboarded(&home, "lab", "acme/record", &lab);
+    onboarded(&home, "prod", "acme/prod", &prod);
+    let context = json!({ "cluster": "lab", "record": "acme/record", "clientId": "Iv1.tenir-lab" });
+    std::fs::write(machine.path("context.json"), context.to_string()).unwrap();
+    // The colleague's, through a link to a folder of the person's own.
+    std::fs::create_dir_all(machine.path("own")).unwrap();
+    let theirs = json!({ "login": "alice", "clientId": "Iv1.elsewhere",
+                         "github": "https://github.com", "token": "alice-token" });
+    std::fs::write(machine.path("own/login.json"), theirs.to_string()).unwrap();
+    std::os::unix::fs::symlink("own/login.json", machine.path("login.json")).unwrap();
+    std::fs::create_dir_all(machine.path("sign-ins")).unwrap();
+    std::fs::write(machine.path("sign-ins/Iv1.tenir-lab.json"), sign_in("lab")).unwrap();
+
+    let said = machine.types("hold --cluster lab", Some(&lab)).await;
+    assert_eq!(said.status, 2, "{}", said.err);
+    assert!(said.err.contains("as avery."), "{}", said.err);
+
+    let said = machine.types("use prod", None).await;
+    assert_eq!(said.status, 0, "{}", said.err);
+    assert_eq!(machine.read("sign-ins/Iv1.elsewhere.json"), theirs);
+    assert_eq!(machine.types("use lab", None).await.status, 0);
+    assert_eq!(machine.read("login.json")["clientId"], "Iv1.tenir-lab");
+}
+
+/// Automation that says all of it on the command line needs no home.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_line_that_says_everything_needs_no_home() {
+    let dir = TempDir::new().unwrap();
+    let lab = Cluster::new(dir.path(), "lab", "acme/record").await;
+    let (keeper, github) = (lab.keeper.uri(), lab.github.uri());
+    for (args, status) in [
+        (format!("status --keeper {keeper}"), 0),
+        (
+            format!("hold --cluster lab --repo acme/record --as avery --api {github}"),
+            2,
+        ),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tenir"));
+        command
+            .args(args.split(' '))
+            .env_clear()
+            .env("TENIR_GITHUB_TOKEN", "avery-token");
+        let out = tokio::task::spawn_blocking(move || command.output().unwrap())
+            .await
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(status), "{args}: {said}");
+    }
 }

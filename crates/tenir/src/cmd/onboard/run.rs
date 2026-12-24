@@ -88,6 +88,14 @@ pub async fn run_until(
         }
         let outcome = match steps.run(step, state).await {
             Ok(outcome) => outcome,
+            // Such as the sample's acceptance, when the gate has not judged
+            // it in time.
+            Err(e) if crate::cmd::exit::of(&e) == crate::cmd::exit::WAITS => {
+                return Ok(End::Waits {
+                    step: Box::new(step.clone()),
+                    why: format!("{e:#}"),
+                });
+            }
             Err(e) => {
                 return Ok(End::Failed {
                     step: Box::new(step.clone()),
@@ -804,7 +812,7 @@ impl<'a> Release<'a> {
         ) else {
             anyhow::bail!("the record repository and the two apps are not made yet");
         };
-        let whose = crate::cmd::login::Whose::of_onboarding(&state.cluster, &tenir.client_id)?;
+        let whose = crate::cmd::login::Whose::of_onboarding(&state.cluster, &tenir.client_id);
         let sign_in = whose.load()?;
         let made = state
             .context()
@@ -883,7 +891,7 @@ impl<'a> Release<'a> {
             pull_secret: named.pull_secret.as_ref().map(tenir_record::Name::as_str),
             endpoints: &self.env.sample_endpoints,
             verify_app: verify.id,
-            whose: crate::cmd::login::Whose::of_onboarding(&state.cluster, &tenir.client_id)?,
+            whose: crate::cmd::login::Whose::of_onboarding(&state.cluster, &tenir.client_id),
             say: self.env.say,
         };
         Ok(Outcome::Done(Some(super::sample::make(&inputs).await?)))

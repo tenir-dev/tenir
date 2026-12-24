@@ -117,8 +117,10 @@ tenir runs growth/echo
 Onboard it under a name of its own, through its own context:
 
 ```bash
-tenir onboard --cluster prod --context <its-context> --registry <your-registry>
+tenir onboard --cluster prod --owner <another-owner> --context <its-context> --registry <your-registry>
 ```
+
+Its record and its two apps need an owner on GitHub that has none of them yet, such as a second organisation: the apps are named after their owner, and the first cluster needs the ones it has.
 
 Your commands go on meaning the first cluster, and the end of the second onboarding says so. `tenir status --cluster prod` names the second for one command, `tenir use prod` makes it the one that a command goes to when it names none, and `tenir whoami` lists what this machine knows. [Which cluster a command goes to](reference/cli.md#which-cluster-a-command-goes-to) has the rule.
 

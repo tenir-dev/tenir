@@ -120,7 +120,10 @@ const FAILS: &[(&str, &str)] = &[
     ("run", "run growth/echo --keeper http://127.0.0.1:9"),
     ("runs", "runs growth/echo --keeper http://127.0.0.1:9"),
     ("init", "init --cluster Lab --ops avery"),
-    ("install", "install --cluster lab"),
+    (
+        "install",
+        "install --cluster lab --record acme/record --charter nowhere",
+    ),
     ("render", "render --cluster lab --dir nowhere"),
     ("follows", "follows --dir nowhere --at-least 0.9.0 main"),
     ("starts", "starts --dir nowhere main"),

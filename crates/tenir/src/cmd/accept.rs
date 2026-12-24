@@ -52,16 +52,19 @@ impl Accept {
         if self.verify_app.is_some() || (self.at.cluster.is_some() && known.is_some()) {
             return Ok(self.verify_app.or(known));
         }
-        let Some(set) = super::known::variable("TENIR_VERIFY_APP_ID") else {
+        let Some(set) = super::known::variable(VERIFY_APP) else {
             return Ok(known);
         };
         let id = set
             .trim()
             .parse()
-            .map_err(|_| anyhow!("TENIR_VERIFY_APP_ID is {set:?}, and an app's ID is a number"))?;
+            .map_err(|_| anyhow!("{VERIFY_APP} is {set:?}, and an app's ID is a number"))?;
         Ok(Some(id))
     }
 }
+
+/// The variable that names the gate's app.
+pub const VERIFY_APP: &str = "TENIR_VERIFY_APP_ID";
 
 /// How long `tenir accept` waits for the gate's verdict at most. A run of
 /// the gate takes under a minute, and its job may take fifteen.
