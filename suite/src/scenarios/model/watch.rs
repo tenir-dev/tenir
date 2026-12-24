@@ -23,6 +23,7 @@ pub struct Trace {
     lines: Mutex<Vec<String>>,
     parts: Mutex<Vec<(String, Instant)>>,
     answers: Mutex<u32>,
+    step: Mutex<String>,
 }
 
 impl Trace {
@@ -37,6 +38,7 @@ impl Trace {
             lines: Mutex::default(),
             parts: Mutex::default(),
             answers: Mutex::default(),
+            step: Mutex::default(),
         })
     }
 
@@ -83,14 +85,23 @@ impl Trace {
         }
     }
 
-    /// The record's files as a step commits them, in a folder of the step's.
-    pub fn keep(&self, step: &str, files: &Files) {
+    /// Begins a step of the record: what is seen from now on goes into a
+    /// folder of this name.
+    pub fn step(&self, name: &str) {
+        name.clone_into(&mut self.step.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+
+    /// Writes into the folder of the step.
+    pub fn seen(&self, path: &str, text: &str) {
+        let step = self.step.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        self.write(&format!("{step}/{path}"), text);
+    }
+
+    /// The record's files, as the step commits them.
+    pub fn keep(&self, files: &Files) {
         for (path, bytes) in files {
             if let Some(bytes) = bytes {
-                self.write(
-                    &format!("record/{step}/{path}"),
-                    &String::from_utf8_lossy(bytes),
-                );
+                self.seen(&format!("record/{path}"), &String::from_utf8_lossy(bytes));
             }
         }
     }
@@ -210,6 +221,10 @@ fn requested(described: &str) -> Vec<String> {
         .collect()
 }
 
+/// The namespaces that neither Tenir nor what it installs has a pod in: how
+/// often theirs restarted while the cluster came up says nothing.
+const NOT_TENIRS: [&str; 3] = ["kube-system", "local-path-storage", "tenir-suite"];
+
 /// One pod of the cluster, as a look found it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pod {
@@ -258,10 +273,13 @@ fn pods_of(list: &Value) -> BTreeMap<String, Pod> {
 }
 
 /// What is wrong with the cluster's pods after a time in which nobody touched
-/// it: a pod that failed, that restarted in that time or more than once since
-/// its start, that waits to be started again or for an image that does not
-/// come, and one that another took the place of. A Job's pod that is done may
-/// go.
+/// it: a pod that failed, that restarted in that time, that waits to be started
+/// again or for an image that does not come, and one that another took the
+/// place of. A Job's pod that is done may go.
+///
+/// So is a pod that restarted more than once since its start, but for one that
+/// is done, because the Jobs that wait for a webhook are made to be tried
+/// again, and for those of [`NOT_TENIRS`].
 pub fn unsteady(before: &BTreeMap<String, Pod>, after: &BTreeMap<String, Pod>) -> Vec<String> {
     let mut wrong = Vec::new();
     for (name, was) in before {
@@ -276,7 +294,7 @@ pub fn unsteady(before: &BTreeMap<String, Pod>, after: &BTreeMap<String, Pod>) -
             wrong.push(format!("{name} failed"));
         } else if since > 0 {
             wrong.push(format!("{name} restarted {since} times in that time"));
-        } else if pod.restarts > 1 {
+        } else if pod.restarts > 1 && counts_since_its_start(name, pod) {
             wrong.push(format!("{name} restarted {} times", pod.restarts));
         }
         if let Some(waits) = pod.waits.as_deref().filter(|w| w.ends_with("BackOff")) {
@@ -284,6 +302,11 @@ pub fn unsteady(before: &BTreeMap<String, Pod>, after: &BTreeMap<String, Pod>) -
         }
     }
     wrong
+}
+
+fn counts_since_its_start(name: &str, pod: &Pod) -> bool {
+    let namespace = name.split('/').next().unwrap_or_default();
+    pod.phase != "Succeeded" && !NOT_TENIRS.contains(&namespace)
 }
 
 /// What the node uses, looked at every ten seconds as its kubelet counts it.
@@ -401,20 +424,52 @@ mod tests {
 
     use super::*;
 
+    fn look_at(
+        namespace: &str,
+        uid: &str,
+        phase: &str,
+        restarts: u64,
+        waits: Option<&str>,
+    ) -> BTreeMap<String, Pod> {
+        let state = waits.map_or(
+            json!({ "running": {} }),
+            |reason| json!({ "waiting": { "reason": reason } }),
+        );
+        pods_of(&json!({ "items": [{
+            "metadata": { "namespace": namespace, "name": "controller", "uid": uid },
+            "status": {
+                "phase": phase,
+                "containerStatuses": [{ "restartCount": restarts, "state": state }],
+            },
+        }] }))
+    }
+
+    /// Restarts from the time in which the cluster came up are held against
+    /// neither a Job's pod that is done nor a pod that is not Tenir's; those of
+    /// the quiet time are held against every pod.
+    #[test]
+    fn a_job_that_was_tried_again_and_the_clusters_own_pods_are_steady() {
+        for (namespace, phase) in [
+            ("kserve", "Succeeded"),
+            ("kube-system", "Running"),
+            ("local-path-storage", "Running"),
+            ("tenir-suite", "Running"),
+        ] {
+            let look = |restarts| look_at(namespace, "a", phase, restarts, None);
+            assert!(unsteady(&look(5), &look(5)).is_empty(), "{namespace}");
+            assert_eq!(
+                unsteady(&look(5), &look(6)),
+                [format!(
+                    "{namespace}/controller restarted 1 times in that time"
+                )]
+            );
+        }
+    }
+
     #[test]
     fn a_pod_that_fails_restarts_or_is_replaced_is_unsteady() {
         let look = |uid: &str, phase: &str, restarts: u64, waits: Option<&str>| {
-            let state = waits.map_or(
-                json!({ "running": {} }),
-                |reason| json!({ "waiting": { "reason": reason } }),
-            );
-            pods_of(&json!({ "items": [{
-                "metadata": { "namespace": "kserve", "name": "controller", "uid": uid },
-                "status": {
-                    "phase": phase,
-                    "containerStatuses": [{ "restartCount": restarts, "state": state }],
-                },
-            }] }))
+            look_at("kserve", uid, phase, restarts, waits)
         };
         let steady = look("a", "Running", 1, None);
         assert!(unsteady(&steady, &steady).is_empty());

@@ -20,6 +20,15 @@ const CURL: &str = "quay.io/curl/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b86
 /// How many pieces a question asks for, each one token of the model.
 const PIECES: usize = 64;
 
+/// The ConfigMap of the callers' own copy of the door's certificate. The
+/// product's is called otherwise, so that one that is missing shows.
+const DOOR_CA: &str = "suite-door-ca";
+/// How far apart the server gives its pieces, in seconds
+/// (`suite/cluster/models-engine/vllm`).
+const APART: f64 = 0.02;
+/// How many times a caller asks for an answer that has to come piece by piece.
+const TRIES: usize = 3;
+
 /// Asks `$1` with the header `$2` and the body `$3`, with the pod's own token,
 /// which stays in the pod. It stamps every line of the answer as it comes with
 /// the node's uptime, which the shell reads by itself, in hundredths of a
@@ -68,7 +77,7 @@ impl<'a> Caller<'a> {
             {
                 "apiVersion": "v1",
                 "kind": "ConfigMap",
-                "metadata": { "name": model_door::CA_CONFIG_MAP, "namespace": namespace },
+                "metadata": { "name": DOOR_CA, "namespace": namespace },
                 "data": { "ca.crt": authority },
             },
             {
@@ -101,7 +110,7 @@ impl<'a> Caller<'a> {
                         { "serviceAccountToken": {
                             "audience": model_door::AUDIENCE, "expirationSeconds": 3600, "path": "token",
                         } },
-                        { "configMap": { "name": model_door::CA_CONFIG_MAP } },
+                        { "configMap": { "name": DOOR_CA } },
                     ] } }],
                 },
             },
@@ -140,7 +149,8 @@ impl<'a> Caller<'a> {
     }
 
     /// Asks for a streamed chat completion of [`PIECES`] pieces at `address`,
-    /// such as `support/assistant`, in a class.
+    /// such as `support/assistant`, in a class. An answer that was cut, or
+    /// none at all, comes back too, with curl's word for it.
     pub fn ask(&self, address: &str, model: &str, class: &str) -> anyhow::Result<Answer> {
         let url = format!("https://{}/{address}/v1/chat/completions", model_door::HOST);
         let class = format!("{}: {class}", model_door::CLASS_HEADER);
@@ -154,23 +164,14 @@ impl<'a> Caller<'a> {
         })
         .to_string();
         let out = self.sh(ASK, &[&url, &class, &body])?;
-        self.trace.write(
+        self.trace.seen(
             &format!("answers/{:03}-{}.txt", self.trace.next(), self.name),
             &format!(
                 "{}/{} asked {url}\n{class}\n{body}\n\n{out}",
                 self.namespace, self.name
             ),
         );
-        let answer = Answer::of(&out);
-        ensure!(
-            answer.code == 0,
-            "{}/{} asked {url}, and curl ended with {}: {}",
-            self.namespace,
-            self.name,
-            answer.code,
-            answer.complaint
-        );
-        Ok(answer)
+        Ok(Answer::of(&out))
     }
 
     /// Asks every five seconds until the door answers with `status`: it reads
@@ -185,12 +186,50 @@ impl<'a> Caller<'a> {
     ) -> anyhow::Result<Answer> {
         wait_until(what, minutes(3), || async {
             Ok(match self.ask(address, model, class) {
-                Ok(answer) if answer.status == status => Ok(answer),
-                Ok(answer) => Err(format!("HTTP {}: {}", answer.status, answer.body())),
+                Ok(answer) if answer.code == 0 && answer.status == status => Ok(answer),
+                Ok(answer) => Err(answer.told()),
                 Err(e) => Err(format!("{e:#}")),
             })
         })
         .await
+    }
+
+    /// Asks for an answer that comes piece by piece, up to [`TRIES`] times: a
+    /// machine that was busy for a second can spoil one, and a door that holds
+    /// answers back spoils them all. Every try is kept.
+    pub async fn streams(
+        &self,
+        address: &str,
+        model: &str,
+        class: &str,
+    ) -> anyhow::Result<Streamed> {
+        let mut answered = Vec::new();
+        let mut spoiled = Vec::new();
+        loop {
+            let tried = self.ask(address, model, class).and_then(|answer| {
+                // Its request reached the model, however the answer came.
+                answered.extend(answer.id());
+                answer.streamed()
+            });
+            match tried {
+                Ok(said) => {
+                    let said = match spoiled.len() {
+                        0 => said,
+                        n => format!("{said} (try {}; before: {})", n + 1, spoiled.join("; ")),
+                    };
+                    return Ok(Streamed { answered, said });
+                }
+                Err(e) => spoiled.push(format!("{e:#}")),
+            }
+            ensure!(
+                spoiled.len() < TRIES,
+                "{}/{} at {address}, class {class}: none of {TRIES} answers came piece by piece: {}",
+                self.namespace,
+                self.name,
+                spoiled.join("; ")
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
     }
 
     /// Tries an address for five seconds, without a token: curl's exit code
@@ -209,11 +248,19 @@ impl<'a> Caller<'a> {
     }
 }
 
+/// An answer that came piece by piece, in words, and the ids of every request
+/// that was answered on the way to it.
+pub struct Streamed {
+    pub answered: Vec<String>,
+    pub said: String,
+}
+
 /// What a request through the door came to.
 #[derive(Debug, Clone, Default)]
 pub struct Answer {
-    /// Curl's exit code, and what it complained of.
-    code: i32,
+    /// Curl's exit code, which is 0 for an answer that came whole, and what
+    /// it complained of.
+    pub code: i32,
     complaint: String,
     pub status: u16,
     /// Seconds from the question to the first byte that came back, which is
@@ -263,6 +310,19 @@ impl Answer {
         lines.join("\n")
     }
 
+    /// The answer in one line, for an error.
+    pub fn told(&self) -> String {
+        let answer = format!("HTTP {}: {}", self.status, self.body());
+        if self.code == 0 {
+            answer
+        } else {
+            format!(
+                "curl ended with {} ({}), {answer}",
+                self.code, self.complaint
+            )
+        }
+    }
+
     /// The door's word for why it gave no answer.
     pub fn refusal(&self) -> String {
         let body: Value = serde_json::from_str(&self.body()).unwrap_or_default();
@@ -281,28 +341,27 @@ impl Answer {
 
     /// The request's id in the door's log: the server names its answer by the
     /// id that the door gave the request.
-    pub fn id(&self) -> anyhow::Result<String> {
-        self.events()
-            .find_map(|(_, event)| {
-                let event: Value = serde_json::from_str(event).ok()?;
-                Some(event["id"].as_str()?.strip_prefix("chatcmpl-")?.to_owned())
-            })
-            .context("the answer names no id")
+    pub fn id(&self) -> Option<String> {
+        self.events().find_map(|(_, event)| {
+            let event: Value = serde_json::from_str(event).ok()?;
+            Some(event["id"].as_str()?.strip_prefix("chatcmpl-")?.to_owned())
+        })
     }
 
     /// What the streamed answer was, in words; an error when it did not come
     /// piece by piece to its end.
     ///
-    /// Only when the pieces reach the caller counts. The headers say nothing:
-    /// something on the way may pass them and hold the rest back.
-    /// [`PIECES`] of them come 20 ms apart, so the first is there long before
-    /// the last, and each at a moment of its own. How exact that is depends
-    /// on the machine, so a part of it is enough: the first piece in the first
-    /// half of the time, a moment for every fourth piece at least, and pieces
-    /// in each quarter of the time from the first to the last.
+    /// Only when the pieces reach the caller counts, from the first of them to
+    /// the last. What comes before the first is the caller's connection and
+    /// the door's own work, and the headers say nothing: something on the way
+    /// may pass them and hold the rest back. The server gives a piece every
+    /// [`APART`] seconds. How exactly they arrive depends on the machine, so a
+    /// part of it is enough: half the time, a moment of its own for every
+    /// fourth piece, and pieces in each quarter of the time, since a pause in
+    /// the middle would stretch an answer that came in two lumps.
     pub fn streamed(&self) -> anyhow::Result<String> {
+        ensure!(self.code == 0 && self.status == 200, "{}", self.told());
         let body = self.body();
-        ensure!(self.status == 200, "HTTP {}: {body}", self.status);
         ensure!(
             self.events().last().is_some_and(|(_, e)| e == "[DONE]"),
             "the answer did not come to its end: {body}"
@@ -333,7 +392,7 @@ impl Answer {
             self.whole
         );
         ensure!(
-            first <= last / 2.0,
+            last - first >= APART * (count - 1) as f64 / 2.0,
             "the answer was held back on its way: {said}"
         );
         ensure!(
@@ -385,7 +444,7 @@ mod tests {
             answer.streamed().expect("streamed"),
             "64 pieces at 64 moments, the first after 0.22 s and the last after 1.48 s; its headers came after 0.22 s and its end after 1.50 s"
         );
-        assert_eq!(answer.id().expect("an id"), "9952db42");
+        assert_eq!(answer.id().as_deref(), Some("9952db42"));
         let why = |answer: Answer| answer.streamed().expect_err("not streamed").to_string();
         assert!(why(an_answer(evenly(0.22, 0.02), "")).starts_with("the answer did not come"));
         assert!(why(an_answer([0.22], END)).starts_with("the answer came in 1 pieces"));
@@ -403,8 +462,17 @@ mod tests {
             "{why}"
         );
         // So is one that was held and then came a little at a time.
-        let late = an_answer(evenly(1.2, 0.01), END);
+        let late = an_answer(evenly(1.2, 0.005), END);
         assert!(late.streamed().is_err());
+    }
+
+    /// The caller's connection or the door's fetch of keys may take long: that
+    /// is not the stream's time.
+    #[test]
+    fn a_late_first_piece_before_a_true_stream_is_streamed() {
+        an_answer(evenly(5.0, 0.02), END)
+            .streamed()
+            .expect("streamed");
     }
 
     #[test]
@@ -430,6 +498,14 @@ mod tests {
             (403, "caller_not_allowed")
         );
         assert!(refused.streamed().is_err());
+        let mut cut = an_answer(evenly(0.22, 0.02), "");
+        (cut.code, cut.complaint) = (18, "transfer closed".to_owned());
+        assert_eq!(cut.id().as_deref(), Some("9952db42"));
+        let why = cut.streamed().expect_err("cut").to_string();
+        assert!(
+            why.starts_with("curl ended with 18 (transfer closed), HTTP 200"),
+            "{why}"
+        );
         let failed = Answer::of("28 000 0.000000 60.0 77.10\n! curl: (28) timed out\n");
         assert_eq!(
             (failed.code, failed.complaint.as_str()),

@@ -38,7 +38,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
-use serde_json::{Value, json};
+use serde_json::json;
 use tenir_githost::Files;
 use tenir_packs::Index;
 use tenir_packs::render::{ArgoCd, model_door, render};
@@ -48,6 +48,7 @@ use tenir_record::values::WorkloadRef;
 use tenir_record::{Name, Snapshot, Version};
 
 use super::common::{self, ArgoImages, lab};
+use super::model::argo::{APPLICATIONS, NO_TASKS, TASKS, Tasks, settled};
 use super::model::watch::{Load, Trace, pods, unsteady};
 use super::model::{self, APPLY, Callers, Served, minutes};
 use crate::cluster::{Cluster, wait_until};
@@ -70,16 +71,6 @@ const FOR_MODELS: [(&str, &str); 4] = [
     ("model-door", "Models are served through the door."),
     ("prometheus", "Tenir reads the models' numbers from it."),
 ];
-
-/// Argo CD's applications once what models need is in the record.
-const APPLICATIONS: [&str; 4] = ["tenir-system", "tenir-serving", "tenir-models", TASKS];
-
-/// The application of the tasks, and the one error that is taken from it. A
-/// record without tasks has no folder for them, and Argo CD says so for as
-/// long as there is none. When Tenir no longer leaves it that way, this goes,
-/// with [`has_no_tasks`] and [`Tasks`].
-const TASKS: &str = "tenir-apps";
-const NO_TASKS: &str = "platform/lab/apps: app path does not exist";
 
 /// The namespaces and the kinds that only agents and tasks bring.
 const OF_AGENTS: [&str; 5] = [
@@ -137,7 +128,8 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
 
     trace.part("Argo CD, from the record");
     let files = rendered(&charter, start, &packs)?;
-    trace.keep("1-argo-cd", &files);
+    trace.step("1-argo-cd");
+    trace.keep(&files);
     let record = Record::create(&files)?;
     let publish = || async { record.publish(cluster) };
     let head = model::again("publishing the record", publish).await?;
@@ -151,7 +143,8 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     trace.part("what models need");
     let step = async |name: &str, platform: Platform, message: &str| -> anyhow::Result<String> {
         let files = rendered(&charter, platform, &packs)?;
-        trace.keep(name, &files);
+        trace.step(name);
+        trace.keep(&files);
         record.commit(&files, message)?;
         model::again("publishing the record", publish).await
     };
@@ -179,9 +172,12 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
 
     trace.part("the model, from its files to Ready");
     let place = async |name: &str, phase, weight, message: &str| -> anyhow::Result<_> {
-        let platform = platform(&packs, &needs, vec![placed(&charter, phase, weight)?])?;
-        let head = step(name, platform, message).await?;
-        let served = Served::in_record(record.host.repository(), &packs, TEAM, MODEL)?;
+        let model = placed(&charter, phase, weight)?;
+        // At weight 0 only the version's own address answers.
+        let alone = (weight == 0).then(|| model.versions[0].id.clone());
+        let head = step(name, platform(&packs, &needs, vec![model])?, message).await?;
+        let record = record.host.repository();
+        let served = Served::in_record(record, &packs, TEAM, MODEL, alone.as_deref())?;
         Ok((head, served))
     };
     let (head, served) = place(
@@ -200,19 +196,19 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     .await?;
     cluster.kubectl_with(&APPLY, Some(claim(&served.namespace).as_bytes()))?;
     wait_until("the model reads Ready", minutes(10), || async {
-        Ok(ready(cluster, &served))
+        Ok(model::ready(cluster, &served))
     })
     .await?;
     settled(cluster, &head, &APPLICATIONS, minutes(5)).await?;
     trace.say(format!(
         "CHECKED: the model reads Ready, as {}",
-        served.name
+        served.names()
     ));
 
     trace.part("the proof's way in");
     let callers = Callers::start(cluster, trace, &served)?;
     model::door_holds(cluster, trace, &served.routes).await?;
-    proven(cluster, trace, &served, &callers).await?;
+    model::proven(cluster, trace, &served, &callers).await?;
 
     trace.part("the version serves");
     let (head, served) = place(
@@ -244,10 +240,10 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     let restarted: Vec<String> = after
         .iter()
         .filter(|(_, pod)| pod.restarts > 0)
-        .map(|(name, _)| name.clone())
+        .map(|(name, pod)| format!("{name} {}", pod.restarts))
         .collect();
     trace.say(format!(
-        "CHECKED: of the cluster's {} pods, none failed, was replaced or restarted in a minute, and none restarted more than once; restarted once since the start: {}",
+        "CHECKED: of the cluster's {} pods, none failed, was replaced or restarted in a minute, and none that stays restarted more than once since its start; restarted since the start: {}",
         after.len(),
         if restarted.is_empty() {
             "none".to_owned()
@@ -257,48 +253,6 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     ));
     load.told(trace, "the quiet minute, with one model that serves", began);
     Ok(())
-}
-
-/// While the version is proven, its proof alone is answered, at the version's
-/// own address: the caller that the model names is refused there, and told to
-/// wait at the model's.
-async fn proven(
-    cluster: &Cluster,
-    trace: &Trace,
-    served: &Served,
-    callers: &Callers<'_>,
-) -> anyhow::Result<()> {
-    let (at_the_version, called) = (served.address_of_version(), served.called());
-    let answer = callers
-        .beside
-        .until(
-            "the proof is answered",
-            &at_the_version,
-            &called,
-            "chat",
-            200,
-        )
-        .await?;
-    trace.say(format!(
-        "CHECKED: while the version is proven, its proof is answered through the door: {}",
-        answer.streamed()?
-    ));
-    for (address, status, refusal) in [
-        (&at_the_version, 403, "caller_not_allowed"),
-        (&served.address(), 404, "model_being_proven"),
-    ] {
-        let told = callers.named.ask(address, &called, "chat")?;
-        ensure!(
-            told.status == status && told.refusal() == refusal,
-            "while the version is proven, the model's own caller got HTTP {} at {address}: {}",
-            told.status,
-            told.body()
-        );
-        trace.say(format!(
-            "CHECKED: while the version is proven, the model's own caller gets {status}, {refusal}, at {address}"
-        ));
-    }
-    model::picked(cluster, trace, &[answer.id()?]).await
 }
 
 fn present(files: &Files) -> BTreeMap<String, Vec<u8>> {
@@ -463,98 +417,6 @@ fn load_tenir_image(cluster: &Cluster, packs: &Index, trace: &Trace) -> anyhow::
     Ok(())
 }
 
-/// How the application of the tasks is once the others settled.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Tasks {
-    Settled,
-    HaveNoFolder,
-}
-
-/// Waits until Argo CD holds each of `applications` at `revision`, applied
-/// and healthy, but for the one exception of [`has_no_tasks`].
-async fn settled(
-    cluster: &Cluster,
-    revision: &str,
-    applications: &[&str],
-    limit: Duration,
-) -> anyhow::Result<Tasks> {
-    let what = format!("Argo CD settled at {}", &revision[..8.min(revision.len())]);
-    wait_until(&what, limit, || async {
-        let read = cluster
-            .kubectl(&["-n", "argocd", "get", "applications", "-o", "json"])
-            .and_then(|text| Ok(serde_json::from_str::<Value>(&text)?));
-        Ok(match read {
-            Ok(list) => settled_in(&list, revision, applications),
-            Err(e) => Err(format!("{e:#}")),
-        })
-    })
-    .await
-}
-
-/// Whether the applications are settled, or what keeps them from it, in Argo
-/// CD's own words.
-fn settled_in(list: &Value, revision: &str, applications: &[&str]) -> Result<Tasks, String> {
-    let mut why = Vec::new();
-    let mut tasks = Tasks::Settled;
-    for name in applications {
-        let Some(status) = list["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|a| a["metadata"]["name"] == *name)
-            .map(|a| &a["status"])
-        else {
-            why.push(format!("{name} is not there"));
-            continue;
-        };
-        if *name == TASKS && has_no_tasks(status) {
-            tasks = Tasks::HaveNoFolder;
-            continue;
-        }
-        let (sync, health) = (&status["sync"], &status["health"]);
-        let operation = &status["operationState"];
-        if sync["status"] == "Synced"
-            && sync["revision"] == revision
-            && health["status"] == "Healthy"
-            // Argo CD applies nothing, and has no operation, for an
-            // application that was as it should be from the start.
-            && (operation.is_null() || operation["phase"] == "Succeeded")
-        {
-            continue;
-        }
-        let word = |v: &Value| v.as_str().unwrap_or("-").to_owned();
-        let mut line = format!(
-            "{name} is {} at {}, {}, its sync {}: {}",
-            word(&sync["status"]),
-            word(&sync["revision"]),
-            word(&health["status"]),
-            word(&operation["phase"]),
-            word(&operation["message"]),
-        );
-        for condition in status["conditions"].as_array().into_iter().flatten() {
-            line.push_str(&format!("; {}", word(&condition["message"])));
-        }
-        why.push(line);
-    }
-    if why.is_empty() {
-        Ok(tasks)
-    } else {
-        Err(why.join("; "))
-    }
-}
-
-/// Whether all that Argo CD holds against the application is that the record
-/// has no folder of tasks ([`NO_TASKS`]).
-fn has_no_tasks(status: &Value) -> bool {
-    let Some([only]) = status["conditions"].as_array().map(Vec::as_slice) else {
-        return false;
-    };
-    only["type"] == "ComparisonError"
-        && only["message"]
-            .as_str()
-            .is_some_and(|message| message.trim_end().ends_with(NO_TASKS))
-}
-
 /// The namespaces and the kinds on the cluster that only agents need.
 fn brought_for_agents(cluster: &Cluster) -> anyhow::Result<Vec<String>> {
     let names = |kind: &str| -> anyhow::Result<Vec<String>> {
@@ -575,33 +437,6 @@ fn of_agents(namespaces: &[String], kinds: &[String]) -> Vec<String> {
     namespaces.chain(kinds).cloned().collect()
 }
 
-/// Whether KServe says that the version is Ready, or what it says instead.
-fn ready(cluster: &Cluster, served: &Served) -> Result<(), String> {
-    let text = cluster
-        .kubectl(&[
-            "-n",
-            &served.namespace,
-            "get",
-            "llminferenceservices.serving.kserve.io",
-            &served.name,
-            "-o",
-            "json",
-        ])
-        .map_err(|e| format!("{e:#}"))?;
-    let object: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let conditions = &object["status"]["conditions"];
-    let is_ready = conditions
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|c| c["type"] == "Ready" && c["status"] == "True");
-    if is_ready {
-        Ok(())
-    } else {
-        Err(format!("its conditions: {conditions}"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,8 +455,20 @@ mod tests {
         let proving = placed(&charter, ModelPhase::Proving, 0).expect("a model");
         let serving = placed(&charter, ModelPhase::Serving, 100).expect("a model");
         let whole = platform(&packs, &needs, vec![serving.clone()]).expect("a platform");
-        let served = Served::of(&whole, &packs, TEAM, MODEL).expect("the model");
-        assert_eq!(served.address(), "support/support-assistant");
+        let served = Served::of(&whole, &packs, TEAM, MODEL, None).expect("the model");
+        assert_eq!(served.address, "support/support-assistant");
+        let id = serving.versions[0].id.clone();
+        let alone = Served::of(&whole, &packs, TEAM, MODEL, Some(&id)).expect("the version");
+        assert_eq!(alone.address, format!("support/support-assistant@{id}"));
+        assert!(Served::of(&whole, &packs, TEAM, MODEL, Some("00000000")).is_err());
+        let mut two = whole.clone();
+        let mut candidate = two.models[0].versions[0].clone();
+        candidate.id = "11111111".to_owned();
+        two.models[0].versions.push(candidate);
+        let of = |two: &Platform| Served::of(two, &packs, TEAM, MODEL, None).expect("the model");
+        assert_eq!(of(&two).versions.len(), 2);
+        two.models[0].versions[1].weight = 0;
+        assert_eq!(of(&two).versions.len(), 1);
         assert!(served.priorities().iter().map(|(_, p)| *p).eq(PRIORITIES));
         assert_eq!(served.namespace, "tenir-models-support");
         let tenir = tenir_packs::mirror::tenir_image(&packs, tenir_packs::mirror::TENIR_REPOSITORY)
@@ -654,77 +501,9 @@ mod tests {
                 );
             }
             assert_eq!(names.len() > 1, images.contains(&tenir));
-            let server = format!(
-                "platform/lab/models/{TEAM}/{MODEL}/{}-server.yaml",
-                served.name.rsplit('-').next().unwrap()
-            );
+            let server = format!("platform/lab/models/{TEAM}/{MODEL}/{}-server.yaml", id);
             assert_eq!(with_models, files.contains_key(&server), "{server}");
         }
-    }
-
-    #[test]
-    fn a_settled_application_is_applied_and_healthy_at_the_commit() {
-        let one = |sync: &str, revision: &str, health: &str, phase: &str| {
-            json!({ "items": [{ "metadata": { "name": "tenir-system" }, "status": {
-                "sync": { "status": sync, "revision": revision },
-                "health": { "status": health },
-                "operationState": { "phase": phase, "message": "one or more objects failed" },
-            } }] })
-        };
-        let apps = ["tenir-system"];
-        let done = one("Synced", "abc", "Healthy", "Succeeded");
-        assert_eq!(settled_in(&done, "abc", &apps), Ok(Tasks::Settled));
-        for not_yet in [
-            one("Synced", "before", "Healthy", "Succeeded"),
-            one("OutOfSync", "abc", "Healthy", "Succeeded"),
-            one("Synced", "abc", "Progressing", "Succeeded"),
-            one("Synced", "abc", "Healthy", "Running"),
-        ] {
-            assert!(settled_in(&not_yet, "abc", &apps).is_err(), "{not_yet}");
-        }
-        assert_eq!(
-            settled_in(&one("OutOfSync", "abc", "Missing", "Failed"), "abc", &apps).unwrap_err(),
-            "tenir-system is OutOfSync at abc, Missing, its sync Failed: one or more objects failed"
-        );
-        assert_eq!(
-            settled_in(&done, "abc", &["tenir-models"]).unwrap_err(),
-            "tenir-models is not there"
-        );
-    }
-
-    /// The tasks' application may lack its folder, and nothing else; no other
-    /// application may.
-    #[test]
-    fn only_the_tasks_may_have_no_folder() {
-        let list = |name: &str, conditions: Value| {
-            json!({ "items": [{ "metadata": { "name": name }, "status": {
-                "sync": { "status": "Unknown" },
-                "health": { "status": "Healthy" },
-                "conditions": conditions,
-            } }] })
-        };
-        let error = |message: &str| json!({ "type": "ComparisonError", "message": message });
-        let missing = error(
-            "Failed to load target state: rpc error: code = Unknown desc = platform/lab/apps: app path does not exist",
-        );
-        let no_folder = json!([missing.clone()]);
-        assert_eq!(
-            settled_in(&list(TASKS, no_folder.clone()), "abc", &[TASKS]),
-            Ok(Tasks::HaveNoFolder)
-        );
-        for other in [
-            json!([]),
-            json!([error("platform/lab/models: app path does not exist")]),
-            json!([error("the repository does not answer")]),
-            json!([missing.clone(), { "type": "SyncError", "message": "failed" }]),
-            json!([{ "type": "SyncError", "message": NO_TASKS }]),
-        ] {
-            let list = list(TASKS, other);
-            assert!(settled_in(&list, "abc", &[TASKS]).is_err(), "{list}");
-        }
-        let system = list("tenir-system", no_folder);
-        let why = settled_in(&system, "abc", &["tenir-system"]).unwrap_err();
-        assert!(why.ends_with(NO_TASKS), "{why}");
     }
 
     #[test]

@@ -5,12 +5,15 @@
 //! the record's `platform.yaml`: the scenario itself, or the keeper.
 //!
 //! [`Served::in_record`] reads the model from the record, [`Callers::start`]
-//! puts the callers' pods on the cluster, and [`serves`] checks the model
-//! from the outside: its answers, its refusals, its priorities, the router's
-//! choice, Prometheus' view of it, and the ways around the door. [`watch`]
-//! keeps what a run saw, and [`caller`] is a pod that calls.
+//! puts the callers' pods on the cluster, [`proven`] checks a version that is
+//! being proven, and [`serves`] the model from the outside: its answers, its
+//! refusals, its priorities, the router's choice, Prometheus' view of it, and
+//! the ways around the door. [`argo`] says when Argo CD applied the record,
+//! [`watch`] keeps what a run saw, and [`caller`] is a pod that calls.
 
+pub mod argo;
 pub mod caller;
+mod prometheus;
 pub mod watch;
 
 use std::collections::BTreeMap;
@@ -21,7 +24,7 @@ use anyhow::{Context, ensure};
 use serde_json::{Value, json};
 use tenir_packs::Index;
 use tenir_packs::render::{door, model, model_door};
-use tenir_record::model::{ModelVersion, PlacedModel};
+use tenir_record::model::PlacedModel;
 use tenir_record::platform::Platform;
 
 use self::caller::Caller;
@@ -34,26 +37,33 @@ pub const APPLY: [&str; 5] = ["apply", "--server-side", "--force-conflicts", "-f
 /// The account that no model of the suite names.
 const STRANGER: &str = "stranger";
 
-/// Where Prometheus answers, and the first tokens that a router counted, as
-/// Prometheus keeps them.
-const PROMETHEUS: (&str, &str, u16) = ("tenir-prometheus", "svc/prometheus", 9090);
-const FIRST_PIECES: &str = "llm_d_epp_request_ttft_seconds_count";
-
 pub fn minutes(n: u64) -> Duration {
     Duration::from_secs(60 * n)
 }
 
-/// A model of the record, one of its versions, and the names of that
-/// version's objects.
+/// A model of the record, and those of its versions that take the calls at one
+/// of its addresses.
 pub struct Served {
     pub model: PlacedModel,
-    pub version: ModelVersion,
+    pub versions: Vec<Taking>,
     pub namespace: String,
-    pub name: String,
-    pub pods: String,
-    pub router: String,
+    /// Where it is asked, below the door.
+    pub address: String,
+    /// Whether that is the own address of a version being proven, where its
+    /// proof is answered and nobody else.
+    alone: bool,
     /// The version of the door's routes that this platform renders.
     pub routes: String,
+}
+
+/// A version that takes calls, and the names of its objects.
+pub struct Taking {
+    pub name: String,
+    pub router: String,
+    /// What the door calls its servers, in its log and in its numbers.
+    pub at_the_door: String,
+    /// How many servers it has.
+    pub copies: usize,
 }
 
 impl Served {
@@ -63,47 +73,66 @@ impl Served {
         packs: &Index,
         team: &str,
         model: &str,
+        alone: Option<&str>,
     ) -> anyhow::Result<Self> {
         let record = common::head_record(repository)?;
         let platform = record
             .platforms
             .get(&lab())
             .context("the record has no platform.yaml")?;
-        Self::of(platform, packs, team, model)
+        Self::of(platform, packs, team, model, alone)
     }
 
-    /// The version is the one that most of the calls go to: the only one, when
-    /// it is still being proven and has none.
-    pub fn of(platform: &Platform, packs: &Index, team: &str, model: &str) -> anyhow::Result<Self> {
+    /// At the model's own address, every version with a weight takes calls.
+    /// With the id of a version that is being proven, `alone`, it is that
+    /// version, at its address.
+    pub fn of(
+        platform: &Platform,
+        packs: &Index,
+        team: &str,
+        model: &str,
+        alone: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let model = platform
             .models
             .iter()
             .find(|m| m.team.to_string() == team && m.name.to_string() == model)
             .with_context(|| format!("the platform places no model {team}/{model}"))?;
-        let version = model
+        let versions: Vec<Taking> = model
             .versions
             .iter()
-            .max_by_key(|version| version.weight)
-            .context("the model has no version")?;
+            .filter(|version| alone.map_or(version.weight > 0, |id| version.id == id))
+            .map(|version| {
+                let name = model_door::version_name(model, version);
+                Taking {
+                    router: model_door::router_service(model, version),
+                    at_the_door: format!("{team}/{name}/pods"),
+                    copies: version.replicas as usize,
+                    name,
+                }
+            })
+            .collect();
+        ensure!(
+            !versions.is_empty(),
+            "no version of {team}/{} takes calls{}",
+            model.name,
+            alone.map_or(String::new(), |id| format!(" as {id}"))
+        );
         Ok(Self {
+            versions,
             namespace: model_door::models_namespace(&model.team),
-            name: model_door::version_name(model, version),
-            pods: model_door::pods_service(model, version),
-            router: model_door::router_service(model, version),
+            address: alone.map_or(format!("{team}/{}", model.name), |id| {
+                format!("{team}/{}@{id}", model.name)
+            }),
+            alone: alone.is_some(),
             routes: model_door::routes_version(platform, packs),
             model: model.clone(),
-            version: version.clone(),
         })
     }
 
-    /// Where the model's callers find it at the door.
-    pub fn address(&self) -> String {
-        format!("{}/{}", self.model.team, self.model.name)
-    }
-
-    /// Where the proof of this version finds it, and nobody else.
-    pub fn address_of_version(&self) -> String {
-        format!("{}@{}", self.address(), self.version.id)
+    pub fn names(&self) -> String {
+        let names: Vec<&str> = self.versions.iter().map(|v| v.name.as_str()).collect();
+        names.join(", ")
     }
 
     /// The name that a request gives as its `model`.
@@ -117,6 +146,15 @@ impl Served {
             .into_iter()
             .map(|(class, priority)| (class.to_string(), priority))
             .collect()
+    }
+
+    /// Who is answered at the address, and one who is refused there.
+    fn askers<'c, 'a>(&self, callers: &'c Callers<'a>) -> (&'c Caller<'a>, &'c Caller<'a>) {
+        if self.alone {
+            (&callers.beside, &callers.named)
+        } else {
+            (&callers.named, &callers.stranger)
+        }
     }
 }
 
@@ -185,14 +223,118 @@ impl<'a> Callers<'a> {
     }
 }
 
-/// Checks a model that serves, from the outside:
+/// Whether KServe says that each version is Ready, or what it says instead.
+pub fn ready(cluster: &Cluster, served: &Served) -> Result<(), String> {
+    for version in &served.versions {
+        let text = cluster
+            .kubectl(&[
+                "-n",
+                &served.namespace,
+                "get",
+                "llminferenceservices.serving.kserve.io",
+                &version.name,
+                "-o",
+                "json",
+            ])
+            .map_err(|e| format!("{e:#}"))?;
+        let object: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let conditions = &object["status"]["conditions"];
+        if !conditions
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|c| c["type"] == "Ready" && c["status"] == "True")
+        {
+            return Err(format!("the conditions of {}: {conditions}", version.name));
+        }
+    }
+    Ok(())
+}
+
+/// Checks a version that is being proven: its proof alone is answered, at the
+/// version's own address, by the pod that the router picked. The caller that
+/// the model names is refused there, and told to wait at the model's address
+/// when no other version serves.
+pub async fn proven(
+    cluster: &Cluster,
+    trace: &Trace,
+    served: &Served,
+    callers: &Callers<'_>,
+) -> anyhow::Result<()> {
+    ensure!(served.alone, "{} is no version's address", served.address);
+    door_holds(cluster, trace, &served.routes).await?;
+    let called = served.called();
+    let classes = served.priorities();
+    let (class, _) = classes.first().context("the model has no class")?;
+    let (proof, named) = served.askers(callers);
+    proof
+        .until(
+            "the proof is answered",
+            &served.address,
+            &called,
+            class,
+            200,
+        )
+        .await?;
+    let answer = proof.streams(&served.address, &called, class).await?;
+    trace.say(format!(
+        "CHECKED: while the version is proven, its proof is answered through the door: {}",
+        answer.said
+    ));
+    refused(
+        trace,
+        named,
+        &served.address,
+        &called,
+        class,
+        403,
+        "caller_not_allowed",
+    )?;
+    if served.model.versions.iter().all(|v| v.weight == 0) {
+        let address = format!("{}/{}", served.model.team, served.model.name);
+        refused(
+            trace,
+            named,
+            &address,
+            &called,
+            class,
+            404,
+            "model_being_proven",
+        )?;
+    }
+    picked(cluster, trace, served, &answer.answered).await
+}
+
+/// Checks that the door gives this caller no answer, for this reason.
+fn refused(
+    trace: &Trace,
+    caller: &Caller<'_>,
+    address: &str,
+    called: &str,
+    class: &str,
+    status: u16,
+    reason: &str,
+) -> anyhow::Result<()> {
+    let answer = caller.ask(address, called, class)?;
+    let who = format!("{}/{} at {address}", caller.namespace, caller.name);
+    ensure!(
+        answer.code == 0 && answer.status == status && answer.refusal() == reason,
+        "{who} is to get {status}, {reason}, and got: {}",
+        answer.told()
+    );
+    trace.say(format!("CHECKED: {who} is refused ({status}, {reason})"));
+    Ok(())
+}
+
+/// Checks what takes calls at an address, from the outside:
 ///
-/// - the caller that it names gets a streamed answer, in each of its classes;
-/// - a caller that it does not name is refused;
-/// - each class reaches the router as its priority;
+/// - who may call gets an answer that comes piece by piece, in each class;
+/// - who may not is refused;
+/// - each class reaches the routers as its own priority, and as no other;
 /// - each answered request went to the pod that the router picked;
-/// - Prometheus reads every number that Tenir takes from it;
-/// - no pod reaches the model's server or its router around the door.
+/// - Prometheus reads the door, the routers and the servers, and holds the
+///   numbers that Tenir judges a model by;
+/// - no pod reaches a server or a router around the door.
 pub async fn serves(
     cluster: &Cluster,
     trace: &Trace,
@@ -200,75 +342,54 @@ pub async fn serves(
     callers: &Callers<'_>,
 ) -> anyhow::Result<()> {
     door_holds(cluster, trace, &served.routes).await?;
-    let (address, called) = (served.address(), served.called());
-    let (named, stranger) = (&callers.named, &callers.stranger);
+    let (address, called) = (&served.address, served.called());
+    let (caller, stranger) = served.askers(callers);
     let classes = served.priorities();
     let (first, _) = classes.first().context("the model has no class")?;
 
-    let answer = named
-        .until(
-            "the named caller is answered",
-            &address,
-            &called,
-            first,
-            200,
+    refused(
+        trace,
+        stranger,
+        address,
+        &called,
+        first,
+        403,
+        "caller_not_allowed",
+    )?;
+
+    let mut answered = Vec::new();
+    for (class, priority) in &classes {
+        let before = numbers(cluster, served).await?;
+        let mut asked = Vec::new();
+        if answered.is_empty() {
+            let answer = caller
+                .until("the caller is answered", address, &called, class, 200)
+                .await?;
+            asked.extend(answer.id());
+        }
+        let answer = caller.streams(address, &called, class).await?;
+        asked.extend(answer.answered);
+        trace.say(format!(
+            "CHECKED: {}/{} gets an answer through the door piece by piece, in the class {class}: {}",
+            caller.namespace, caller.name, answer.said
+        ));
+        let after = wait_until(
+            &format!("the routers count the class {class} as priority {priority}"),
+            minutes(2),
+            || async {
+                let now = match numbers(cluster, served).await {
+                    Ok(now) => now,
+                    Err(e) => return Ok(Err(format!("{e:#}"))),
+                };
+                Ok(counted_as(&before, &now, &classes, *priority, asked.len())?.map(|()| now))
+            },
         )
         .await?;
-    trace.say(format!(
-        "CHECKED: the caller that the model names, {}/{}, gets a streamed answer through the door: {}",
-        named.namespace,
-        named.name,
-        answer.streamed()?
-    ));
-    let mut answered = vec![answer.id()?];
-
-    let answer = stranger.ask(&address, &called, first)?;
-    ensure!(
-        answer.status == 403 && answer.refusal() == "caller_not_allowed",
-        "an account that the model does not name got HTTP {}: {}",
-        answer.status,
-        answer.body()
-    );
-    trace.say(format!(
-        "CHECKED: {}/{}, which it does not name, is refused (403, caller_not_allowed)",
-        stranger.namespace, stranger.name
-    ));
-
-    let before = numbers(cluster, served).await?;
-    for (class, _) in &classes {
-        let answer = named.ask(&address, &called, class)?;
-        answer
-            .streamed()
-            .with_context(|| format!("the class {class}"))?;
-        answered.push(answer.id()?);
+        trace.seen("router-metrics.txt", &after);
+        answered.extend(asked);
     }
-    let after = wait_until(
-        "the router counts a request more for each class",
-        minutes(1),
-        || async {
-            let now = numbers(cluster, served).await?;
-            let missing: Vec<String> = classes
-                .iter()
-                .filter(|(_, p)| counted(&now, *p) < counted(&before, *p) + 1.0)
-                .map(|(class, p)| {
-                    format!(
-                        "{class}, priority {p}: {} before and {} now",
-                        counted(&before, *p),
-                        counted(&now, *p)
-                    )
-                })
-                .collect();
-            Ok(if missing.is_empty() {
-                Ok(now)
-            } else {
-                Err(missing.join("; "))
-            })
-        },
-    )
-    .await?;
-    trace.write("router-metrics.txt", &after);
     trace.say(format!(
-        "CHECKED: the class that a request names reaches the router as its priority: {}",
+        "CHECKED: each class reaches the routers as its own priority, and moves no other: {}",
         classes
             .iter()
             .map(|(class, priority)| format!("{class} {priority}"))
@@ -276,9 +397,21 @@ pub async fn serves(
             .join(", ")
     ));
 
-    picked(cluster, trace, &answered).await?;
-    prometheus(cluster, trace, served).await?;
-    around_the_door(cluster, trace, served, &[named, &callers.beside]).await
+    picked(cluster, trace, served, &answered).await?;
+    let (doors, _) = door_pods(cluster)?;
+    for pod in &doors {
+        let numbers = text(
+            cluster,
+            model_door::NAMESPACE,
+            &format!("pod/{pod}"),
+            door::STATUS_PORT,
+            model_door::STATUS_METRICS,
+        )
+        .await?;
+        trace.seen(&format!("door/{pod}-metrics.txt"), &numbers);
+    }
+    prometheus::holds(cluster, trace, served, doors.len()).await?;
+    around_the_door(cluster, trace, served, &[&callers.named, &callers.beside]).await
 }
 
 /// Does it again after a pause when it fails, four times in all: a
@@ -298,29 +431,27 @@ where
     act().await.with_context(|| what.to_owned())
 }
 
-/// The status and the text at a port of a pod or a Service. A port-forward
-/// enters the pod, so no policy stands in its way.
-async fn read(
+/// The status and the text at a port of a pod or a Service, asked once, for a
+/// wait that looks again by itself. A port-forward enters the pod, so no
+/// policy stands in its way.
+async fn glance(
     cluster: &Cluster,
     namespace: &str,
     target: &str,
     port: u16,
     path: &str,
 ) -> anyhow::Result<(u16, String)> {
-    let client = reqwest::Client::builder()
+    let forward = cluster.port_forward(namespace, target, port)?;
+    let answer = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
-        .build()?;
-    let what = format!("reading {path} of {namespace}/{target}:{port}");
-    again(&what, || async {
-        let forward = cluster.port_forward(namespace, target, port)?;
-        let url = format!("http://127.0.0.1:{}{path}", forward.port);
-        let answer = client.get(url).send().await?;
-        Ok((answer.status().as_u16(), answer.text().await?))
-    })
-    .await
+        .build()?
+        .get(format!("http://127.0.0.1:{}{path}", forward.port))
+        .send()
+        .await?;
+    Ok((answer.status().as_u16(), answer.text().await?))
 }
 
-/// The same, when only an answer with 200 will do.
+/// The text there, asked again when it does not come with 200.
 async fn text(
     cluster: &Cluster,
     namespace: &str,
@@ -328,12 +459,13 @@ async fn text(
     port: u16,
     path: &str,
 ) -> anyhow::Result<String> {
-    let (status, text) = read(cluster, namespace, target, port, path).await?;
-    ensure!(
-        status == 200,
-        "{namespace}/{target}:{port}{path} answered HTTP {status}: {text}"
-    );
-    Ok(text)
+    let what = format!("reading {path} of {namespace}/{target}:{port}");
+    again(&what, || async {
+        let (status, text) = glance(cluster, namespace, target, port, path).await?;
+        ensure!(status == 200, "HTTP {status}: {text}");
+        Ok(text)
+    })
+    .await
 }
 
 /// Waits until each pod of the door answers that it holds these routes. The
@@ -354,7 +486,7 @@ pub async fn door_holds(cluster: &Cluster, trace: &Trace, version: &str) -> anyh
             }
             for pod in &pods {
                 let target = format!("pod/{pod}");
-                match read(
+                match glance(
                     cluster,
                     model_door::NAMESPACE,
                     &target,
@@ -391,13 +523,7 @@ fn door_pods(cluster: &Cluster) -> anyhow::Result<(Vec<String>, usize)> {
         .as_u64()
         .context("the door's Deployment has no replicas")?;
     let pods = get(&["pods", "-l", &door_label()])?;
-    let running = pods["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|pod| {
-            pod["metadata"]["deletionTimestamp"].is_null() && pod["status"]["phase"] == "Running"
-        })
+    let running = staying(&pods)
         .filter_map(|pod| Some(pod["metadata"]["name"].as_str()?.to_owned()))
         .collect();
     Ok((running, usize::try_from(wanted)?))
@@ -407,14 +533,19 @@ fn door_label() -> String {
     format!("app.kubernetes.io/name={}", model_door::DEPLOYMENT)
 }
 
-/// Checks in the door's log that each of these requests, by its id, went to
-/// the pod that the router picked for it. Without a pick the door would still
-/// answer, from any pod of the model.
-pub async fn picked(cluster: &Cluster, trace: &Trace, answered: &[String]) -> anyhow::Result<()> {
+/// Checks in the door's log that the router picked a pod for each of these
+/// requests, by its id, and that this pod answered. Without a pick the door
+/// would still answer, from any pod of the model.
+async fn picked(
+    cluster: &Cluster,
+    trace: &Trace,
+    served: &Served,
+    answered: &[String],
+) -> anyhow::Result<()> {
     // The door writes its log a while after the answer.
-    wait_until(
+    let elsewhere = wait_until(
         "the door's log has each answered request",
-        minutes(1),
+        minutes(2),
         || async {
             let log = cluster.kubectl(&[
                 "-n",
@@ -427,28 +558,33 @@ pub async fn picked(cluster: &Cluster, trace: &Trace, answered: &[String]) -> an
                 "--tail=-1",
             ]);
             Ok(match log {
-                Ok(log) => {
-                    let wrong = not_picked(&log, answered);
-                    if wrong.is_empty() {
-                        Ok(())
-                    } else {
-                        Err(wrong.join("; "))
-                    }
-                }
+                Ok(log) => picks(&log, answered),
                 Err(e) => Err(format!("{e:#}")),
             })
         },
     )
     .await?;
-    trace.say(format!(
-        "CHECKED: the router picked the pod that answered, for each of {} answered requests",
-        answered.len()
-    ));
+    for tried_again in &elsewhere {
+        trace.say(tried_again);
+    }
+    let count = answered.len();
+    trace.say(if served.versions.iter().all(|version| version.copies < 2) {
+        format!(
+            "CHECKED: the router picked a pod for each of {count} answered requests; with one pod to pick from, this does not show that the door follows the pick"
+        )
+    } else {
+        format!(
+            "CHECKED: for each of {} of {count} answered requests, the pod that the router picked is the one that answered",
+            count - elsewhere.len()
+        )
+    });
     Ok(())
 }
 
-/// The requests that the log does not show at the pod picked for them.
-fn not_picked(log: &str, answered: &[String]) -> Vec<String> {
+/// Whether the log shows each of these requests at the pod picked for it. The
+/// requests that the door tried again, and that ended at another pod, are told
+/// and are no error: the first pod may have gone.
+fn picks(log: &str, answered: &[String]) -> Result<Vec<String>, String> {
     let lines: BTreeMap<String, Value> = log
         .lines()
         .filter_map(|line| {
@@ -456,138 +592,65 @@ fn not_picked(log: &str, answered: &[String]) -> Vec<String> {
             Some((line["id"].as_str()?.to_owned(), line))
         })
         .collect();
-    answered
-        .iter()
-        .filter_map(|id| {
-            let Some(line) = lines.get(id) else {
-                return Some(format!("the request {id} is not in the door's log"));
-            };
-            let (picked, pod) = (&line["picked"], &line["pod"]);
-            let is_set = picked.as_str().is_some_and(|p| !p.is_empty() && p != "-");
-            (!is_set || picked != pod)
-                .then(|| format!("the router picked {picked} for {id}, and {pod} answered"))
-        })
-        .collect()
-}
-
-/// Checks that Prometheus reads the door, the routers and the servers, and
-/// that it holds the first tokens of each class of this version, which is
-/// what Tenir judges a model by.
-async fn prometheus(cluster: &Cluster, trace: &Trace, served: &Served) -> anyhow::Result<()> {
-    let (pods, _) = door_pods(cluster)?;
-    for pod in &pods {
-        let numbers = text(
-            cluster,
-            model_door::NAMESPACE,
-            &format!("pod/{pod}"),
-            door::STATUS_PORT,
-            model_door::STATUS_METRICS,
-        )
-        .await?;
-        trace.write(&format!("door/{pod}-metrics.txt"), &numbers);
-    }
-    let jobs = [
-        ("tenir-door", pods.len()),
-        ("tenir-routers", 1),
-        ("tenir-servers", 1),
-    ];
-    let priorities: Vec<i32> = served.priorities().into_iter().map(|(_, p)| p).collect();
-    let ask = |path: String, kept: &'static str| async move {
-        let (namespace, service, port) = PROMETHEUS;
-        let answer = text(cluster, namespace, service, port, &path).await?;
-        trace.write(&format!("prometheus/{kept}.json"), &answer);
-        anyhow::Ok(serde_json::from_str::<Value>(&answer)?)
-    };
-    wait_until(
-        "Prometheus reads each job and each class",
-        minutes(5),
-        || async {
-            let targets = ask("/api/v1/targets?state=active".into(), "targets").await?;
-            let series = ask(
-                format!("/api/v1/query?query={FIRST_PIECES}"),
-                "first-tokens",
-            )
-            .await?;
-            let mut wrong = down(&targets, &jobs);
-            wrong.extend(
-                unseen(&series, &served.name, &priorities)
-                    .iter()
-                    .map(|p| format!("no first token of priority {p} for {}", served.name)),
-            );
-            Ok(if wrong.is_empty() {
-                Ok(())
-            } else {
-                Err(wrong.join("; "))
-            })
-        },
-    )
-    .await?;
-    trace.say(format!(
-        "CHECKED: Prometheus reads {}, every target up, and the time to the first token at the priorities {priorities:?}",
-        jobs.map(|(job, _)| job).join(", ")
-    ));
-    Ok(())
-}
-
-/// The targets that Prometheus cannot read, whatever their job, and the jobs
-/// that have fewer targets than there are to read.
-fn down(targets: &Value, jobs: &[(&str, usize)]) -> Vec<String> {
-    let active: Vec<&Value> = targets["data"]["activeTargets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .collect();
-    let mut wrong: Vec<String> = active
-        .iter()
-        .filter(|target| target["health"] != "up")
-        .map(|target| {
-            format!(
-                "{} at {} is {}: {}",
-                target["labels"]["job"], target["scrapeUrl"], target["health"], target["lastError"]
-            )
-        })
-        .collect();
-    for (job, wanted) in jobs {
-        let found = active
-            .iter()
-            .filter(|target| target["labels"]["job"] == *job)
-            .count();
-        if found < *wanted {
-            wrong.push(format!("{job} has {found} targets of {wanted}"));
+    let (mut elsewhere, mut wrong) = (Vec::new(), Vec::new());
+    for id in answered {
+        let Some(line) = lines.get(id) else {
+            wrong.push(format!("the request {id} is not in the door's log"));
+            continue;
+        };
+        let (picked, pod) = (&line["picked"], &line["pod"]);
+        let tries = line["attempts"].as_u64().unwrap_or(1);
+        let is_set = picked.as_str().is_some_and(|p| !p.is_empty() && p != "-");
+        if is_set && picked == pod {
+            continue;
+        }
+        let said = format!("the router picked {picked} for {id}, and {pod} answered");
+        if is_set && tries > 1 {
+            elsewhere.push(format!("{said}, at try {tries}"));
+        } else {
+            wrong.push(said);
         }
     }
-    wrong
+    if wrong.is_empty() {
+        Ok(elsewhere)
+    } else {
+        Err(wrong.join("; "))
+    }
 }
 
-/// The priorities for which the version has no first token.
-fn unseen(series: &Value, version: &str, priorities: &[i32]) -> Vec<i32> {
-    priorities
-        .iter()
-        .copied()
-        .filter(|priority| {
-            !series["data"]["result"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|one| {
-                    one["metric"]["version"] == version
-                        && one["metric"]["priority"]
-                            .as_str()
-                            .and_then(|p| p.parse::<i32>().ok())
-                            == Some(*priority)
-                        && one["value"][1]
-                            .as_str()
-                            .and_then(|n| n.parse::<f64>().ok())
-                            .is_some_and(|n| n > 0.0)
-                })
-        })
-        .collect()
-}
-
-/// The router's own numbers.
+/// The own numbers of every router, one after the other.
 async fn numbers(cluster: &Cluster, served: &Served) -> anyhow::Result<String> {
-    let router = format!("svc/{}", served.router);
-    text(cluster, &served.namespace, &router, 9090, "/metrics").await
+    let mut numbers = String::new();
+    for version in &served.versions {
+        let router = format!("svc/{}", version.router);
+        numbers += &text(cluster, &served.namespace, &router, 9090, "/metrics").await?;
+    }
+    Ok(numbers)
+}
+
+/// Whether the routers counted these requests with this priority, or what they
+/// counted so far; an error when another priority of the model's moved, since
+/// nobody asked in another class.
+fn counted_as(
+    before: &str,
+    now: &str,
+    classes: &[(String, i32)],
+    priority: i32,
+    requests: usize,
+) -> anyhow::Result<Result<(), String>> {
+    let rise = |priority| counted(now, priority) - counted(before, priority);
+    for (class, other) in classes.iter().filter(|(_, other)| *other != priority) {
+        ensure!(
+            rise(*other) == 0.0,
+            "requests of the priority {priority} were counted as {other}, which is {class}"
+        );
+    }
+    let risen = rise(priority);
+    Ok(if risen >= requests as f64 {
+        Ok(())
+    } else {
+        Err(format!("{risen} of {requests} requests counted"))
+    })
 }
 
 /// How many requests the router counted with this priority.
@@ -601,10 +664,10 @@ fn counted(metrics: &str, priority: i32) -> f64 {
 }
 
 /// From the callers' pods, one of them the model's own named caller and one
-/// in the namespace of the team's models, tries the model's server and its
-/// router themselves.
+/// in the namespace of the team's models, tries every server and every router
+/// themselves.
 ///
-/// Both listen: they are asked first by a way that enters their pods. Then
+/// Each of them listens: it is asked first by a way that enters its pod. Then
 /// only a try that runs out of time counts as held off by the policies, since
 /// a closed port would refuse at once.
 async fn around_the_door(
@@ -613,48 +676,31 @@ async fn around_the_door(
     served: &Served,
     callers: &[&Caller<'_>],
 ) -> anyhow::Result<()> {
-    let engine = text(
-        cluster,
-        &served.namespace,
-        &format!("svc/{}", served.pods),
-        model_door::POD_PORT,
-        "/metrics",
-    )
-    .await
-    .context("the model's server, asked in its own pod")?;
-    trace.write("engine-metrics.txt", &engine);
-    ensure!(
-        engine.contains("vllm:num_requests_waiting"),
-        "the server shows none of the numbers that the router reads"
-    );
-    let address = |label: &str| -> anyhow::Result<String> {
-        let ip = cluster.kubectl(&[
-            "-n",
-            &served.namespace,
-            "get",
-            "pods",
-            "-l",
-            label,
-            "--field-selector=status.phase=Running",
-            "-o",
-            "jsonpath={.items[0].status.podIP}",
-        ])?;
-        ensure!(
-            !ip.trim().is_empty(),
-            "no running pod has the label {label}"
+    let mut tries = Vec::new();
+    for version in &served.versions {
+        let servers = format!(
+            "app.kubernetes.io/name={},kserve.io/component=workload",
+            version.name
         );
-        Ok(ip.trim().to_owned())
-    };
-    let server = address(&format!(
-        "app.kubernetes.io/name={},kserve.io/component=workload",
-        served.name
-    ))?;
-    let router = address(&format!("app.kubernetes.io/name={}", served.router))?;
-    let tries = [
-        format!("http://{server}:{}/v1/models", model_door::POD_PORT),
-        format!("http://{router}:{}/", model_door::ROUTER_PORT),
-        format!("http://{router}:9090/metrics"),
-    ];
+        for (pod, ip) in running(cluster, &served.namespace, &servers, version.copies)? {
+            let port = model_door::POD_PORT;
+            let target = format!("pod/{pod}");
+            let engine = text(cluster, &served.namespace, &target, port, "/metrics").await?;
+            trace.seen(&format!("servers/{pod}-metrics.txt"), &engine);
+            ensure!(
+                engine.contains("vllm:num_requests_waiting"),
+                "{pod} shows none of the numbers that the router reads"
+            );
+            tries.push(format!("http://{ip}:{port}/v1/models"));
+        }
+        let routers = format!("app.kubernetes.io/name={}", version.router);
+        for (pod, ip) in running(cluster, &served.namespace, &routers, 1)? {
+            let target = format!("pod/{pod}");
+            text(cluster, &served.namespace, &target, 9090, "/metrics").await?;
+            tries.push(format!("http://{ip}:{}/", model_door::ROUTER_PORT));
+            tries.push(format!("http://{ip}:9090/metrics"));
+        }
+    }
     let mut reached = Vec::new();
     for caller in callers {
         for url in &tries {
@@ -675,8 +721,45 @@ async fn around_the_door(
         "a pod got around the door: {}",
         reached.join("; ")
     );
-    trace.say("CHECKED: neither the model's own caller nor a pod beside the model reaches its server or its router around the door: every try runs out of time");
+    trace.say("CHECKED: neither the model's own caller nor a pod beside the model reaches a server or a router around the door: every try runs out of time");
     Ok(())
+}
+
+/// The name and the address of every pod with this label that runs: at least
+/// as many as there are to be.
+fn running(
+    cluster: &Cluster,
+    namespace: &str,
+    label: &str,
+    wanted: usize,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let list = cluster.kubectl(&["-n", namespace, "get", "pods", "-l", label, "-o", "json"])?;
+    let list: Value = serde_json::from_str(&list)?;
+    let pods: Vec<(String, String)> = staying(&list)
+        .filter_map(|pod| {
+            Some((
+                pod["metadata"]["name"].as_str()?.to_owned(),
+                pod["status"]["podIP"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    ensure!(
+        pods.len() >= wanted,
+        "{} of {wanted} pods run with the label {label}",
+        pods.len()
+    );
+    Ok(pods)
+}
+
+/// The pods of a list that run and are not being ended.
+fn staying(list: &Value) -> impl Iterator<Item = &Value> {
+    list["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|pod| {
+            pod["metadata"]["deletionTimestamp"].is_null() && pod["status"]["phase"] == "Running"
+        })
 }
 
 #[cfg(test)]
@@ -696,61 +779,64 @@ llm_d_epp_request_error_total{fairness_id="a",model_name="m",priority="100",targ
         assert_eq!(counted(metrics, 10), 0.0);
     }
 
+    /// Every class is asked alone, so two that changed places show: together
+    /// they would add up.
     #[test]
-    fn an_answered_request_went_to_the_pod_that_was_picked() {
-        let log = r#"[2026-12-24 05:30:00.000][1][info][main] starting
-{"id":"a","code":200,"picked":"10.244.0.32:8000","pod":"10.244.0.32:8000"}
-{"id":"b","code":200,"picked":"10.244.0.32:8000","pod":"10.244.0.33:8000"}
-{"id":"c","code":200,"picked":null,"pod":"10.244.0.32:8000"}
-{"id":"d","code":200,"picked":null,"pod":null}
-"#;
-        let wrong = |id: &str| not_picked(log, &[id.to_owned()]);
-        assert!(wrong("a").is_empty());
+    fn a_class_is_counted_as_its_own_priority_and_no_other() {
+        let numbers = |of_100: u32, of_90: u32| {
+            [(100, of_100), (90, of_90), (0, of_100 + of_90)]
+                .map(|(priority, count)| {
+                    format!("llm_d_epp_request_total{{priority=\"{priority}\"}} {count}\n")
+                })
+                .concat()
+        };
+        let classes = [("chat".to_owned(), 100), ("agent".to_owned(), 90)];
+        let after = |now: String, priority| counted_as(&numbers(3, 1), &now, &classes, priority, 2);
+        assert_eq!(after(numbers(5, 1), 100).unwrap(), Ok(()));
+        assert_eq!(after(numbers(3, 3), 90).unwrap(), Ok(()));
         assert_eq!(
-            wrong("b"),
-            ["the router picked \"10.244.0.32:8000\" for b, and \"10.244.0.33:8000\" answered"]
+            after(numbers(4, 1), 100).unwrap(),
+            Err("1 of 2 requests counted".to_owned())
         );
-        assert_eq!(wrong("c").len(), 1);
-        assert_eq!(wrong("d").len(), 1);
-        assert_eq!(wrong("e"), ["the request e is not in the door's log"]);
+        // Swapped, and one of the two in the wrong class.
+        assert_eq!(
+            after(numbers(3, 3), 100).unwrap_err().to_string(),
+            "requests of the priority 100 were counted as 90, which is agent"
+        );
+        assert!(after(numbers(5, 1), 90).is_err());
+        assert!(after(numbers(5, 2), 100).is_err());
     }
 
     #[test]
-    fn prometheus_reads_every_target_and_every_class() {
-        let target = |job: &str, health: &str| {
-            json!({
-                "labels": { "job": job }, "health": health,
-                "scrapeUrl": "http://10.0.0.1/metrics", "lastError": "timed out",
-            })
-        };
-        let of = |targets: Vec<Value>| json!({ "data": { "activeTargets": targets } });
-        let jobs = [("tenir-door", 2), ("tenir-routers", 1)];
-        let door = target("tenir-door", "up");
-        let whole = of(vec![
-            door.clone(),
-            door.clone(),
-            target("tenir-routers", "up"),
-        ]);
-        assert!(down(&whole, &jobs).is_empty());
-        let part = of(vec![door, target("tenir-routers", "down")]);
+    fn an_answered_request_went_to_the_pod_that_was_picked() {
+        let log = r#"[2026-12-24 05:30:00.000][1][info][main] starting
+{"id":"a","attempts":1,"picked":"10.244.0.32:8000","pod":"10.244.0.32:8000"}
+{"id":"b","attempts":1,"picked":"10.244.0.32:8000","pod":"10.244.0.33:8000"}
+{"id":"c","attempts":1,"picked":null,"pod":"10.244.0.32:8000"}
+{"id":"d","attempts":0,"picked":null,"pod":null}
+{"id":"f","attempts":2,"picked":"10.244.0.32:8000","pod":"10.244.0.33:8000"}
+{"id":"g","attempts":2,"picked":null,"pod":"10.244.0.33:8000"}
+"#;
+        let of = |id: &str| picks(log, &[id.to_owned()]);
+        assert_eq!(of("a"), Ok(vec![]));
+        let other = "the router picked \"10.244.0.32:8000\" for";
         assert_eq!(
-            down(&part, &jobs),
-            [
-                "\"tenir-routers\" at \"http://10.0.0.1/metrics\" is \"down\": \"timed out\"",
-                "tenir-door has 1 targets of 2"
-            ]
+            of("b"),
+            Err(format!("{other} b, and \"10.244.0.33:8000\" answered"))
         );
-        assert_eq!(down(&Value::Null, &jobs).len(), 2);
-
-        let one = |version: &str, priority: &str, count: &str| {
-            json!({
-                "metric": { "version": version, "priority": priority },
-                "value": [1.0, count],
-            })
-        };
-        let series = json!({ "data": { "result": [
-            one("m-1", "100", "3"), one("m-1", "90", "0"), one("m-2", "-10", "1"),
-        ] } });
-        assert_eq!(unseen(&series, "m-1", &[100, 90, -10]), [90, -10]);
+        // Tried again, it may end at another pod; it was picked for all the same.
+        assert_eq!(
+            of("f"),
+            Ok(vec![format!(
+                "{other} f, and \"10.244.0.33:8000\" answered, at try 2"
+            )])
+        );
+        for id in ["c", "d", "g"] {
+            assert!(of(id).is_err(), "{id}");
+        }
+        assert_eq!(
+            of("e"),
+            Err("the request e is not in the door's log".to_owned())
+        );
     }
 }
