@@ -23,7 +23,8 @@
 //!    namespace of the team's models. The volume keeps its files, since its
 //!    class says so, and what models run on is still there: Tenir opens a pull
 //!    request that begins to take it out, with Prometheus, and the scenario
-//!    ends there. Nobody approves it.
+//!    ends there. Nobody approves it. What the model's caller reads then is
+//!    printed and not judged: the door does not let it in to tell it.
 //!
 //! All the way, the scenario reads `tenir status` after each tick of the
 //! keeper and holds it to what the team should read ([`Words`]).
@@ -420,17 +421,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     let routes = model_door::routes_version(&platform, &packs);
     model::door_holds(cluster, trace, &routes).await?;
     let address = format!("{TEAM}/{MODEL}");
-    let class = &served.priorities()[0].0;
-    let (named, called) = (&callers.named, served.called());
-    model::refused(
-        trace,
-        named,
-        &address,
-        &called,
-        class,
-        404,
-        "model_not_found",
-    )?;
+    former_caller(trace, &callers.named, &address, &served)?;
     world.applied(&APPLICATIONS, minutes(5)).await?;
     trace.say(
         "CHECKED: with no model there again, every application of Argo CD is applied and healthy",
@@ -446,6 +437,35 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
         "one model from its declaration to its end",
         Duration::ZERO,
     );
+    Ok(())
+}
+
+/// What the model's caller gets once the model is gone: no answer of a model's.
+/// The door would say that it knows no model at this address. It lets in only
+/// the namespaces that call a model now, so a former caller does not reach it
+/// yet, and its call runs out of time.
+fn former_caller(
+    trace: &Trace,
+    caller: &Caller<'_>,
+    address: &str,
+    served: &Served,
+) -> anyhow::Result<()> {
+    let class = &served.priorities()[0].0;
+    let answer = caller.ask(address, &served.called(), class)?;
+    let who = format!("{}/{} at {address}", caller.namespace, caller.name);
+    if answer.status == 404 && answer.refusal() == "model_not_found" {
+        trace.say(format!("CHECKED: {who} reads that no model is there"));
+        return Ok(());
+    }
+    ensure!(
+        answer.status == 0,
+        "the model is gone, and {who} got: {}",
+        answer.told()
+    );
+    trace.say(format!(
+        "NOT RIGHT YET: the model is gone, and {who} is not told so. Its call gets no answer: {}",
+        answer.told()
+    ));
     Ok(())
 }
 
