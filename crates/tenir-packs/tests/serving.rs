@@ -345,25 +345,6 @@ fn its_application_applies_its_tree_and_no_other_does() {
     );
 }
 
-/// A task's files are in `apps/`, so with one the tasks' application reads
-/// that folder, as on a platform without models.
-#[test]
-fn the_tasks_application_reads_its_folder_once_a_task_is_placed() {
-    let task = format!(
-        "workloads:\n  - workload: support/triage\n    image: ghcr.io/acme/triage@sha256:{0}\n    original: ghcr.io/acme/triage@sha256:{0}\n    command: [/agent]\n    finishWithin: 10m\n    allocation: {{ cpu: \"1\", memory: 2Gi, atOnce: 1 }}\n",
-        "4".repeat(64)
-    );
-    let source = |more: &str| {
-        let tree = with(&FOUR, more);
-        let apps = find(&tree, APPLICATIONS, "Application", "tenir-apps").expect("it");
-        apps["spec"]["source"].clone()
-    };
-    assert_eq!(source("")["directory"]["include"], "apps/**");
-    let source = source(&task);
-    assert_eq!(source["path"], "platform/lab/apps");
-    assert_eq!(source["directory"], json!({ "recurse": true }));
-}
-
 /// Argo CD neither compares nor syncs an application that its project does not
 /// admit. So in every shape of the platform, each application's project is
 /// there, and admits its record and its own destination.

@@ -1963,6 +1963,16 @@ fn models_have_a_project_and_an_application_once_kserve_is_installed() {
         );
     }
 
+    // Neither platform has a task or an agent, so there is no apps/ to read.
+    // Once a model can run beside that, its path is one that is always there.
+    let source = |tree: &Generated| {
+        let applications = objects(tree, files[1]);
+        object(&applications, "Application", "tenir-apps")["spec"]["source"].clone()
+    };
+    assert_eq!(source(&before)["path"], "platform/lab/apps");
+    assert_eq!(source(&tree)["path"], "platform/lab");
+    assert_eq!(source(&tree)["directory"]["include"], "apps/**");
+
     // Nothing else of the three files changes.
     let without = |objects: Vec<Value>| -> Vec<Value> {
         objects
@@ -1970,7 +1980,7 @@ fn models_have_a_project_and_an_application_once_kserve_is_installed() {
             .filter(|o| {
                 !matches!(
                     o["metadata"]["name"].as_str(),
-                    Some("tenir-models" | "tenir-keeper-pin" | "tenir-reader")
+                    Some("tenir-models" | "tenir-apps" | "tenir-keeper-pin" | "tenir-reader")
                 ) || o["kind"].as_str().is_some_and(|k| k.ends_with("Binding"))
             })
             .collect()

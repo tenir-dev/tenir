@@ -9,7 +9,8 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::model::card::WAITS;
-use crate::model::declared::{FRESH_FOR, WAIT};
+use crate::model::declared::WAIT;
+use crate::model::reading::FRESH_FOR;
 use crate::model::size::choose;
 
 const NAME: &str = "Qwen/Qwen3.6-27B-FP8";

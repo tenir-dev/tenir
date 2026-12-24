@@ -122,7 +122,7 @@ fn name(meta: &ObjectMeta) -> &str {
     meta.name.as_deref().unwrap_or_default()
 }
 
-fn of_model<'a>(meta: &'a ObjectMeta) -> &'a str {
+fn of_model(meta: &ObjectMeta) -> &str {
     label(meta, "tenir.dev/model")
 }
 

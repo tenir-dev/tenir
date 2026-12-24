@@ -391,7 +391,7 @@ fn inputs() -> Inputs {
         keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
         record_repository: "https://github.com/acme/record.git".into(),
         default_storage_class: None,
-        gitops_present: true,
+        gitops_present: false,
         today: None,
         also: vec!["tenir".into()],
         registry_endpoints: Vec::new(),
@@ -1037,11 +1037,19 @@ async fn a_model_and_a_task_do_not_wait_for_each_other() {
         summary: "it needs approval from ops".into(),
     };
     let task = |record: &Snapshot| !record.platforms[&lab()].workloads.is_empty();
+    // Argo CD cannot compare an application whose path is missing, and only
+    // a task brings `apps/` here.
+    let reads_apps = |record: &Snapshot| {
+        let file = &record.files["platform/lab/system/argo-cd/applications.yaml"];
+        String::from_utf8_lossy(file).contains("path: platform/lab/apps\n")
+    };
+    assert!(!reads_apps(&world.main().await));
 
     // The model's change is refused, and the task is placed.
     world.hold("platform/lab/models/", refused.clone());
     world.goes_on(8).await;
     assert!(task(&world.main().await));
+    assert!(reads_apps(&world.main().await));
     assert_eq!(world.phase().await, None);
 
     // The task's change waits for ops, and the model is placed and fetched.
