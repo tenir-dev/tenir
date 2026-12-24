@@ -1,0 +1,10 @@
+# What a model runs on is written from the charter, until Tenir takes the model off.
+base: models-retired
+remove:
+  - charter/lab.yaml
+modelsServed: true
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab removed", outcome: refused, why: "lab has models placed, and what they run on is written from its charter: growth/answers. Ops can keep the charter. growth/answers is retired already, and Tenir takes it off first" }

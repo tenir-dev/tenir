@@ -1,0 +1,8 @@
+# Its files are written from its team's share until Tenir takes it off. Without one, nothing of the cluster could be written.
+base: models-retired
+modelsServed: true
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: allocations", outcome: refused, why: "It would break what is retired and still on the platform: model growth/answers: allocations.growth.gpus would give its team no GPU. Tenir takes it off first: make this change again after that" }

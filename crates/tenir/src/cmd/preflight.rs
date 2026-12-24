@@ -1696,7 +1696,7 @@ mod tests {
             line,
             "Tenir installs cert-manager v1.21.4 (kinds and a webhook for the whole cluster, and \
              rights on every Secret), KServe v0.21.0 (kinds and a webhook for the whole cluster, \
-             and a controller that reads every Secret), a door in front of models, Envoy v1.38.1 \
+             and a controller that reads every Secret), a door in front of models, Envoy v1.38.9 \
              (the one address of every model) and Prometheus v3.17.0 (a volume of 10Gi)"
         );
         assert!(text(&report).contains(&format!("\nFor models: {line}.\n")));

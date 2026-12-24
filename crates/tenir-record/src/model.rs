@@ -66,6 +66,25 @@ pub const GPU_SHARE: u64 = 92;
 /// it.
 pub const BATCH_TOKENS: u64 = 8_192;
 
+/// What the server's processes pass each other, in MiB, in the memory of a
+/// copy. It is what KServe's preset gives them.
+pub const SHARED_MI: u64 = 1_024;
+/// What a copy keeps of its memory for the engine itself when it has a CPU
+/// tier: 8Gi for the images and sounds it prepared, since vLLM keeps up to
+/// 4Gi in its API server and 4Gi in its engine unless told otherwise
+/// (`mm_processor_cache_gb`), and 4Gi for each process: these two, and with
+/// several GPUs a worker for each. With one, its engine does the work itself.
+/// What a process takes is an estimate, and no run has measured it.
+///
+/// Each process also maps the whole tier, which takes 8 bytes for each 4 KiB
+/// of it.
+///
+/// What the server reads of the model's files is no part of it: the kernel
+/// takes that memory back when the tier fills it.
+const ENGINE_MI: u64 = 16 * 1_024;
+const WORKER_MI: u64 = 4 * 1_024;
+const MAPPED: u64 = 512;
+
 /// How many characters the id of a version has.
 pub const ID_LEN: usize = 8;
 
@@ -94,6 +113,22 @@ pub fn team_problem(team: &Name) -> Option<String> {
     (length > TEAM_NAME_MAX).then(|| {
         format!("is {length} characters: the name of a team with models has at most {TEAM_NAME_MAX}, so that its namespace tenir-models-<team> stays within Kubernetes's 63")
     })
+}
+
+/// The end of the name of each claim that Tenir makes for a model's files.
+const CHECKPOINTS: &str = "-checkpoints";
+
+/// The claim that holds a model's checkpoints, in the namespace of its
+/// team's models.
+pub fn checkpoints_claim(model: &Name) -> String {
+    format!("{model}{CHECKPOINTS}")
+}
+
+/// The model whose [`checkpoints_claim`] the source names, whether or not
+/// there is such a model: Tenir makes that claim when one comes.
+pub fn claimed_from(source: &ModelSource) -> Option<Name> {
+    let model = Name::new(source.claim()?.strip_suffix(CHECKPOINTS)?).ok()?;
+    name_problems(&model).is_empty().then_some(model)
 }
 
 /// The most versions of one model at once: the one that serves, and one that
@@ -347,6 +382,13 @@ impl PlacedModel {
         }
     }
 
+    /// Whether the files of a version come from elsewhere than a volume, so
+    /// that a charter that starts or stops keeping files in volumes would
+    /// take them from under it.
+    pub fn has_files_to_keep(&self) -> bool {
+        self.versions.iter().any(|v| !v.source.is_a_volume())
+    }
+
     /// The model by team and name.
     pub fn workload(&self) -> WorkloadRef {
         WorkloadRef {
@@ -476,6 +518,47 @@ impl ModelVersion {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
+    }
+
+    /// The size of the CPU tier in MiB, when there is one.
+    pub fn cpu_tier_mi(&self) -> Option<u64> {
+        let tier = self.cpu_tier.as_ref()?;
+        Some(u64::try_from(tier.millis().div_ceil(1000 << 20)).unwrap_or(u64::MAX))
+    }
+
+    /// The processes beside the engine that hold a part of the model.
+    fn workers(&self) -> u64 {
+        match self.gpu.count {
+            1 => 0,
+            gpus => gpus.into(),
+        }
+    }
+
+    /// What one copy keeps of its memory beside a CPU tier, in MiB, but for
+    /// what grows with the tier.
+    pub fn engine_mi(&self) -> u64 {
+        SHARED_MI + ENGINE_MI + WORKER_MI * self.workers()
+    }
+
+    /// The largest CPU tier for a copy that has `memory_mi` in all, in MiB
+    /// and in whole Gi, as people write it. The tier's pages count towards the
+    /// container's memory, and the server takes them all when it starts.
+    pub fn cpu_tier_most_mi(&self, memory_mi: u64) -> u64 {
+        let left = u128::from(memory_mi.saturating_sub(self.engine_mi()));
+        // The engine and each worker map it. The API server does not.
+        let most = left * u128::from(MAPPED) / u128::from(MAPPED + 1 + self.workers());
+        u64::try_from(most).unwrap_or(u64::MAX) / 1_024 * 1_024
+    }
+
+    /// The least memory for each GPU, in MiB and in whole Gi, that leaves the
+    /// version's CPU tier its room: the other side of
+    /// [`Self::cpu_tier_most_mi`]. None without a tier.
+    pub fn memory_per_gpu_least_mi(&self) -> Option<u64> {
+        let tier = u128::from(self.cpu_tier_mi()?).next_multiple_of(1_024);
+        let mapped = tier * u128::from(MAPPED + 1 + self.workers());
+        let copy = mapped.div_ceil(MAPPED.into()) + u128::from(self.engine_mi());
+        let each = copy.div_ceil(self.gpu.count.max(1).into());
+        Some(u64::try_from(each.next_multiple_of(1_024)).unwrap_or(u64::MAX))
     }
 
     fn validate(&self, errors: &mut Errors, field: &str) {
@@ -621,6 +704,61 @@ mod tests {
             .computed_id()
         };
         assert_eq!(with("60Gi"), with("61440Mi"));
+    }
+
+    /// The least memory is the least that the largest tier allows, for one
+    /// GPU and for several.
+    #[test]
+    fn the_least_memory_is_what_the_tier_needs() {
+        let with = |tier: &str, count: u32| {
+            let mut version = version();
+            version.cpu_tier = Some(Quantity::parse(tier).unwrap());
+            version.gpu.count = count;
+            version
+        };
+        for tier in ["1Mi", "1Gi", "60Gi", "61000Mi", "60G", "512Gi", "3Ti"] {
+            for count in [1, 2, 3, 8] {
+                let version = with(tier, count);
+                let least = version.memory_per_gpu_least_mi().unwrap();
+                let holds = |each: u64| {
+                    version.cpu_tier_mi().unwrap()
+                        <= version.cpu_tier_most_mi(each * u64::from(count))
+                };
+                assert!(holds(least), "{tier} on {count}: {least}");
+                assert!(!holds(least - 1_024), "{tier} on {count}: {least}");
+            }
+        }
+        assert_eq!(with("60Gi", 1).memory_per_gpu_least_mi(), Some(78 * 1_024));
+        assert_eq!(version().memory_per_gpu_least_mi(), None);
+        // One that no node could hold is counted, and does not wrap.
+        let absurd = with("9000000Pi", 8).memory_per_gpu_least_mi().unwrap();
+        assert!(absurd > 1 << 40, "{absurd}");
+    }
+
+    /// Only a claim that Tenir would make for a model is one of its own.
+    #[test]
+    fn a_source_names_a_claim_that_tenir_makes() {
+        let from = |source: &str| {
+            claimed_from(&ModelSource::parse(source).unwrap()).map(|m| m.to_string())
+        };
+        let answers = Name::new("answers").unwrap();
+        let own = format!("pvc://{}", checkpoints_claim(&answers));
+        assert_eq!(from(&own).as_deref(), Some("answers"));
+        let folder = format!("{own}/9c925d64d727");
+        assert_eq!(from(&folder).as_deref(), Some("answers"));
+        for other in [
+            "pvc://acme-models/answers-checkpoints",
+            "pvc://checkpoints/qwen",
+            "pvc://answers-checkpoints-2/qwen",
+            // No model has such a name, so Tenir makes no such claim.
+            "pvc://acme.answers-checkpoints/qwen",
+            "pvc://3-checkpoints/qwen",
+            "pvc://a-name-that-is-longer-than-thirty-checkpoints/qwen",
+            "s3://answers-checkpoints/qwen",
+            "hf://acme/answers-checkpoints",
+        ] {
+            assert_eq!(from(other), None, "{other}");
+        }
     }
 
     /// Eight hex digits can look like a number, such as `12345678` or

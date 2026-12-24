@@ -976,6 +976,12 @@ impl ModelSource {
         self.text.starts_with(Self::VOLUME)
     }
 
+    /// The claim of the volume that the files are in already, when they are.
+    pub fn claim(&self) -> Option<&str> {
+        let rest = self.text.strip_prefix(Self::VOLUME)?;
+        rest.split('/').next()
+    }
+
     /// Why the source does not say for good which files it means, if it does
     /// not: a model on Hugging Face without its full commit, since a branch
     /// or a tag can move. An object store and a volume have no commit to

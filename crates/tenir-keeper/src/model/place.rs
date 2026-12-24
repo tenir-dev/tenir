@@ -35,7 +35,7 @@ use tenir_record::workload::Workload;
 use tenir_record::{Name, Snapshot};
 
 use super::card::{Cannot, Longest};
-use super::declared::{WAIT, is_accepted, others};
+use super::declared::{WAIT, is_accepted, others, some_download};
 use super::fetching::{Files, Placing};
 use super::on_cluster::{OnCluster, Server};
 use super::reads::{CannotRead, Cure, Wanted};
@@ -634,7 +634,8 @@ where
             Some(Ok(found)) => found,
         };
         if found.signed_in && charter.checkpoint_class().is_none() {
-            return Err(until(Cannot::nowhere_to_keep(&found, charter)));
+            let downloads = some_download(record, &self.cluster);
+            return Err(until(Cannot::nowhere_to_keep(&found, charter, downloads)));
         }
         let Some(longest) = Longest::of(&model.traffic) else {
             return Err(Stops::Until("its file names no call".into()));
