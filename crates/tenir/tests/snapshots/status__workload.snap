@@ -3,6 +3,7 @@ source: crates/tenir/tests/status.rs
 expression: "status(&keeper, &[\"growth/release-notes\"]).await"
 ---
 growth/release-notes is unmet: a decision is open: release-notes ends close to its memory limit. Raise it?
+On lab.
 A pull request about it is open: #14.
 
 Card

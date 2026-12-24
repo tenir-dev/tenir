@@ -96,7 +96,8 @@ async fn keeper(cluster: &str) -> MockServer {
         (
             "GET",
             "/status",
-            json!({ "cluster": cluster, "version": "0.9.0", "ticks": 3, "at": "2026-12-24T09:00:00Z" }),
+            json!({ "cluster": cluster, "version": "0.9.0", "ticks": 3,
+                    "last": { "status": "idle", "revision": "3f9c2e1d0b5a" }, "at": "2026-12-24T09:00:00Z" }),
         ),
         (
             "GET",

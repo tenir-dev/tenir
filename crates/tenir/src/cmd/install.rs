@@ -48,7 +48,7 @@ pub struct Install {
     #[arg(long)]
     pub cluster: String,
     /// The record repository on GitHub, as owner/name; or its address, as
-    /// the GitOps engine clones it, such as https://github.com/acme/record.git.
+    /// the GitOps engine clones it, such as `https://github.com/acme/record.git`.
     #[arg(
         long,
         value_name = "OWNER/NAME",

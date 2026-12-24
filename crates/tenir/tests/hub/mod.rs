@@ -98,6 +98,8 @@ pub struct Hub {
     comments: Vec<(String, Value)>,
     runs: Vec<Value>,
     passed: BTreeSet<String>,
+    /// The files of the tree that was made last, for the commit of it.
+    tree: Files,
     /// Whether the account has minutes left for the record's workflows.
     pub minutes: bool,
 }
@@ -134,6 +136,7 @@ impl Hub {
             comments: Vec::new(),
             runs: Vec::new(),
             passed: BTreeSet::new(),
+            tree: Files::new(),
             minutes: true,
         }
     }
@@ -211,8 +214,9 @@ impl Hub {
             "merged": pull.state == "merged",
             "html_url": format!("https://github.com/{}/pull/{number}", self.repo),
             "user": { "login": pull.by },
-            "head": { "ref": pull.branch, "sha": self.head(pull) },
-            "base": { "ref": "main", "sha": self.sha("main"), "repo": { "node_id": "R_record" } },
+            "head": { "ref": pull.branch, "sha": self.head(pull), "repo": { "full_name": self.repo } },
+            "base": { "ref": "main", "sha": self.sha("main"),
+                      "repo": { "node_id": "R_record", "full_name": self.repo } },
         })
     }
 
@@ -286,6 +290,40 @@ impl Hub {
                 self.git(&["update-ref", &name, &text(&body["sha"])])
                     .unwrap();
                 made(json!({}))
+            }
+            ("GET", ["git", "commits", sha]) => {
+                let tree = self.git(&["rev-parse", &format!("{sha}^{{tree}}")]);
+                ok(json!({ "sha": sha, "tree": { "sha": tree.unwrap().trim() } }))
+            }
+            ("POST", ["git", "trees"]) => {
+                self.tree = body["tree"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|f| (text(&f["path"]), Some(text(&f["content"]).into_bytes())))
+                    .collect();
+                made(json!({ "sha": "a-tree" }))
+            }
+            // On no branch of GitHub's until the branch is moved to it.
+            ("POST", ["git", "commits"]) => {
+                let on = text(&body["parents"][0]);
+                let open = |p: &&Pull| p.state == "open" && self.head(p) == on;
+                let branch = self.pulls.iter().find(open).unwrap().branch.clone();
+                self.work.fetch().unwrap();
+                self.work.checkout(&branch).unwrap();
+                let commit = self
+                    .work
+                    .commit(&self.tree, &text(&body["message"]))
+                    .unwrap();
+                made(json!({ "sha": commit.0 }))
+            }
+            ("PATCH", ["git", "refs", "heads", branch @ ..]) => {
+                let branch = branch.join("/");
+                self.work.push(&branch).unwrap();
+                let sha = text(&body["sha"]);
+                assert_eq!(self.sha(&branch).as_deref(), Some(sha.as_str()));
+                self.runs_the_gate("pull_request_target", std::slice::from_ref(&sha));
+                ok(json!({ "object": { "sha": sha } }))
             }
             ("GET", ["git", "trees", "main"]) => {
                 let listed = self.git(&["ls-tree", "-r", "--name-only", "main"]).unwrap();
@@ -418,6 +456,11 @@ impl Hub {
                     assert_eq!(self.sha(name).as_deref(), Some(tip.as_str()));
                     self.git(&["update-ref", "-d", name, &tip]).unwrap();
                     return ok(json!({ "data": { "updateRefs": {} } }));
+                }
+                if let Some(id) = asked["id"].as_str() {
+                    let number = id.trim_start_matches("PR_").parse().unwrap();
+                    self.merge(number);
+                    return ok(json!({ "data": {} }));
                 }
                 let number = asked["number"].to_string();
                 let nodes: Vec<&Value> = self
