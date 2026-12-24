@@ -31,8 +31,9 @@ use crate::parse::Errors;
 use crate::values::{Duration, Latency, Percent, scalar};
 
 /// The most characters in the name of a class. What the cluster holds for a
-/// class of a version is named `<model>-<id>-<class>`, inside Kubernetes's 63.
-pub const CLASS_NAME_MAX: usize = Name::MAX - model::NAME_MAX - model::ID_LEN - 2;
+/// class of a version is named `<model>-<id>-<class>`, and a Job that proves
+/// it has the number of its try after that, one digit, inside Kubernetes's 63.
+pub const CLASS_NAME_MAX: usize = Name::MAX - model::NAME_MAX - model::ID_LEN - 4;
 
 /// The step of a model's proof in the changelog that says how all its classes
 /// did together. The steps of the classes have their names, and no class can
@@ -771,11 +772,12 @@ mod tests {
         );
     }
 
-    /// The longest names together stay within what Kubernetes takes.
+    /// The longest names together, and the try of a Job after them, stay
+    /// within what Kubernetes takes.
     #[test]
     fn the_longest_class_of_the_longest_model_fits_a_kubernetes_name() {
         let name = format!(
-            "{}-{}-{}",
+            "{}-{}-{}-3",
             "m".repeat(model::NAME_MAX),
             "5e4673b0",
             "c".repeat(CLASS_NAME_MAX)

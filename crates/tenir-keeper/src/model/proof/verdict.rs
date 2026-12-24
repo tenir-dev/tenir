@@ -31,6 +31,10 @@ pub fn missed<'a>(model: &PlacedModel, stage: &'a [Measured]) -> Vec<&'a Measure
         .collect()
 }
 
+fn lowest(done: &Done) -> Option<&Vec<Measured>> {
+    done.stages.first().map(|sent| &sent.classes)
+}
+
 /// What a first proof says of a version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -43,17 +47,22 @@ pub enum Verdict {
     Open,
 }
 
-/// The verdict on the results there are, one for each Job. A class that
-/// promises nothing never holds it up: its Job runs before the last one, for
-/// what it measures.
-pub fn verdict(model: &PlacedModel, results: &[&Done]) -> Verdict {
+/// The verdict on the results there are. A class that promises nothing never
+/// holds it up for good. Its own Job runs for what it measures, and nothing
+/// waits for that. When it had no result beside the others, they were judged
+/// at less than the load of all, so their Job is run again. Only when whoever
+/// starts the Jobs says that the tries of that one are `used_up` is the last
+/// result of it judged as it is.
+pub fn verdict(model: &PlacedModel, results: &[&Done], used_up: bool) -> Verdict {
     let promised = model.classes.iter().filter(|c| c.promise.slo().is_some());
     let promised: Vec<&Name> = promised.map(|c| &c.name).collect();
-    // The lowest stage of a Job, and the classes that it has to have.
     let of = |alone: Option<&Name>| {
-        let done = results.iter().find(|d| d.alone.as_ref() == alone);
-        done.and_then(|done| done.stages.first())
+        let mut done = results.iter().filter(|d| d.alone.as_ref() == alone);
+        let done = done.next_back()?;
+        let counts = done.is_complete() || used_up;
+        counts.then(|| lowest(done)).flatten()
     };
+    // The lowest stage of each Job, and the classes that it has to have.
     let mut jobs: Vec<(Option<&Vec<Measured>>, Vec<&Name>)> = Vec::new();
     jobs.extend(promised.iter().map(|class| (of(Some(class)), vec![*class])));
     if model.classes.len() > 1 {
@@ -65,9 +74,11 @@ pub fn verdict(model: &PlacedModel, results: &[&Done]) -> Verdict {
             classes.iter().all(has)
         })
     };
-    if jobs
+    let any_missed = |stage: &Vec<Measured>| !missed(model, stage).is_empty();
+    if results
         .iter()
-        .any(|(lowest, _)| lowest.is_some_and(|l| !missed(model, l).is_empty()))
+        .filter_map(|done| lowest(done))
+        .any(any_missed)
     {
         Verdict::Missed
     } else if !promised.is_empty() && jobs.iter().all(measured) {

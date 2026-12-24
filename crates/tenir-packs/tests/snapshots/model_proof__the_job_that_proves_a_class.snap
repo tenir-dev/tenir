@@ -12,7 +12,7 @@ metadata:
     tenir.dev/job: model-proof
     tenir.dev/model: triage
     tenir.dev/team: support
-  name: triage-9667cf89-chat
+  name: triage-9667cf89-chat-1
   namespace: tenir-models-support
 spec:
   activeDeadlineSeconds: 6912
@@ -98,10 +98,14 @@ spec:
         - load
         - /proof
         - |
-          import glob, os, sys, time
-          from inference_perf import main
+          import glob, os, signal, sys, time
 
           config = sys.argv[-1]
+          with open(os.path.join(os.path.dirname(config), "_go")) as go:
+              signal.alarm(int(go.read()))
+
+          from inference_perf import main
+
           run = main.InferencePerfRunner.run
 
 
@@ -111,6 +115,7 @@ spec:
 
 
           def at_once(self):
+              signal.alarm(0)
               open(config.removesuffix(".json") + ".made", "w").close()
               while not all(map(ready, glob.glob(os.path.dirname(config) + "/*.json"))):
                   time.sleep(0.1)

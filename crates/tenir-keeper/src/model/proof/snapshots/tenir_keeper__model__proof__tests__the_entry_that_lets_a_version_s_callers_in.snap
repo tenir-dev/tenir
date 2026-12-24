@@ -6,8 +6,8 @@ kind: ChangelogEntry
 version: v1alpha1
 summary: Prove growth/answers
 reason: >-
-  growth/answers@5e4673b0 keeps what growth/answers promises to every class, at
-  the lowest load of each
+  growth/answers@5e4673b0 keeps what growth/answers promises to the class chat,
+  alone at its lowest load and while all classes are sent
 class: workload-same-version
 undo: none
 rule:
@@ -18,7 +18,7 @@ workloads:
 openedAt: "2026-11-21T06:00:00Z"
 steps:
 - id: chat
-  summary: "chat: keeps its promise up to 3.7 a minute, 1 in flight"
+  summary: "chat: keeps its promise up to 3.7 a minute, 1 in flight at most"
   startedAt: "2026-11-21T06:00:00Z"
   finishedAt: "2026-11-21T06:40:53Z"
   result: passed
@@ -26,15 +26,15 @@ steps:
   - name: stage 1
     result: passed
     at: "2026-11-21T06:40:53Z"
-    evidence: "3.7 a minute, 1 in flight: 100 sent, 100 answered, 99 within its times (99%); first token after 205.3, 208 and 222.9 ms, each next after 21.7, 21.8 and 22 ms, at p50, p90 and p99; 99% promised"
+    evidence: "3.7 a minute, 1 in flight at most: 100 sent, 100 answered, 99 within its times (99%); first token after 205.5, 207.9 and 239 ms, each next after 21.7, 21.8 and 22.1 ms, at p50, p90 and p99; 99% promised"
   - name: stage 2
     result: passed
     at: "2026-11-21T06:40:53Z"
-    evidence: "7.5 a minute, 2 in flight: 100 sent, 100 answered, 95 within its times (95%); first token after 205.1, 207.9 and 1205.8 ms, each next after 21.7, 21.8 and 21.8 ms, at p50, p90 and p99; 99% promised: more than it bears"
+    evidence: "7.5 a minute, 2 in flight at most: 100 sent, 100 answered, 95 within its times (95%); first token after 204.6, 207.4 and 1204.6 ms, each next after 21.7, 21.8 and 21.8 ms, at p50, p90 and p99; 99% promised: more than it bears"
   - name: raw-reports
     result: passed
     at: "2026-11-21T06:40:53Z"
-    evidence: sha256:29d6bc2e028e545e324d3114293a04a66afc6d890b767fd3944dffcb5ca2175a
+    evidence: sha256:0d7d21c9ceab80b413ef1026a8eab1ba5fce9c5f5af769d4f2e8ea0afbc2d3ee
   - name: gpu-time
     result: passed
     at: "2026-11-21T06:40:53Z"
@@ -48,17 +48,17 @@ steps:
   - name: stage 1
     result: passed
     at: "2026-11-21T07:25:08Z"
-    evidence: "2.3 a minute, 1 in flight: 100 sent, 100 answered; first token after 221.1, 234.7 and 245.2 ms, each next after 21.7, 21.8 and 22 ms, at p50, p90 and p99"
+    evidence: "2.3 a minute, 1 in flight at most: 100 sent, 100 answered; first token after 220.6, 235.8 and 263.9 ms, each next after 21.7, 21.8 and 22 ms, at p50, p90 and p99"
   - name: raw-reports
     result: passed
     at: "2026-11-21T07:25:08Z"
-    evidence: sha256:230ad12baddb2acbf95cfce98ef522156c7444d67ef9681e41b99992e587932b
+    evidence: sha256:f23b95c07d4b1a83554c72504fe15b172839ebf262e4fd60ae9a411b4bd761bf
   - name: gpu-time
     result: passed
     at: "2026-11-21T07:25:08Z"
     evidence: 2655 GPU-seconds, 0.74 GPU-hours
 - id: all-classes-at-the-same-time
-  summary: every class keeps its promise while all are sent
+  summary: the class chat keeps its promise while all classes are sent
   startedAt: "2026-11-21T07:25:08Z"
   finishedAt: "2026-11-21T08:09:23Z"
   result: passed
@@ -66,15 +66,15 @@ steps:
   - name: chat
     result: passed
     at: "2026-11-21T08:09:23Z"
-    evidence: "3.7 a minute, 1 in flight: 162 sent, 162 answered, 161 within its times (99.38%); first token after 205.5, 207.7 and 219.9 ms, each next after 21.7, 21.8 and 21.9 ms, at p50, p90 and p99; 99% promised"
+    evidence: "3.7 a minute, 1 in flight at most: 162 sent, 162 answered, 162 within its times (100%); first token after 205, 207.8 and 216.3 ms, each next after 21.7, 21.8 and 21.9 ms, at p50, p90 and p99; 99% promised"
   - name: batch
     result: passed
     at: "2026-11-21T08:09:23Z"
-    evidence: "2.3 a minute, 1 in flight: 100 sent, 100 answered; first token after 221.5, 234.5 and 241 ms, each next after 21.7, 21.8 and 21.9 ms, at p50, p90 and p99"
+    evidence: "2.3 a minute, 1 in flight at most: 100 sent, 100 answered; first token after 222, 234.7 and 279.1 ms, each next after 21.7, 21.8 and 22 ms, at p50, p90 and p99"
   - name: raw-reports
     result: passed
     at: "2026-11-21T08:09:23Z"
-    evidence: sha256:7a4a4cf10febd2cc7e874e283fe0a258d49bfa1f70122d8492b45e0b7152dbf1
+    evidence: sha256:81ee260a5aa91240fdd25695d1faac9f134ca1cd16876dad55d6768ef83d1124
   - name: gpu-time
     result: passed
     at: "2026-11-21T08:09:23Z"

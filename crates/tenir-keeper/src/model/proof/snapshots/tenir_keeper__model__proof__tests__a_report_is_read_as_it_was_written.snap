@@ -11,14 +11,14 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
     "answered": 100,
     "kept": 99,
     "ttft": [
-      205366,
-      208006,
-      222913
+      205541,
+      207972,
+      239065
     ],
     "tpot": [
-      21754,
-      21852,
-      22029
+      21782,
+      21872,
+      22127
     ]
   },
   {
@@ -29,14 +29,14 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
     "answered": 100,
     "kept": 95,
     "ttft": [
-      205118,
-      207978,
-      1205842
+      204621,
+      207495,
+      1204645
     ],
     "tpot": [
-      21724,
-      21817,
-      21875
+      21713,
+      21800,
+      21843
     ]
   },
   {
@@ -46,14 +46,14 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
     "flight": 100,
     "answered": 100,
     "ttft": [
-      221188,
-      234792,
-      245251
+      220658,
+      235856,
+      263918
     ],
     "tpot": [
-      21763,
-      21842,
-      22065
+      21787,
+      21868,
+      22021
     ]
   },
   {
@@ -62,16 +62,16 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
     "seconds": 2595,
     "flight": 100,
     "answered": 162,
-    "kept": 161,
+    "kept": 162,
     "ttft": [
-      205563,
-      207704,
-      219976
+      205058,
+      207812,
+      216311
     ],
     "tpot": [
-      21757,
-      21852,
-      21956
+      21789,
+      21873,
+      21988
     ]
   },
   {
@@ -81,14 +81,14 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
     "flight": 100,
     "answered": 100,
     "ttft": [
-      221510,
-      234521,
-      241063
+      222087,
+      234714,
+      279178
     ],
     "tpot": [
-      21752,
-      21854,
-      21995
+      21753,
+      21855,
+      22096
     ]
   }
 ]

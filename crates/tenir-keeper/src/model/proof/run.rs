@@ -7,13 +7,12 @@
 use std::path::Path;
 use std::time::Duration;
 
-use tenir_packs::render::model_proof::load::{
-    ClassPlan, Here, LeftOut, Stage, configuration, sha256,
-};
-use tenir_packs::render::model_proof::{CA_FILE, GO, Plan};
+use tenir_packs::render::model_proof::load::{ClassPlan, Here, Stage, configuration, sha256};
+use tenir_packs::render::model_proof::{CA_FILE, GO, NOT_READY, Plan};
+use tenir_record::values::Timestamp;
 use tokio::time::Instant;
 
-use super::report::{Done, Ended, Failed, Kind, Measured, measured};
+use super::report::{Done, Ended, Failed, Kind, Measured, Sent, Without, measured};
 use super::verdict::keeps;
 
 /// How often it looks whether the load generator is done.
@@ -21,8 +20,8 @@ const LOOK_EVERY: Duration = Duration::from_millis(500);
 
 /// The report on a process's one stage, in the folder it was given.
 const REPORT: &str = "stage_0_lifecycle_metrics.json";
-/// When it sent each request, which it writes for conversations.
-const TURNS: &str = "per_request_lifecycle_metrics.json";
+/// When each of its requests was due, sent and done.
+const TIMES: &str = "per_request_lifecycle_metrics.json";
 
 /// The exit status of a process that the kernel killed, mostly because the
 /// container's memory was full.
@@ -67,7 +66,7 @@ pub async fn run(asked: Asked<'_>, mut say: impl FnMut(&str)) -> Result<Done, Fa
     // A pod that replaces this one has another, and so other prompts.
     let start = tenir_record::values::Timestamp::now().to_string();
     let began = Instant::now();
-    let mut stages: Vec<Vec<Measured>> = Vec::new();
+    let mut stages: Vec<Sent> = Vec::new();
     let mut without = Vec::new();
     let mut raw = String::new();
     let mut ended = Ended::Whole;
@@ -88,7 +87,7 @@ pub async fn run(asked: Asked<'_>, mut say: impl FnMut(&str)) -> Result<Done, Fa
                 break;
             }
         };
-        let missed = stage.iter().any(|m| {
+        let missed = stage.classes.iter().any(|m| {
             let class = plan.at(n).find(|(class, _)| class.name == m.class);
             let slo = class.and_then(|(class, _)| class.traffic.promise.slo());
             slo.is_some_and(|slo| !keeps(m, slo))
@@ -141,7 +140,7 @@ async fn stage(
     n: usize,
     raw: &mut String,
     say: &mut impl FnMut(&str),
-) -> Result<(Vec<Measured>, Vec<LeftOut>), Failed> {
+) -> Result<(Sent, Vec<Without>), Failed> {
     let Asked { plan, work, .. } = asked;
     // People count from one, and so do the entry and the log.
     let folder = work.join((n + 1).to_string());
@@ -171,29 +170,57 @@ async fn stage(
             stage.tokens
         ));
     }
-    write(&folder.join(GO), b"")?;
+    // It is there whole or not at all.
+    let part = folder.join(format!("{GO}.part"));
+    write(&part, plan.ready_within(n).to_string().as_bytes())?;
+    std::fs::rename(&part, folder.join(GO)).map_err(|e| tenir("begin a stage", &e))?;
+    let told = whole_seconds(jiff::Timestamp::now());
 
     let until = Instant::now() + Duration::from_secs(plan.stage_most_seconds(n));
     let mut stage = Vec::new();
     let mut without = Vec::new();
+    // The last to be ready is when all begin.
+    let (mut began, mut ended) = (None, None);
     for (class, load) in plan.at(n) {
         let one = folder.join(class.name.as_str());
         match measure(&one, (class, load), (n, until), raw, say).await {
-            Ok(measured) => stage.push(measured),
+            Ok(measured) => {
+                began = began.max(modified(&one, "made"));
+                ended = ended.max(modified(&one, "exit"));
+                stage.push(measured);
+            }
             Err(failed) if plan.alone.is_none() && class.traffic.promise.slo().is_none() => {
                 say(&format!(
                     "the class {} promises nothing, so the others are judged without it: {}",
                     class.name, failed.why
                 ));
-                without.push(LeftOut {
+                without.push(Without {
                     class: class.name.clone(),
+                    kind: failed.kind,
                     why: failed.why,
                 });
             }
             Err(failed) => return Err(failed),
         }
     }
-    Ok((stage, without))
+    let sent = Sent {
+        began: began.unwrap_or(told),
+        ended: ended.unwrap_or_else(|| whole_seconds(jiff::Timestamp::now())),
+        classes: stage,
+    };
+    Ok((sent, without))
+}
+
+/// When a file of one class was written, by its ending.
+fn modified(one: &Path, ending: &str) -> Option<Timestamp> {
+    let file = std::fs::metadata(one.with_added_extension(ending)).ok()?;
+    let at = jiff::Timestamp::try_from(file.modified().ok()?).ok()?;
+    Some(whole_seconds(at))
+}
+
+/// A time in the result, which has to be short.
+fn whole_seconds(at: jiff::Timestamp) -> Timestamp {
+    Timestamp::from_jiff(jiff::Timestamp::from_second(at.as_second()).unwrap_or(at))
 }
 
 /// Waits for the process of one class, and reads what it measured.
@@ -218,8 +245,7 @@ async fn measure(
     };
     let report = left(REPORT)?;
     log(&report, class, n, raw, say);
-    let turns = load.talks.map(|_| left(TURNS)).transpose()?;
-    let m = measured(&report, turns.as_deref(), class, load)?;
+    let m = measured(&report, &left(TIMES)?, class, load)?;
     let kept = m
         .kept
         .map_or(String::new(), |kept| format!(", {kept} within its times"));
@@ -276,10 +302,10 @@ async fn ended(
     for line in &words[words.len().saturating_sub(WORDS_LINES)..] {
         say(&format!("load generator: {line}"));
     }
-    let how = if status == KILLED {
-        "was killed, mostly for want of memory,".to_owned()
-    } else {
-        format!("ended with the status {status}")
+    let how = match status {
+        KILLED => "was killed, mostly for want of memory,".to_owned(),
+        NOT_READY => "was not ready in its time, which is mostly for making prompts,".to_owned(),
+        _ => format!("ended with the status {status}"),
     };
     Err(Failed::new(
         Kind::Generator,

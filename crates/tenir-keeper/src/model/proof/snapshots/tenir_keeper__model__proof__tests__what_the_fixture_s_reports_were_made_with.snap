@@ -53,7 +53,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "request_lifecycle": {
         "max_error_messages": 1,
         "per_adapter": false,
-        "per_request": false,
+        "per_request": true,
         "per_request_fields": {
           "computed_metrics": false,
           "info": false,
@@ -147,7 +147,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "request_lifecycle": {
         "max_error_messages": 1,
         "per_adapter": false,
-        "per_request": false,
+        "per_request": true,
         "per_request_fields": {
           "computed_metrics": false,
           "info": false,
@@ -241,7 +241,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "request_lifecycle": {
         "max_error_messages": 1,
         "per_adapter": false,
-        "per_request": false,
+        "per_request": true,
         "per_request_fields": {
           "computed_metrics": false,
           "info": false,
@@ -335,7 +335,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "request_lifecycle": {
         "max_error_messages": 1,
         "per_adapter": false,
-        "per_request": false,
+        "per_request": true,
         "per_request_fields": {
           "computed_metrics": false,
           "info": false,
@@ -522,7 +522,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "request_lifecycle": {
         "max_error_messages": 1,
         "per_adapter": false,
-        "per_request": false,
+        "per_request": true,
         "per_request_fields": {
           "computed_metrics": false,
           "info": false,
@@ -616,7 +616,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "request_lifecycle": {
         "max_error_messages": 1,
         "per_adapter": false,
-        "per_request": false,
+        "per_request": true,
         "per_request_fields": {
           "computed_metrics": false,
           "info": false,

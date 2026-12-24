@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tenir_packs::render::model_proof::load::{Here, LeftOut, configuration, gpu_seconds, proven};
-use tenir_packs::render::model_proof::{GO, Plan};
+use tenir_packs::render::model_proof::load::{
+    CLASSES_MOST, Here, STAGES, configuration, gpu_seconds, proven,
+};
+use tenir_packs::render::model_proof::{GO, NOT_READY, Plan, TOGETHER};
 use tenir_record::changelog::{CheckResult, Outcome, StepResult};
 use tenir_record::model::{ModelVersion, PlacedModel};
 use tenir_record::traffic::{PlacedClass, Traffic};
@@ -28,6 +30,11 @@ fn fixtures() -> PathBuf {
 fn report(name: &str) -> Vec<u8> {
     let file = fixtures().join(format!("model-proof/{name}.json"));
     std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()))
+}
+
+/// When each request of the same run was due, sent and done.
+fn times(name: &str) -> Vec<u8> {
+    report(&format!("{name}-turns"))
 }
 
 /// The model `growth/answers` of the record that the gate's cases about a
@@ -90,19 +97,22 @@ impl Placed {
         let mut at = Timestamp::parse("2026-11-21T06:00:00Z").unwrap();
         let mut ran = Vec::new();
         for (plan, files) in plans.iter().zip(files) {
-            let stages: Vec<Vec<Measured>> = files
+            // Its images took a minute, which it costs too.
+            let mut began = Timestamp::from_jiff(at.as_jiff() + jiff::SignedDuration::from_mins(1));
+            let stages: Vec<Sent> = files
                 .iter()
                 .enumerate()
                 .map(|(n, files)| {
                     let classes = plan.at(n).zip(*files);
-                    classes
-                        .map(|((class, stage), file)| {
-                            measured(&report(file), None, class, stage).unwrap()
-                        })
-                        .collect()
+                    let classes = classes.map(|((class, stage), file)| {
+                        measured(&report(file), &times(file), class, stage).unwrap()
+                    });
+                    let sent = sent(began, classes.collect());
+                    began = sent.ended;
+                    sent
                 })
                 .collect();
-            let sent: u64 = (0..stages.len())
+            let seconds: u64 = (0..stages.len())
                 .map(|n| plan.at(n).map(|(_, s)| s.seconds).max().unwrap())
                 .sum();
             let ended = if stages.len() < plan.stages() {
@@ -122,11 +132,16 @@ impl Placed {
                 stages,
                 ended,
                 without: Vec::new(),
-                seconds: sent,
+                seconds,
                 reports: tenir_packs::render::model_proof::load::sha256(&raw),
             };
-            // Its images took a minute, which it costs too.
-            ran.push(ran_for(&mut at, sent + 60, done.alone.clone(), Ok(done)));
+            ran.push(ran_for(
+                self.version(),
+                &mut at,
+                seconds + 60,
+                done.alone.clone(),
+                Ok(done),
+            ));
         }
         ran
     }
@@ -139,16 +154,37 @@ impl Placed {
             charter: &self.charter,
             number: 1,
             ran,
+            used_up: false,
         }
     }
 
     fn entry(&self, ran: &[Ran]) -> Result<ChangelogEntry, String> {
         entry(&self.proof(ran))
     }
+
+    /// The entry once the Job of all classes together had its tries.
+    fn entry_at_last(&self, ran: &[Ran]) -> Result<ChangelogEntry, String> {
+        entry(&Proof {
+            used_up: true,
+            ..self.proof(ran)
+        })
+    }
 }
 
-/// A Job that started at `at` and took so many seconds.
+/// A stage that sent these classes from `began` on.
+fn sent(began: Timestamp, classes: Vec<Measured>) -> Sent {
+    let took = classes.iter().map(|m| m.seconds).max().unwrap_or(0);
+    let took = jiff::SignedDuration::from_secs(i64::try_from(took).unwrap());
+    Sent {
+        began,
+        ended: Timestamp::from_jiff(began.as_jiff() + took),
+        classes,
+    }
+}
+
+/// A Job for `version` that started at `at` and took so many seconds.
 fn ran_for(
+    version: &ModelVersion,
     at: &mut Timestamp,
     seconds: u64,
     class: Option<Name>,
@@ -162,6 +198,7 @@ fn ran_for(
         ended,
         started,
         finished: *at,
+        gpu_seconds: held(version, started, *at),
     }
 }
 
@@ -211,7 +248,7 @@ fn a_report_is_read_as_it_was_written() {
             .at(n)
             .find(|(c, _)| c.name.as_str() == class)
             .unwrap();
-        measured(&report(file), None, class, stage)
+        measured(&report(file), &times(file), class, stage)
     };
     let all = [
         read("chat-1", 0, 0, "chat").unwrap(),
@@ -242,7 +279,7 @@ fn a_report_that_says_nothing_of_the_model() {
     let plans = Placed::new().plans();
     let (class, stage) = plans[0].at(3).next().unwrap();
     let why = |report: &[u8]| {
-        let failed = measured(report, None, class, stage).unwrap_err();
+        let failed = measured(report, &times("no-room"), class, stage).unwrap_err();
         (failed.kind, failed.why)
     };
     let sent = stage.requests;
@@ -280,19 +317,6 @@ fn a_report_that_says_nothing_of_the_model() {
                 sent - 1
             )
         )
-    );
-    // One in ten that is sent later than the next one was due.
-    #[allow(clippy::cast_precision_loss)]
-    let apart = stage.seconds as f64 / sent as f64;
-    let late = |by: f64| edited("/load_summary/schedule_delay/p90", json!(by));
-    assert!(measured(&late(apart), None, class, stage).is_ok());
-    let (kind, words) = why(&late(apart + 0.01));
-    assert_eq!(kind, Kind::Late);
-    assert!(
-        words.starts_with(
-            "the load generator did not keep up: one in ten requests of the class chat was sent"
-        ),
-        "{words}"
     );
     for at in ["/load_summary/schedule_delay", "/successes/goodput_metrics"] {
         assert_eq!(why(&edited(at, Value::Null)).0, Kind::Unread, "{at}");
@@ -348,16 +372,119 @@ fn a_report_that_says_nothing_of_the_model() {
     // there for the others.
     let mut some = good.clone();
     some["failures"]["by_label"] = json!({ "Connection Error": { "count": sent - answered } });
-    assert!(measured(some.to_string().as_bytes(), None, class, stage).is_ok());
+    assert!(measured(some.to_string().as_bytes(), &times("no-room"), class, stage).is_ok());
     // And so is a server that has an error of its own.
     some["failures"]["by_label"] =
         json!({ "503 - Service Unavailable": { "count": sent - answered } });
-    assert!(measured(some.to_string().as_bytes(), None, class, stage).is_ok());
+    assert!(measured(some.to_string().as_bytes(), &times("no-room"), class, stage).is_ok());
+}
+
+/// The times of a run, but for the first `count` requests, which the generator
+/// sent so many seconds later.
+fn sent_later(name: &str, count: usize, by: f64) -> Vec<u8> {
+    let mut all: Vec<Value> = serde_json::from_slice(&times(name)).unwrap();
+    for one in all.iter_mut().take(count) {
+        for at in ["start_time", "end_time"] {
+            one[at] = json!(one[at].as_f64().unwrap() + by);
+        }
+    }
+    serde_json::to_vec(&all).unwrap()
+}
+
+/// A generator that does not keep the rate sends another load than it was
+/// told to, whatever came of it.
+#[test]
+fn a_generator_that_does_not_keep_the_rate_says_nothing() {
+    let plan = Placed::new().plans().remove(0);
+    let (class, stage) = plan.at(0).next().unwrap();
+    #[allow(clippy::cast_precision_loss)]
+    let apart = stage.seconds as f64 / stage.requests as f64;
+    let read = |times: &[u8]| measured(&report("chat-1"), times, class, stage);
+    // One in ten may be late, by any time: its promise was kept all the same.
+    assert_eq!(stage.requests, 100);
+    assert!(read(&sent_later("chat-1", 10, apart + 1.0)).is_ok());
+    assert!(read(&sent_later("chat-1", 11, apart - 1.0)).is_ok());
+    let failed = read(&sent_later("chat-1", 11, apart + 1.0)).unwrap_err();
+    assert_eq!(failed.kind, Kind::Late);
+    assert!(
+        failed.why.starts_with(
+            "the load generator did not keep up: it sent one in ten requests of the class chat"
+        ),
+        "{}",
+        failed.why
+    );
+    // Without its list of them, nobody can say.
+    for none in ["", "{", "[]", "[{}]"] {
+        assert_eq!(read(none.as_bytes()).unwrap_err().kind, Kind::Unread);
+    }
+}
+
+/// A miss counts only from a generator that was on time: no more requests may
+/// be sent late by a tenth of the time to the first token than may miss.
+#[test]
+fn a_miss_is_believed_from_a_generator_that_was_on_time() {
+    let plan = Placed::new().plans().remove(0);
+    let (class, stage) = plan.at(1).next().unwrap();
+    let slo = class.traffic.promise.slo().unwrap();
+    assert_eq!((slo.ttft.micros(), stage.requests), (1_000_000, 100));
+    assert_eq!(slo.goodput.to_string(), "99%");
+    let read = |times: &[u8]| measured(&report("chat-2"), times, class, stage);
+    let missed = read(&times("chat-2")).unwrap();
+    assert!(!keeps(&missed, slo));
+    assert_eq!(read(&sent_later("chat-2", 1, 3.0)).unwrap(), missed);
+    assert_eq!(read(&sent_later("chat-2", 20, 0.05)).unwrap(), missed);
+    let failed = read(&sent_later("chat-2", 2, 0.2)).unwrap_err();
+    assert_eq!(failed.kind, Kind::Late);
+    assert_eq!(
+        failed.why,
+        "the class chat missed its promise, and the load generator stood still while it sent it: 2 of 100 requests were sent more than 0.100 seconds late, and 1 may miss the promise. So the miss may be its own"
+    );
+    // One that kept its promise did so in spite of it.
+    let kept = measured(
+        &report("chat-1"),
+        &sent_later("chat-1", 5, 3.0),
+        class,
+        stage,
+    );
+    assert!(keeps(&kept.unwrap(), slo));
+}
+
+/// A generator that stands still is no miss of the model's: the stand-in
+/// answered each of these requests in its time, and three of 100 got their
+/// first token late, where one may. At one answer in flight the generator is
+/// late by less than the time between two requests, which alone would let the
+/// miss stand.
+#[test]
+fn a_generator_that_stalls_is_no_miss() {
+    let plan = Placed::new().plans().remove(0);
+    let (class, stage) = plan.at(1).next().unwrap();
+    let raw: Value = serde_json::from_slice(&report("chat-held-back")).unwrap();
+    #[allow(clippy::cast_precision_loss)]
+    let apart = stage.seconds as f64 / stage.requests as f64;
+    let late = raw["load_summary"]["schedule_delay"]["p90"].as_f64();
+    assert!(late.unwrap() < apart);
+    assert_eq!(raw["successes"]["count"], 100);
+    assert_eq!(raw["successes"]["goodput_metrics"]["good_requests"], 97);
+    let held = measured(
+        &report("chat-held-back"),
+        &times("chat-held-back"),
+        class,
+        stage,
+    );
+    let failed = held.unwrap_err();
+    assert_eq!(failed.kind, Kind::Late);
+    assert!(
+        failed.why.starts_with(
+            "the class chat missed its promise, and the load generator stood still while it sent it: "
+        ),
+        "{}",
+        failed.why
+    );
 }
 
 /// A turn of a conversation waits for the answer before it. A slow server is
-/// late with those, and is judged for its answers. A generator that does not
-/// keep up is late with the first turns too, and says nothing of the server.
+/// late with those, and is judged for its answers. What the generator is late
+/// with after that answer is its own, at whichever turn.
 #[test]
 fn a_slow_server_is_no_late_generator() {
     let plan = Placed::with(TALK).plans().remove(0);
@@ -369,44 +496,28 @@ fn a_slow_server_is_no_late_generator() {
         let late = &report["load_summary"]["schedule_delay"]["p90"];
         late.as_f64().unwrap()
     };
-    // Both reports have the same to say of all requests: one in ten was sent
-    // later than the next one was due.
-    assert!(p90("talk-slow") > apart && p90("talk-held-back") > apart);
-
-    let turns = |file: &str| report(&format!("{file}-turns"));
-    let slow = measured(
-        &report("talk-slow"),
-        Some(&turns("talk-slow")),
-        class,
-        stage,
-    );
-    let slow = slow.unwrap();
+    let read = |file: &str| measured(&report(file), &times(file), class, stage);
+    let slow = read("talk-slow").unwrap();
     assert_eq!((slow.sent, slow.answered, slow.kept), (100, 100, Some(0)));
     let [_, waited, _] = slow.waited.unwrap();
     #[allow(clippy::cast_precision_loss)]
     let waited = waited as f64 / 1e6;
     assert!((waited - p90("talk-slow")).abs() < 0.001, "{waited}");
 
-    let held = (report("talk-held-back"), turns("talk-held-back"));
-    let failed = measured(&held.0, Some(&held.1), class, stage).unwrap_err();
-    assert_eq!(failed.kind, Kind::Late);
-    assert!(
-        failed.why.starts_with(
-            "the load generator did not keep up: one in ten first requests of a conversation of the class talk was sent"
-        ),
-        "{}",
-        failed.why
-    );
-    // Without its list of them, nobody can say which of the two it was.
-    for none in [None, Some(b"[]".as_slice()), Some(b"{".as_slice())] {
-        let failed = measured(&held.0, none, class, stage).unwrap_err();
-        assert_eq!(failed.kind, Kind::Unread);
+    // All have the same to say of all requests: one in ten was sent later
+    // than the next one was due. The last one was held back only once each
+    // conversation had begun.
+    assert!(p90("talk-slow") > apart);
+    for held in ["talk-held-back", "talk-held-later"] {
+        assert!(p90(held) > apart, "{held}");
+        let failed = read(held).unwrap_err();
+        assert_eq!(failed.kind, Kind::Late, "{held}");
     }
 }
 
 /// A result of so many requests, of which so many kept the promise.
 fn result(alone: Option<&str>, classes: &[(&str, u64, u64)], of: &str) -> Done {
-    let stage = classes.iter().map(|(class, sent, kept)| Measured {
+    let classes = classes.iter().map(|(class, sent, kept)| Measured {
         class: Name::new(*class).unwrap(),
         sent: *sent,
         seconds: 60,
@@ -422,7 +533,10 @@ fn result(alone: Option<&str>, classes: &[(&str, u64, u64)], of: &str) -> Done {
         of: of.to_owned(),
         number: 1,
         alone: alone.map(|class| Name::new(class).unwrap()),
-        stages: vec![stage.collect()],
+        stages: vec![sent(
+            Timestamp::parse("2026-11-21T06:01:00Z").unwrap(),
+            classes.collect(),
+        )],
         ended: Ended::Whole,
         without: Vec::new(),
         seconds: 60,
@@ -437,7 +551,10 @@ fn a_promise_is_kept_at_its_edge() {
     let keeps = |goodput: &str, sent: u64, kept: u64| {
         let slo = format!("{{ ttft: 1s, tpot: 50ms, goodput: {goodput} }}");
         let done = result(None, &[("chat", sent, kept)], "");
-        keeps(&done.stages[0][0], &serde_saphyr::from_str(&slo).unwrap())
+        keeps(
+            &done.stages[0].classes[0],
+            &serde_saphyr::from_str(&slo).unwrap(),
+        )
     };
     assert!(keeps("99%", 100, 99));
     assert!(!keeps("99%", 100, 98));
@@ -458,7 +575,10 @@ fn a_version_passes_with_every_class() {
     let model = Placed::new().model;
     let says = |results: &[Done]| {
         let results: Vec<&Done> = results.iter().collect();
-        verdict(&model, &results)
+        // Whether the tries are used up matters only where a class is missing.
+        let says = verdict(&model, &results, false);
+        assert_eq!(verdict(&model, &results, true), says);
+        says
     };
     let chat = |kept| result(Some("chat"), &[("chat", 100, kept)], "");
     // It promises nothing, so whatever it does is no miss.
@@ -485,13 +605,43 @@ fn a_version_passes_with_every_class() {
 
     let mut one = model.clone();
     one.classes.truncate(1);
-    assert_eq!(verdict(&one, &[&chat(99)]), Verdict::Passed);
-    let stage = [both(98).stages.remove(0)].concat();
+    assert_eq!(verdict(&one, &[&chat(99)], false), Verdict::Passed);
+    let stage = both(98).stages.remove(0).classes;
     let missed: Vec<&str> = missed(&model, &stage)
         .iter()
         .map(|m| m.class.as_str())
         .collect();
     assert_eq!(missed, ["chat"]);
+}
+
+/// All classes together are all of them. A result that lacks one, which could
+/// have had one, is no verdict while the Job can be run again.
+#[test]
+fn a_run_of_all_classes_that_lacks_one_is_run_again() {
+    let model = Placed::new().model;
+    let chat = result(Some("chat"), &[("chat", 100, 99)], "");
+    let lacks = |kept, kind| Done {
+        without: vec![Without {
+            class: Name::new("batch").unwrap(),
+            kind,
+            why: "why".to_owned(),
+        }],
+        ..result(None, &[("chat", 100, kept)], "")
+    };
+    let says = |mix: &[&Done], used_up| verdict(&model, &[&[&chat], mix].concat(), used_up);
+    let killed = lacks(99, Kind::Generator);
+    assert!(!killed.is_complete());
+    assert_eq!(says(&[&killed], false), Verdict::Open);
+    assert_eq!(says(&[&killed], true), Verdict::Passed);
+    let whole = result(None, &[("chat", 100, 99), ("batch", 100, 0)], "");
+    assert_eq!(says(&[&killed, &whole], false), Verdict::Passed);
+    // It missed at less than the load of all, so at that one too.
+    let missed = lacks(98, Kind::Generator);
+    assert_eq!(says(&[&missed], false), Verdict::Missed);
+    // Nothing changes when it is run again.
+    let refused = lacks(99, Kind::Refused);
+    assert!(refused.is_complete());
+    assert_eq!(says(&[&refused], false), Verdict::Passed);
 }
 
 /// The entry of a proof that passed, and the gate's case that it opens a
@@ -517,11 +667,7 @@ fn the_entry_that_lets_a_version_s_callers_in() {
     assert_eq!(read, entry);
 
     // The week's limit counts what it cost, from the entry alone.
-    let cost: u64 = placed
-        .ran()
-        .iter()
-        .map(|r| r.gpu_seconds(placed.version()))
-        .sum();
+    let cost: u64 = placed.ran().iter().map(|r| r.gpu_seconds).sum();
     assert_eq!(gpu_seconds_of(&read), Some(cost));
     assert!(cost > 0);
     let mut silent = read;
@@ -536,7 +682,7 @@ fn the_entry_of_a_proof_that_was_missed() {
     let placed = Placed::new();
     let ran = |done: Done| {
         let mut at = Timestamp::parse("2026-11-21T06:00:00Z").unwrap();
-        ran_for(&mut at, 60, done.alone.clone(), Ok(done))
+        ran_for(placed.version(), &mut at, 60, done.alone.clone(), Ok(done))
     };
     let of = placed.of();
     let chat = |sent, kept| result(Some("chat"), &[("chat", sent, kept)], &of);
@@ -544,7 +690,7 @@ fn the_entry_of_a_proof_that_was_missed() {
     assert_eq!(miss.outcome, Some(Outcome::Failed));
     assert_eq!(
         miss.reason,
-        "growth/answers@5e4673b0 misses what growth/answers promises, at the lowest load of a class"
+        "growth/answers@5e4673b0 misses what growth/answers promises to the class chat, alone at its lowest load. The class batch promises nothing, and was never sent alone"
     );
     assert_eq!(miss.steps.len(), 1);
     let step = &miss.steps[0];
@@ -555,31 +701,32 @@ fn the_entry_of_a_proof_that_was_missed() {
     // 98.67%, and never 99%.
     assert_eq!(
         step.summary,
-        "chat: 98.66% within its times at the lowest load, 99% promised"
+        "chat: 98.66% within its times at its lowest load, 99% promised"
     );
     assert_eq!(step.checks[0].result, CheckResult::Failed);
 
     // One whose answers are so long that few fit is judged on those by the
     // same rule: at 99%, none of 36 may miss.
     let mut few = chat(36, 35);
-    few.stages[0][0].enough = Some(100);
+    few.stages[0].classes[0].enough = Some(100);
     let few = placed.entry(&[ran(few)]).unwrap();
     assert_eq!(
         few.steps[0].summary,
-        "chat: 97.22% within its times at the lowest load, 99% promised, judged on 36 requests where its promise asks for 100, since no more fit"
+        "chat: 97.22% within its times at its lowest load, 99% promised, judged on 36 requests since no more fit, where Tenir wants 100: 1 of 36 missed, and at this number none may"
     );
     assert_eq!(
         few.steps[0].checks[0].evidence,
-        "36 a minute, 1 in flight: 36 sent, of 100 that the promise asks for, 36 answered, 35 within its times (97.22%); 99% promised"
+        "36 a minute, 1 in flight at most: 36 sent, of 100 that Tenir wants, 36 answered, 35 within its times (97.22%); 99% promised"
     );
 
     let mut one = chat(1, 0);
-    (one.stages[0][0].seconds, one.stages[0][0].enough) = (2_410, Some(100));
+    let first = &mut one.stages[0].classes[0];
+    (first.seconds, first.enough) = (2_410, Some(100));
     let one = placed.entry(&[ran(one)]).unwrap();
     assert!(
         one.steps[0].checks[0]
             .evidence
-            .starts_with("0.02 a minute, 1 in flight: 1 sent,"),
+            .starts_with("0.02 a minute, 1 in flight at most: 1 sent,"),
         "{:?}",
         one.steps[0].checks[0]
     );
@@ -587,14 +734,7 @@ fn the_entry_of_a_proof_that_was_missed() {
     let refused = |ran: &[Ran]| placed.entry(ran).unwrap_err();
     assert_eq!(refused(&[]), "the proof is not over");
     assert_eq!(refused(&[ran(chat(100, 99))]), "the proof is not over");
-    // What was measured before a setting or a promise changed is of
-    // something else, and so is another proof of the same version.
-    let mut other = chat(100, 98);
-    other.of = "sha256:1".to_owned();
-    assert_eq!(
-        refused(&[ran(other)]),
-        format!("a result is of sha256:1, and the record says {of} by now")
-    );
+    // Another proof of the same version has an entry of its own.
     let mut second = chat(100, 98);
     second.number = 2;
     assert_eq!(
@@ -632,12 +772,24 @@ fn a_job_without_a_result_costs_what_it_took() {
         why: "the Job's time was over, and its pod had said nothing".to_owned(),
     };
     let chat = whole[0].class.clone();
-    let mut ran = vec![ran_for(&mut at, 3_600, chat.clone(), Err(silent.clone()))];
+    let mut ran = vec![ran_for(
+        placed.version(),
+        &mut at,
+        3_600,
+        chat.clone(),
+        Err(silent.clone()),
+    )];
     ran.extend(whole.clone());
     // One of a class that promises nothing stops nobody.
     ran.retain(|r| r.class.as_ref().is_none_or(|c| c.as_str() != "batch"));
     let batch = Some(Name::new("batch").unwrap());
-    ran.push(ran_for(&mut at, 1_800, batch, Err(silent.clone())));
+    ran.push(ran_for(
+        placed.version(),
+        &mut at,
+        1_800,
+        batch,
+        Err(silent.clone()),
+    ));
 
     let entry = placed.entry(&ran).unwrap();
     assert_eq!(entry.outcome, Some(Outcome::Done));
@@ -656,10 +808,7 @@ fn a_job_without_a_result_costs_what_it_took() {
             ("chat", Some(StepResult::Failed)),
             ("chat", Some(StepResult::Passed)),
             ("batch", Some(StepResult::Failed)),
-            (
-                tenir_packs::render::model_proof::TOGETHER,
-                Some(StepResult::Passed)
-            ),
+            (TOGETHER, Some(StepResult::Passed)),
         ]
     );
     let first = &entry.steps[0];
@@ -669,7 +818,7 @@ fn a_job_without_a_result_costs_what_it_took() {
     );
     assert_eq!(first.checks[0].result, CheckResult::Unknown);
     assert_eq!(first.checks[0].evidence, silent.why);
-    let cost: u64 = ran.iter().map(|r| r.gpu_seconds(placed.version())).sum();
+    let cost: u64 = ran.iter().map(|r| r.gpu_seconds).sum();
     assert_eq!(gpu_seconds_of(&entry), Some(cost));
     assert!(cost >= gpu_seconds(placed.version(), 5_400));
 
@@ -680,7 +829,7 @@ fn a_job_without_a_result_costs_what_it_took() {
     assert_eq!(given.outcome, Some(Outcome::Failed));
     assert_eq!(
         given.reason,
-        "The proof of growth/answers@5e4673b0 is given up without a verdict: one Job of it had no result"
+        "The proof of growth/answers@5e4673b0 is given up without a verdict: one Job of it had no result. The class batch promises nothing, and was never sent alone"
     );
     assert_eq!(
         gpu_seconds_of(&given),
@@ -690,6 +839,63 @@ fn a_job_without_a_result_costs_what_it_took() {
         given_up(&placed.proof(&whole), "no").unwrap_err(),
         "the proof has a verdict"
     );
+}
+
+/// GPUs that a Job held are paid for, whatever the record says by the time
+/// that its proof is written: what was measured of other settings, or of a
+/// class that the model no longer has, is a step without a result.
+#[test]
+fn a_result_that_counts_no_more_costs_what_it_took() {
+    let placed = Placed::new();
+    let whole = placed.ran();
+    let cost = |ran: &[Ran]| ran.iter().map(|r| r.gpu_seconds).sum::<u64>();
+    let mut at = Timestamp::parse("2026-11-21T03:00:00Z").unwrap();
+    // It missed, and had twice the copies.
+    let stale = result(Some("chat"), &[("chat", 100, 10)], "sha256:1");
+    let mut stale = ran_for(
+        placed.version(),
+        &mut at,
+        600,
+        stale.alone.clone(),
+        Ok(stale),
+    );
+    stale.gpu_seconds *= 2;
+    let gone = result(Some("notes"), &[("notes", 100, 100)], "sha256:1");
+    let gone = ran_for(placed.version(), &mut at, 900, gone.alone.clone(), Ok(gone));
+    let mut ran = vec![stale, gone];
+
+    assert_eq!(placed.entry(&ran).unwrap_err(), "the proof is not over");
+    let given = given_up(&placed.proof(&ran), "its settings changed").unwrap();
+    assert_eq!(gpu_seconds_of(&given), Some(cost(&ran)));
+
+    ran.extend(whole);
+    let entry = placed.entry(&ran).unwrap();
+    assert_eq!(entry.outcome, Some(Outcome::Done));
+    assert_eq!(gpu_seconds_of(&entry), Some(cost(&ran)));
+    let steps: Vec<(&str, Option<StepResult>)> = entry
+        .steps
+        .iter()
+        .map(|s| (s.id.as_str(), s.result))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("notes", Some(StepResult::Failed)),
+            ("chat", Some(StepResult::Failed)),
+            ("chat", Some(StepResult::Passed)),
+            ("batch", Some(StepResult::Passed)),
+            (TOGETHER, Some(StepResult::Passed)),
+        ]
+    );
+    assert_eq!(
+        entry.steps[1].checks[0].evidence,
+        format!(
+            "it proved what the record said then (sha256:1), and the record says something else by now ({})",
+            placed.of()
+        )
+    );
+    let written = serde_saphyr::to_string(&entry).unwrap();
+    assert!(tenir_record::from_yaml::<ChangelogEntry>(&written).is_ok());
 }
 
 /// A class that promises nothing and cannot be sent is left out, and the entry
@@ -708,25 +914,143 @@ essays: { shape: { prompt: 100, output: 100000 }, sheddable: true }
     let mut at = Timestamp::parse("2026-11-21T06:00:00Z").unwrap();
     let mut ran = |alone: Option<&str>| {
         let done = result(alone, &[("chat", 100, 100)], &of);
-        ran_for(&mut at, 60, done.alone.clone(), Ok(done))
+        ran_for(placed.version(), &mut at, 60, done.alone.clone(), Ok(done))
     };
-    let mut ran = [ran(Some("chat")), ran(None)];
+    let ran = [ran(Some("chat")), ran(None)];
     let entry = placed.entry(&ran).unwrap();
     assert_eq!(entry.outcome, Some(Outcome::Done));
     assert_eq!(
         entry.reason,
-        "growth/answers@5e4673b0 keeps what growth/answers promises to every class, at the lowest load of each. The class essays promises nothing and was left out: an answer of the class essays takes up to 1h 23m and keeps its promise, and a proof sends no class whose answers take more than an hour"
+        "growth/answers@5e4673b0 keeps what growth/answers promises to the class chat, alone at its lowest load and while the class chat is sent. The class essays promises nothing and was not sent: an answer of the class essays takes up to 1h 23m and keeps its promise, and a proof sends no class whose answers take more than an hour"
     );
-    // One that had no result while it was sent beside the others.
-    let done = ran[1].ended.as_mut().unwrap();
-    done.without = vec![LeftOut {
-        class: Name::new("essays").unwrap(),
-        why: "the load generator ended with the status 1".to_owned(),
-    }];
-    let entry = placed.entry(&ran).unwrap();
     assert_eq!(
         entry.steps[1].summary,
-        "every class keeps its promise while all are sent. The class essays promises nothing and was left out: the load generator ended with the status 1"
+        "the class chat keeps its promise while the class chat is sent"
+    );
+}
+
+/// A class that had no result beside the others was not sent with them as far
+/// as anybody knows. The entry names it, and never says that all were sent.
+#[test]
+fn the_entry_says_which_class_was_missing_beside_the_others() {
+    let placed = Placed::with(
+        "
+chat: { shape: { prompt: 100, output: 100 }, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
+code: { shape: { prompt: 200, output: 100 }, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
+batch: { shape: { prompt: 100, output: 100 }, sheddable: true }
+",
+    );
+    let of = placed.of();
+    let mut at = Timestamp::parse("2026-11-21T06:00:00Z").unwrap();
+    let mut ran = |done: Done| ran_for(placed.version(), &mut at, 60, done.alone.clone(), Ok(done));
+    let alone = |class: &str| result(Some(class), &[(class, 100, 100)], &of);
+    let (chat, code) = (("chat", 100, 100), ("code", 100, 99));
+    let lacks = Done {
+        without: vec![Without {
+            class: Name::new("batch").unwrap(),
+            kind: Kind::Generator,
+            why: "the load generator ended with the status 1 while it sent the class batch"
+                .to_owned(),
+        }],
+        ..result(None, &[chat, code], &of)
+    };
+    let whole = result(None, &[chat, code, ("batch", 100, 0)], &of);
+    let mut all = vec![
+        ran(alone("chat")),
+        ran(alone("code")),
+        ran(alone("batch")),
+        ran(lacks.clone()),
+    ];
+    assert_eq!(placed.entry(&all).unwrap_err(), "the proof is not over");
+
+    // It had its tries, so it is judged without that class.
+    let at_last = placed.entry_at_last(&all).unwrap();
+    assert_eq!(at_last.outcome, Some(Outcome::Done));
+    let why = ". The class batch promises nothing and had no result beside the others, so it does not count as sent: the load generator ended with the status 1 while it sent the class batch";
+    assert_eq!(
+        at_last.reason,
+        format!(
+            "growth/answers@5e4673b0 keeps what growth/answers promises to the classes chat and code, each alone at its lowest load and while the classes chat and code are sent{why}"
+        )
+    );
+    let mix = at_last.steps.last().unwrap();
+    assert_eq!(
+        mix.summary,
+        format!(
+            "the classes chat and code keep their promises while the classes chat and code are sent{why}"
+        )
+    );
+    assert_eq!(mix.result, Some(StepResult::Passed));
+    let given = |used_up| {
+        let proof = Proof {
+            used_up,
+            ..placed.proof(&all)
+        };
+        given_up(&proof, "it is withdrawn")
+    };
+    assert_eq!(given(true).unwrap_err(), "the proof has a verdict");
+    // The gate never takes such a step for a pass.
+    let given = given(false).unwrap();
+    assert_eq!(given.steps.last().unwrap().result, Some(StepResult::Failed));
+
+    // It was run again, and then all were there.
+    all.push(ran(whole.clone()));
+    let entry = placed.entry(&all).unwrap();
+    assert_eq!(
+        entry.reason,
+        "growth/answers@5e4673b0 keeps what growth/answers promises to the classes chat and code, each alone at its lowest load and while all classes are sent"
+    );
+    let [.., first, second] = entry.steps.as_slice() else {
+        panic!("{:?}", entry.steps);
+    };
+    assert_eq!(first.result, Some(StepResult::Failed));
+    assert!(
+        first.summary.ends_with(". So the Job was run again"),
+        "{}",
+        first.summary
+    );
+    assert_eq!(
+        (second.summary.as_str(), second.result),
+        (
+            "the classes chat and code keep their promises while all classes are sent",
+            Some(StepResult::Passed)
+        )
+    );
+    assert_eq!(
+        gpu_seconds_of(&entry),
+        Some(all.iter().map(|r| r.gpu_seconds).sum())
+    );
+    // Nothing is run again once it had a whole result.
+    all.push(ran(whole));
+    assert_eq!(
+        placed.entry(&all).unwrap_err(),
+        "there are two results of all classes together"
+    );
+}
+
+/// A promise that lets fewer than one request in a thousand miss is judged on
+/// a thousand, of which none may. The entry says so, and how many it takes for
+/// one to be allowed.
+#[test]
+fn the_entry_says_how_few_requests_a_strict_promise_had() {
+    let placed = Placed::with(
+        "chat: { shape: { prompt: 100, output: 40 }, slo: { ttft: 1s, tpot: 50ms, goodput: 99.99% } }",
+    );
+    let sent = placed.plans()[0].classes[0].stages[0].requests;
+    assert_eq!(sent, 1_000);
+    let step = |kept: u64| {
+        let done = result(Some("chat"), &[("chat", sent, kept)], &placed.of());
+        let mut at = Timestamp::parse("2026-11-21T06:00:00Z").unwrap();
+        let ran = ran_for(placed.version(), &mut at, 60, done.alone.clone(), Ok(done));
+        placed.entry(&[ran]).unwrap().steps.remove(0)
+    };
+    assert_eq!(
+        step(1_000).summary,
+        "chat: keeps its promise at 1000 a minute, 1 in flight at most, the most that was sent, judged on 1000 requests, the most that Tenir asks for, where one may miss from 10000 on"
+    );
+    assert_eq!(
+        step(999).summary,
+        "chat: 99.9% within its times at its lowest load, 99.99% promised, judged on 1000 requests, the most that Tenir asks for, where one may miss from 10000 on: 1 of 1000 missed, and at this number none may"
     );
 }
 
@@ -744,23 +1068,28 @@ fn a_result_goes_through_the_termination_message() {
     let name = "c".repeat(tenir_record::traffic::CLASS_NAME_MAX);
     let mut whole = result(Some(&name), &[(&name, 3_000, 2_999)], &placed.of());
     whole.reports = placed.of();
-    whole.stages[0][0].ttft = Some([99_999_999; 3]);
-    whole.stages[0][0].tpot = Some([99_999_999; 3]);
-    whole.stages[0][0].waited = Some([99_999_999; 3]);
-    whole.stages[0][0].flight = 51_200;
-    whole.stages[0][0].enough = Some(1_000);
+    let one = &mut whole.stages[0].classes[0];
+    one.ttft = Some([99_999_999; 3]);
+    one.tpot = Some([99_999_999; 3]);
+    one.waited = Some([99_999_999; 3]);
+    (one.flight, one.enough, one.seconds) = (51_200, Some(1_000), 3_600);
     let stage = whole.stages[0].clone();
-    whole.stages = vec![stage.clone(); tenir_packs::render::model_proof::load::STAGES];
-    let said = Said::Done(whole.clone());
-    assert!(
-        said.line().len() <= MESSAGE_BYTES_MAX,
-        "{}",
-        said.line().len()
-    );
-    assert_eq!(said.message(), said.line());
+    whole.stages = vec![stage.clone(); STAGES];
+    let fits = |done: &Done| {
+        let said = Said::Done(done.clone());
+        let bytes = said.line().len();
+        assert!(bytes <= MESSAGE_BYTES_MAX, "{bytes}");
+        assert_eq!(Said::read(&said.message()), Some(said));
+    };
+    fits(&whole);
+    // And as many classes as are sent at once, at their one stage.
+    whole.alone = None;
+    whole.stages = vec![stage.clone()];
+    whole.stages[0].classes = vec![stage.classes[0].clone(); CLASSES_MOST];
+    fits(&whole);
 
     // Many classes at once are more than it holds.
-    whole.stages = vec![vec![stage[0].clone(); 40]];
+    whole.stages[0].classes = vec![stage.classes[0].clone(); 40];
     let said = Said::Done(whole);
     let message = said.message();
     assert!(message.len() <= MESSAGE_BYTES_MAX);
@@ -817,10 +1146,14 @@ struct Shared {
     dir: tempfile::TempDir,
 }
 
+/// When the stand-in begins, 2026-11-21T06:00:00Z.
+const BEGAN: Duration = Duration::from_secs(1_795_240_800);
+
 /// What the stand-in does for one class at one stage.
 #[derive(Clone, Copy)]
 enum Does {
-    /// It ends well and leaves this report, for as many requests as asked.
+    /// It ends well and leaves this report, for as many requests as asked,
+    /// and the times of them.
     Leaves(&'static str),
     /// It ends with this status.
     Ends(i32),
@@ -869,19 +1202,19 @@ impl Shared {
             while !folder.join(GO).exists() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            for (class, does) in *classes {
+            for (k, (class, does)) in (0_u64..).zip(*classes) {
                 let config = std::fs::read(folder.join(format!("{class}.json"))).unwrap();
                 let config: Value = serde_json::from_slice(&config).unwrap();
                 let status = match does {
                     Does::Leaves(file) => {
                         let path = config["storage"]["local_storage"]["path"].as_str().unwrap();
                         std::fs::create_dir(path).unwrap();
-                        let file = report(file);
-                        std::fs::write(
-                            Path::new(path).join("stage_0_lifecycle_metrics.json"),
-                            file,
-                        )
-                        .unwrap();
+                        for (name, file) in [
+                            ("stage_0_lifecycle_metrics.json", report(file)),
+                            ("per_request_lifecycle_metrics.json", times(file)),
+                        ] {
+                            std::fs::write(Path::new(path).join(name), file).unwrap();
+                        }
                         0
                     }
                     Does::Ends(status) => {
@@ -892,8 +1225,16 @@ impl Shared {
                     Does::Forgets => 0,
                     Does::Hangs => continue,
                 };
-                std::fs::write(folder.join(format!("{class}.exit")), format!("{status}\n"))
-                    .unwrap();
+                // The first is ready a second before the next, and ends last.
+                let at = |ending: &str, millis: u64| {
+                    let file = folder.join(format!("{class}.{ending}"));
+                    std::fs::write(&file, format!("{status}\n")).unwrap();
+                    let at = BEGAN + Duration::from_millis(n as u64 * 100_000 + millis);
+                    let file = std::fs::File::options().write(true).open(file).unwrap();
+                    file.set_modified(std::time::UNIX_EPOCH + at).unwrap();
+                };
+                at("made", 1_000 * k + 900);
+                at("exit", 60_900 - 1_000 * k);
             }
         }
         std::future::pending().await
@@ -957,8 +1298,15 @@ async fn a_proof_ends_with_the_first_stage_that_is_missed() {
     let (ran, _) = shared.run(&plans[2], &[together]).await;
     let done = ran.unwrap();
     assert_eq!(
-        (done.ended, done.alone, done.stages[0].len()),
+        (done.ended, done.alone, done.stages[0].classes.len()),
         (Ended::Whole, None, 2)
+    );
+    // It began when the last was ready, and ended with the last.
+    let at = |stage: &Sent| (stage.began.to_string(), stage.ended.to_string());
+    let says = |from: &str, to: &str| (from.to_owned(), to.to_owned());
+    assert_eq!(
+        at(&done.stages[0]),
+        says("2026-11-21T06:00:01Z", "2026-11-21T06:01:00Z")
     );
 }
 
@@ -974,8 +1322,12 @@ async fn a_class_that_promises_nothing_stops_no_other() {
             .run(&plans[2], &[&[chat, ("batch", does)]])
             .await;
         let done = ran.unwrap();
-        assert_eq!((done.ended, done.stages[0].len()), (Ended::Whole, 1));
+        assert_eq!(
+            (done.ended, done.stages[0].classes.len()),
+            (Ended::Whole, 1)
+        );
         assert_eq!(done.without[0].class.as_str(), "batch");
+        assert!(!done.is_complete());
         assert!(
             log.contains("the class batch promises nothing, so the others are judged without it"),
             "{log}"
@@ -1003,7 +1355,7 @@ async fn a_class_is_proven_whatever_its_name_is() {
         let (ran, _) = Shared::new()
             .run(&plan, &[&[(name, Does::Leaves("chat-1"))]])
             .await;
-        assert_eq!(ran.unwrap().stages[0][0].class.as_str(), name);
+        assert_eq!(ran.unwrap().stages[0].classes[0].class.as_str(), name);
     }
 }
 
@@ -1038,6 +1390,17 @@ async fn a_generator_that_fails_is_no_verdict() {
             Kind::Unreached,
             "no request of the class chat reached the models' door",
         ),
+        (
+            Does::Ends(NOT_READY),
+            Kind::Generator,
+            "the load generator was not ready in its time, which is mostly for making prompts, while it sent the class chat",
+        ),
+        // A stall ends the class there, as the most that could be sent.
+        (
+            Does::Leaves("chat-held-back"),
+            Kind::Late,
+            "the class chat missed its promise, and the load generator stood still while it sent it: ",
+        ),
     ] {
         let (ran, log) = Shared::new().run(&plans[0], &[&[("chat", does)]]).await;
         let failed = ran.unwrap_err();
@@ -1054,6 +1417,8 @@ async fn a_generator_that_fails_is_no_verdict() {
             .await;
         let done = ran.unwrap();
         assert_eq!((done.ended, done.stages.len()), (Ended::NoFurther, 1));
+        let lowest = &done.stages[0].classes[0];
+        assert_eq!((lowest.sent, lowest.kept), (100, Some(99)));
         assert!(log.contains("stage 2 says nothing of the model"), "{log}");
         assert!(log.contains(words), "{log}");
     }

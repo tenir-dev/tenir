@@ -1725,8 +1725,8 @@ fn proof_stem(w: &WorkloadRef, id: &str) -> String {
 /// already was made for what the record said then. It has a step for each
 /// class that is promised something, named after the class, and one for all
 /// classes together where the model has more than one: each may keep its
-/// promise alone and miss it beside the others. A class that is promised
-/// nothing is not judged, so no step of it matters. That those steps measured
+/// promise alone and miss it beside the others. Any other step says what else
+/// the proof cost, and decides nothing. That those steps measured
 /// the promises that the entry has now is not in the entry of the changelog:
 /// the keeper that proves a model has to see to it, as it does for the proof
 /// of an agent.
@@ -1751,18 +1751,24 @@ fn proof(base: &Snapshot, head: &Snapshot, cluster: &Name, entry: &PlacedModel, 
     };
     let name = &key.1;
     let earlier = base.changelog.get(key).is_some_and(|b| b.outcome.is_some());
+    // The steps of the classes that are promised something, and of all
+    // together. Another is of a class that is not judged, or of one that the
+    // model had when its Job ran and has no more.
     let mut steps = last_results(recorded);
     let passed = |r: &Option<changelog::StepResult>| *r == Some(changelog::StepResult::Passed);
     let promised = |c: &&PlacedClass| c.promise.slo().is_some();
-    for class in entry.classes.iter().filter(|c| !promised(c)) {
-        steps.remove(&class.name);
-    }
+    let several = entry.classes.len() > 1;
+    steps.retain(|id, _| {
+        let of_a_class = |c: &PlacedClass| c.name == **id;
+        let mut judged = entry.classes.iter().filter(promised);
+        judged.any(of_a_class) || (several && id.as_str() == CLASSES_TOGETHER)
+    });
     let mut unproven: Vec<String> = Vec::new();
     let without = |c: &&PlacedClass| !steps.contains_key(&c.name);
     for class in entry.classes.iter().filter(promised).filter(without) {
         unproven.push(format!("for its class {}", class.name));
     }
-    if entry.classes.len() > 1 && !steps.keys().any(|id| id.as_str() == CLASSES_TOGETHER) {
+    if several && !steps.keys().any(|id| id.as_str() == CLASSES_TOGETHER) {
         unproven.push(format!("called {CLASSES_TOGETHER}"));
     }
     Proof::Missing(if recorded.outcome.is_none() {
@@ -1905,13 +1911,16 @@ mod tests {
         let (base, head, _) = opened_with(id, &failed_first);
         assert_eq!(faults(&base, &head), Vec::<String>::new());
 
-        // A class that is promised nothing stops nobody, whatever its step says.
-        let batch = PROOF.replace(
-            "outcome: done",
-            "  - id: batch\n    summary: no result\n    startedAt: 2026-11-21T08:30:00Z\n    finishedAt: 2026-11-21T08:40:00Z\n    result: failed\noutcome: done",
-        );
-        let (base, head, _) = opened_with(id, &batch);
-        assert_eq!(faults(&base, &head), Vec::<String>::new());
+        // A class that is promised nothing stops nobody, whatever its step
+        // says, and neither does one that the model has no more.
+        for class in ["batch", "notes"] {
+            let other = PROOF.replace(
+                "outcome: done",
+                &format!("  - id: {class}\n    summary: no result\n    startedAt: 2026-11-21T08:30:00Z\n    finishedAt: 2026-11-21T08:40:00Z\n    result: failed\noutcome: done"),
+            );
+            let (base, head, _) = opened_with(id, &other);
+            assert_eq!(faults(&base, &head), Vec::<String>::new());
+        }
 
         // Its two classes were never sent together, or did not pass so.
         let (alone, both) = PROOF.split_at(PROOF.find("  - id: all-classes").unwrap());

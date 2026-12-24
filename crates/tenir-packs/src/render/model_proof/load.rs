@@ -22,9 +22,10 @@
 //!   told from a broken one only where a request may fail: with 100 requests,
 //!   one may. So a stage asks for `1 / (1 - goodput)` requests at least, and
 //!   never for fewer than [`REQUESTS_LEAST`], as Tenir asks of a class before
-//!   it judges an hour of its live calls. Beyond [`REQUESTS_ENOUGH`] a
-//!   stricter promise asks for no more of them, and then no request may miss,
-//!   which is stricter than what was promised and never looser.
+//!   it judges an hour of its live calls. That least is Tenir's own, and not
+//!   the promise's. A promise that needs more than [`REQUESTS_ENOUGH`] gets no
+//!   more of them, and then no request may miss, which is stricter than what
+//!   was promised and never looser.
 //! - **How long a stage takes.** The time that those requests take at its
 //!   load, and [`STAGE_SECONDS_LEAST`] and [`ANSWERS_LONG`] longest answers at
 //!   least, so that its start and its end, when fewer requests are in flight,
@@ -64,9 +65,10 @@
 //!   later than they were due, and that wait is in the generator's own
 //!   `schedule_delay` (`apis/user_session.py`: `get_context`, before
 //!   `client/modelserver/openai_client.py` starts the request's clock). It is
-//!   the version's delay and not the generator's. The first turns wait for
-//!   nobody, so they alone say whether the generator kept up, and for a
-//!   conversation it writes down when it sent each request
+//!   the version's delay and not the generator's.
+//! - So what the generator itself is late by is counted from when a request
+//!   was due or, for a turn that waited, from the end of the turn before it.
+//!   For that it writes down when each request was due, sent and done
 //!   (`per_request_lifecycle_metrics.json`, without its text).
 //! - A conversation is the generator `shared_prefix` with
 //!   `enable_multi_turn_chat`, and not `conversation_replay`, which opens
@@ -224,9 +226,12 @@ pub struct Stage {
     /// How long one request may take before it is given up, in seconds.
     pub within: u64,
     /// How many requests are in flight on average while each takes the longest
-    /// answer that keeps the promise, in hundredths.
+    /// answer that keeps the promise, in hundredths. Nobody measures it, and a
+    /// version that answers sooner has fewer.
     pub flight: u64,
-    /// How many requests the promise asks for, where fewer fit.
+    /// How many requests Tenir wants to judge the promise by, where fewer
+    /// fit: as many as let one of them miss, [`REQUESTS_LEAST`] at least and
+    /// [`REQUESTS_ENOUGH`] at most.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enough: Option<u64>,
     /// How many tokens of prompts are made before the first request.
@@ -329,6 +334,22 @@ impl Sending {
             prompt,
             memory: whole * PROMPT_TOKEN_BYTES + output * OUTPUT_TOKEN_BYTES,
         })
+    }
+
+    /// Whether one request, or one whole conversation, fits into the memory of
+    /// a process that has `memory` bytes for them.
+    fn fits(&self, name: &Name, memory: u64) -> Result<(), String> {
+        let turns = self.talk.as_ref().map_or(1, |talk| talk.turns);
+        let needed = self.memory.saturating_mul(turns);
+        if needed <= memory {
+            return Ok(());
+        }
+        let what = self.talk.as_ref().map_or("request", |_| "conversation");
+        Err(format!(
+            "one {what} of the class {name} takes {} MB of the load generator's memory, and it has {} MB for the class",
+            needed.div_ceil(1_000_000),
+            memory / 1_000_000
+        ))
     }
 
     /// The most in flight that one process is asked for, in millionths.
@@ -514,6 +535,7 @@ impl Plan {
             .find(|(name, _)| name == class)
             .ok_or_else(|| format!("the model has no class {class}"))?;
         let sending = Sending::new(name, &sent.shape, &paced(sent, &classes)?)?;
+        sending.fits(name, room(1))?;
         let mut stages: Vec<Stage> = Vec::new();
         let mut flight = sending.lowest();
         let mut seconds = JOB_SECONDS_BESIDE;
@@ -562,6 +584,9 @@ impl Plan {
         }
         classes.retain(|(name, _)| without.iter().all(|left| left.class != *name));
         let memory = room(sendings.len());
+        for ((name, _), sending) in classes.iter().zip(&sendings) {
+            sending.fits(name, memory)?;
+        }
         let lowest = |s: &Sending| s.stage(s.lowest(), 0, memory).0.seconds;
         let seconds = sendings.iter().map(lowest).max().unwrap_or(0);
         let classes = classes
@@ -631,6 +656,13 @@ impl Plan {
         (0..self.stages()).map(stage).sum()
     }
 
+    /// The longest that the processes of a stage may take before they send, in
+    /// seconds: they start, and make their prompts beside each other on one
+    /// processor. One that is not ready by then is ended, and the others begin.
+    pub fn ready_within(&self, stage: usize) -> u64 {
+        ready_within(self.at(stage).map(|(_, stage)| stage))
+    }
+
     /// The longest that a stage may take, in seconds: from the start of its
     /// processes, which make their prompts first, to the end of the last.
     pub fn stage_most_seconds(&self, stage: usize) -> u64 {
@@ -660,19 +692,20 @@ impl Plan {
     }
 }
 
-/// The longest that these stages take when they are sent at once. They make
-/// their prompts beside each other, on one processor, and none sends before
-/// all have made theirs.
+fn ready_within<'a>(stages: impl Iterator<Item = &'a Stage>) -> u64 {
+    START_SECONDS_MOST + stages.map(|stage| stage.tokens).sum::<u64>() / MADE_A_SECOND_LEAST
+}
+
+/// The longest that these stages take when they are sent at once: none sends
+/// before all are ready.
 fn most_seconds(stages: &[&Stage]) -> u64 {
-    let tokens: u64 = stages.iter().map(|stage| stage.tokens).sum();
     let sent = stages.iter().map(|stage| stage.most_seconds()).max();
-    START_SECONDS_MOST + tokens / MADE_A_SECOND_LEAST + sent.unwrap_or(0)
+    ready_within(stages.iter().copied()) + sent.unwrap_or(0)
 }
 
 /// A class that a proof does not send, and why. It promises nothing: one that
 /// does and cannot be sent stops the proof.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftOut {
     pub class: Name,
     /// One sentence for a person.
@@ -683,16 +716,19 @@ pub struct LeftOut {
 pub fn left_out(model: &PlacedModel, traffic: &Traffic) -> Result<Vec<LeftOut>, String> {
     let classes = placed(model, traffic)?;
     let promised = |class: &TrafficClass| class.promise.slo().is_some();
-    let mut room = CLASSES_MOST.saturating_sub(classes.iter().filter(|(_, c)| promised(c)).count());
+    let mut free = CLASSES_MOST.saturating_sub(classes.iter().filter(|(_, c)| promised(c)).count());
+    // What each has when as many as possible are sent at once.
+    let memory = room(classes.len().min(CLASSES_MOST));
     let mut left = Vec::new();
     for (name, class) in classes.iter().filter(|(_, c)| !promised(c)) {
-        let why = match Sending::new(name, &class.shape, &paced(class, &classes)?) {
+        let sending = Sending::new(name, &class.shape, &paced(class, &classes)?);
+        let why = match sending.and_then(|sending| sending.fits(name, memory)) {
             Err(why) => why,
-            Ok(_) if room == 0 => {
+            Ok(()) if free == 0 => {
                 format!("one load generator has room for {CLASSES_MOST} classes at the same time")
             }
-            Ok(_) => {
-                room -= 1;
+            Ok(()) => {
+                free -= 1;
                 continue;
             }
         };
@@ -782,8 +818,9 @@ pub fn configuration(plan: &Plan, class: &str, stage: usize, here: &Here<'_>) ->
             "request_lifecycle": {
                 "summary": false,
                 "per_stage": true,
-                // When each request was due and sent, and nothing else of it.
-                "per_request": load.talks.is_some(),
+                // When each request was due, sent and done, and nothing else
+                // of it.
+                "per_request": true,
                 "per_request_fields": {
                     "request": false,
                     "response": false,

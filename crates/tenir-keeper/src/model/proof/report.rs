@@ -10,8 +10,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use tenir_packs::render::model_proof::PROOF_NO_RESULT;
-use tenir_packs::render::model_proof::load::{ClassPlan, LeftOut, Stage, micros};
+use tenir_packs::render::model_proof::load::{ClassPlan, Stage, micros};
 use tenir_record::Name;
+use tenir_record::values::Timestamp;
+
+use super::verdict::keeps;
 
 /// What a line for the keeper starts with. The others are for people.
 pub const RESULT_PREFIX: &str = "tenir-model-proof: ";
@@ -80,18 +83,47 @@ pub struct Done {
     /// The class that was sent alone, or none when all were sent together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alone: Option<Name>,
-    /// What each class did at each stage, from the lowest.
-    pub stages: Vec<Vec<Measured>>,
+    /// What was measured at each stage, from the lowest.
+    pub stages: Vec<Sent>,
     /// Why there are no more stages.
     pub ended: Ended,
-    /// The classes that promise nothing and were sent beside the others
-    /// without a result.
+    /// The classes that promise nothing and had no result beside the others.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub without: Vec<LeftOut>,
+    pub without: Vec<Without>,
     /// How long it took, in seconds.
     pub seconds: u64,
     /// The digest of the raw reports, as its log has them.
     pub reports: String,
+}
+
+impl Done {
+    /// Whether every class that its plan has was sent and measured, or nothing
+    /// changes that when the same Job is run again.
+    pub fn is_complete(&self) -> bool {
+        self.without.iter().all(|w| !w.kind.can_pass())
+    }
+}
+
+/// One stage: the classes that were sent at once, and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sent {
+    /// When its first requests could be sent, their prompts made, and when the
+    /// last of its processes had ended. What the server says of itself over
+    /// this time is of this load.
+    pub began: Timestamp,
+    pub ended: Timestamp,
+    pub classes: Vec<Measured>,
+}
+
+/// A class that promises nothing and had no result beside the others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Without {
+    pub class: Name,
+    pub kind: Kind,
+    /// One sentence for a person.
+    pub why: String,
 }
 
 /// Why a proof had no further stage.
@@ -180,7 +212,8 @@ pub enum Kind {
     Unread,
     /// It sent another number of requests than it was told to.
     Short,
-    /// It sent them later than it was told to.
+    /// It sent them later than it was told to, or stood still while a class
+    /// missed its promise.
     Late,
     /// The door was never reached.
     Unreached,
@@ -293,23 +326,50 @@ impl Percentiles {
     }
 }
 
-/// When one request of a conversation was due and when it was sent.
+/// When one request was due, sent and done, by the generator's own clock.
 #[derive(Deserialize)]
-struct Turn {
+struct Times {
     scheduled_time: f64,
     start_time: f64,
+    end_time: f64,
 }
 
-/// How late nine in ten of the first turns were sent at most: the first
-/// request of each conversation comes before any second one.
-fn first_turns_late(turns: &[u8], talks: u64) -> Option<f64> {
-    let mut turns: Vec<Turn> = serde_json::from_slice(turns).ok()?;
-    turns.sort_by(|a, b| a.scheduled_time.total_cmp(&b.scheduled_time));
-    let first = turns.iter().take(usize::try_from(talks).ok()?);
-    let mut late: Vec<f64> = first.map(|t| t.start_time - t.scheduled_time).collect();
-    late.sort_by(f64::total_cmp);
-    late.get((late.len() * 9).div_ceil(10).checked_sub(1)?)
-        .copied()
+/// How late the generator itself was with each request, in seconds, from the
+/// least. A request can be sent once it is due and, for a turn of a
+/// conversation, once the turn before it has ended: the conversations take
+/// turns, so that is the one as many requests before it as there are
+/// conversations. What passes after that is nobody's but the generator's.
+fn own_delays(times: &[u8], stage: &Stage) -> Option<Vec<f64>> {
+    let mut times: Vec<Times> = serde_json::from_slice(times).ok()?;
+    if u64::try_from(times.len()).ok()? != stage.requests {
+        return None;
+    }
+    times.sort_by(|a, b| a.scheduled_time.total_cmp(&b.scheduled_time));
+    let talks = stage.talks.map(usize::try_from).transpose().ok()?;
+    let before = |i: usize| times.get(i.checked_sub(talks?)?).map(|turn| turn.end_time);
+    let own = times.iter().enumerate().map(|(i, one)| {
+        let free = before(i).map_or(one.scheduled_time, |end| end.max(one.scheduled_time));
+        one.start_time - free
+    });
+    let mut own: Vec<f64> = own.collect();
+    own.sort_by(f64::total_cmp);
+    Some(own)
+}
+
+/// How late the generator may be with a request before what came of it is
+/// doubted, in seconds: a tenth of the time to the first token. A generator
+/// that stands still delays the requests that are due in that time as often as
+/// it holds up the answers that come in it, and by as much. A tenth is too
+/// little to turn an answer that keeps its promise into one that does not, but
+/// for one that was at the edge of it.
+///
+/// Ten milliseconds are always allowed: one that keeps up is 2 ms late as a
+/// rule and 4 ms with one request in a hundred, as in the reports of
+/// `fixtures/model-proof`.
+fn doubted(ttft_micros: u64) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let tenth = ttft_micros as f64 / 10_000_000.0;
+    tenth.max(0.010)
 }
 
 /// The label of a request that never reached the door, as
@@ -329,11 +389,13 @@ const UNREADY: [&str; 3] = ["401", "403", "404"];
 /// for want of room, one that got no whole answer in its time. The report's
 /// own share of good requests leaves those out, so only its count is read.
 ///
-/// For conversations, `turns` is the generator's list of when it sent each
-/// request.
+/// `times` is the generator's list of when each request was due, sent and
+/// done. A stage in which the class missed its promise is believed only when
+/// the generator was on time: a stall of its own looks like a slow server. One
+/// that kept its promise did so in spite of any.
 pub fn measured(
     report: &[u8],
-    turns: Option<&[u8]>,
+    times: &[u8],
     class: &ClassPlan,
     stage: &Stage,
 ) -> Result<Measured, Failed> {
@@ -399,24 +461,17 @@ pub fn measured(
     };
     let delay = read.load_summary.schedule_delay;
     let delay = delay.ok_or_else(|| unread("whether it kept the rate"))?;
-    // One in ten was sent later than the next one was due. A turn of a
-    // conversation waits for the answer before it, so there only the first
-    // turns say it of the generator.
+    let own = own_delays(times, stage).ok_or_else(|| unread("when it sent each request"))?;
+    // One in ten was sent later than the next one was due.
     #[allow(clippy::cast_precision_loss)]
     let apart = stage.seconds as f64 / stage.requests as f64;
-    let (late, of_them) = match stage.talks {
-        None => (Some(delay.p90), "requests"),
-        Some(talks) => (
-            turns.and_then(|turns| first_turns_late(turns, talks)),
-            "first requests of a conversation",
-        ),
-    };
-    let late = late.ok_or_else(|| unread("when it sent each request"))?;
+    let ninth = (own.len() * 9).div_ceil(10).saturating_sub(1);
+    let late = own.get(ninth).copied().unwrap_or(0.0);
     if late > apart {
         return Err(Failed::new(
             Kind::Late,
             format!(
-                "the load generator did not keep up: one in ten {of_them} of the class {name} was sent {late:.3} seconds late or more, and requests were {apart:.3} seconds apart"
+                "the load generator did not keep up: it sent one in ten requests of the class {name} {late:.3} seconds late or more, and they were {apart:.3} seconds apart"
             ),
         ));
     }
@@ -459,7 +514,7 @@ pub fn measured(
         (Some(_), _) => return Err(unread("how many requests kept its promise")),
     };
     let latency = read.successes.latency;
-    Ok(Measured {
+    let measured = Measured {
         class: name.clone(),
         sent,
         seconds: stage.seconds,
@@ -470,5 +525,21 @@ pub fn measured(
         ttft: latency.time_to_first_token.and_then(|p| p.micros()),
         tpot: latency.time_per_output_token.and_then(|p| p.micros()),
         waited,
-    })
+    };
+    if let Some(slo) = class.traffic.promise.slo()
+        && !keeps(&measured, slo)
+    {
+        let limit = doubted(slo.ttft.micros());
+        let late = own.iter().filter(|delay| **delay > limit).count();
+        let may_miss = sent * u64::from(10_000 - slo.goodput.hundredths()) / 10_000;
+        if u64::try_from(late).unwrap_or(u64::MAX) > may_miss {
+            return Err(Failed::new(
+                Kind::Late,
+                format!(
+                    "the class {name} missed its promise, and the load generator stood still while it sent it: {late} of {sent} requests were sent more than {limit:.3} seconds late, and {may_miss} may miss the promise. So the miss may be its own"
+                ),
+            ));
+        }
+    }
+    Ok(measured)
 }

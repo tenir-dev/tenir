@@ -17,8 +17,8 @@ use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
 use serde_json::{Value, json};
 use tenir_packs::Index;
 use tenir_packs::render::model_proof::{
-    self, GO, Images, PROOF_CPU_M, PROOF_MEMORY_MI, Plan, Proof, called, proof_guard, proof_job,
-    proof_name,
+    self, GO, Images, PROOF_CPU_M, PROOF_MEMORY_MI, Plan, Proof, TRIES, called, proof_guard,
+    proof_job, proof_name,
 };
 use tenir_packs::render::{ArgoCd, Generated, model_fetch, render};
 use tenir_record::model::{ID_LEN, ModelPhase, NAME_MAX};
@@ -123,23 +123,29 @@ fn images(record: &Snapshot) -> Images {
     model_proof::images(&record.platforms[&lab()], &record.charters[&lab()], &packs).unwrap()
 }
 
-/// The Jobs that prove the last version of one of the fixture's models.
+/// The Jobs that prove the last version of one of the fixture's models, at
+/// their first try.
 fn jobs_of(record: &Snapshot, model: usize) -> Vec<Value> {
+    jobs_at(record, model, 1).unwrap()
+}
+
+fn jobs_at(record: &Snapshot, model: usize, nth: u32) -> Result<Vec<Value>, String> {
     let charter = &record.charters[&lab()];
     let traffic: Traffic = serde_saphyr::from_str(TRAFFIC[model]).unwrap();
     let model = &record.platforms[&lab()].models[model];
     let version = model.versions.last().unwrap();
     let plans = Plan::all(model, version, &traffic, 1).unwrap();
     let job = |plan| {
-        let job = proof_job(&Proof {
+        proof_job(&Proof {
             model,
             version,
             charter,
             plan,
+            nth,
             images: &images(record),
             door_ca: CA,
-        });
-        serde_json::to_value(job.unwrap()).unwrap()
+        })
+        .map(|job| serde_json::to_value(job).unwrap())
     };
     plans.iter().map(job).collect()
 }
@@ -169,10 +175,10 @@ fn the_job_that_proves_all_classes_together() {
     assert_eq!(
         names,
         [
-            "support-assistant-fa78ff25-chat",
-            "support-assistant-fa78ff25-documents",
-            "support-assistant-fa78ff25-batch",
-            "support-assistant-fa78ff25",
+            "support-assistant-fa78ff25-chat-1",
+            "support-assistant-fa78ff25-documents-1",
+            "support-assistant-fa78ff25-batch-1",
+            "support-assistant-fa78ff25-1",
         ]
     );
     let plan = |job: &Value| -> Plan {
@@ -203,17 +209,35 @@ fn the_job_that_proves_all_classes_together() {
     }
 }
 
-/// The longest names that the record takes still make a Job, and the names of
-/// its pods, that Kubernetes takes.
+/// Each try of a Job has a name of its own, so that the one before it stays
+/// with what it cost. The longest names that the record takes still make a
+/// Job, and the names of its pods, that Kubernetes takes.
 #[test]
 fn the_name_of_a_job_fits() {
     let record = record(both);
     let mut model = record.platforms[&lab()].models[1].clone();
     model.name = Name::new("m".repeat(NAME_MAX)).unwrap();
     let class = Name::new("c".repeat(CLASS_NAME_MAX)).unwrap();
-    let name = proof_name(&model, &model.versions[0], Some(&class));
-    assert_eq!(name.len(), NAME_MAX + ID_LEN + CLASS_NAME_MAX + 2);
+    let name = proof_name(&model, &model.versions[0], Some(&class), TRIES);
+    assert_eq!(name.len(), NAME_MAX + ID_LEN + CLASS_NAME_MAX + 4);
     assert!(name.len() <= 63, "{name}");
+    let all = proof_name(&model, &model.versions[0], None, TRIES);
+    assert!(name.ends_with(&format!("-{class}-{TRIES}")) && all.ends_with(&format!("-{TRIES}")));
+
+    let record = self::record(both);
+    let mut names = Vec::new();
+    for nth in 1..=TRIES {
+        for job in jobs_at(&record, 0, nth).unwrap() {
+            names.push(job["metadata"]["name"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(names.len(), 12);
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 12);
+    for nth in [0, TRIES + 1] {
+        assert!(jobs_at(&record, 0, nth).is_err());
+    }
 }
 
 /// Where the charter names no class of volumes, the pod fetches the tokenizer
@@ -774,6 +798,11 @@ fn the_guard_admits_the_proof_of_a_version_that_is_proven() {
             assert_eq!(refusals(&policy, "UPDATE", &stored), none);
             assert_eq!(refusals(&policy, "DELETE", &job), none);
         }
+        for nth in 1..=TRIES {
+            for job in jobs_at(&placed, 0, nth).unwrap() {
+                assert_eq!(refusals(&policy, "CREATE", &as_stored(job)), none);
+            }
+        }
     }
     let own = |source: &'static str| {
         let placed = record(move |p, _| {
@@ -852,7 +881,28 @@ fn the_guard_refuses_every_other_job() {
         // The version that serves, and the version of another model.
         (
             "/metadata/name".into(),
-            json!("support-assistant-5e4673b0-chat"),
+            json!("support-assistant-5e4673b0-chat-1"),
+            VERSION_RULE,
+        ),
+        // A name without its try, and tries that no proof has.
+        (
+            "/metadata/name".into(),
+            json!("support-assistant-fa78ff25-chat"),
+            VERSION_RULE,
+        ),
+        (
+            "/metadata/name".into(),
+            json!("support-assistant-fa78ff25"),
+            VERSION_RULE,
+        ),
+        (
+            "/metadata/name".into(),
+            json!("support-assistant-fa78ff25-chat-0"),
+            VERSION_RULE,
+        ),
+        (
+            "/metadata/name".into(),
+            json!(format!("support-assistant-fa78ff25-chat-{}", TRIES + 1)),
             VERSION_RULE,
         ),
         (
@@ -1430,7 +1480,7 @@ fn the_guard_lets_the_keeper_delete_a_proof_alone() {
     let placed = record(both);
     let policy = object(&rendered(&placed), PROOF, "ValidatingAdmissionPolicy");
     let mut old = jobs_of(&placed, 0).remove(0);
-    old["metadata"]["name"] = json!("support-assistant-00000000-chat");
+    old["metadata"]["name"] = json!("support-assistant-00000000-chat-1");
     assert_eq!(refusals(&policy, "DELETE", &old), Vec::<String>::new());
     old["metadata"]["labels"]["tenir.dev/job"] = json!("other");
     assert_eq!(
@@ -1439,107 +1489,286 @@ fn the_guard_lets_the_keeper_delete_a_proof_alone() {
     );
 }
 
-/// What the load generator's container runs, with a stand-in for Python.
+/// What the load generator's container runs: its shell and its Python as they
+/// are, with a stand-in for the module inference_perf.
 #[cfg(unix)]
 mod generator {
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
-    use std::path::Path;
+    use std::os::unix::process::CommandExt as _;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use super::{GO, POD, both, containers, jobs_of, record};
+    use serde_json::{Value, json};
+    use tenir_packs::render::model_proof::NOT_READY;
 
-    /// Starts the command that the Job has, in `work` in place of its folder.
-    /// The stand-in ends as the configuration's text says.
-    fn started(work: &Path) -> Child {
+    use super::{GO, both, containers, jobs_of, record};
+
+    /// Makes prompts for as long as its configuration says, may die of it, and
+    /// then sends. It writes down when it was ready and when it began.
+    const INFERENCE_PERF: &str = r#"
+import json, sys, time
+
+
+def note(what):
+    with open(config + what, "w") as file:
+        file.write(str(time.time()))
+
+
+class InferencePerfRunner:
+    def run(self):
+        note(".began")
+        time.sleep(told["sends"])
+
+
+def main_cli():
+    global config, told
+    assert sys.argv[1] == "--config_file"
+    config = sys.argv[2]
+    with open(config) as file:
+        told = json.load(file)
+    note(".started")
+    time.sleep(told["ready"])
+    if "dies" in told:
+        note(".ready")
+        sys.exit(told["dies"])
+    runner = InferencePerfRunner()
+    note(".ready")
+    runner.run()
+"#;
+
+    /// The first Python that knows the options of the command, which 3.11 was
+    /// the first to do. CI has one, so there a test never passes without it.
+    fn python() -> Option<PathBuf> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let found = std::env::split_paths(&path)
+            .map(|folder| folder.join("python3"))
+            .find(|python| {
+                let mut run = Command::new(python);
+                let run = run.args(["-P", "-c", ""]).stderr(Stdio::null()).status();
+                run.is_ok_and(|status| status.success())
+            });
+        if found.is_none() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "this test needs python3, of 3.11 or later, and CI has none"
+            );
+            eprintln!("skipped: there is no python3 of 3.11 or later");
+        }
+        found
+    }
+
+    /// The load generator's container, in a folder of its own.
+    struct Container {
+        work: tempfile::TempDir,
+        python: PathBuf,
+        shell: Child,
+    }
+
+    impl Container {
+        fn new() -> Option<Self> {
+            let python = python()?;
+            let work = tempfile::tempdir().unwrap();
+            let module = work.path().join("modules/inference_perf");
+            fs::create_dir_all(&module).unwrap();
+            fs::write(module.join("__init__.py"), "").unwrap();
+            fs::write(module.join("main.py"), INFERENCE_PERF).unwrap();
+            let shell = started(work.path(), &python);
+            Some(Self {
+                work,
+                python,
+                shell,
+            })
+        }
+
+        /// Ends all that runs in it at once, as the kernel does when its
+        /// memory is full, and starts it again as the kubelet does.
+        fn is_killed_and_starts_again(&mut self) {
+            self.end();
+            self.shell = started(self.work.path(), &self.python);
+        }
+
+        fn end(&mut self) {
+            let group = format!("-{}", self.shell.id());
+            let kill = Command::new("kill").args(["-9", "--", &group]).status();
+            assert!(kill.unwrap().success());
+            self.shell.wait().unwrap();
+        }
+
+        /// Tells it to send these classes at once, which have so many seconds
+        /// to be ready.
+        fn stage(&self, n: usize, seconds: u64, classes: &[(&str, Value)]) {
+            let folder = self.work.path().join(n.to_string());
+            fs::create_dir(&folder).unwrap();
+            for (name, told) in classes {
+                fs::write(folder.join(format!("{name}.json")), told.to_string()).unwrap();
+            }
+            let part = folder.join("part");
+            fs::write(&part, seconds.to_string()).unwrap();
+            fs::rename(part, folder.join(GO)).unwrap();
+        }
+
+        /// What a file of the shared folder says, once it is there.
+        fn says(&self, file: &str) -> String {
+            let began = Instant::now();
+            let file = self.work.path().join(file);
+            loop {
+                match fs::read_to_string(&file) {
+                    Ok(text) if !text.is_empty() => return text.trim().to_owned(),
+                    _ => {}
+                }
+                assert!(
+                    began.elapsed() < Duration::from_secs(60),
+                    "no {}",
+                    file.display()
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        fn time(&self, file: &str) -> f64 {
+            self.says(file).parse().unwrap()
+        }
+
+        fn has(&self, file: &str) -> bool {
+            self.work.path().join(file).exists()
+        }
+    }
+
+    impl Drop for Container {
+        fn drop(&mut self) {
+            if self.shell.try_wait().is_ok_and(|ended| ended.is_none()) {
+                self.end();
+            }
+        }
+    }
+
+    /// Runs the command that the Job has, in `work` in place of its folder.
+    fn started(work: &Path, python: &Path) -> Child {
         let job = jobs_of(&record(both), 0).remove(0);
-        assert!(job.pointer(POD).is_some());
         let load = containers(&job).find(|c| c["name"] == "load").unwrap();
-        let command: Vec<&str> = load["command"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c.as_str().unwrap())
-            .collect();
-        let bin = work.join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        let python = "#!/bin/sh\n[ \"$1 $2 $4\" = \"-P -c --config_file\" ] || exit 99\necho \"$3\" | grep -q '^main.main_cli()$' || exit 98\necho ran >> \"$5.ran\"\nexit \"$(cat \"$5\")\"\n";
-        fs::write(bin.join("python"), python).unwrap();
-        fs::set_permissions(bin.join("python"), fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:/usr/bin:/bin", bin.display());
-        let (program, args) = command.split_first().unwrap();
-        let args = args.iter().map(|arg| match *arg {
+        let command = load["command"].as_array().unwrap();
+        let mut command = command.iter().map(|arg| match arg.as_str().unwrap() {
             "/proof" => work.as_os_str(),
             arg => arg.as_ref(),
         });
-        Command::new(program)
-            .args(args)
-            .env("PATH", path)
+        let bin = work.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let run = format!("#!/bin/sh\nexec '{}' \"$@\"\n", python.display());
+        fs::write(bin.join("python"), run).unwrap();
+        fs::set_permissions(bin.join("python"), fs::Permissions::from_mode(0o755)).unwrap();
+        Command::new(command.next().unwrap())
+            .args(command)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("PYTHONPATH", work.join("modules"))
             .stdin(Stdio::null())
+            .process_group(0)
             .spawn()
             .unwrap()
     }
 
-    fn wait_for(file: &Path) -> String {
-        let began = Instant::now();
-        loop {
-            if let Ok(text) = fs::read_to_string(file) {
-                return text.trim().to_owned();
-            }
-            assert!(
-                began.elapsed() < Duration::from_secs(60),
-                "no {}",
-                file.display()
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    fn stage(work: &Path, n: usize, configs: &[(&str, &str)]) {
-        let folder = work.join(n.to_string());
-        fs::create_dir(&folder).unwrap();
-        for (name, status) in configs {
-            fs::write(folder.join(format!("{name}.json")), status).unwrap();
-        }
-        fs::write(folder.join(GO), "").unwrap();
-    }
+    /// The seconds that a process has to be ready where that is not what is
+    /// tested.
+    const LONG: u64 = 600;
 
     /// It sends one stage after the other, each class in a process of its
     /// own, and leaves what each ended with. It stops when it is told to.
     #[test]
     fn each_stage_runs_once_it_is_there() {
-        let work = tempfile::tempdir().unwrap();
-        let mut child = started(work.path());
-        stage(work.path(), 1, &[("chat", "0"), ("documents", "3")]);
-        assert_eq!(wait_for(&work.path().join("1/chat.exit")), "0");
-        assert_eq!(wait_for(&work.path().join("1/documents.exit")), "3");
+        let Some(mut container) = Container::new() else {
+            return;
+        };
+        let sends = json!({ "ready": 0, "sends": 0 });
+        container.stage(1, LONG, &[("chat", sends.clone())]);
+        assert_eq!(container.says("1/chat.exit"), "0");
         // A class may be called as a file of the proof's is.
-        stage(work.path(), 2, &[("go", "0"), ("begun", "0")]);
-        assert_eq!(wait_for(&work.path().join("2/go.exit")), "0");
-        assert_eq!(wait_for(&work.path().join("2/begun.exit")), "0");
-        assert_eq!(wait_for(&work.path().join("1/chat.json.ran")), "ran");
+        container.stage(2, LONG, &[("go", sends.clone()), ("begun", sends)]);
+        assert_eq!(container.says("2/go.exit"), "0");
+        assert_eq!(container.says("2/begun.exit"), "0");
 
         let told = Instant::now();
-        let kill = Command::new("kill").arg(child.id().to_string()).status();
-        assert!(kill.unwrap().success());
-        assert_eq!(child.wait().unwrap().code(), Some(143));
+        let pid = container.shell.id().to_string();
+        assert!(Command::new("kill").arg(pid).status().unwrap().success());
+        assert_eq!(container.shell.wait().unwrap().code(), Some(143));
         assert!(told.elapsed() < Duration::from_secs(20));
     }
 
+    /// A class with short prompts is ready long before one with long ones,
+    /// and waits for it: they are sent together.
+    #[test]
+    fn classes_that_are_ready_at_different_times_begin_together() {
+        let Some(container) = Container::new() else {
+            return;
+        };
+        let soon = json!({ "ready": 0, "sends": 0 });
+        let later = json!({ "ready": 2, "sends": 0 });
+        container.stage(1, LONG, &[("chat", soon), ("documents", later)]);
+        for class in ["chat", "documents"] {
+            assert_eq!(container.says(&format!("1/{class}.exit")), "0");
+            assert!(container.has(&format!("1/{class}.made")));
+        }
+        let ready = container.time("1/documents.json.ready");
+        assert!(ready - container.time("1/chat.json.ready") > 1.0);
+        assert!(container.time("1/chat.json.began") >= ready);
+        assert!(container.time("1/documents.json.began") >= ready);
+    }
+
+    /// One that dies while it makes its prompts holds up nobody.
+    #[test]
+    fn a_class_that_dies_holds_up_no_other() {
+        let Some(container) = Container::new() else {
+            return;
+        };
+        let sends = json!({ "ready": 0, "sends": 0 });
+        let dies = json!({ "ready": 1, "sends": 0, "dies": 3 });
+        container.stage(1, LONG, &[("chat", sends), ("batch", dies)]);
+        assert_eq!(container.says("1/chat.exit"), "0");
+        assert_eq!(container.says("1/batch.exit"), "3");
+        assert!(!container.has("1/batch.json.began"));
+        assert!(!container.has("1/batch.made"));
+    }
+
+    /// One that is never ready is ended when its time is over, and the others
+    /// begin then.
+    #[test]
+    fn a_class_that_is_never_ready_holds_up_no_other_for_long() {
+        let Some(container) = Container::new() else {
+            return;
+        };
+        let sends = json!({ "ready": 0, "sends": 0 });
+        let never = json!({ "ready": 3_000, "sends": 0 });
+        container.stage(1, 8, &[("chat", sends), ("batch", never)]);
+        assert_eq!(container.says("1/batch.exit"), NOT_READY.to_string());
+        assert_eq!(container.says("1/chat.exit"), "0");
+        let waited = container.time("1/chat.json.began") - container.time("1/batch.json.started");
+        assert!(waited > 4.0, "{waited}");
+        assert!(!container.has("1/batch.json.began"));
+        // The time is for getting ready, and not for sending.
+        let long = json!({ "ready": 0, "sends": 6 });
+        container.stage(2, 5, &[("chat", long)]);
+        assert_eq!(container.says("2/chat.exit"), "0");
+    }
+
     /// A container that was killed in the middle of a stage says so of what
-    /// it was running, and sends nothing twice.
+    /// it was running, sends nothing twice, and goes on with the next one.
     #[test]
     fn a_stage_that_was_cut_short_is_not_run_again() {
-        let work = tempfile::tempdir().unwrap();
-        stage(work.path(), 1, &[("chat", "0"), ("documents", "0")]);
-        fs::create_dir(work.path().join("1/_begun")).unwrap();
-        fs::write(work.path().join("1/documents.exit"), "0\n").unwrap();
-        let mut child = started(work.path());
-        assert_eq!(wait_for(&work.path().join("1/chat.exit")), "137");
-        assert_eq!(wait_for(&work.path().join("1/documents.exit")), "0");
-        assert!(!work.path().join("1/chat.json.ran").exists());
-        child.kill().unwrap();
-        child.wait().unwrap();
+        let Some(mut container) = Container::new() else {
+            return;
+        };
+        let sends = json!({ "ready": 0, "sends": 0 });
+        let long = json!({ "ready": 0, "sends": 3_000 });
+        container.stage(1, LONG, &[("chat", long), ("documents", sends.clone())]);
+        assert_eq!(container.says("1/documents.exit"), "0");
+        let began = container.says("1/chat.json.began");
+        assert!(!container.has("1/chat.exit"));
+        container.is_killed_and_starts_again();
+        assert_eq!(container.says("1/chat.exit"), "137");
+        assert_eq!(container.says("1/documents.exit"), "0");
+        assert_eq!(container.says("1/chat.json.began"), began);
+        container.stage(2, LONG, &[("chat", sends)]);
+        assert_eq!(container.says("2/chat.exit"), "0");
+        assert_eq!(container.says("1/chat.json.began"), began);
     }
 }

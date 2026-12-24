@@ -101,7 +101,7 @@ The keeper may delete only a fetch's Job. The policy is applied in a sync wave b
 
 Before a caller reaches a version of a model, the keeper starts Jobs that call it through the models' door. The Role `tenir-keeper-proof` lets it, and a policy of its own, `tenir-keeper-proof-<team>`, judges every Job of the keeper's there but a fetch, which the policy above judges. It admits the proof of a version that the record places as `proving`, and no other Job:
 
-- under the names that Tenir gives the proofs of that version, calling that version;
+- under the names that Tenir gives the proofs of that version, three tries of each, calling that version;
 - one container of Tenir's own image, the load generator beside it with Tenir's own command and environment, and, for a model whose files are in no volume, KServe's fetcher for the small files and not the weights;
 - the account `tenir-proof`, with no token for Kubernetes. The one token in the pod is for the door's audience, and Tenir's container alone mounts it. It hands the token to the load generator, which reaches DNS and the door and nothing else;
 - the volume of the model's files, by that version's folder, to read;

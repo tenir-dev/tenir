@@ -324,6 +324,15 @@ fn the_time_for_making_prompts_counts() {
     let together = plans(THREE).unwrap().remove(3);
     let tokens: u64 = together.at(0).map(|(_, s)| s.tokens).sum();
     assert!(together.stage_most_seconds(0) >= tokens / 10_000);
+    // That is the time in which its processes have to be ready, and what is
+    // left of the stage's is for sending.
+    assert!(together.ready_within(0) >= tokens / 10_000);
+    let sent = together
+        .at(0)
+        .map(|(_, stage)| stage.seconds)
+        .max()
+        .unwrap();
+    assert!(together.stage_most_seconds(0) >= together.ready_within(0) + sent);
 }
 
 /// A class that promises nothing and cannot be sent is left out, with the
@@ -358,6 +367,35 @@ fn a_class_that_promises_nothing_stops_no_proof() {
     let all = Plan::all(&placed, &placed.versions[0], &traffic, 1).unwrap();
     assert_eq!(all.last().unwrap().classes.len(), CLASSES_MOST);
     assert_eq!(all.len(), CLASSES_MOST + 1);
+}
+
+/// One conversation that is larger than the load generator's memory would end
+/// it, and take what the other classes measured with it.
+#[test]
+fn a_conversation_that_does_not_fit_is_not_sent() {
+    let shape = "shape: { prompt: 200000, sharedPrefix: 1000, output: 10, turns: 100, gap: 1s }";
+    let slo = "slo: { ttft: 1s, tpot: 10ms, goodput: 99% }";
+    let why = plans(&format!("{{ talk: {{ {shape}, {slo} }} }}")).unwrap_err();
+    assert!(
+        why.starts_with("one conversation of the class talk takes ")
+            && why.contains(" MB of the load generator's memory, and it has "),
+        "{why}"
+    );
+    let chat = "chat: { shape: { prompt: 500, output: 50 }, slo: { ttft: 1s, tpot: 100ms, goodput: 99% } }";
+    let (placed, traffic) = model(&format!(
+        "{{ {chat}, talk: {{ {shape}, sheddable: true }} }}"
+    ));
+    let left = left_out(&placed, &traffic).unwrap();
+    assert_eq!(left.len(), 1);
+    assert!(
+        left[0]
+            .why
+            .starts_with("one conversation of the class talk takes "),
+        "{}",
+        left[0].why
+    );
+    let all = Plan::all(&placed, &placed.versions[0], &traffic, 1).unwrap();
+    assert!(all.iter().all(|plan| plan.classes.len() == 1));
 }
 
 /// What cannot be proven says why, and what somebody can do about it.

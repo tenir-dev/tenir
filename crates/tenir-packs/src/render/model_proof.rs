@@ -79,7 +79,17 @@ pub const CA_FILE: &str = "ca.pem";
 /// there. No class can have its name, or the name of the folder that says that
 /// the stage was begun: a name has no `_`. The other files of a stage have a
 /// class's name and an ending, and the folder of its report the name alone.
+///
+/// It holds the number of seconds within which the processes of the stage
+/// have to be ready ([`Plan::ready_within`]).
 pub const GO: &str = "_go";
+
+/// The exit status of a process that was not ready in that time: the signal of
+/// its own clock ended it, as the shell says it.
+pub const NOT_READY: i32 = 128 + 14;
+
+/// How many times each Job of a proof is started, when it has no result.
+pub const TRIES: u32 = 3;
 
 /// The exit status of a proof without a result: the load generator failed, or
 /// the door was never reached. It says nothing of the model.
@@ -121,11 +131,16 @@ done
 /// made theirs, or have ended. Long prompts take minutes, and it has no
 /// setting for when to begin. Without this, a class with short ones would be
 /// done before one with long ones begins, and they would not be sent
-/// together.
-const AT_ONCE: &str = r#"import glob, os, sys, time
-from inference_perf import main
+/// together. A process that is not ready in the time that [`GO`] says is ended
+/// by its own clock, whatever it is doing, and holds up nobody.
+const AT_ONCE: &str = r#"import glob, os, signal, sys, time
 
 config = sys.argv[-1]
+with open(os.path.join(os.path.dirname(config), "_go")) as go:
+    signal.alarm(int(go.read()))
+
+from inference_perf import main
+
 run = main.InferencePerfRunner.run
 
 
@@ -135,6 +150,7 @@ def ready(config):
 
 
 def at_once(self):
+    signal.alarm(0)
     open(config.removesuffix(".json") + ".made", "w").close()
     while not all(map(ready, glob.glob(os.path.dirname(config) + "/*.json"))):
         time.sleep(0.1)
@@ -199,12 +215,19 @@ pub fn proof_guard(team: &Name) -> String {
 }
 
 /// The name of the Job that proves one class of a version, or all of them
-/// together.
-pub fn proof_name(model: &PlacedModel, version: &ModelVersion, class: Option<&Name>) -> String {
+/// together. The number of its try, from 1 to [`TRIES`], is its last part: a
+/// Job without a result keeps its name, and what it cost, until the proof is
+/// in the record.
+pub fn proof_name(
+    model: &PlacedModel,
+    version: &ModelVersion,
+    class: Option<&Name>,
+    nth: u32,
+) -> String {
     let version = version_name(model, version);
     match class {
-        Some(class) => format!("{version}-{class}"),
-        None => version,
+        Some(class) => format!("{version}-{class}-{nth}"),
+        None => format!("{version}-{nth}"),
     }
 }
 
@@ -251,6 +274,8 @@ pub struct Proof<'a> {
     pub charter: &'a Charter,
     /// What it sends.
     pub plan: &'a Plan,
+    /// Which try of it this is, from 1 to [`TRIES`].
+    pub nth: u32,
     pub images: &'a Images,
     /// The certificate of the authority that signs the door's, in PEM, from
     /// the ConfigMap [`super::model_door::CA_CONFIG_MAP`].
@@ -338,7 +363,7 @@ fn generator_command() -> [&'static str; 6] {
 /// time is the Job's: a pod that replaces another has only what is left of
 /// it, and Kubernetes ends the Job when that is over, without a word from the
 /// pod. Whoever started the Job then keeps what it cost, as of one that ends
-/// with [`PROOF_NO_RESULT`], and starts a new one, which has the whole time
+/// with [`PROOF_NO_RESULT`], and starts its next try, which has the whole time
 /// again.
 pub fn proof_job(proof: &Proof<'_>) -> Result<Job, String> {
     let Proof {
@@ -346,9 +371,15 @@ pub fn proof_job(proof: &Proof<'_>) -> Result<Job, String> {
         version,
         charter,
         plan,
+        nth,
         images,
         door_ca,
     } = proof;
+    if !(1..=TRIES).contains(nth) {
+        return Err(format!(
+            "a Job of a proof is tried {TRIES} times, and this would be its try {nth}"
+        ));
+    }
     let labels = json!({
         "app.kubernetes.io/managed-by": "tenir",
         "tenir.dev/team": model.team.as_str(),
@@ -402,7 +433,7 @@ pub fn proof_job(proof: &Proof<'_>) -> Result<Job, String> {
         "apiVersion": "batch/v1",
         "kind": "Job",
         "metadata": {
-            "name": proof_name(model, version, plan.alone.as_ref()),
+            "name": proof_name(model, version, plan.alone.as_ref(), *nth),
             "namespace": models_namespace(&model.team),
             "labels": labels,
             "annotations": { PROOF_OF: plan.of },
@@ -667,13 +698,12 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
     // calls, and where the tokenizer is.
     let mut proofs: BTreeSet<String> = BTreeSet::new();
     for (model, version) in on.proving() {
-        let mut names = vec![proof_name(model, version, None)];
-        names.extend(
-            model
-                .classes
-                .iter()
-                .map(|class| proof_name(model, version, Some(&class.name))),
-        );
+        let classes = model.classes.iter().map(|class| Some(&class.name));
+        let names: Vec<String> = [None]
+            .into_iter()
+            .chain(classes)
+            .flat_map(|class| (1..=TRIES).map(move |nth| proof_name(model, version, class, nth)))
+            .collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let tokenizer = match tokenizer(model, version, on.fetches.charter) {
             Tokenizer::Volume(claim, folder) => {
