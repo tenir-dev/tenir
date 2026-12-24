@@ -32,8 +32,11 @@
 //!   keyboard: the suite approves in the name of `avery`, whom the charter
 //!   names as ops, whatever the gate leaves to ops, and the person of the team
 //!   is `sam`, for whom it runs `tenir declare`, `accept` and `retire`.
-//! - The keeper runs in the suite's own process, with the rights of the
-//!   keeper's account in the cluster. It stops by being dropped and starts by
+//! - The keeper runs in the suite's own process, as the keeper's account in
+//!   the cluster. It carries Tenir itself on the platform, as `tenir keeper`
+//!   does, so that Argo CD applies to that account what the record gives it
+//!   and nothing else does. Only the Deployment `tenir-keeper` is left out,
+//!   which would be a second keeper. It stops by being dropped and starts by
 //!   being made anew from the same Git host, which takes from it what the end
 //!   of its pod would: everything it held in memory.
 //! - llm-d's inference simulator stands in for the model server, on a GPU that
@@ -58,6 +61,7 @@ use tenir_keeper::Status;
 use tenir_keeper::for_models::{ClusterForModels, asked};
 use tenir_keeper::model::on_cluster::Cluster as ModelsOnCluster;
 use tenir_keeper::model::reads::ClusterReads;
+use tenir_keeper::plan::Inputs;
 use tenir_keeper::runs::ClusterRuns;
 use tenir_keeper::state::Shared;
 use tenir_packs::render::model_door::models_namespace;
@@ -68,6 +72,7 @@ use tenir_record::{Name, Snapshot};
 
 use super::common::{self, ArgoImages, SuiteKeeper, lab};
 use super::model::argo::{self, APPLICATIONS, settled};
+use super::model::heard::{Refusals, Through, is_refused};
 use super::model::watch::{Load, Trace, pods, watched};
 use super::model::words::{State, Words};
 use super::model::{self, Callers, Served, minutes};
@@ -87,6 +92,8 @@ const OPS: &str = "avery";
 const BOT: &str = "tenir[bot]";
 const CALLER: &str = "pod:support-apps/assistant";
 
+const CHARTER: &str = "charter/lab.yaml";
+
 /// The class of volumes for models' files, and where its volume is on the
 /// node (`suite/cluster/models-up.sh`).
 const CLASS: &str = "suite-checkpoints";
@@ -96,6 +103,34 @@ const FETCHES_AS: i64 = 10_001;
 
 const GPU: &str = "nvidia.com/gpu";
 const KEEPER: &str = "system:serviceaccount:tenir-system:tenir-keeper";
+
+/// What the keeper reads of what models run on, and of the models, in every
+/// namespace.
+const READS: [&str; 14] = [
+    "llminferenceservices.serving.kserve.io",
+    "llminferenceserviceconfigs.serving.kserve.io",
+    "inferenceservices.serving.kserve.io",
+    "inferencepools.inference.networking.k8s.io",
+    "inferenceobjectives.llm-d.ai",
+    "certificates.cert-manager.io",
+    "issuers.cert-manager.io",
+    "applications.argoproj.io",
+    "jobs.batch",
+    "deployments.apps",
+    "pods",
+    "persistentvolumeclaims",
+    "events",
+    "nodes",
+];
+/// What the keeper does in the namespace of a team's models to fetch files.
+const FETCHES_WITH: [(&str, &[&str]); 6] = [
+    ("create", &["jobs.batch"]),
+    ("get", &["jobs.batch"]),
+    ("list", &["jobs.batch"]),
+    ("delete", &["jobs.batch"]),
+    ("list", &["pods"]),
+    ("get", &["pods", "--subresource=log"]),
+];
 
 /// What the team promises its callers.
 const TRAFFIC: &str = "\
@@ -206,6 +241,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     suite_packs::simulated_engine(
         &std::env::var("TENIR_SUITE_ENGINE").context("TENIR_SUITE_ENGINE is not set")?,
     )?;
+    suite_packs::without_the_keeper()?;
     let packs = common::packs()?;
     let files = common::charters_at_the_cluster_registry(record_files()?)?;
     let charters = Snapshot::from_files(present(&files)).0.charters;
@@ -219,7 +255,6 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
         mirror,
         true,
     ))?;
-    model::load_tenir_image(cluster, &packs, trace)?;
 
     trace.part("Tenir, installed");
     trace.step("1-declared");
@@ -228,8 +263,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     model::again("publishing the record", || async { made.publish(cluster) }).await?;
     common::install_tenir_alone(
         cluster,
-        &common::inputs()?.keeper_image,
+        &inputs()?.keeper_image,
         ArgoImages::Installed,
+        Some(&charter_file(cluster, &files)?),
     )?;
     let mut world = World::start(cluster, trace, made).await?;
 
@@ -252,12 +288,29 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
         "the platform for models has what only agents need: {}",
         brought.join(", ")
     );
+    may(
+        cluster,
+        trace,
+        "the keeper reads what models run on",
+        || {
+            let verbs = ["get", "list"].into_iter();
+            verbs.flat_map(|verb| READS.map(|kind| vec![verb, kind, "--all-namespaces"]))
+        },
+    )?;
+    world.refusals.may_read();
     trace.say("CHECKED: the keeper put in place what models run on; every application of Argo CD, that of tasks and agents too, is applied and healthy with no model there; nothing that only agents need is on the cluster");
 
     trace.part("the files, fetched");
     trace.step("2-fetching");
     world.until(State::Fetching, minutes(10)).await?;
     let fetch = world.one_fetch()?;
+    let namespace = models_namespace(&Name::new(TEAM)?);
+    may(cluster, trace, "the keeper fetches models' files", || {
+        FETCHES_WITH.iter().map(|(verb, what)| {
+            let within = ["--namespace", &namespace];
+            [&[*verb], *what, &within[..]].concat()
+        })
+    })?;
     no_gpu_is_held(cluster, trace)?;
     world.starts_again().await?;
     world.tick().await?;
@@ -285,7 +338,15 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     let head = world.head()?;
     let version = world.placed()?.versions[0].id.clone();
     let served = Served::in_record(&world.bare, &packs, TEAM, MODEL, Some(&version))?;
-    model::ready(cluster, &served).map_err(anyhow::Error::msg)?;
+    // The team was told that the server is ready: its pods have to be.
+    if let Err(why) = model::ready(cluster, &served) {
+        trace.say(format!("TOO EARLY: the team was told so, and {why}"));
+        world.too_early = Some(why);
+        wait_until("the model's server is ready", minutes(5), || async {
+            Ok(model::ready(cluster, &served))
+        })
+        .await?;
+    }
     settled(cluster, &head, &APPLICATIONS, minutes(5)).await?;
     let held = gpus_held(&all_pods(cluster)?);
     ensure!(held == 1, "the model holds {held} GPUs, and is to hold one");
@@ -363,7 +424,6 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
 /// The record before anything is declared: the charter of `model-served`,
 /// with a class of volumes that Tenir may fetch models' files into.
 fn record_files() -> anyhow::Result<Files> {
-    const CHARTER: &str = "charter/lab.yaml";
     let mut files = common::model_served_files()?;
     files.retain(|path, _| !path.starts_with("workloads/"));
     let charter = files
@@ -457,6 +517,10 @@ struct World<'c> {
     fetches: BTreeSet<String>,
     /// What Argo CD held against its applications on the way.
     errors: BTreeSet<String>,
+    /// What the cluster refused the keeper.
+    refusals: Refusals,
+    /// What was not ready yet when the team was told that the server is.
+    too_early: Option<String>,
 }
 
 impl<'c> World<'c> {
@@ -472,7 +536,8 @@ impl<'c> World<'c> {
         let bare = host.repository().to_owned();
         let traffic = cluster.work.join("model-first").join("traffic.yaml");
         trace.write("traffic.yaml", TRAFFIC);
-        let keeper = keeper_on(cluster, reader, &writer, host)?;
+        let refusals = Refusals::default();
+        let keeper = keeper_on(cluster, reader, &writer, host, &refusals)?;
         let shared = Shared::new("lab");
         let url = endpoints(shared.clone(), runs(reader, &writer)).await?;
         Ok(World {
@@ -490,6 +555,8 @@ impl<'c> World<'c> {
             opened: Vec::new(),
             fetches: BTreeSet::new(),
             errors: BTreeSet::new(),
+            refusals,
+            too_early: None,
         })
     }
 
@@ -497,7 +564,13 @@ impl<'c> World<'c> {
     /// its own, nor what it answers `tenir status` with.
     async fn starts_again(&mut self) -> anyhow::Result<()> {
         let host = LocalHost::open(self.dir.path(), BOT, record::identity(), record::gate())?;
-        self.keeper = keeper_on(self.cluster, self.reader, &self.writer, host)?;
+        self.keeper = keeper_on(
+            self.cluster,
+            self.reader,
+            &self.writer,
+            host,
+            &self.refusals,
+        )?;
         self.shared = Shared::new("lab");
         self.url = endpoints(self.shared.clone(), runs(self.reader, &self.writer)).await?;
         self.trace.say("the keeper stopped and started again");
@@ -528,7 +601,8 @@ impl<'c> World<'c> {
         because(&said, &workload)
     }
 
-    /// One tick of the keeper, and what the team reads after it.
+    /// One tick of the keeper, and what the team reads after it. Fails at once
+    /// when the keeper may not do something, or could not read it.
     async fn tick(&mut self) -> anyhow::Result<()> {
         let (status, pause) = tick_once(&self.keeper, self.cluster, OPS)
             .await
@@ -543,6 +617,24 @@ impl<'c> World<'c> {
         if let Some(line) = self.status(MODEL).and_then(|line| self.words.hear(&line)) {
             self.trace.say(format!("STATUS: {line}"));
         }
+        // What the keeper is at, whatever it is, and what failed.
+        let (at, failed) = match &status {
+            Status::Failed { error } => (error.clone(), is_refused(error)),
+            other => {
+                let other = format!("{other:?}");
+                let forbidden = other.to_lowercase().contains("forbidden");
+                (other, forbidden)
+            }
+        };
+        ensure!(!failed, "the keeper says: {at}");
+        if let Some(refused) = self.refusals.first() {
+            bail!("the cluster refuses the keeper: {refused}");
+        }
+        ensure!(
+            !is_refused(self.words.now()),
+            "the team reads: {}",
+            self.words.now()
+        );
         self.fetches.extend(fetches(self.cluster)?.into_keys());
         for error in argo::errors(self.cluster).unwrap_or_default() {
             if self.errors.insert(error.clone()) {
@@ -812,6 +904,11 @@ impl<'c> World<'c> {
         if self.fetches.len() != 1 {
             wrong.push(format!("{} fetches were started", self.fetches.len()));
         }
+        if let Some(why) = &self.too_early {
+            wrong.push(format!(
+                "the team was told that the server is ready, and {why}"
+            ));
+        }
         if !wrong.is_empty() {
             bail!("{}", wrong.join("; "));
         }
@@ -835,11 +932,22 @@ fn keeper_on<'c>(
     reader: &'static Reader,
     writer: &Writer,
     host: LocalHost,
+    refusals: &Refusals,
 ) -> anyhow::Result<SuiteKeeper<'static, 'c>> {
-    let keeper = common::keeper_on(cluster, reader, host, common::inputs()?)?;
-    let for_models = ClusterForModels {
-        reader: reader.clone(),
-        asked: asked(&keeper.packs, "argocd"),
+    let keeper = common::keeper_on(cluster, reader, host, inputs()?)?;
+    let for_models = Through {
+        asks: ClusterForModels {
+            reader: reader.clone(),
+            asked: asked(&keeper.packs, "argocd"),
+        },
+        refusals: refusals.clone(),
+    };
+    let on_cluster = Through {
+        asks: ModelsOnCluster {
+            reader: reader.clone(),
+            writer: writer.clone(),
+        },
+        refusals: refusals.clone(),
     };
     Ok(keeper
         .with_checkpoints(Arc::new(ClusterReads {
@@ -847,10 +955,53 @@ fn keeper_on<'c>(
             namespace: "tenir-system".to_owned(),
         }))
         .with_for_models(Arc::new(for_models))
-        .with_models_on(Arc::new(ModelsOnCluster {
-            reader: reader.clone(),
-            writer: writer.clone(),
-        })))
+        .with_models_on(Arc::new(on_cluster)))
+}
+
+/// What `tenir keeper` starts with: it carries Tenir itself, whose rights
+/// the record then holds and Argo CD applies.
+fn inputs() -> anyhow::Result<Inputs> {
+    Ok(Inputs {
+        also: vec!["tenir".into()],
+        ..common::inputs()?
+    })
+}
+
+/// The record's charter as a file, for `tenir install`.
+fn charter_file(cluster: &Cluster, files: &Files) -> anyhow::Result<PathBuf> {
+    let charter = files.get(CHARTER).and_then(Option::as_ref);
+    let at = cluster.work.join("model-first").join("charter.yaml");
+    std::fs::write(&at, charter.context("the record has no charter")?)?;
+    Ok(at)
+}
+
+/// Asks the cluster whether the keeper's account may do each of `asks`, as
+/// `kubectl auth can-i` takes them. The scenario itself gives it no right.
+fn may<'a, I: Iterator<Item = Vec<&'a str>>>(
+    cluster: &Cluster,
+    trace: &Trace,
+    what_for: &str,
+    asks: impl Fn() -> I,
+) -> anyhow::Result<()> {
+    let as_keeper = format!("--as={KEEPER}");
+    let mut not = Vec::new();
+    for ask in asks() {
+        let said = cluster.kubectl(&[&["auth", "can-i"], &ask[..], &[&as_keeper]].concat());
+        // For a no, kubectl fails.
+        if !said.as_ref().is_ok_and(|said| said.trim() == "yes") {
+            not.push(format!("{}: {}", ask.join(" "), told(&said)));
+        }
+    }
+    ensure!(
+        not.is_empty(),
+        "{KEEPER} has not every right with which {what_for}: {}",
+        not.join("; ")
+    );
+    trace.say(format!(
+        "CHECKED: the cluster gives the keeper's account the {} rights with which {what_for}",
+        asks().count()
+    ));
+    Ok(())
 }
 
 fn runs(reader: &Reader, writer: &Writer) -> ClusterRuns {

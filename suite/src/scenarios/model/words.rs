@@ -25,6 +25,10 @@ pub enum State {
     Gone,
 }
 
+/// The model waits for another change of Tenir's, while what models run on is
+/// put in place or once it is there.
+const AFTER_ANOTHER: &str = "accepted: Tenir places it on lab after *";
+
 /// Each state with the sentence that has to be read of it, then others that
 /// may be read of it too: a moment before, or for a reason that they give. A
 /// `*` stands for what differs from run to run.
@@ -37,7 +41,11 @@ const WORDS: [(State, &str, &[&str]); 10] = [
     (
         State::PlatformFirst,
         "accepted: Tenir first puts in place what models run on (*)*",
-        &["accepted: Tenir places it on lab once what models run on is there"],
+        &[
+            // What the record alone tells, before the keeper has looked.
+            "accepted: Tenir first puts in place on lab what models run on, of which * is still missing",
+            AFTER_ANOTHER,
+        ],
     ),
     (
         State::Placing,
@@ -45,6 +53,7 @@ const WORDS: [(State, &str, &[&str]); 10] = [
         &[
             "accepted: Tenir is placing it on lab",
             "accepted: Tenir is reading the model's files",
+            AFTER_ANOTHER,
         ],
     ),
     (
@@ -54,7 +63,7 @@ const WORDS: [(State, &str, &[&str]); 10] = [
             // What the record alone tells, before the keeper has looked.
             "placed on lab: its files are being fetched",
             "placed on lab: Tenir reads the list of its files, and then fetches them",
-            "placed on lab: the fetch of its files starts once the cluster lets Tenir start it",
+            "placed on lab: the fetch of its files starts once Argo CD has applied Tenir's right to start it. If that takes longer than *, something is wrong, and what ops look at is said here",
             "placed on lab: the fetch of its files cannot start yet: *",
         ],
     ),
@@ -66,7 +75,10 @@ const WORDS: [(State, &str, &[&str]); 10] = [
     (
         State::FilesThere,
         "placed on lab: its files are there, and Tenir starts its server in #*",
-        &["placed on lab: its files are there, and its server starts next"],
+        &[
+            "placed on lab: its files are there, and its server starts next",
+            "placed on lab: its files are there, and Tenir starts its server after *",
+        ],
     ),
     (
         State::ServerStarts,
@@ -78,7 +90,7 @@ const WORDS: [(State, &str, &[&str]); 10] = [
     ),
     (
         State::BeingProven,
-        "placed on lab: its server is ready, and it is being proven before anybody may call it",
+        "placed on lab: its server is ready, and nobody may call it before it is proven",
         &[],
     ),
     (
@@ -86,7 +98,8 @@ const WORDS: [(State, &str, &[&str]); 10] = [
         "no longer accepted: Tenir is taking it off lab in #*",
         &[
             "no longer accepted: Tenir is taking it off lab",
-            "no longer accepted: Tenir is taking it off lab, once the fetch of its files has stopped",
+            "no longer accepted: Tenir takes it off lab once the fetch of its files has stopped",
+            "no longer accepted: Tenir takes it off lab after *",
         ],
     ),
     (State::Gone, "its file is gone from the record", &[]),
@@ -214,20 +227,23 @@ impl Words {
 mod tests {
     use super::*;
 
-    const WHOLE_WAY: [&str; 15] = [
+    const WHOLE_WAY: [&str; 18] = [
         "Tenir is reading the model's files in #1",
         "Tenir drafted it in #1; nobody has accepted it",
-        "accepted: Tenir places it on lab once what models run on is there",
-        "accepted: Tenir first puts in place what models run on (cert-manager, KServe), in #4, which waits for its checks or for ops",
-        "accepted: Tenir first puts in place what models run on (KServe)",
-        "accepted: Tenir is placing it on lab in #6",
+        "accepted: Tenir first puts in place on lab what models run on, of which the door in front of models is still missing",
+        "accepted: Tenir first puts in place what models run on (cert-manager, KServe) after #4, which Tenir has just opened",
+        "accepted: Tenir first puts in place what models run on (cert-manager, KServe) in #4, which waits for ops (avery) to approve it",
+        "accepted: Tenir places it on lab after #4, which has just merged",
+        "accepted: Tenir is placing it on lab in #6, which waits for ops (avery) to approve it",
         "placed on lab: its files are being fetched",
+        "placed on lab: the fetch of its files starts once Argo CD has applied Tenir's right to start it. If that takes longer than 5 minutes, something is wrong, and what ops look at is said here",
         "placed on lab: the fetch of its files is starting",
         "placed on lab: its files are being fetched, 0.0 of 4.0 GB so far",
         "placed on lab: its files are being fetched, 3.1 of 4.0 GB so far",
+        "placed on lab: its files are there, and Tenir starts its server after #6, which has just merged",
         "placed on lab: its files are there, and Tenir starts its server in #7",
         "placed on lab: its files are there, and its server is starting",
-        "placed on lab: its server is ready, and it is being proven before anybody may call it",
+        "placed on lab: its server is ready, and nobody may call it before it is proven",
         "no longer accepted: Tenir is taking it off lab in #8",
         "its file is gone from the record",
     ];
@@ -246,7 +262,7 @@ mod tests {
         assert!(words.wrong().is_empty(), "{:#?}", words.wrong());
         assert!(words.reached(State::Gone));
         assert_eq!(words.told().len(), WHOLE_WAY.len());
-        assert_eq!(words.now(), WHOLE_WAY[14]);
+        assert_eq!(words.now(), WHOLE_WAY[17]);
     }
 
     #[test]
@@ -260,13 +276,13 @@ mod tests {
             panic!("one state is missing");
         };
         assert!(missing.contains("Fetching"), "{missing}");
-        assert!(!read(&without[..7]).reached(State::Fetching));
+        assert!(!read(&without[..9]).reached(State::Fetching));
     }
 
     #[test]
     fn a_step_back_and_a_sentence_that_says_nothing_are_named() {
         let mut lines = WHOLE_WAY.to_vec();
-        lines.insert(12, "placed on lab: the fetch of its files is starting");
+        lines.insert(14, "placed on lab: the fetch of its files is starting");
         lines.insert(4, "accepted: working on it");
         let wrong = read(&lines).wrong();
         assert_eq!(wrong.len(), 2, "{wrong:#?}");

@@ -10,10 +10,12 @@
 //! refusals, its priorities, the router's choice, Prometheus' view of it, and
 //! the ways around the door. [`argo`] says when Argo CD applied the record,
 //! [`watch`] keeps what a run saw, [`words`] holds what a team is told of its
-//! model to what it should read, and [`caller`] is a pod that calls.
+//! model to what it should read, [`heard`] keeps what the cluster refused the
+//! keeper, and [`caller`] is a pod that calls.
 
 pub mod argo;
 pub mod caller;
+pub mod heard;
 mod prometheus;
 pub mod watch;
 pub mod words;
@@ -296,7 +298,10 @@ fn of_agents(namespaces: &[String], kinds: &[String]) -> Vec<String> {
     namespaces.chain(kinds).cloned().collect()
 }
 
-/// Whether KServe says that each version is Ready, or what it says instead.
+/// Whether KServe says that each version is Ready and as many pods of its
+/// server as it has copies are, or what is so instead. KServe's word alone is
+/// not enough: it follows a Deployment that counts as available while one pod
+/// is missing, and with one copy that is before there is any.
 pub fn ready(cluster: &Cluster, served: &Served) -> Result<(), String> {
     for version in &served.versions {
         let text = cluster
@@ -320,8 +325,49 @@ pub fn ready(cluster: &Cluster, served: &Served) -> Result<(), String> {
         {
             return Err(format!("the conditions of {}: {conditions}", version.name));
         }
+        let selector = of_the_server(&version.name);
+        let text = cluster
+            .kubectl(&[
+                "-n",
+                &served.namespace,
+                "get",
+                "pods",
+                "-l",
+                &selector,
+                "-o",
+                "json",
+            ])
+            .map_err(|e| format!("{e:#}"))?;
+        let pods: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let ready = pods_ready(&pods);
+        if ready < version.copies {
+            return Err(format!(
+                "KServe says that {} is Ready, and {ready} of its server's {} pods are",
+                version.name, version.copies
+            ));
+        }
     }
     Ok(())
+}
+
+/// The labels of the pods of a version's server.
+fn of_the_server(version: &str) -> String {
+    format!("app.kubernetes.io/name={version},kserve.io/component=workload")
+}
+
+/// How many of the pods in a list take calls: they are Ready, and nobody
+/// deleted them.
+fn pods_ready(list: &Value) -> usize {
+    let pods = list["items"].as_array().into_iter().flatten();
+    pods.filter(|pod| {
+        let conditions = pod["status"]["conditions"].as_array();
+        pod["metadata"]["deletionTimestamp"].is_null()
+            && conditions
+                .into_iter()
+                .flatten()
+                .any(|c| c["type"] == "Ready" && c["status"] == "True")
+    })
+    .count()
 }
 
 /// Checks a version that is being proven: its proof alone is answered, at the
@@ -751,10 +797,7 @@ async fn around_the_door(
 ) -> anyhow::Result<()> {
     let mut tries = Vec::new();
     for version in &served.versions {
-        let servers = format!(
-            "app.kubernetes.io/name={},kserve.io/component=workload",
-            version.name
-        );
+        let servers = of_the_server(&version.name);
         for (pod, ip) in running(cluster, &served.namespace, &servers, version.copies)? {
             let port = model_door::POD_PORT;
             let target = format!("pod/{pod}");
@@ -838,6 +881,28 @@ fn staying(list: &Value) -> impl Iterator<Item = &Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pod_counts_once_it_is_ready_and_until_it_is_deleted() {
+        let pod = |ready: &str, deleted: Value| {
+            json!({
+                "metadata": { "deletionTimestamp": deleted },
+                "status": { "conditions": [
+                    { "type": "PodScheduled", "status": "True" },
+                    { "type": "Ready", "status": ready },
+                ] },
+            })
+        };
+        let gone = json!("2027-01-01T00:00:00Z");
+        let pods = [
+            pod("True", Value::Null),
+            pod("False", Value::Null),
+            pod("True", gone),
+            json!({ "metadata": {}, "status": { "phase": "Pending" } }),
+        ];
+        assert_eq!(pods_ready(&json!({ "items": pods })), 1);
+        assert_eq!(pods_ready(&json!({ "items": [] })), 0);
+    }
 
     #[test]
     fn the_router_counts_requests_by_priority() {

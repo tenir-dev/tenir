@@ -119,6 +119,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
         cluster,
         &common::inputs()?.keeper_image,
         ArgoImages::Installed,
+        None,
     )?;
     settled(cluster, &head, &["tenir-system"], minutes(10)).await?;
 
@@ -167,13 +168,15 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     })
     .await?;
     cluster.kubectl_with(&APPLY, Some(claim(&served.namespace).as_bytes()))?;
-    wait_until("the model reads Ready", minutes(10), || async {
-        Ok(model::ready(cluster, &served))
-    })
+    wait_until(
+        "the model reads Ready and its pods too",
+        minutes(10),
+        || async { Ok(model::ready(cluster, &served)) },
+    )
     .await?;
     settled(cluster, &head, &APPLICATIONS, minutes(5)).await?;
     trace.say(format!(
-        "CHECKED: the model reads Ready, as {}",
+        "CHECKED: the model reads Ready, and so do its server's pods, as {}",
         served.names()
     ));
 
