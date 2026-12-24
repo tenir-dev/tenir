@@ -604,7 +604,7 @@ impl<'a> OnPlatform<'a> {
 }
 
 /// Where Tenir runs: its component's `namespace`, or its pack's own.
-fn keeper_namespace<'a>(platform: &'a Platform, packs: &'a Index) -> &'a str {
+pub(super) fn keeper_namespace<'a>(platform: &'a Platform, packs: &'a Index) -> &'a str {
     let written = platform
         .components
         .iter()

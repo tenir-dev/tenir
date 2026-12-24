@@ -13,6 +13,7 @@
 //!     classes:                        # the first class matters most
 //!       - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
 //!       - { name: batch, sheddable: true }
+//!     volumeSize: 160Gi               # left out when Tenir fetches no file of it
 //!     versions:
 //!       - id: fa78ff25
 //!         source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
@@ -24,7 +25,7 @@
 //!         mtp: 1                     # left out when it is off
 //!         replicas: 2
 //!         weight: 100                # out of 100 calls, how many it answers
-//!         phase: serving             # proving, serving or leaving
+//!         phase: serving             # fetching, proving, serving or leaving
 //! ```
 //!
 //! One way of running the model is one version. Its `id` is computed from
@@ -117,6 +118,14 @@ pub struct PlacedModel {
     /// The classes of its calls and what each is promised, as they were
     /// accepted, in the order of their priority.
     pub classes: Vec<PlacedClass>,
+    /// The size of the volume that Tenir fetches the model's files into, as
+    /// the charter's GPUs gave it when the model came. A volume never gets
+    /// smaller, so it stays whatever becomes of the charter, and a version
+    /// that comes may raise it. Left out when Tenir fetches no file of the
+    /// model: the charter names no `checkpoints.storageClass`, or the files
+    /// are in a volume already. Tenir writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_size: Option<Quantity>,
     /// The versions that run: one, or two while one takes over from the
     /// other.
     pub versions: Vec<ModelVersion>,
@@ -217,6 +226,9 @@ impl KvCache {
 )]
 #[serde(rename_all = "lowercase")]
 pub enum ModelPhase {
+    /// Its files are fetched into the volume of its model. It holds no GPU
+    /// yet, and answers no caller.
+    Fetching,
     /// It runs to be measured, and answers no caller.
     Proving,
     /// It answers the model's callers.
@@ -225,13 +237,36 @@ pub enum ModelPhase {
     Leaving,
 }
 
+impl ModelPhase {
+    /// Whether the version is still to show that it can take over: its files
+    /// are fetched, or it is measured. It answers no caller either way.
+    pub fn on_trial(self) -> bool {
+        match self {
+            ModelPhase::Fetching | ModelPhase::Proving => true,
+            ModelPhase::Serving | ModelPhase::Leaving => false,
+        }
+    }
+
+    /// The word that the file holds.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelPhase::Fetching => "fetching",
+            ModelPhase::Proving => "proving",
+            ModelPhase::Serving => "serving",
+            ModelPhase::Leaving => "leaving",
+        }
+    }
+}
+
 impl PlacedModel {
     /// The entry for `accepted`, the file of `workload`, with the versions
-    /// that run.
+    /// that run and the size of the volume of their files, which
+    /// `Charter::volume_size` gives for a model that comes.
     pub fn of(
         workload: &WorkloadRef,
         accepted: &Workload,
         versions: Vec<ModelVersion>,
+        volume_size: Option<Quantity>,
     ) -> Result<Self, String> {
         let model = accepted
             .model
@@ -246,6 +281,7 @@ impl PlacedModel {
                 .ok_or_else(|| format!("{workload} has no model.name"))?,
             callers: model.callers.clone(),
             classes: classes_of(model),
+            volume_size,
             versions,
         })
     }
@@ -256,9 +292,9 @@ impl PlacedModel {
     /// in their order, which is their priority.
     ///
     /// The source is held when a version that stays has it, and no version
-    /// that is being proven has another: while a new one is proven, the one
-    /// that serves still has the old source. So a file that is put back while
-    /// its change is proven differs until that version is gone.
+    /// that is fetched or proven has another: while a new one is on trial, the
+    /// one that serves still has the old source. So a file that is put back
+    /// while its change is on trial differs until that version is gone.
     ///
     /// An empty answer is not yet "equal". The GPUs that the file allows and
     /// the lengths of its shapes are in no entry: whoever judges a placement
@@ -276,7 +312,7 @@ impl PlacedModel {
             && self
                 .versions
                 .iter()
-                .all(|v| v.phase != ModelPhase::Proving || accepted_source(v));
+                .all(|v| !v.phase.on_trial() || accepted_source(v));
         [
             ("model.source", !held),
             ("model.name", Some(&self.served_name) != model.name.as_ref()),
@@ -286,6 +322,29 @@ impl PlacedModel {
         .into_iter()
         .filter_map(|(field, differs)| differs.then_some(field))
         .collect()
+    }
+
+    /// What is wrong with the size of the volume, as far as the entry alone
+    /// can say.
+    fn volume_size_problem(&self) -> Option<&'static str> {
+        match &self.volume_size {
+            Some(size) if size.millis() == 0 => {
+                Some("must be more than zero: leave it out when there is no volume")
+            }
+            Some(_) if self.versions.iter().all(|v| v.source.is_a_volume()) => Some(
+                "must be left out: the files of every version are in a volume already, and Tenir makes none",
+            ),
+            None if self
+                .versions
+                .iter()
+                .any(|v| v.phase == ModelPhase::Fetching) =>
+            {
+                Some(
+                    "must be there while a version is fetching: its files go into a volume of this size",
+                )
+            }
+            _ => None,
+        }
     }
 
     /// The model by team and name.
@@ -343,6 +402,9 @@ impl PlacedModel {
             }
             version.validate(errors, &field);
         }
+        if let Some(why) = self.volume_size_problem() {
+            errors.push(format!("{field}.volumeSize"), why);
+        }
         let total: u64 = self.versions.iter().map(|v| u64::from(v.weight)).sum();
         let serves = self.versions.iter().any(|v| v.phase == ModelPhase::Serving);
         if serves && total != 100 {
@@ -357,7 +419,7 @@ impl PlacedModel {
             && self
                 .versions
                 .iter()
-                .any(|v| v.phase != ModelPhase::Proving && v.weight > 0)
+                .any(|v| !v.phase.on_trial() && v.weight > 0)
         {
             errors.push(
                 format!("{field}.versions"),
@@ -448,19 +510,29 @@ impl ModelVersion {
             );
         }
         match self.phase {
-            ModelPhase::Proving if self.weight > 0 => errors.push(
+            ModelPhase::Fetching | ModelPhase::Proving if self.weight > 0 => errors.push(
                 format!("{field}.weight"),
-                "must be 0 while the version is proving: it answers no caller yet",
+                format!(
+                    "must be 0 while the version is {}: it answers no caller yet",
+                    self.phase.as_str()
+                ),
             ),
-            ModelPhase::Proving | ModelPhase::Serving if self.replicas == 0 => errors.push(
-                format!("{field}.replicas"),
-                "must be at least 1: only a version that is leaving has none",
-            ),
+            ModelPhase::Fetching | ModelPhase::Proving | ModelPhase::Serving
+                if self.replicas == 0 =>
+            {
+                errors.push(
+                    format!("{field}.replicas"),
+                    "must be at least 1: only a version that is leaving has none",
+                )
+            }
             ModelPhase::Leaving if self.replicas == 0 && self.weight > 0 => errors.push(
                 format!("{field}.weight"),
                 "must be 0 once no copy of the version runs",
             ),
-            _ => {}
+            ModelPhase::Fetching
+            | ModelPhase::Proving
+            | ModelPhase::Serving
+            | ModelPhase::Leaving => {}
         }
     }
 }
@@ -526,10 +598,11 @@ mod tests {
             change(&mut other);
             assert!(ids.insert(other.computed_id()), "{other:?}");
         }
-        let kept: [fn(&mut ModelVersion); 3] = [
+        let kept: [fn(&mut ModelVersion); 4] = [
             |v| v.replicas = 4,
             |v| v.weight = 100,
             |v| v.phase = ModelPhase::Serving,
+            |v| v.phase = ModelPhase::Fetching,
         ];
         for change in kept {
             let mut same = first.clone();
@@ -569,6 +642,14 @@ mod tests {
     fn the_words_of_a_setting_are_the_ones_the_file_holds() {
         for router in [Router::Blind, Router::CacheAware, Router::Precise] {
             assert_eq!(serde_json::to_value(router).unwrap(), router.as_str());
+        }
+        for phase in [
+            ModelPhase::Fetching,
+            ModelPhase::Proving,
+            ModelPhase::Serving,
+            ModelPhase::Leaving,
+        ] {
+            assert_eq!(serde_json::to_value(phase).unwrap(), phase.as_str());
         }
         assert_eq!(
             serde_json::to_value(KvCache::Fp8).unwrap(),

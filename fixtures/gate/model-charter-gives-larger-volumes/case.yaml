@@ -1,0 +1,8 @@
+# A larger GPU type gives a new model a larger volume. The one that is placed keeps its own.
+base: models-serving-from-volumes
+modelsServed: true
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: gpus", outcome: allowed, why: "ops: avery is the author" }

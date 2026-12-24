@@ -1,0 +1,73 @@
+---
+source: crates/tenir-packs/tests/model_fetch.rs
+expression: "serde_saphyr::to_string(&job).unwrap()"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: tenir
+    tenir.dev/job: model-fetch
+    tenir.dev/model: support-assistant
+    tenir.dev/team: support
+  name: support-assistant-fetch-9c925d64d727
+  namespace: tenir-models-support
+spec:
+  activeDeadlineSeconds: 43200
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/managed-by: tenir
+        tenir.dev/job: model-fetch
+        tenir.dev/model: support-assistant
+        tenir.dev/team: support
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - args:
+        - model-fetch
+        - --source
+        - hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+        - --into
+        - /checkpoints/9c925d64d727
+        - --keep
+        - 9c925d64d727
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              key: HF_TOKEN
+              name: hf-token
+        image: ghcr.io/tenir-dev/tenir:0.9.0
+        name: fetch
+        resources:
+          limits:
+            memory: 4Gi
+          requests:
+            cpu: "1"
+            memory: 4Gi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        volumeMounts:
+        - mountPath: /checkpoints
+          name: checkpoints
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: tenir-fetch
+      volumes:
+      - name: checkpoints
+        persistentVolumeClaim:
+          claimName: support-assistant-checkpoints

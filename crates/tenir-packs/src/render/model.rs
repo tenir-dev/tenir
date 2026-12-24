@@ -7,6 +7,9 @@
 //! - `system/tenir-models-<team>/models.yaml`: the namespace of a team's
 //!   models with its quota, the right of KServe's controller to write there,
 //!   and the account that proves a version.
+//! - `system/tenir-models-<team>/fetch.yaml` and `keeper-fetch.yaml`: what is
+//!   around the Job that fetches the files of the team's models, where the
+//!   charter names a class of volumes for them ([`super::model_fetch`]).
 //! - `models/<team>/<model>/<id>-server.yaml`: the version's model server, a
 //!   KServe `LLMInferenceService` that has no router of KServe's, with the
 //!   Service of its pods and who may reach them.
@@ -14,6 +17,9 @@
 //!   says which pod should answer a request, and what it reads.
 //! - `models/<team>/<model>/checkpoints.yaml`: the volume that holds the
 //!   model's files, where the charter names a class of volumes for them.
+//!
+//! A version whose files are being fetched has no server and no router: only
+//! the volume and what is around its fetch are there, and no GPU is held.
 //!
 //! The door in front of models ([`super::model_door`]) calls these by the
 //! names that its functions give.
@@ -27,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tenir_record::charter::{Charter, GpuType};
-use tenir_record::model::{BATCH_TOKENS, GPU_SHARE, ModelVersion, PlacedModel, Router};
+use tenir_record::model::{BATCH_TOKENS, GPU_SHARE, ModelPhase, ModelVersion, PlacedModel, Router};
 use tenir_record::traffic::PlacedClass;
 use tenir_record::values::{ModelSource, Quantity, RegistryPath};
 use tenir_record::{Name, Platform, RecordPath, RelPath, Tree};
@@ -36,7 +42,7 @@ use super::model_door::{
     self, POD_PORT, PROOF_ACCOUNT, ROUTER_HEALTH_PORT, ROUTER_HEALTH_SERVICE, ROUTER_PORT,
     models_namespace, objective_name, pods_service, router_service, version_name,
 };
-use super::{Generated, Marks, RenderError, door, yaml};
+use super::{Generated, Marks, RenderError, door, model_fetch, system, yaml};
 use crate::index::Index;
 
 /// The pack that runs models. Without it a model renders nothing here.
@@ -160,7 +166,7 @@ pub fn checkpoints_claim(model: &Name) -> String {
 /// it has none, as in an object store. None for a source that is a volume,
 /// which nothing fetches.
 pub fn checkpoint_folder(source: &ModelSource) -> Option<String> {
-    if source.as_str().starts_with("pvc://") {
+    if source.is_a_volume() {
         return None;
     }
     Some(match source.revision() {
@@ -280,7 +286,7 @@ fn profile(router: Router) -> Result<String, String> {
 
 /// An amount of memory in whole MiB, rounded down.
 fn mi(quantity: &Quantity) -> u64 {
-    whole(quantity.millis() / 1000 / (1 << 20))
+    quantity.whole_mi()
 }
 
 /// `amount` with the largest of `units` that leaves a whole number, each unit
@@ -299,12 +305,12 @@ fn canonical(mut amount: u64, step: u64, units: &[&str]) -> String {
 }
 
 /// CPU, from thousandths of one.
-fn cpu(milli: u64) -> String {
+pub(super) fn cpu(milli: u64) -> String {
     canonical(milli, 1_000, &["m", "", "k", "M"])
 }
 
 /// Memory, from MiB.
-fn memory(mi: u64) -> String {
+pub(super) fn memory(mi: u64) -> String {
     canonical(mi, 1_024, &["Mi", "Gi", "Ti", "Pi"])
 }
 
@@ -363,8 +369,7 @@ struct Making<'a> {
 impl Making<'_> {
     /// The class of the volumes that hold checkpoints, when there is one.
     fn storage_class(&self) -> Option<&str> {
-        let class = self.charter.checkpoints.as_ref()?.storage_class.as_ref()?;
-        Some(class.as_str())
+        Some(self.charter.checkpoint_class()?.as_str())
     }
 
     fn read_secret(&self) -> Option<&Name> {
@@ -440,7 +445,7 @@ fn the_door() -> Value {
 }
 
 /// What the restricted Pod Security level asks of a container.
-fn restricted() -> Value {
+pub(super) fn restricted() -> Value {
     json!({
         "allowPrivilegeEscalation": false,
         "readOnlyRootFilesystem": true,
@@ -449,7 +454,7 @@ fn restricted() -> Value {
 }
 
 /// And of a pod. The images name a user that is not root, by its number.
-fn restricted_pod() -> Value {
+pub(super) fn restricted_pod() -> Value {
     json!({ "runAsNonRoot": true, "seccompProfile": { "type": "RuntimeDefault" } })
 }
 
@@ -829,17 +834,11 @@ fn router(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
     Ok(objects)
 }
 
-/// The volume of a model's checkpoints, for two of the largest that a node's
-/// GPUs hold: the one that serves, and the one that takes over. A claim
-/// never gets smaller, so its size follows the charter's GPUs and not the
-/// versions that run.
-fn checkpoints(model: &PlacedModel, class: &str, charter: &Charter) -> Value {
-    let largest = charter
-        .gpus
-        .values()
-        .map(|gpu| mi(&gpu.memory) * u64::from(gpu.per_node))
-        .max()
-        .unwrap_or_default();
+/// The volume of a model's checkpoints, as large as the model's entry says.
+/// The charter gave that size when the model came, and moves it no more: a
+/// volume never gets smaller, and one file that the cluster refuses would
+/// stop those of every team's models.
+fn checkpoints(model: &PlacedModel, class: &str, size: &Quantity) -> Value {
     json!({
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
@@ -851,7 +850,7 @@ fn checkpoints(model: &PlacedModel, class: &str, charter: &Charter) -> Value {
         "spec": {
             "accessModes": ["ReadWriteMany"],
             "storageClassName": class,
-            "resources": { "requests": { "storage": memory(2 * largest) } },
+            "resources": { "requests": { "storage": memory(mi(size)) } },
         },
     })
 }
@@ -973,7 +972,7 @@ pub(super) fn render(
     };
 
     let mut errors = Vec::new();
-    let mut files: Vec<(Tree, String, Vec<Value>)> = Vec::new();
+    let mut files: Vec<(Tree, u32, String, Vec<Value>)> = Vec::new();
     let mut teams: BTreeSet<&Name> = BTreeSet::new();
     for (i, model) in platform.models.iter().enumerate() {
         teams.insert(&model.team);
@@ -994,13 +993,25 @@ pub(super) fn render(
                 namespace: models_namespace(&model.team),
                 name: version_name(model, version),
             };
+            // One that nothing fetches would wait for good.
+            let fetching = version.phase == ModelPhase::Fetching;
+            if fetching && !charter.fetches(&version.source) {
+                errors.push(RenderError::new(
+                    format!("{at}.phase"),
+                    "is fetching, and nothing fetches its files: either they are in a volume already, or the charter names no checkpoints.storageClass",
+                ));
+            }
             for (part, objects) in [
                 ("server", server(&of, &making)),
                 ("router", router(&of, &making)),
             ] {
                 match objects {
+                    // It runs nothing yet. What could not run is told before
+                    // its files are fetched, and not after.
+                    Ok(_) if fetching => {}
                     Ok(objects) => files.push((
                         Tree::Models,
+                        0,
                         format!("{folder}/{}-{part}.yaml", version.id),
                         objects,
                     )),
@@ -1008,22 +1019,39 @@ pub(super) fn render(
                 }
             }
         }
-        let fetched = model
-            .versions
-            .iter()
-            .any(|version| checkpoint_folder(&version.source).is_some());
-        if let Some(class) = making.storage_class().filter(|_| fetched) {
-            files.push((
+        let fetched = model.versions.iter().any(|v| charter.fetches(&v.source));
+        let class = making.storage_class().filter(|_| fetched);
+        let at = format!("{file}: models[{i}].volumeSize");
+        match (class, &model.volume_size) {
+            (Some(class), Some(size)) => files.push((
                 Tree::Models,
+                0,
                 format!("{folder}/checkpoints.yaml"),
-                vec![checkpoints(model, class, charter)],
-            ));
+                vec![checkpoints(model, class, size)],
+            )),
+            (Some(_), None) => errors.push(RenderError::new(
+                at,
+                "is missing, and the charter keeps the models' files in a volume (checkpoints.storageClass): it says how large the model's is",
+            )),
+            // A version that is still fetched there has its own error.
+            (None, Some(_))
+                if model
+                    .versions
+                    .iter()
+                    .any(|v| v.phase == ModelPhase::Fetching) => {}
+            (None, Some(_)) => errors.push(RenderError::new(
+                at,
+                "is there, and nothing goes into a volume: either the files are in one already, or the charter names no checkpoints.storageClass",
+            )),
+            (None, None) => {}
         }
     }
+    let tenir_image = door::tenir_image(platform, packs);
     for team in teams {
         match charter.allocations.get(team) {
             Some(allocation) if !allocation.gpus.is_empty() => files.push((
                 Tree::System,
+                WAVE,
                 format!("{}/models.yaml", models_namespace(team)),
                 team_objects(team, &allocation.gpus, charter, own_prometheus(platform)),
             )),
@@ -1032,10 +1060,30 @@ pub(super) fn render(
                 format!("{team} has models and no GPU"),
             )),
         }
+        let around = model_fetch::Around {
+            team,
+            models: platform.models.iter().filter(|m| m.team == *team).collect(),
+            charter,
+            tenir_image: &tenir_image,
+            keeper_namespace: system::keeper_namespace(platform, packs),
+        };
+        if around.is_needed() {
+            // The right after its guard.
+            for (file, wave, objects) in [
+                ("fetch", WAVE, model_fetch::surroundings(&around)),
+                (
+                    "keeper-fetch",
+                    WAVE + 1,
+                    model_fetch::keepers_right(&around),
+                ),
+            ] {
+                let path = format!("{}/{file}.yaml", models_namespace(team));
+                files.push((Tree::System, wave, path, objects));
+            }
+        }
     }
-    for (tree, path, objects) in files {
+    for (tree, wave, path, objects) in files {
         let at = format!("platform/{cluster}/{}/{path}", tree.dir());
-        let wave = if tree == Tree::System { WAVE } else { 0 };
         let objects: Vec<Map<String, Value>> = objects
             .into_iter()
             .filter_map(|object| match object {
