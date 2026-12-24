@@ -407,7 +407,7 @@ where
             |p: &&plan::Planned| execute::declined(record, &self.cluster, &execute::stem(p));
         if installs.iter().any(declined) {
             return Some(format!(
-                "ops declined what models run on, {}. Tenir goes on once they take that back",
+                "ops declined what models run on ({}). Tenir goes on once they take that back",
                 waits.join(", ")
             ));
         }
@@ -421,7 +421,7 @@ where
             _ => String::new(),
         };
         Some(format!(
-            "Tenir first puts what models run on in place, {}{at}",
+            "Tenir first puts in place what models run on ({}){at}",
             waits.join(", ")
         ))
     }
