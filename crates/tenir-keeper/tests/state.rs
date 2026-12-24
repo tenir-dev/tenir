@@ -135,6 +135,7 @@ fn each_state_from_the_record_the_open_changes_and_the_proofs() {
             change: 7,
             drafted: false,
             waits: None,
+            said: None,
             card: Vec::new(),
             agent: false,
         },
@@ -143,6 +144,7 @@ fn each_state_from_the_record_the_open_changes_and_the_proofs() {
             change: 8,
             drafted: true,
             waits: None,
+            said: None,
             card: vec![tenir_keeper::state::CardLine {
                 label: "Runs on".into(),
                 value: "AX task · Agent Substrate · gVisor".into(),
@@ -155,6 +157,7 @@ fn each_state_from_the_record_the_open_changes_and_the_proofs() {
             change: 9,
             drafted: true,
             waits: None,
+            said: None,
             card: Vec::new(),
             agent: false,
         },
@@ -414,6 +417,7 @@ fn an_agent_is_not_described_as_a_task() {
         change: 10,
         drafted: false,
         waits: None,
+        said: None,
         card: Vec::new(),
         agent: true,
     }];

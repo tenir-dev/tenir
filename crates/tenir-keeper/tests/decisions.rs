@@ -177,6 +177,7 @@ fn a_cause_is_asked_once_and_both_forms_are_one_list() {
         head: tenir_githost::Revision("abc".into()),
         base: tenir_githost::Revision::default(),
         paths: vec!["platform/lab/platform.yaml".into()],
+        moved_from: Vec::new(),
         author: "tenir[bot]".into(),
         approvals: Vec::new(),
         merged_at: None,
