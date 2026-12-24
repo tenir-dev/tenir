@@ -17,7 +17,7 @@ use reqwest::header::{
 use reqwest::{Response, StatusCode, Url};
 use serde::Deserialize;
 
-use super::source::{FILES_MAX, File, Source, SourceError};
+use super::source::{FILES_MAX, File, Source, SourceError, is_whole};
 use crate::draft::shown;
 
 const HUB: &str = "https://huggingface.co";
@@ -632,10 +632,26 @@ impl Source for Hub {
         Err(SourceError::TooManyFiles)
     }
 
-    async fn read(&self, commit: &str, path: &str, at_most: u64) -> Result<Vec<u8>, SourceError> {
-        self.get(self.file(commit, path), None, at_most, |a| Ok(a.body))
+    async fn read(&self, commit: &str, file: &File, at_most: u64) -> Result<Vec<u8>, SourceError> {
+        if file.size > at_most {
+            return Err(SourceError::TooLarge);
+        }
+        let other = || no_answer("another content than the hub lists for the file");
+        let read = |answer: Answer| {
+            if is_whole(file, &answer.body) {
+                Ok(answer.body)
+            } else {
+                Err(other())
+            }
+        };
+        match self
+            .get(self.file(commit, &file.path), None, at_most, read)
             .await
-            .map_err(on_a_file)
+        {
+            // It is listed as smaller.
+            Err(SourceError::TooLarge) => Err(other()),
+            answer => answer.map_err(on_a_file),
+        }
     }
 
     async fn range(
@@ -660,6 +676,7 @@ impl Source for Hub {
 
 #[cfg(test)]
 mod tests {
+    use super::super::source::hex;
     use super::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use wiremock::matchers::{header, method, path, query_param};
@@ -687,6 +704,18 @@ mod tests {
         got.iter()
             .map(|r| r.headers.contains_key("authorization"))
             .collect()
+    }
+
+    /// `config.json` as the hub lists it with this content.
+    fn config(content: &[u8]) -> File {
+        let mut blob = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+        blob.update(format!("blob {}\0", content.len()).as_bytes());
+        blob.update(content);
+        File {
+            path: "config.json".into(),
+            size: content.len() as u64,
+            hash: format!("git:{}", hex(blob.finish().as_ref())),
+        }
     }
 
     fn resolve(file: &str) -> String {
@@ -837,7 +866,7 @@ mod tests {
         )
         .await;
         let source = at(&server, Some(TOKEN));
-        let e = source.read(COMMIT, "config.json", 9).await.unwrap_err();
+        let e = source.read(COMMIT, &config(b"{}"), 9).await.unwrap_err();
         assert!(matches!(e, SourceError::NoAnswer(_)), "{e:?}");
         let said = format!("{e} {e:?} {source:?}");
         assert!(!said.contains(TOKEN) && !said.contains("signed"), "{said}");
@@ -890,7 +919,7 @@ mod tests {
         let server = MockServer::start().await;
         serves(&server, &resolve("config.json"), ResponseTemplate::new(403)).await;
         let read = at(&server, Some(TOKEN))
-            .read(COMMIT, "config.json", 9)
+            .read(COMMIT, &config(b"{}"), 9)
             .await;
         assert_eq!(read, Err(SourceError::Gated));
     }
@@ -910,7 +939,7 @@ mod tests {
         )
         .await;
         let hub = at(&server, None);
-        assert_eq!(hub.read(COMMIT, "config.json", 9).await.unwrap(), b"{}");
+        assert_eq!(hub.read(COMMIT, &config(b"{}"), 9).await.unwrap(), b"{}");
         assert_eq!(tokens(&server).await.len(), 3);
 
         let busy = MockServer::start().await;
@@ -923,6 +952,43 @@ mod tests {
         assert_eq!(tokens(&busy).await.len(), TRIES as usize);
     }
 
+    /// Such as a page of a proxy, with status 200.
+    #[tokio::test]
+    async fn another_content_than_the_hub_lists_is_asked_for_again() {
+        let listed = config(b"{}");
+        for wrong in ["<html>busy</html>", "[]", ""] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(wrong))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            serves(
+                &server,
+                &resolve("config.json"),
+                ResponseTemplate::new(200).set_body_string("{}"),
+            )
+            .await;
+            let hub = at(&server, None);
+            assert_eq!(
+                hub.read(COMMIT, &listed, 99).await.unwrap(),
+                b"{}",
+                "{wrong}"
+            );
+            assert_eq!(tokens(&server).await.len(), 2, "{wrong}");
+        }
+        let server = MockServer::start().await;
+        serves(
+            &server,
+            &resolve("config.json"),
+            ResponseTemplate::new(200).set_body_string("[]"),
+        )
+        .await;
+        let read = at(&server, None).read(COMMIT, &listed, 99).await;
+        assert!(matches!(read, Err(SourceError::NoAnswer(_))), "{read:?}");
+        assert_eq!(tokens(&server).await.len(), TRIES as usize);
+    }
+
     #[tokio::test]
     async fn no_more_is_read_than_was_asked_for() {
         let server = MockServer::start().await;
@@ -933,11 +999,12 @@ mod tests {
         )
         .await;
         let hub = at(&server, None);
+        let listed = config(b"ten bytes.");
         assert_eq!(
-            hub.read(COMMIT, "config.json", 9).await,
+            hub.read(COMMIT, &listed, 9).await,
             Err(SourceError::TooLarge)
         );
-        assert_eq!(hub.read(COMMIT, "config.json", 10).await.unwrap().len(), 10);
+        assert_eq!(hub.read(COMMIT, &listed, 10).await.unwrap().len(), 10);
         // The whole file is no answer to a request for a part of it.
         let e = hub.range(COMMIT, "config.json", 0, 10).await.unwrap_err();
         assert_eq!(e, no_answer("not the part of the file that was asked for"));
@@ -961,9 +1028,11 @@ mod tests {
             sent
         });
         let hub = Hub::new(NAME, None).unwrap().at(&address);
-        let read = hub.read(COMMIT, "config.json", 100);
+        let listed = config(b"{}");
+        let read = hub.read(COMMIT, &listed, 100);
         let read = tokio::time::timeout(std::time::Duration::from_secs(20), read);
-        assert_eq!(read.await.unwrap(), Err(SourceError::TooLarge));
+        let other = no_answer("another content than the hub lists for the file");
+        assert_eq!(read.await.unwrap(), Err(other));
         // Tenir hung up.
         assert!(endless.await.unwrap() > 0);
     }

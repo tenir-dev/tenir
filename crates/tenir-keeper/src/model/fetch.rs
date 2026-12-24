@@ -35,11 +35,11 @@ use tokio::time::MissedTickBehavior;
 use super::hub::{Hub, NotUsable, Patience};
 use super::inspect::{INDEX, INDEX_BYTES_MAX, chosen_weights, refusal};
 use super::refusal::Refusal;
-use super::source::{File, Source as _, SourceError};
+use super::source::{File, Hash, Source as _, SourceError};
 use crate::draft::shown;
 
 pub use report::{EXIT_NOT_AGAIN, EXIT_STOPPED, EXIT_TRY_AGAIN, Failed, Kind, Progress};
-use volume::{Broke, Folder, Hash, Part, Standing};
+use volume::{Broke, Folder, Part, Standing};
 
 /// How many files come at once.
 const AT_ONCE: usize = 4;
@@ -211,8 +211,8 @@ impl Checked {
 async fn wanted(hub: &Hub, commit: &str) -> Result<Vec<File>, Failed> {
     let failed = |e| failed_at_source(hub, commit, "list of files", e);
     let files = hub.files(commit).await.map_err(failed)?;
-    let index = if files.iter().any(|f| f.path == INDEX) {
-        let json = hub.read(commit, INDEX, INDEX_BYTES_MAX).await;
+    let index = if let Some(listed) = files.iter().find(|f| f.path == INDEX) {
+        let json = hub.read(commit, listed, INDEX_BYTES_MAX).await;
         Some(json.map_err(|e| failed_at_source(hub, commit, INDEX, e))?)
     } else {
         None
@@ -278,6 +278,7 @@ impl Fetching {
                 let (mut missing, mut there) = (Vec::new(), 0u64);
                 for file in files {
                     if folder.has(&file.path, file.size)? {
+                        folder.forget(&file.path)?;
                         there = there.saturating_add(file.size);
                     } else {
                         let part = folder.has_of(&file.path, file.size)?;
@@ -607,6 +608,12 @@ fn failed_at_source(hub: &Hub, commit: &str, file: &str, why: SourceError) -> Fa
             format!(
                 "{model} has no commit {} on Hugging Face any more: declare the model again with a commit from its page",
                 shown(commit)
+            ),
+        ),
+        SourceError::NoRepository => Failed::new(
+            Kind::Gone,
+            format!(
+                "Hugging Face no longer shows Tenir {model}, so it was removed, renamed or made private since: declare the model again from a repository that is there, or, if it is private now, ask ops for a token that can read it and declare it again"
             ),
         ),
         SourceError::NoAnswer(detail) => Failed::new(

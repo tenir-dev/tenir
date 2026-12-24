@@ -29,6 +29,8 @@ use ring::digest;
 use tenir_packs::render::model::FETCH_DONE;
 use tenir_packs::render::model_fetch::is_checkpoint_folder;
 
+use crate::model::source::{Hash, hex};
+
 /// The folder, beside the files, of those that are not whole. No file of a
 /// repository is written into it.
 const PARTS: &str = ".tenir-parts";
@@ -36,6 +38,11 @@ const PARTS: &str = ".tenir-parts";
 const NEWEST: &str = "try";
 /// What the names that a fetch gives itself start with.
 const OWN: &str = ".tenir-";
+/// What the name of a version's folder that is being removed starts with. The
+/// version's own is after it.
+const GONE: &str = ".tenir-gone-";
+/// The mark of a folder that is whole, until it gets its name.
+const MARK: &str = "done";
 
 /// The server runs as another user than the fetch, so what is fetched can be
 /// read by any.
@@ -120,35 +127,53 @@ fn make(folder: &Path) -> Result<()> {
 /// Removes the folders of versions that are gone from `volume`, and gives
 /// back their names. A folder that cannot be removed is no reason to stop: it
 /// may leave room enough. It comes back with what went wrong.
+///
+/// A folder first gets a name of Tenir's own, so that none is half gone under
+/// the name of a version: an older try that still runs could say that it is
+/// whole. And all of them get theirs before the first is removed, which can
+/// take minutes: by then a newer fetch can have made a folder that this one
+/// is not told to keep.
 pub(super) fn clear(
     volume: &Path,
     keep: &BTreeSet<String>,
 ) -> Result<Vec<(String, Option<Broke>)>> {
     let mut gone = Vec::new();
-    for entry in fs::read_dir(volume).map_err(at(volume))? {
-        let entry = entry.map_err(at(volume))?;
+    let mut to_remove = Vec::new();
+    // A name that is given while they are read could come too.
+    let entries: io::Result<Vec<_>> = fs::read_dir(volume).and_then(Iterator::collect);
+    for entry in entries.map_err(at(volume))? {
         let name = entry.file_name();
-        let Some(name) = name.to_str().filter(|n| is_checkpoint_folder(n)) else {
+        let Some(name) = name.to_str() else {
             continue;
         };
         let folder = entry.path();
-        if keep.contains(name) || !look(&folder)?.is_some_and(|found| found.is_dir()) {
-            continue;
+        let is_folder =
+            || -> Result<bool> { Ok(look(&folder)?.is_some_and(|found| found.is_dir())) };
+        if let Some(name) = name.strip_prefix(GONE) {
+            // An earlier try was stopped while it removed it.
+            if is_folder()? {
+                let version = name.split('-').next().unwrap_or(name);
+                to_remove.push((version.to_owned(), folder));
+            }
+        } else if is_checkpoint_folder(name) && !keep.contains(name) && is_folder()? {
+            let to = volume.join(format!("{GONE}{name}-{}", one_of_a_kind()));
+            match if_there(fs::rename(&folder, &to)) {
+                Ok(Some(())) => to_remove.push((name.to_owned(), to)),
+                // Another try of the fetch was faster.
+                Ok(None) => {}
+                Err(e) => gone.push((name.to_owned(), Some(at(&folder)(e)))),
+            }
         }
-        // Another try of the fetch can remove the same one.
-        let broke = remove(&folder).err();
+    }
+    if !to_remove.is_empty() {
+        sync(volume)?;
+    }
+    for (name, folder) in to_remove {
+        let broke = fs::remove_dir_all(&folder).map_err(at(&folder)).err();
         let broke = broke.filter(|_| !matches!(look(&folder), Ok(None)));
-        gone.push((name.to_owned(), broke));
+        gone.push((name, broke));
     }
     Ok(gone)
-}
-
-/// Removes a folder, and first the file that says it is whole.
-fn remove(folder: &Path) -> Result<()> {
-    let done = folder.join(FETCH_DONE);
-    if_there(fs::remove_file(&done)).map_err(at(&done))?;
-    sync(folder)?;
-    fs::remove_dir_all(folder).map_err(at(folder))
 }
 
 /// The bytes that this process can still write to a volume, when the volume
@@ -156,47 +181,6 @@ fn remove(folder: &Path) -> Result<()> {
 pub(super) fn room(volume: &Path) -> Option<u64> {
     let has = rustix::fs::statvfs(volume).ok()?;
     (has.f_blocks > 0).then(|| has.f_bavail.saturating_mul(has.f_frsize))
-}
-
-/// The hash that a source lists of a file.
-#[derive(Clone)]
-pub(super) enum Hash {
-    Sha256(String),
-    /// Git's blob id: the SHA-1 of the content, with its size before it.
-    Git(String),
-}
-
-impl Hash {
-    /// The hash of [`crate::model::File::hash`].
-    pub(super) fn of(text: &str) -> Option<Self> {
-        let (kind, hash) = text.split_once(':')?;
-        let hash = hash.to_ascii_lowercase();
-        match kind {
-            "sha256" => Some(Self::Sha256(hash)),
-            "git" => Some(Self::Git(hash)),
-            _ => None,
-        }
-    }
-
-    fn start(&self, size: u64) -> digest::Context {
-        match self {
-            Self::Sha256(_) => digest::Context::new(&digest::SHA256),
-            Self::Git(_) => {
-                let mut hash = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
-                hash.update(format!("blob {size}\0").as_bytes());
-                hash
-            }
-        }
-    }
-
-    fn is(&self, hash: digest::Context) -> bool {
-        let (Self::Sha256(expected) | Self::Git(expected)) = self;
-        hex(hash.finish().as_ref()) == *expected
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// How a try of a fetch stands beside the others of the same files.
@@ -226,8 +210,7 @@ impl Folder {
         Self {
             volume: volume.to_owned(),
             path: volume.join(name),
-            // The standard library seeds this from the system's random bytes.
-            this: format!("{:016x}", RandomState::new().hash_one(std::process::id())),
+            this: one_of_a_kind(),
             earlier: Vec::new(),
         }
     }
@@ -280,9 +263,10 @@ impl Folder {
         }
         let newest = self.parts().join(NEWEST);
         let newest = if_there(fs::read(&newest)).map_err(at(&newest))?;
-        // Only a try that is done takes the name away.
         Ok(match newest {
             Some(newest) if newest != self.this.as_bytes() => Standing::Overtaken,
+            // Another try that was done since takes the name away.
+            None if self.is_done()? => Standing::Done,
             _ => Standing::Newest,
         })
     }
@@ -350,6 +334,45 @@ impl Folder {
         expected: Hash,
         spare: Option<u64>,
     ) -> Result<Part> {
+        self.open_with(path, size, expected, |part| {
+            if let Some((left, len)) = self.left(path, size)?
+                && spare.is_none_or(|spare| len <= spare)
+                // It can still grow, and the try that has it can give it its
+                // name.
+                && let Some(file) = if_there(File::open(&left)).map_err(at(&left))?
+            {
+                part.copy(file.take(size), &left)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Something else can fill the volume meanwhile. The file then starts from
+    /// nothing, and what the earlier tries had of it gives back its room.
+    pub(super) fn open_with(
+        &self,
+        path: &str,
+        size: u64,
+        expected: Hash,
+        copy: impl FnOnce(&mut Part) -> Result<()>,
+    ) -> Result<Part> {
+        let mut part = self.start(path, size, expected.clone())?;
+        match copy(&mut part) {
+            Err(broke) if super::is_full(&broke) => {
+                part.discard()?;
+                self.forget(path)?;
+                self.start(path, size, expected)
+            }
+            Err(broke) => Err(broke),
+            Ok(()) => {
+                self.forget(path)?;
+                Ok(part)
+            }
+        }
+    }
+
+    /// The file `path` of this try, with nothing in it.
+    fn start(&self, path: &str, size: u64, expected: Hash) -> Result<Part> {
         let from = self.parts().join(&self.this).join(part_name(path));
         let file = OpenOptions::new()
             .write(true)
@@ -357,26 +380,22 @@ impl Folder {
             .mode(FILE_MODE)
             .open(&from)
             .map_err(at(&from))?;
-        let mut part = Part {
+        Ok(Part {
             file,
             from,
             hash: expected.start(size),
             expected,
             len: 0,
-        };
-        if let Some((left, len)) = self.left(path, size)?
-            && spare.is_none_or(|spare| len <= spare)
-        {
-            // It can still grow, and the try that has it can give it its name.
-            if let Some(file) = if_there(File::open(&left)).map_err(at(&left))? {
-                part.copy(file.take(size), &left)?;
-            }
-        }
+        })
+    }
+
+    /// Removes what earlier tries left of the file `path`.
+    pub(super) fn forget(&self, path: &str) -> Result<()> {
         for earlier in &self.earlier {
             let left = earlier.join(part_name(path));
             if_there(fs::remove_file(&left)).map_err(at(&left))?;
         }
-        Ok(part)
+        Ok(())
     }
 
     /// Gives a whole file its name.
@@ -395,6 +414,9 @@ impl Folder {
     /// Says that every file is there: `files` are their paths and sizes, and
     /// each is looked at once more. What was written is on the disk before
     /// that. Another try may say it first.
+    ///
+    /// The mark is made among this try's own files. So when the folder was
+    /// removed since, and is there again for another try, it does not get it.
     pub(super) fn done(&self, files: &[(String, u64)]) -> Result<()> {
         let mut folders = BTreeSet::new();
         for (file, _) in files {
@@ -411,25 +433,26 @@ impl Folder {
                 return Err(at(&file)(io::Error::other("it is not as it was written")));
             }
         }
+        let mark = self.parts().join(&self.this).join(MARK);
+        File::create(&mark)
+            .and_then(|file| file.sync_all())
+            .map_err(at(&mark))?;
+        open_to_all(&mark, FILE_MODE)?;
         let done = self.path.join(FETCH_DONE);
-        let made = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(FILE_MODE)
-            .open(&done)
-            .and_then(|file| file.sync_all());
-        match made {
-            Err(e) if e.kind() == ErrorKind::AlreadyExists && self.is_done()? => {}
-            made => made.map_err(at(&done))?,
-        }
-        open_to_all(&done, FILE_MODE)?;
+        fs::rename(&mark, &done).map_err(at(&done))?;
         sync(&self.path)
     }
 }
 
+/// A name that no other try gives to anything.
+fn one_of_a_kind() -> String {
+    // The standard library seeds this from the system's random bytes.
+    format!("{:016x}", RandomState::new().hash_one(std::process::id()))
+}
+
 /// The name of a file until it is whole. It is made of the file's own, which
 /// can be long and have folders in it.
-fn part_name(path: &str) -> String {
+pub(super) fn part_name(path: &str) -> String {
     let name = digest::digest(&digest::SHA256, path.as_bytes());
     hex(&name.as_ref()[..16])
 }
@@ -459,7 +482,8 @@ impl Part {
         let mut read = vec![0; READ_BYTES];
         loop {
             match from.read(&mut read) {
-                Ok(0) => return Ok(()),
+                // A shared volume can say only now that it has no room.
+                Ok(0) => return self.file.sync_data().map_err(at(&self.from)),
                 Ok(n) => self.add(&read[..n])?,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(at(path)(e)),

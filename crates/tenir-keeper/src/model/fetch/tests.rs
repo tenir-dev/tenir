@@ -518,17 +518,57 @@ async fn the_files_of_versions_that_are_gone_make_room() {
 async fn a_folder_half_removed_is_not_done() {
     let stand = Stand::of(9).await;
     let old = stand.volume.path().join(OTHER);
-    let shut = old.join("shut");
-    fs::create_dir_all(&shut).unwrap();
-    fs::write(shut.join("a.json"), "").unwrap();
+    fs::create_dir_all(old.join("shut")).unwrap();
+    fs::write(old.join("shut/a.json"), "").unwrap();
     fs::write(old.join(FETCH_DONE), "").unwrap();
-    fs::set_permissions(&shut, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(old.join("shut"), fs::Permissions::from_mode(0o555)).unwrap();
     let fetched = stand.fetch().await;
+    let [gone, folder]: [String; 2] = names(stand.volume.path()).try_into().unwrap();
+    let shut = stand.volume.path().join(&gone).join("shut");
     fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).unwrap();
     fetched.unwrap();
-    assert!(old.exists() && !old.join(FETCH_DONE).exists());
+    assert!(gone.starts_with(&format!(".tenir-gone-{OTHER}-")), "{gone}");
+    assert_eq!(folder, FOLDER);
     let says = format!("could not remove all the files of {OTHER}");
     assert!(stand.log().contains(&says), "{}", stand.log());
+    // The next fetch removes the rest, also when it has nothing to fetch.
+    stand.fetch().await.unwrap();
+    assert_eq!(names(stand.volume.path()), [FOLDER]);
+    let says = format!("removed the files of {OTHER}");
+    assert!(stand.log().contains(&says), "{}", stand.log());
+}
+
+/// An older try of a version that is gone can still run while its folder is
+/// removed, and when the folder is there again for another fetch.
+#[test]
+fn an_older_try_marks_no_folder_that_was_removed() {
+    let volume = tempfile::tempdir().unwrap();
+    let begin = || {
+        let mut folder = Folder::new(volume.path(), FOLDER);
+        folder.begin().unwrap();
+        folder.go_on().unwrap();
+        folder
+    };
+    let file = volume.path().join(FOLDER).join("w");
+    let done = volume.path().join(FOLDER).join(FETCH_DONE);
+    let all = [("w".to_owned(), 3)];
+    let older = begin();
+    fs::write(&file, "abc").unwrap();
+    let gone = volume::clear(volume.path(), &BTreeSet::new()).unwrap();
+    assert!(
+        matches!(&gone[..], [(name, None)] if name == FOLDER),
+        "{gone:?}"
+    );
+    assert!(names(volume.path()).is_empty());
+    assert!(older.done(&all).is_err());
+    assert!(names(volume.path()).is_empty());
+
+    let newer = begin();
+    fs::write(&file, "abc").unwrap();
+    assert!(older.done(&all).is_err());
+    assert!(!done.exists());
+    newer.done(&all).unwrap();
+    assert!(done.is_file());
 }
 
 /// A connection that is cut costs what was not written, in the same try.
@@ -729,6 +769,56 @@ fn what_an_earlier_try_left_takes_no_room_that_is_missing() {
     assert_eq!(begin().has_of("w", 9).unwrap(), 0);
 }
 
+/// Something else can fill the volume while a part is copied.
+#[test]
+fn a_part_that_finds_no_room_is_started_again() {
+    let volume = tempfile::tempdir().unwrap();
+    let whole = b"123456789";
+    let hash = || Hash::of(&format!("sha256:{}", sha256(whole))).unwrap();
+    let begin = || {
+        let mut folder = Folder::new(volume.path(), FOLDER);
+        folder.begin().unwrap();
+        folder.go_on().unwrap();
+        folder
+    };
+    let first = begin();
+    let mut left = first.open("w", 9, hash(), None).unwrap();
+    left.add(b"12345").unwrap();
+    let second = begin();
+    let full = |part: &mut Part| {
+        part.add(b"12")?;
+        Err(Broke {
+            path: volume.path().to_owned(),
+            error: ErrorKind::StorageFull.into(),
+        })
+    };
+    let mut part = second.open_with("w", 9, hash(), full).unwrap();
+    assert_eq!(part.len(), 0);
+    assert_eq!(second.has_of("w", 9).unwrap(), 0);
+    part.add(whole).unwrap();
+    assert!(part.finish(&second, "w").unwrap());
+}
+
+/// What an earlier try left of a file that is whole by now only takes room.
+#[tokio::test]
+async fn a_part_of_a_whole_file_is_removed_at_the_start() {
+    let stand = Stand::of(9).await;
+    let mut earlier = Folder::new(stand.volume.path(), FOLDER);
+    earlier.begin().unwrap();
+    earlier.go_on().unwrap();
+    let hash = || Hash::of("git:00").unwrap();
+    for file in ["config.json", WEIGHTS] {
+        let mut part = earlier.open(file, 9, hash(), None).unwrap();
+        part.add(b"{").unwrap();
+    }
+    fs::write(stand.folder().join("config.json"), "{}").unwrap();
+    assert_eq!(stand.parts().len(), 2);
+    stand.does(WEIGHTS, (0..20).map(|_| Deed::Says(503, "x-a: b")));
+    assert_eq!(stand.fails().await, Kind::NoAnswer);
+    let [left]: [PathBuf; 1] = stand.parts().try_into().unwrap();
+    assert!(left.ends_with(volume::part_name(WEIGHTS)), "{left:?}");
+}
+
 /// Every file is looked at once more right before the folder says that it is
 /// whole.
 #[test]
@@ -834,12 +924,12 @@ async fn nothing_is_written_outside_the_folder() {
     let elsewhere = tempfile::tempdir().unwrap();
     let there = elsewhere.path().join("vocab.txt");
     fs::write(&there, "x y").unwrap();
-    let stand = Stand::with(&[
+    let files: [(&str, &[u8]); 3] = [
         (WEIGHTS, b"w"),
         ("tokens/vocab.txt", b"a b"),
         ("a.json", b"{}"),
-    ])
-    .await;
+    ];
+    let stand = Stand::with(&files).await;
     // The folder itself.
     symlink(elsewhere.path(), stand.folder()).unwrap();
     assert_eq!(stand.fails().await, Kind::InTheWay);
@@ -848,9 +938,9 @@ async fn nothing_is_written_outside_the_folder() {
     fs::create_dir(stand.folder()).unwrap();
     symlink(elsewhere.path(), stand.folder().join("tokens")).unwrap();
     assert_eq!(stand.fails().await, Kind::InTheWay);
-    fs::remove_file(stand.folder().join("tokens")).unwrap();
-    // And a file.
-    let _ = fs::remove_file(stand.folder().join("a.json"));
+    // And a file, on a volume that no write of the last fetch can still reach.
+    let stand = Stand::with(&files).await;
+    fs::create_dir(stand.folder()).unwrap();
     symlink(&there, stand.folder().join("a.json")).unwrap();
     stand.fetch().await.unwrap();
     let file = stand.folder().join("a.json");
@@ -880,6 +970,48 @@ async fn the_log_says_how_far_it_is() {
     assert!(waits, "{progress:?}");
 }
 
+/// The index says which files are fetched, so it is compared with what the
+/// hub lists before it is read.
+#[tokio::test]
+async fn an_index_that_is_not_the_listed_one_is_asked_for_again() {
+    let index = br#"{"weight_map":{"a":"m-1.safetensors"}}"#;
+    let files: [(&str, &[u8]); 3] = [
+        (INDEX, index),
+        ("m-1.safetensors", b"one"),
+        ("m-2.safetensors", b"two"),
+    ];
+    for deed in [Deed::Wrong, Deed::Says(200, "content-type: text/html")] {
+        let stand = Stand::with(&files).await;
+        stand.does(INDEX, [deed]);
+        stand.fetch().await.unwrap();
+        // The third time it is fetched as a file.
+        assert_eq!(stand.asked_for(INDEX), [0, 0, 0]);
+        assert_eq!(stand.holds(), [FETCH_DONE, "m-1.safetensors", INDEX]);
+    }
+    let stand = Stand::with(&files).await;
+    stand.does(INDEX, (0..20).map(|_| Deed::Wrong));
+    let failed = stand.fetch().await.unwrap_err();
+    assert_eq!(failed.kind.exit(), EXIT_TRY_AGAIN, "{failed:?}");
+}
+
+/// The fetch runs once the model was accepted, so there is no pull request to
+/// correct its source in, and Tenir may have a token that this Job was not
+/// given.
+#[test]
+fn a_repository_that_vanished_is_said() {
+    for token in [None, Some(TOKEN)] {
+        let hub = Hub::new(NAME, token).unwrap();
+        let failed = failed_at_source(&hub, COMMIT, "list", SourceError::NoRepository);
+        assert_eq!(
+            failed,
+            Failed::new(
+                Kind::Gone,
+                "Hugging Face no longer shows Tenir `acme/tiny`, so it was removed, renamed or made private since: declare the model again from a repository that is there, or, if it is private now, ask ops for a token that can read it and declare it again"
+            )
+        );
+    }
+}
+
 #[tokio::test]
 async fn why_the_hub_gives_nothing_is_told_apart() {
     for (at, deed, kind, says) in [
@@ -893,7 +1025,7 @@ async fn why_the_hub_gives_nothing_is_told_apart() {
             "list",
             Deed::Says(404, "x-error-code: RepoNotFound"),
             Kind::Gone,
-            "shows Tenir no model",
+            "so it was removed, renamed or made private since",
         ),
         (
             "list",

@@ -226,28 +226,30 @@ async fn read_all(source: &impl Source, revision: &str) -> Result<Checkpoint, Re
         chosen_weights(source.name(), &files, None)?;
     }
 
-    if !by_path.contains_key(CONFIG) {
+    let Some(listed) = by_path.get(CONFIG) else {
         return Err(unreadable(
             source,
             CONFIG,
             "it is not there, so this may be an addition to another model and not a whole one",
         ));
-    }
+    };
     let json = source
-        .read(&commit, CONFIG, CONFIG_BYTES_MAX)
+        .read(&commit, listed, CONFIG_BYTES_MAX)
         .await
         .map_err(|e| refusal(source, CONFIG, e))?;
     let mut file = ConfigFile::parse(&json).map_err(|why| unreadable(source, CONFIG, why))?;
-    if file.lacks_quantization() && by_path.contains_key(QUANTIZATION) {
+    if file.lacks_quantization()
+        && let Some(listed) = by_path.get(QUANTIZATION)
+    {
         let json = source
-            .read(&commit, QUANTIZATION, CONFIG_BYTES_MAX)
+            .read(&commit, listed, CONFIG_BYTES_MAX)
             .await
             .map_err(|e| refusal(source, QUANTIZATION, e))?;
         file.add_quantization(&json)
             .map_err(|why| unreadable(source, QUANTIZATION, why))?;
     }
-    let has_tokenizer = by_path.contains_key(TOKENIZER);
-    if let Some(code) = its_code(source, &commit, &file, has_tokenizer).await? {
+    let tokenizer = by_path.get(TOKENIZER).copied();
+    if let Some(code) = its_code(source, &commit, &file, tokenizer).await? {
         return Err(Refusal::NeedsItsCode {
             model: model(),
             code,
@@ -290,7 +292,7 @@ async fn its_code(
     source: &impl Source,
     commit: &str,
     config: &ConfigFile,
-    has_tokenizer: bool,
+    tokenizer: Option<&File>,
 ) -> Result<Option<Code>, Refusal> {
     if config.needs_model_code() {
         return Ok(Some(Code::Architecture(config.architecture().to_owned())));
@@ -299,11 +301,11 @@ async fn its_code(
         let name = config.model_type().map(str::to_owned);
         return Ok(Some(Code::Configuration(name)));
     }
-    if !has_tokenizer {
+    let Some(listed) = tokenizer else {
         return Ok(None);
-    }
+    };
     let json = source
-        .read(commit, TOKENIZER, TOKENIZER_BYTES_MAX)
+        .read(commit, listed, TOKENIZER_BYTES_MAX)
         .await
         .map_err(|e| refusal(source, TOKENIZER, e))?;
     let needed = tokenizer::needs_code(&json, config.model_type())
@@ -379,8 +381,8 @@ async fn weigh(
         quantized: config.quantization.is_some(),
         layers: (config.mtp_layers > 0).then_some(config.kv.of_layers),
     };
-    let index = if files.iter().any(|f| f.path == INDEX) {
-        let json = source.read(commit, INDEX, INDEX_BYTES_MAX).await;
+    let index = if let Some(listed) = files.iter().find(|f| f.path == INDEX) {
+        let json = source.read(commit, listed, INDEX_BYTES_MAX).await;
         Some(json.map_err(|e| refusal(source, INDEX, e))?)
     } else {
         None

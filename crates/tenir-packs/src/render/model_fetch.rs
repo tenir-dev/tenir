@@ -142,9 +142,16 @@ pub struct Fetch<'a> {
 /// as a node that is drained, does not count as a try. A node that is lost
 /// costs waiting, since nothing says that its pod has ended: no other one
 /// starts until the node is back, or is deleted, or ops mark it as out of
-/// service. No GPU is held meanwhile, and the Job's deadline ends it. A pod
-/// that is deleted by force can still run beside the next one, so the command
-/// does not count on being alone.
+/// service. No GPU is held meanwhile. A pod that is deleted by force can still
+/// run beside the next one, so the command does not count on being alone. And
+/// whoever starts the next Job does not take such a pod for gone: with the
+/// `--keep` that it has, it can remove what the next one fetches.
+///
+/// Once its time is up, the Job has the condition `FailureTarget`, with the
+/// reason `DeadlineExceeded`. It has `Failed` only when no pod of it is left,
+/// and with a lost node that can be never. So whoever reads the Job takes
+/// `FailureTarget` for its end, and that says nothing of its pod, which can
+/// still be there.
 ///
 /// It runs `tenir model-fetch --source <source> --into <folder> --keep
 /// <folder>...`, which has to do this, in this order:
@@ -156,11 +163,12 @@ pub struct Fetch<'a> {
 ///    Hugging Face alone, at a full commit.
 /// 2. It removes the files of versions that are gone, so that the volume has
 ///    room: each folder of the volume that [`is_checkpoint_folder`] knows and
-///    no `--keep` names. It takes [`super::model::FETCH_DONE`] out of a folder
-///    first, so that one half removed never passes for whole. It removes
-///    nothing else, at any depth: `lost+found`, a file, a link and a folder
-///    with any other name are not Tenir's, and stay. A folder that it cannot
-///    remove is said in its log, and does not end it.
+///    no `--keep` names. All of them first get a name of Tenir's own,
+///    `.tenir-gone-` and more, so that one half removed never passes for
+///    whole, and what an earlier fetch left under such a name goes too. It
+///    removes nothing else, at any depth: `lost+found`, a file, a link and a
+///    folder with any other name are not Tenir's, and stay. A folder that it
+///    cannot remove is said in its log, and does not end it.
 /// 3. When the `--into` folder has [`super::model::FETCH_DONE`], it ends, and
 ///    asks the source nothing.
 /// 4. It fetches [`super::model::FETCHED_FILES`] of the source into that
