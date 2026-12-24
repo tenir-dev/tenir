@@ -1106,12 +1106,18 @@ pub fn workload_views(
                 .filter(|a| a.trial.is_none())
                 .map(|a| a.workload.clone())
         }))
+        .chain(
+            platform
+                .into_iter()
+                .flat_map(|p| p.models.iter().map(|m| m.workload())),
+        )
         .filter(|w| ours(w) && !views.contains_key(w))
         .collect();
     gone.sort();
     gone.dedup();
     for w in gone {
-        let because = if placed(&w).is_some() {
+        let model = |p: &tenir_record::Platform| p.models.iter().any(|m| m.workload() == w);
+        let because = if placed(&w).is_some() || platform.is_some_and(model) {
             format!("its file is gone from the record: Tenir is taking it off {cluster}")
         } else if agent_on(&w).is_some() {
             format!(
@@ -1269,6 +1275,56 @@ pub fn rename_agent_waits(
         }
     }
     name_agent_waits(views, said);
+}
+
+/// Says on each model's view where it is, in a build that serves models:
+/// `said` is what the keeper last found, and the record tells the rest.
+pub fn name_models(
+    views: &mut [WorkloadView],
+    record: &tenir_record::Snapshot,
+    cluster: &tenir_record::Name,
+    said: &std::collections::BTreeMap<tenir_record::values::WorkloadRef, String>,
+) {
+    use tenir_record::workload::Completeness;
+    let placed = record.platforms.get(cluster).map(|p| &p.models);
+    let placed = |w: &tenir_record::values::WorkloadRef| {
+        let mut models = placed.into_iter().flatten();
+        models.find(|m| m.workload() == *w)
+    };
+    for view in views {
+        let Ok(w) = tenir_record::values::WorkloadRef::parse(&view.workload) else {
+            continue;
+        };
+        let dir = record.workloads.get(&w);
+        if dir.is_some_and(|dir| dir.workload.workload_type != WorkloadType::Model) {
+            continue;
+        }
+        let accepted = dir.map(|dir| {
+            let missing = dir.workload.missing(dir.scenarios.len());
+            let declared = dir.workload.completeness(dir.scenarios.len()) == Completeness::Declared;
+            declared.then_some(missing)
+        });
+        match (accepted, placed(&w), said.get(&w)) {
+            // It is gone, and nothing of it is placed.
+            (None, None, _) => {}
+            (Some(None), _, Some(said)) => {
+                view.state = WorkloadState::Unmet;
+                view.because.clone_from(said);
+            }
+            (Some(None), placed, None) => {
+                view.state = WorkloadState::Unmet;
+                view.because = crate::model::place::from_the_record(placed, true, cluster);
+            }
+            (Some(Some(missing)), None, _) => {
+                view.state = WorkloadState::Proposed;
+                view.because = format!("its file still misses {}", missing.join(", "));
+            }
+            (None | Some(Some(_)), Some(_), Some(said)) => view.because.clone_from(said),
+            (None | Some(Some(_)), placed, None) => {
+                view.because = crate::model::place::from_the_record(placed, false, cluster);
+            }
+        }
+    }
 }
 
 /// The platform's components, with the reasons they are there.

@@ -323,16 +323,16 @@ pub fn entry(
 }
 
 /// The branch of the change that places `accepted`, the file of `workload`:
-/// one for each image. A model names none, and no change places one yet.
+/// one for each image. A model names none ([`crate::model::place::branch`]).
 pub fn branch(branch_prefix: &str, workload: &WorkloadRef, accepted: &Workload) -> String {
+    let Some(image) = &accepted.image else {
+        return crate::model::place::branch(branch_prefix, workload, accepted);
+    };
     format!(
         "{branch_prefix}place/{}/{}-{}",
         workload.team,
         workload.name,
-        accepted
-            .image
-            .as_ref()
-            .map_or_else(|| "model".to_owned(), short)
+        short(image)
     )
 }
 

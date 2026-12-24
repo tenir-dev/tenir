@@ -455,6 +455,8 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     trying: Mutex<trying::Trying>,
     /// The models that teams declare.
     pub declared: model::Declared,
+    /// The models that the record accepts, on their way to their callers.
+    pub placing: model::fetching::Placing,
 }
 
 /// A draft that waits for its image to be read.
@@ -583,6 +585,7 @@ impl<H, S> Keeper<H, S> {
             declines: Mutex::new(BTreeMap::new()),
             trying: Mutex::new(trying::Trying::default()),
             declared: model::Declared::default(),
+            placing: model::fetching::Placing::default(),
         }
     }
 }
@@ -724,6 +727,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             declines: self.declines,
             trying: self.trying,
             declared: self.declared,
+            placing: self.placing,
             ask_again_for: self.ask_again_for,
             judge_again_after: self.judge_again_after,
             refused: self.refused,
@@ -3089,6 +3093,10 @@ where
         if let Ok(said) = self.agents_said.lock() {
             state::name_agent_waits(&mut workloads, &said);
         }
+        if self.placing.on.is_some() {
+            let said = self.placing.said();
+            state::name_models(&mut workloads, record, &self.cluster, &said);
+        }
         let views = state::Views {
             matters,
             slack: record
@@ -3297,7 +3305,6 @@ where
         let (for_models, open): (Vec<_>, Vec<_>) = kept
             .into_iter()
             .partition(|c| self.of_models(&c.change.branch));
-        let for_models = for_models.into_iter().next();
         if let Some(change) = open.first() {
             // A step that restarts the pool's workers merges only while
             // every team's session driver leads. Its pull request stays
@@ -3317,7 +3324,10 @@ where
             // before, such as by a keeper of an earlier release, or before
             // the agent had scenarios, is closed, and the version is proven
             // first.
-            if self.let_in_behind(change).await? || self.switch_unproven(&record, change).await? {
+            if self.let_in_behind(change).await?
+                || self.switch_unproven(&record, change).await?
+                || self.models_moved_past(&record, change).await?
+            {
                 // Closed: this tick goes on as if it were not open.
             } else if change.gate == Gate::Passed {
                 let revision = self.host.merge(&change.change).await?;
@@ -3326,7 +3336,10 @@ where
                     revision: revision.0,
                 });
             } else if !self.host.behind(&change.head).await? {
-                return Ok(self.waiting(change.clone()).await);
+                let waits = self.waiting(change.clone()).await;
+                return Ok(self
+                    .models_beside(&record, &head, change, for_models, waits)
+                    .await);
             } else if let Some(why) = self.door_waits_for_the_issuer(change) {
                 // Its approvals are judged again as any waiting change's.
                 self.waiting(change.clone()).await;
@@ -3416,7 +3429,10 @@ where
                 if let Some(stale) = self.catching_up()
                     && !self.of_a_component(&stale)
                 {
-                    return Ok(self.waiting(stale).await);
+                    let waits = self.waiting(stale.clone()).await;
+                    return Ok(self
+                        .models_beside(&record, &head, &stale, for_models, waits)
+                        .await);
                 }
                 let instead = "It leads to no change of a component now.";
                 if let Some(component) = held_by {
