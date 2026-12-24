@@ -32,6 +32,17 @@
 //! what makes it that version ([`ModelVersion::computed_id`]), so the same
 //! settings always have the same id, and a change of any of them is another
 //! version, which runs beside the one that serves until it is proven.
+//!
+//! A model that leaves the platform leaves a note under `retiredModels`, by
+//! which its callers read at the door that it is gone:
+//!
+//! ```yaml
+//! retiredModels:
+//!   - team: support
+//!     name: support-assistant
+//!     callers: [growth/triage, "pod:support-apps/assistant"]
+//!     retired: 2026-12-24
+//! ```
 
 use std::collections::BTreeSet;
 
@@ -43,7 +54,7 @@ use crate::agent::Caller;
 use crate::name::Name;
 use crate::parse::Errors;
 use crate::traffic::{PlacedClass, check_classes};
-use crate::values::{ModelSource, Quantity, WorkloadRef};
+use crate::values::{Date, ModelSource, Quantity, WorkloadRef};
 use crate::workload::{Workload, callers_once};
 
 /// The most characters in a model's name. The cluster runs each version
@@ -171,6 +182,52 @@ pub struct PlacedModel {
     /// The versions that run: one, or two while one takes over from the
     /// other.
     pub versions: Vec<ModelVersion>,
+}
+
+/// For how many days the callers of a model that was retired read that it is.
+pub const RETIRED_DAYS: i64 = 30;
+
+/// What is left of a model that Tenir took off the platform: enough for the
+/// door to tell its callers so. It holds nothing on the cluster, and nobody
+/// can call a model by it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RetiredModel {
+    /// The team that owned the model.
+    pub team: Name,
+    /// The model's name in the team's folder, as it was.
+    pub name: Name,
+    /// Who could call it when it left.
+    pub callers: Vec<Caller>,
+    /// The day Tenir made the change that took it off, in UTC. Once that is
+    /// more than 30 days ago, the note goes with Tenir's next change of a
+    /// model.
+    pub retired: Date,
+}
+
+impl RetiredModel {
+    /// The model by team and name, as it was.
+    pub fn workload(&self) -> WorkloadRef {
+        WorkloadRef {
+            team: self.team.clone(),
+            name: self.name.clone(),
+        }
+    }
+
+    /// Whether the model left more than [`RETIRED_DAYS`] before `today`.
+    pub fn is_over(&self, today: &Date) -> bool {
+        let day = |date: &Date| date.as_str().parse::<jiff::civil::Date>();
+        let (Ok(retired), Ok(today)) = (day(&self.retired), day(today)) else {
+            return false;
+        };
+        retired
+            .checked_add(jiff::Span::new().days(RETIRED_DAYS))
+            .is_ok_and(|last| last < today)
+    }
+
+    pub(crate) fn validate(&self, errors: &mut Errors, field: &str) {
+        callers_once(errors, &format!("{field}.callers"), &self.callers);
+    }
 }
 
 /// One way of running a model.

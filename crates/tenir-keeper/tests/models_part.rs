@@ -1188,6 +1188,34 @@ async fn a_removal_waits_for_the_last_model_and_for_one_that_came_meanwhile() {
     assert_eq!(world.has().await, Vec::<String>::new());
 }
 
+/// The note of the last model holds nothing of the platform, and goes with
+/// the door that tells of it.
+#[tokio::test]
+async fn the_notes_of_retired_models_go_with_the_door() {
+    let record = without_its_model(&in_place());
+    let mut platform = record.platforms[&lab()].clone();
+    platform.retired_models = serde_saphyr::from_str(
+        "- { team: growth, name: drafts, callers: [\"pod:helpdesk/web\"], retired: 2026-12-20 }",
+    )
+    .unwrap();
+    let files = tenir_keeper::execute::platform_files(
+        &record,
+        &lab(),
+        &Index::builtin().unwrap(),
+        &platform,
+    )
+    .unwrap();
+    let world = World::of(&with(&record, &files));
+    let titles = world.to_the_end().await;
+    assert!(
+        titles.iter().any(|t| t.starts_with("Remove model-door ")),
+        "{titles:#?}"
+    );
+    assert_eq!(world.has().await, Vec::<String>::new());
+    let platform = world.main().await.platforms[&lab()].clone();
+    assert!(platform.retired_models.is_empty(), "{platform:#?}");
+}
+
 /// The removal of cert-manager says in its pull request what it ends for
 /// others.
 #[tokio::test]

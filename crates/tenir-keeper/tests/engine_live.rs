@@ -143,6 +143,7 @@ fn engine_objects(host: &str, ports: &str) -> Vec<u8> {
             workloads: Vec::new(),
             agents: Vec::new(),
             models: Vec::new(),
+            retired_models: Vec::new(),
         },
     );
     let tree = render(&record, &lab, &packs, &ArgoCd).unwrap();

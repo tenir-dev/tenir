@@ -45,6 +45,13 @@
       "description": "The Tenir release whose packs the platform follows.",
       "type": "string"
     },
+    "retiredModels": {
+      "description": "The models that left the platform, so that their callers read at the\ndoor that they are gone, instead of nothing. Tenir writes a note as it\ntakes a model off. It stays for 30 days, and goes with Tenir's next\nchange of a model after that.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RetiredModel"
+      }
+    },
     "version": {
       "$ref": "#/$defs/Version"
     },
@@ -847,6 +854,38 @@
           "type": "number",
           "minimum": 0
         }
+      ]
+    },
+    "RetiredModel": {
+      "description": "What is left of a model that Tenir took off the platform: enough for the\ndoor to tell its callers so. It holds nothing on the cluster, and nobody\ncan call a model by it.",
+      "type": "object",
+      "properties": {
+        "callers": {
+          "description": "Who could call it when it left.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Caller"
+          }
+        },
+        "name": {
+          "description": "The model's name in the team's folder, as it was.",
+          "$ref": "#/$defs/Name"
+        },
+        "retired": {
+          "description": "The day Tenir made the change that took it off, in UTC. Once that is\nmore than 30 days ago, the note goes with Tenir's next change of a\nmodel.",
+          "$ref": "#/$defs/Date"
+        },
+        "team": {
+          "description": "The team that owned the model.",
+          "$ref": "#/$defs/Name"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "team",
+        "name",
+        "callers",
+        "retired"
       ]
     },
     "Router": {
