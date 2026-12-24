@@ -374,6 +374,13 @@ fn servers(record: &Snapshot, packs: &Index) -> Vec<(String, Vec<Value>)> {
 
 /// What the gate says of the change of the charter to ops, who make it.
 fn said(base: &Snapshot, head: &Snapshot, packs: &Index) -> String {
+    match judged(base, head, packs) {
+        Outcome::Allowed { why } | Outcome::Refused { why } => why,
+        Outcome::Needs { from } => panic!("ops made it: {from:#?}"),
+    }
+}
+
+fn judged(base: &Snapshot, head: &Snapshot, packs: &Index) -> Outcome {
     let of = |snapshot| Revision {
         snapshot,
         errors: &[],
@@ -394,12 +401,9 @@ fn said(base: &Snapshot, head: &Snapshot, packs: &Index) -> String {
     let verdict = report
         .verdicts
         .iter()
-        .find(|v| v.change.starts_with("charter lab changed"))
+        .find(|v| v.change.starts_with("charter lab "))
         .unwrap_or_else(|| panic!("{:#?}", report.verdicts));
-    match &verdict.outcome {
-        Outcome::Allowed { why } | Outcome::Refused { why } => why.clone(),
-        Outcome::Needs { from } => panic!("ops made it: {from:#?}"),
-    }
+    verdict.outcome.clone()
 }
 
 /// The models that the gate names as starting again.
@@ -508,4 +512,79 @@ fn ops_read_which_models_a_charter_starts_again() {
             ".registry.mirror",
         ]
     );
+}
+
+/// A record that cannot be rendered stops every change, those of tasks and
+/// agents too. So the gate lets no charter leave one: what the renderer asks
+/// of it for a placed model is kept, though no file of these is accepted, and
+/// where the record has another charter too.
+#[test]
+fn a_charter_that_could_not_be_rendered_is_refused() {
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let dir = root().join("fixtures/packs/models");
+    let (base, errors) = Snapshot::from_dir(&dir).expect("readable");
+    assert!(errors.is_empty(), "{errors:#?}");
+    let charter = serde_json::to_value(&base.charters[&lab()]).unwrap();
+    let removed: [(&str, &str); 4] = [
+        ("/allocations/support", "gpus"),
+        ("/allocations", "support"),
+        ("/gpus", "nvidia-l4"),
+        ("", "checkpoints"),
+    ];
+    let mut heads: Vec<(String, Snapshot)> = removed
+        .iter()
+        .map(|(at, field)| {
+            let mut other = charter.clone();
+            let gone = other.pointer_mut(at).unwrap();
+            assert!(gone.as_object_mut().unwrap().remove(*field).is_some());
+            let mut head = base.clone();
+            let other = serde_json::from_value(other).unwrap();
+            head.charters.insert(lab(), other);
+            (format!("{at}/{field}"), head)
+        })
+        .collect();
+    let with = |at: &str, value: Value| {
+        let mut other = charter.clone();
+        assert!(set(&mut other, at, value), "{at}");
+        let mut head = base.clone();
+        let other = serde_json::from_value(other).unwrap();
+        head.charters.insert(lab(), other);
+        (at.to_owned(), head)
+    };
+    heads.push(with("/gpus/nvidia-h100-80gb/memoryPerGpu", json!("70Gi")));
+    heads.push(with("/gpus/nvidia-h100-80gb/perNode", json!(0)));
+    let mut none = base.clone();
+    none.charters.clear();
+    heads.push(("no charter".to_owned(), none));
+
+    let mut prod = base.charters[&lab()].clone();
+    prod.cluster = Name::new("prod").unwrap();
+    let and_prod = |record: &Snapshot| {
+        let mut record = record.clone();
+        record.charters.insert(prod.cluster.clone(), prod.clone());
+        record
+    };
+    for (what, head) in &heads {
+        let errors = render(head, &lab(), &packs, &ArgoCd).expect_err(what);
+        for (base, head) in [
+            (base.clone(), head.clone()),
+            (and_prod(&base), and_prod(head)),
+        ] {
+            let outcome = judged(&base, &head, &packs);
+            assert!(
+                matches!(&outcome, Outcome::Refused { why } if why.contains("off first")),
+                "{what}: {outcome:#?}, and it is not rendered: {errors:#?}"
+            );
+        }
+    }
+    // The nearest that is rendered passes.
+    let (_, fewer) = with(
+        "/allocations/support/gpus",
+        json!({ "nvidia-h100-80gb": 1 }),
+    );
+    assert!(render(&fewer, &lab(), &packs, &ArgoCd).is_ok());
+    assert!(matches!(
+        judged(&base, &fewer, &packs),
+        Outcome::Allowed { .. }
+    ));
 }

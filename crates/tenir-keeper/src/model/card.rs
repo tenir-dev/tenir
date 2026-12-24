@@ -377,7 +377,7 @@ impl Cannot {
         if others {
             return Self::new(
                 format!(
-                    "the files of {} ask for a sign-in, and Tenir has no place in the cluster to keep them: choose a model whose files are open, or wait until their teams have retired the models placed on {cluster} and Tenir has taken them off. Only then can ops name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/{cluster}.yaml`",
+                    "the files of {} ask for a sign-in, and Tenir has no place in the cluster to keep them: choose a model whose files are open, or wait until the models on {cluster} that download their own files are retired and taken off. Only then can ops name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/{cluster}.yaml`",
                     shown(&found.checkpoint.model)
                 ),
                 Cure::Either,

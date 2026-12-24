@@ -5,4 +5,4 @@ author: alice
 approvals: []
 passes: false
 expect:
-  - { change: "workload growth/answers declared", outcome: refused, why: "model.source pvc://notes-checkpoints/9c925d64d727 is in notes-checkpoints, the volume that Tenir makes for a model named notes, and a later fetch for notes can remove these files. Its team writes the hf:// or s3:// source that they came from in workloads/growth/answers/workload.yaml instead" }
+  - { change: "workload growth/answers declared", outcome: refused, why: "model.source pvc://notes-checkpoints/9c925d64d727 is in notes-checkpoints, the volume that Tenir makes for a model named notes, and a later fetch for notes can remove these files. Its team writes the hf:// source that they came from in workloads/growth/answers/workload.yaml instead" }

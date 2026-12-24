@@ -103,13 +103,13 @@ status: Tenir cannot serve it as #1 declares it: the files of `Qwen/Qwen3.6-27B-
 
 ## gated, no place to keep it, and a model placed
 
-The files of `Qwen/Qwen3.6-27B-FP8` ask for a sign-in, and Tenir has no place in the cluster to keep them: choose a model whose files are open, or wait until their teams have retired the models placed on lab and Tenir has taken them off. Only then can ops name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/lab.yaml`.
+The files of `Qwen/Qwen3.6-27B-FP8` ask for a sign-in, and Tenir has no place in the cluster to keep them: choose a model whose files are open, or wait until the models on lab that download their own files are retired and taken off. Only then can ops name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/lab.yaml`.
 
 Tenir looks again by itself once one of these is done.
 
 <!-- tenir:model cannot -->
 
-status: Tenir cannot serve it as #1 declares it: the files of `Qwen/Qwen3.6-27B-FP8` ask for a sign-in, and Tenir has no place in the cluster to keep them: choose a model whose files are open, or wait until their teams have retired the models placed on lab and Tenir has taken them off. Only then can ops name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/lab.yaml`
+status: Tenir cannot serve it as #1 declares it: the files of `Qwen/Qwen3.6-27B-FP8` ask for a sign-in, and Tenir has no place in the cluster to keep them: choose a model whose files are open, or wait until the models on lab that download their own files are retired and taken off. Only then can ops name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/lab.yaml`
 
 
 ## too long a prompt

@@ -1,0 +1,10 @@
+# Nothing of a model is on the cluster, so its charter is ops' to remove.
+base: models
+remove:
+  - charter/lab.yaml
+modelsServed: true
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab removed", outcome: allowed, why: "avery is the author" }
