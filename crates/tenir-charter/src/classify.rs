@@ -185,14 +185,16 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
                 // placed that was not placed with the charter's approval;
                 // the entry loses its mark alone, which the placement rules
                 // hold it to. A model whose files are fetched, and one that
-                // passed its proof, are the same.
+                // passed its proof, are the same. The note of one that was
+                // retired places nothing at all.
                 Change::PlatformAdded { cluster }
                 | Change::ComponentNoted { cluster, .. }
                 | Change::AgentServes { cluster, .. }
                 | Change::AgentVersionServes { cluster, .. }
                 | Change::AgentVersionDropped { cluster, .. }
                 | Change::ModelFetched { cluster, .. }
-                | Change::ModelServes { cluster, .. } => (
+                | Change::ModelServes { cluster, .. }
+                | Change::RetiredModelNoted { cluster, .. } => (
                     Subject::PlatformNote {
                         cluster: cluster.clone(),
                     },

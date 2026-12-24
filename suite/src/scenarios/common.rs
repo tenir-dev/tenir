@@ -563,6 +563,7 @@ pub fn substrate_alone() -> anyhow::Result<Generated> {
             workloads: Vec::new(),
             agents: Vec::new(),
             models: Vec::new(),
+            retired_models: Vec::new(),
         },
     );
     render(&record, &lab(), &packs, &ArgoCd).map_err(|e| anyhow::anyhow!("{e:?}"))

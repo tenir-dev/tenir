@@ -190,7 +190,7 @@ fn the_door_says_that_a_model_s_files_are_fetched() {
     let callers = |edit: &dyn Fn(&mut Platform, &mut Charter)| {
         let record = record(edit);
         let models = &record.platforms[&lab()].models;
-        model_door::config(&models[1..], "https://issuer.example").callers
+        model_door::config(&models[1..], &[], "https://issuer.example").callers
     };
     assert_eq!(callers(&|_, _| {}), ["support-apps", NAMESPACE]);
     assert_eq!(callers(&fetching), ["support-apps"]);

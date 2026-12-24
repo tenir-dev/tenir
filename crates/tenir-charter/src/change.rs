@@ -10,7 +10,7 @@ use std::fmt;
 use serde::Serialize;
 use serde_json::Value;
 use tenir_record::layout::{PathError, RecordPath, RelPath};
-use tenir_record::model::PlacedModel;
+use tenir_record::model::{PlacedModel, RetiredModel};
 use tenir_record::platform::{Component, Phase, Placed, PlacedAgent, Platform};
 use tenir_record::snapshot::{Snapshot, WorkloadDir};
 use tenir_record::values::WorkloadRef;
@@ -242,6 +242,15 @@ pub enum Change {
         version: String,
     },
 
+    /// The note of a model that was retired came, went or changed. Tenir's
+    /// own: nobody can call a model by it. [`crate::placement::placements`]
+    /// holds one that comes to the entry that goes.
+    RetiredModelNoted {
+        cluster: Name,
+        workload: WorkloadRef,
+        how: FileChange,
+    },
+
     /// A file under `system/`, `serving/`, `apps/`, `ax/` or `models/`, or
     /// `REBUILD.md`.
     Generated {
@@ -419,6 +428,11 @@ impl fmt::Display for Change {
                 f,
                 "model {workload} lets its callers in to its version {version} on {cluster}"
             ),
+            Change::RetiredModelNoted {
+                cluster,
+                workload,
+                how,
+            } => write!(f, "note of the retired model {workload} on {cluster} {how}"),
             Change::Generated { path, how } => write!(f, "generated {path} {how}"),
             Change::Patch { cluster, file, how } => write!(f, "patch {cluster}/{file} {how}"),
             Change::Gate { path, how } => write!(f, "gate {path} {how}"),
@@ -803,6 +817,25 @@ fn platform_changes(
             }
             _ => {}
         }
+    }
+    let notes = |p: Option<&Platform>| -> BTreeMap<WorkloadRef, RetiredModel> {
+        p.into_iter()
+            .flat_map(|p| &p.retired_models)
+            .map(|r| (r.workload(), r.clone()))
+            .collect()
+    };
+    for (workload, before, after) in pairs(&notes(b), &notes(h)) {
+        let how = match (before, after) {
+            (None, Some(_)) => FileChange::Added,
+            (Some(_), None) => FileChange::Removed,
+            (Some(before), Some(after)) if before != after => FileChange::Changed,
+            _ => continue,
+        };
+        out.push(Change::RetiredModelNoted {
+            cluster: cluster.clone(),
+            workload,
+            how,
+        });
     }
     let by_name = |p: Option<&Platform>| -> BTreeMap<Name, Component> {
         p.map(|p| {
