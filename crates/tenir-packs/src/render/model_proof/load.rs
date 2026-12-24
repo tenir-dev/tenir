@@ -533,12 +533,12 @@ impl Plan {
         gpu_seconds(version, self.seconds())
     }
 
-    /// The seed of one class at one stage. No other process of any proof of
-    /// this version sends the same prompts, so none finds them in a cache.
-    fn seed(&self, class: &Name, stage: usize) -> u32 {
+    /// The seed of one class at one stage. No other process sends the same
+    /// prompts to this version, so none finds them in a cache: not in another
+    /// Job, not in another proof, and not in a pod that replaces this one.
+    fn seed(&self, class: &Name, stage: usize, start: &str) -> u32 {
         let run = self.alone.as_ref().map_or("together", |_| "alone");
-        let what = format!("{}\n{}\n{run}\n{class}\n{stage}", self.of, self.number);
-        let digest = Sha256::digest(what);
+        let digest = Sha256::digest(format!("{start}\n{run}\n{class}\n{stage}"));
         u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
     }
 }
@@ -559,6 +559,8 @@ pub struct Here<'a> {
     pub tokenizer: &'a str,
     /// The folder that the report goes to.
     pub reports: &'a str,
+    /// Text that no other start of a proof has: its prompts come from it.
+    pub start: &'a str,
 }
 
 /// The configuration of inference-perf v0.7.1 that sends one class at one
@@ -567,7 +569,7 @@ pub struct Here<'a> {
 pub fn configuration(plan: &Plan, class: &str, stage: usize, here: &Here<'_>) -> Option<Value> {
     let (sent, load) = plan.at(stage).find(|(c, _)| c.name.as_str() == class)?;
     let shape = &sent.traffic.shape;
-    let seed = plan.seed(&sent.name, stage);
+    let seed = plan.seed(&sent.name, stage, here.start);
     let mut constraints = json!({});
     if let Some(slo) = sent.traffic.promise.slo() {
         constraints["ttft"] = seconds(slo.ttft.micros());

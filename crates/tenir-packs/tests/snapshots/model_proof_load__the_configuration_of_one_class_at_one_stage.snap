@@ -23,13 +23,13 @@ expression: "serde_json::to_string_pretty(&chat).unwrap()"
         "min": 300,
         "type": "fixed"
       },
-      "seed": 3604308392,
+      "seed": 95172137,
       "system_prompt_len": 2000
     },
     "type": "shared_prefix"
   },
   "load": {
-    "base_seed": 3604308392,
+    "base_seed": 95172137,
     "interval": 0,
     "num_workers": 1,
     "request_retries": 0,

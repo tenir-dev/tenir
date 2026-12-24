@@ -135,6 +135,7 @@ const HERE: Here<'static> = Here {
     token: "the-token",
     tokenizer: "/tokenizer",
     reports: "/proof/reports",
+    start: "one",
 };
 
 /// What inference-perf was told for the reports in `fixtures/model-proof`: see
@@ -212,7 +213,7 @@ fn a_report_that_says_nothing_of_the_model() {
         (
             Kind::Refused,
             format!(
-                "{sent} of {sent} requests of the class chat were refused as wrong, not for want of room (401 - Unauthorized): the proof sends what this version does not take"
+                "{sent} of {sent} requests of the class chat were refused as wrong, not for want of room (401 - other): the proof sends what this version does not take"
             )
         )
     );

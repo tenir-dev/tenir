@@ -17,7 +17,6 @@ use tenir_packs::render::model_proof::load::{
 use tenir_packs::render::model_proof::{Plan, TOGETHER};
 use tenir_record::model::{ModelPhase, ModelVersion, PlacedModel};
 use tenir_record::traffic::{CLASS_NAME_MAX, PlacedClass, Traffic};
-use tenir_record::values::ModelSource;
 use tenir_record::{Name, Snapshot};
 
 /// The second model of the fixture `models` with these classes, as its
@@ -395,6 +394,7 @@ const HERE: Here<'static> = Here {
     token: "the-token",
     tokenizer: "/tokenizer",
     reports: "/proof/0/chat",
+    start: "one",
 };
 
 /// What inference-perf is told, whole, for a class with a promise.
@@ -536,30 +536,29 @@ fn exactly_the_requests_of_a_stage_are_sent() {
 }
 
 /// Prompts that were sent before are in the server's cache, and would be
-/// answered faster than any caller's. So no two processes have one seed.
+/// answered faster than any caller's. So no two processes have one seed, not
+/// even where a pod starts the same Job again.
 #[test]
 fn no_two_processes_send_the_same_prompts() {
-    let (placed, traffic) = model(THREE);
-    let mut other = placed.versions[0].clone();
-    other.source = ModelSource::parse("s3://acme-models/other").unwrap();
     let mut seeds = std::collections::BTreeSet::new();
     let mut processes = 0;
-    for (version, number) in [
-        (&placed.versions[0], 1),
-        (&placed.versions[0], 2),
-        (&other, 1),
-    ] {
-        for plan in Plan::all(&placed, version, &traffic, number).unwrap() {
+    for start in ["one", "another"] {
+        let here = Here { start, ..HERE };
+        for plan in plans(THREE).unwrap() {
             for n in 0..plan.stages() {
                 for (class, _) in plan.at(n) {
-                    let config = configuration(&plan, class.name.as_str(), n, &HERE).unwrap();
-                    seeds.insert(config["load"]["base_seed"].as_u64().unwrap());
+                    let config = configuration(&plan, class.name.as_str(), n, &here).unwrap();
+                    let seed = config["load"]["base_seed"].clone();
+                    if let Some(shared) = config["data"].get("shared_prefix") {
+                        assert_eq!(shared["seed"], seed);
+                    }
+                    seeds.insert(seed.as_u64().unwrap());
                     processes += 1;
                 }
             }
         }
     }
-    assert!(processes > 40);
+    assert!(processes > 30);
     assert_eq!(seeds.len(), processes);
 }
 

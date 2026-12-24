@@ -62,12 +62,14 @@ pub async fn run(asked: Asked<'_>, mut say: impl FnMut(&str)) -> Result<Done, Fa
     }
     write(&work.join(CA_FILE), asked.door_ca.as_bytes())?;
 
+    // A pod that replaces this one has another, and so other prompts.
+    let start = tenir_record::values::Timestamp::now().to_string();
     let began = Instant::now();
     let mut stages = Vec::new();
     let mut raw = String::new();
     let mut ended = Ended::Whole;
     for n in 0..plan.stages() {
-        let stage = match stage(asked, &path, n, &mut raw, &mut say).await {
+        let stage = match stage(asked, (&path, &start), n, &mut raw, &mut say).await {
             Ok(stage) => stage,
             Err(failed) if stages.is_empty() => return Err(failed),
             Err(failed) => {
@@ -124,7 +126,7 @@ fn path(version: &str) -> Result<String, Failed> {
 /// Sends one stage, all of its classes at once.
 async fn stage(
     asked: Asked<'_>,
-    path: &str,
+    (path, start): (&str, &str),
     n: usize,
     raw: &mut String,
     say: &mut impl FnMut(&str),
@@ -143,6 +145,7 @@ async fn stage(
             token: token.trim(),
             tokenizer: asked.tokenizer,
             reports: &reports.to_string_lossy(),
+            start,
         };
         let config = configuration(plan, class.name.as_str(), n, &here)
             .ok_or_else(|| Failed::new(Kind::Tenir, "the plan lacks a stage of its own"))?;
