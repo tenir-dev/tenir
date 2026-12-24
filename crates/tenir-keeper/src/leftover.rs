@@ -342,7 +342,11 @@ where
 
     /// Says why on `change`, once, and closes it. Nobody declined it, so its
     /// branch is free.
-    pub(crate) async fn withdraw_change(&self, change: &ChangeStatus, why: &str) -> Result<(), Error> {
+    pub(crate) async fn withdraw_change(
+        &self,
+        change: &ChangeStatus,
+        why: &str,
+    ) -> Result<(), Error> {
         let body = format!(
             "{}: the record no longer leads to it. {why}\n\nNobody declined it, so the record holds no decline of it by this.",
             branch::CLOSED_BY_TENIR

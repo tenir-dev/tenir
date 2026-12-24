@@ -228,13 +228,12 @@ where
         }
         let (models, packs) = self.by_kind(open);
         let packs = packs.into_iter().next();
-        let done = self.carry_models(record, head, platform, packs).await;
+        let done = Box::pin(self.carry_models(record, head, platform, packs)).await;
         // What this part would build again is no business of the rest.
         self.catch_up(None);
         let done = self.or_failed("what models run on", done);
-        let placed = self
-            .place_models(record, head, platform, models, true, done.as_ref())
-            .await;
+        let placed = self.place_models(record, head, platform, models, true, done.as_ref());
+        let placed = Box::pin(placed).await;
         let placed = self.or_failed("the models", placed);
         match done {
             Some(done) if acted(&done) => Some(done),
@@ -286,9 +285,8 @@ where
             self.models_part(record, head, platform, open).await
         } else {
             let (models, _) = self.by_kind(open);
-            let placed = self
-                .place_models(record, head, platform, models, false, None)
-                .await;
+            let placed = self.place_models(record, head, platform, models, false, None);
+            let placed = Box::pin(placed).await;
             self.or_failed("the models", placed)
         };
         done.filter(acted).unwrap_or(waits)

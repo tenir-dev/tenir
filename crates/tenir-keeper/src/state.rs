@@ -1278,52 +1278,34 @@ pub fn rename_agent_waits(
 }
 
 /// Says on each model's view where it is, in a build that serves models:
-/// `said` is what the keeper last found, and the record tells the rest.
-pub fn name_models(
+/// what the keeper last found of it, in `said`, as long as the record has it
+/// where it was then, and otherwise what the record alone tells.
+pub(crate) fn name_models(
     views: &mut [WorkloadView],
     record: &tenir_record::Snapshot,
     cluster: &tenir_record::Name,
-    said: &std::collections::BTreeMap<tenir_record::values::WorkloadRef, String>,
+    said: &std::collections::BTreeMap<tenir_record::values::WorkloadRef, crate::model::place::Said>,
 ) {
     use tenir_record::workload::Completeness;
-    let placed = record.platforms.get(cluster).map(|p| &p.models);
-    let placed = |w: &tenir_record::values::WorkloadRef| {
-        let mut models = placed.into_iter().flatten();
-        models.find(|m| m.workload() == *w)
-    };
     for view in views {
         let Ok(w) = tenir_record::values::WorkloadRef::parse(&view.workload) else {
             continue;
         };
-        let dir = record.workloads.get(&w);
-        if dir.is_some_and(|dir| dir.workload.workload_type != WorkloadType::Model) {
+        let Some(by_record) = crate::model::place::by_the_record(record, cluster, &w) else {
             continue;
+        };
+        if let Some(dir) = record.workloads.get(&w) {
+            let complete = dir.workload.completeness(dir.scenarios.len());
+            view.state = if complete == Completeness::Declared {
+                WorkloadState::Proposed
+            } else {
+                WorkloadState::Unmet
+            };
         }
-        let accepted = dir.map(|dir| {
-            let missing = dir.workload.missing(dir.scenarios.len());
-            let declared = dir.workload.completeness(dir.scenarios.len()) == Completeness::Declared;
-            declared.then_some(missing)
-        });
-        match (accepted, placed(&w), said.get(&w)) {
-            // It is gone, and nothing of it is placed.
-            (None, None, _) => {}
-            (Some(None), _, Some(said)) => {
-                view.state = WorkloadState::Unmet;
-                view.because.clone_from(said);
-            }
-            (Some(None), placed, None) => {
-                view.state = WorkloadState::Unmet;
-                view.because = crate::model::place::from_the_record(placed, true, cluster);
-            }
-            (Some(Some(missing)), None, _) => {
-                view.state = WorkloadState::Proposed;
-                view.because = format!("its file still misses {}", missing.join(", "));
-            }
-            (None | Some(Some(_)), Some(_), Some(said)) => view.because.clone_from(said),
-            (None | Some(Some(_)), placed, None) => {
-                view.because = crate::model::place::from_the_record(placed, false, cluster);
-            }
-        }
+        view.because = match said.get(&w) {
+            Some(said) if said.by_record == by_record => said.words.clone(),
+            _ => by_record,
+        };
     }
 }
 

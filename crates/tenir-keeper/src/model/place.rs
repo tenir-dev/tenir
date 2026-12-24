@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sha2::{Digest, Sha256};
 use tenir_cluster::gitops::GitOpsEngine;
 use tenir_githost::{ChangeStatus, Gate, GitHost, NewChange, Revision};
+use tenir_packs::needs::MODEL_DOOR;
 use tenir_packs::render::model_door::version_name;
 use tenir_record::charter::{Charter, WorkloadType};
 use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, Router};
@@ -54,7 +55,9 @@ const UNPLACE: &str = "unplace-model/";
 /// Whether `rest`, the name of a branch after Tenir's prefix, is of a change
 /// that places a model, moves it on or takes it off.
 pub(crate) fn of_a_model(rest: &str) -> bool {
-    [PLACE, FETCHED, UNPLACE].iter().any(|k| rest.starts_with(k))
+    [PLACE, FETCHED, UNPLACE]
+        .iter()
+        .any(|k| rest.starts_with(k))
 }
 
 /// The branch of the change that places `accepted`, the file of `workload`:
@@ -82,7 +85,9 @@ fn as_accepted(placed: &PlacedModel, accepted: &Workload) -> bool {
         return false;
     };
     let longest = Longest::of(&model.traffic).map_or(0, |l| {
-        l.traffic.prompt_tokens.saturating_add(l.traffic.answer_tokens)
+        l.traffic
+            .prompt_tokens
+            .saturating_add(l.traffic.answer_tokens)
     });
     placed.differs(accepted).is_empty()
         && placed.versions.iter().all(|v| {
@@ -95,21 +100,59 @@ fn as_accepted(placed: &PlacedModel, accepted: &Workload) -> bool {
 pub(super) fn unread(why: &CannotRead) -> String {
     let words = Cannot::read(why).once_accepted();
     match why.cure() {
-        Cure::Time => format!("Tenir could not read the model yet, and asks again by itself: {words}"),
+        Cure::Time => {
+            format!("Tenir could not read the model yet, and asks again by itself: {words}")
+        }
         _ => words,
     }
 }
 
-/// What the status says of a model where the last tick did not come to it, as
-/// far as the record tells.
-pub(crate) fn from_the_record(
-    placed: Option<&PlacedModel>,
-    accepted: bool,
+/// What a tick found of a model, for its status.
+#[derive(Debug, Clone)]
+pub(crate) struct Said {
+    /// What the record told then ([`by_the_record`]): once that is another,
+    /// the words are old.
+    pub by_record: String,
+    pub words: String,
+}
+
+/// What the record alone tells of the model `workload`, for its status:
+/// nothing for a workload that is no model, or that is nowhere.
+pub(crate) fn by_the_record(
+    record: &Snapshot,
     cluster: &Name,
-) -> String {
-    let Some(placed) = placed else {
-        return format!("accepted: Tenir is placing it on {cluster}");
-    };
+    workload: &WorkloadRef,
+) -> Option<String> {
+    let platform = record.platforms.get(cluster);
+    let placed = platform.and_then(|p| p.models.iter().find(|m| m.workload() == *workload));
+    let dir = record.workloads.get(workload);
+    if dir.is_some_and(|dir| dir.workload.workload_type != WorkloadType::Model) {
+        return None;
+    }
+    let accepted = dir.is_some_and(is_accepted);
+    if let Some(placed) = placed {
+        return Some(of_the_entry(placed, accepted, cluster));
+    }
+    let dir = dir?;
+    if !accepted {
+        let missing = dir.workload.missing(dir.scenarios.len()).join(", ");
+        return Some(format!("its file still misses {missing}"));
+    }
+    // The door is the last of what models run on.
+    let door = platform.and_then(|p| p.component(MODEL_DOOR));
+    let there = door.is_some_and(|door| {
+        let change = door.change.as_ref();
+        change.is_none_or(|change| change.phase != Phase::Install)
+    });
+    Some(if there {
+        format!("accepted: Tenir is placing it on {cluster}")
+    } else {
+        format!("accepted: Tenir places it on {cluster} once what models run on is there")
+    })
+}
+
+/// What the entry of a model alone tells, for its status.
+fn of_the_entry(placed: &PlacedModel, accepted: bool, cluster: &Name) -> String {
     if !accepted {
         return format!("no longer accepted: Tenir is taking it off {cluster}");
     }
@@ -175,7 +218,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
 
 impl Placing {
     /// What the status says of each model, by the last tick.
-    pub(crate) fn said(&self) -> BTreeMap<WorkloadRef, String> {
+    pub(crate) fn said(&self) -> BTreeMap<WorkloadRef, Said> {
         let said = self.said.lock();
         said.map(|said| said.clone()).unwrap_or_default()
     }
@@ -202,7 +245,13 @@ where
         moves: bool,
         runs_on: Option<&Status>,
     ) -> Result<Option<Status>, Error> {
-        let Some(on) = self.placing.on.clone().filter(|_| self.for_models.is_some()) else {
+        let Some(on) = self
+            .placing
+            .on
+            .clone()
+            // Without either, nothing can be told of a model.
+            .filter(|_| self.for_models.is_some() && self.declared.reads.is_some())
+        else {
             return Ok(None);
         };
         let Some(charter) = record.charters.get(&self.cluster) else {
@@ -275,16 +324,24 @@ where
                 continue;
             };
             let changed = !as_accepted(model, &dir.workload);
-            let says = if let Some(version) =
-                model.versions.iter().find(|v| v.phase == ModelPhase::Fetching)
+            let says = if let Some(version) = model
+                .versions
+                .iter()
+                .find(|v| v.phase == ModelPhase::Fetching)
             {
                 seen.on_its_way.get_or_insert_with(|| workload.clone());
-                if files.there.contains(&(workload.clone(), version.id.clone())) {
+                if files
+                    .there
+                    .contains(&(workload.clone(), version.id.clone()))
+                {
                     seen.leads.push(self.fetched(platform, model, version));
                 }
                 match fetches.remove(&workload) {
                     Some(says) => format!("placed on {cluster}: {says}"),
-                    None => from_the_record(Some(model), true, cluster),
+                    None if !charter.fetches(&version.source) => format!(
+                        "placed on {cluster}: its files go into a volume, and the charter names no storage class for one any more. Ops put `checkpoints.storageClass` back in `charter/{cluster}.yaml`"
+                    ),
+                    None => of_the_entry(model, true, cluster),
                 }
             } else {
                 self.server_says(on, charter, model, &mut seen).await
@@ -323,16 +380,21 @@ where
     ) -> Option<String> {
         let plan = self.part(Part::Models, record);
         if let Some(why) = plan.no_model {
-            return Some(format!("no new model is placed on {} now. {why}", self.cluster));
+            return Some(format!(
+                "no new model is placed on {} now. {why}",
+                self.cluster
+            ));
         }
         let coming = platform
             .components
             .iter()
             .filter(|c| c.change.is_some() && plan::is_for_models(c.pack.as_str()))
             .map(|c| c.pack.as_str());
-        let planned = plan.components.iter().filter(|p| p.phase != Phase::Remove);
+        // An upgrade that is still to come holds back no model.
+        let installs = plan.components.iter().filter(|p| p.phase == Phase::Install);
+        let installs: Vec<_> = installs.collect();
         let mut waits: Vec<&str> = Vec::new();
-        for pack in coming.chain(planned.map(|p| p.component.pack.as_str())) {
+        for pack in coming.chain(installs.iter().map(|p| p.component.pack.as_str())) {
             let called = plan::called(pack);
             if !waits.contains(&called) {
                 waits.push(called);
@@ -340,6 +402,14 @@ where
         }
         if waits.is_empty() {
             return None;
+        }
+        let declined =
+            |p: &&plan::Planned| execute::declined(record, &self.cluster, &execute::stem(p));
+        if installs.iter().any(declined) {
+            return Some(format!(
+                "ops declined what models run on, {}. Tenir goes on once they take that back",
+                waits.join(", ")
+            ));
         }
         let at = match runs_on {
             Some(Status::Waiting { change, .. }) => {
@@ -392,7 +462,8 @@ where
         };
         seen.on_its_way.get_or_insert_with(|| workload.clone());
         if let Some(why) = not_yet {
-            seen.said.insert(workload.clone(), format!("{accepted}: {why}"));
+            seen.said
+                .insert(workload.clone(), format!("{accepted}: {why}"));
             seen.leads.push(leads);
             return;
         }
@@ -406,6 +477,9 @@ where
                 match next.models.iter_mut().find(|m| m.workload() == *workload) {
                     Some(slot) => *slot = entry,
                     None => next.models.push(entry),
+                }
+                if next == *platform {
+                    return;
                 }
                 leads.next = Next::Now(Box::new(next));
                 seen.leads.push(leads);
@@ -532,7 +606,9 @@ where
             ),
             next: Next::Now(Box::new(next)),
             says: |cluster, at| {
-                format!("placed on {cluster}: its files are there, and Tenir starts its server in {at}")
+                format!(
+                    "placed on {cluster}: its files are there, and Tenir starts its server in {at}"
+                )
             },
             workload,
         }
@@ -545,7 +621,7 @@ where
         let mut next = platform.clone();
         next.models.retain(|m| m.workload() != workload);
         seen.on_its_way.get_or_insert_with(|| workload.clone());
-        let mut says = from_the_record(Some(model), false, cluster);
+        let mut says = of_the_entry(model, false, cluster);
         if busy {
             says.push_str(", once the fetch of its files has stopped");
         }
@@ -583,7 +659,7 @@ where
             .find(|v| v.phase == ModelPhase::Proving)
             .filter(|_| model.versions.iter().all(|v| v.phase.on_trial()))
         else {
-            return from_the_record(Some(model), true, cluster);
+            return of_the_entry(model, true, cluster);
         };
         let server = on
             .server(&model.team, &version_name(model, version))
@@ -597,7 +673,9 @@ where
             });
         match server {
             Server::Ready => {
-                format!("placed on {cluster}: its server is ready, and it is being proven before anybody may call it")
+                format!(
+                    "placed on {cluster}: its server is ready, and it is being proven before anybody may call it"
+                )
             }
             Server::Starting(cause) => {
                 seen.on_its_way.get_or_insert_with(|| model.workload());
@@ -628,10 +706,7 @@ where
         let mut waits = None;
         for change in open {
             let at = format!("#{}", change.change.number);
-            let lead = seen
-                .leads
-                .iter()
-                .find(|l| l.branch == change.change.branch);
+            let lead = seen.leads.iter().find(|l| l.branch == change.change.branch);
             let Some(lead) = lead else {
                 if moves {
                     self.withdraw_change(
@@ -645,10 +720,15 @@ where
             };
             let passed = change.gate == Gate::Passed;
             let behind = self.host.behind(&change.head).await?;
-            let says = if matches!(change.gate, Gate::Failed { .. }) {
-                format!("{}, and the gate refuses it: see {at}", (lead.says)(&self.cluster, &at))
-            } else {
-                (lead.says)(&self.cluster, &at)
+            let says = (lead.says)(&self.cluster, &at);
+            let says = match &change.gate {
+                Gate::Failed { summary } if summary.contains("approval from") => {
+                    format!("{says}, which waits for approval")
+                }
+                Gate::Failed { .. } => {
+                    format!("{says}, and the gate refuses it: the pull request says why")
+                }
+                Gate::Pending | Gate::Passed => says,
             };
             let later = matches!(lead.next, Next::Later);
             if moves && passed && !behind && !later {
@@ -697,10 +777,7 @@ where
             if open.iter().any(|c| c.change.branch == lead.branch) {
                 continue;
             }
-            let found = self
-                .closed
-                .branch(&self.host, &lead.branch)
-                .await?;
+            let found = self.closed.branch(&self.host, &lead.branch).await?;
             match found {
                 Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
                 Branch::Open(_) => continue,
@@ -743,6 +820,13 @@ where
     /// Has the status say `said` of the models from now on: its views were
     /// made before this part of the tick.
     fn say_models(&self, record: &Snapshot, said: BTreeMap<WorkloadRef, String>) {
+        let said: BTreeMap<WorkloadRef, Said> = said
+            .into_iter()
+            .filter_map(|(workload, words)| {
+                let by_record = by_the_record(record, &self.cluster, &workload)?;
+                Some((workload, Said { by_record, words }))
+            })
+            .collect();
         if let Ok(mut views) = self.views.lock()
             && let Some(views) = views.as_mut()
         {
@@ -788,14 +872,18 @@ fn volume(
     // GPUs that they run on.
     let gpu = charter.gpus.get(&version.gpu.kind);
     let needs = gpu.map_or(0, |gpu| {
-        gpu.memory.whole_mi().saturating_mul(version.gpu.count.into())
+        gpu.memory
+            .whole_mi()
+            .saturating_mul(version.gpu.count.into())
     });
     let is_there = was.is_some_and(|was| was.versions.iter().any(|v| v.source == version.source));
-    Some(if is_there || needs <= had.whole_mi() || given.whole_mi() <= had.whole_mi() {
-        had
-    } else {
-        given
-    })
+    Some(
+        if is_there || needs <= had.whole_mi() || given.whole_mi() <= had.whole_mi() {
+            had
+        } else {
+            given
+        },
+    )
 }
 
 /// What the pull request that places a model says.

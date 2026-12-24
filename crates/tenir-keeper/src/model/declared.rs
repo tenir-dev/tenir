@@ -42,9 +42,7 @@ use super::reading::{Read, Reading};
 use super::reads::{Reads, Wanted};
 use super::size::{Choice, choose};
 use crate::execute::Checker;
-use crate::{
-    Error, HOLD_COMMENTS_MAX, Keeper, RecordSource, declare, draft, with_main,
-};
+use crate::{Error, HOLD_COMMENTS_MAX, Keeper, RecordSource, declare, draft, with_main};
 
 /// How long one tick waits for the checkpoints it reads, all together.
 pub(super) const WAIT: Duration = Duration::from_secs(5);

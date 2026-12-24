@@ -24,12 +24,13 @@ use std::time::Duration;
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use tenir_cluster::gitops::GitOpsEngine;
 use tenir_githost::{GitHost, Revision};
+use tenir_packs::render::door::tenir_image;
 use tenir_packs::render::model_door::models_namespace;
 use tenir_packs::render::model_fetch::{
     FETCH_DEADLINE_SECONDS, Fetch, fetch_guard, fetch_job, keys_needed,
 };
-use tenir_packs::render::door::tenir_image;
 use tenir_record::Name;
 use tenir_record::charter::Charter;
 use tenir_record::model::{ModelPhase, ModelVersion, PlacedModel};
@@ -39,11 +40,13 @@ use tokio::time::Instant;
 
 use super::fetch::{Failed, Kind, Progress};
 use super::on_cluster::{Fetches, OnCluster};
+use super::place::Said;
 use super::reading::{FRESH_FOR, Read, Reading};
 use super::reads::{Reads, Wanted};
 use crate::checks::platform::{PullWait, judge, kubelet_cause};
 use crate::checks::waits::{self, Cause, Seen, quote};
-use crate::{DRAFT_AGAIN_AT_MOST, Keeper};
+use crate::execute::Checker;
+use crate::{DRAFT_AGAIN_AT_MOST, Keeper, RecordSource};
 
 /// The keeper's part for the models that the record accepts.
 #[derive(Default)]
@@ -52,7 +55,7 @@ pub struct Placing {
     /// is fetched, as in a build that serves no model.
     pub on: Option<Arc<dyn OnCluster>>,
     /// What the status says of each, as the last tick found it.
-    pub(super) said: Mutex<BTreeMap<WorkloadRef, String>>,
+    pub(super) said: Mutex<BTreeMap<WorkloadRef, Said>>,
     memory: Mutex<BTreeMap<WorkloadRef, Memory>>,
 }
 
@@ -157,7 +160,11 @@ fn of_all(progress: Progress) -> String {
         (100_000, "MB")
     };
     let tenths = |bytes: u64| format!("{}.{}", bytes / unit / 10, bytes / unit % 10);
-    format!("{} of {} {called}", tenths(progress.there), tenths(progress.total))
+    format!(
+        "{} of {} {called}",
+        tenths(progress.there),
+        tenths(progress.total)
+    )
 }
 
 /// How a duration of the keeper's own is said.
@@ -267,7 +274,10 @@ impl Placing {
             Some(memory) => memory.nodes.clone(),
             None => BTreeMap::new(),
         };
-        for pod in pods.iter().filter(|p| of_model(&p.metadata) == workload.name.as_str()) {
+        for pod in pods
+            .iter()
+            .filter(|p| of_model(&p.metadata) == workload.name.as_str())
+        {
             let pod_name = name(&pod.metadata);
             match node(pod).filter(|_| !has_ended(pod)) {
                 Some(node) => nodes.insert(pod_name.to_owned(), node.to_owned()),
@@ -348,10 +358,9 @@ impl Of<'_> {
         if let Some(pod) = runs {
             let log = self.on.log(&self.model.team, name(&pod.metadata)).await;
             return match log.ok().as_deref().and_then(Progress::read) {
-                Some(progress) => format!(
-                    "its files are being fetched, {} so far",
-                    of_all(progress)
-                ),
+                Some(progress) => {
+                    format!("its files are being fetched, {} so far", of_all(progress))
+                }
                 None => "its files are being fetched".to_owned(),
             };
         }
@@ -375,6 +384,9 @@ struct After {
 impl<H, S, G, C> Keeper<H, S, G, C>
 where
     H: GitHost + Sync,
+    S: RecordSource + Sync,
+    G: GitOpsEngine + Sync,
+    C: Checker + Sync,
 {
     /// Carries the fetches of every placed model one step on. `stays` says
     /// whether the record still accepts a model: a fetch of one that it does
@@ -448,10 +460,7 @@ where
             }
             for model in models {
                 let workload = model.workload();
-                let still_on = self
-                    .placing
-                    .still_on(on, &workload, &seen.there.pods)
-                    .await;
+                let still_on = self.placing.still_on(on, &workload, &seen.there.pods).await;
                 let of = |meta: &ObjectMeta| of_model(meta) == model.name.as_str();
                 let jobs: Vec<&Job> = seen.jobs.iter().filter(|j| of(&j.metadata)).collect();
                 let pods = seen.there.pods.iter().filter(|p| of(&p.metadata));
@@ -583,7 +592,11 @@ where
     ) -> String {
         // Whether the files ask for a sign-in may have changed since the
         // model was placed.
-        let known = self.placing.memory().get(workload).is_some_and(|m| m.signs_in);
+        let known = self
+            .placing
+            .memory()
+            .get(workload)
+            .is_some_and(|m| m.signs_in);
         let signs_in = if known {
             true
         } else {
@@ -650,14 +663,20 @@ where
             Some(failed) => failed.why.trim_end_matches('.').to_owned(),
             None => format!(
                 "the fetch ended and did not say why ({})",
-                if reason.is_empty() { "no reason" } else { reason }
+                if reason.is_empty() {
+                    "no reason"
+                } else {
+                    reason
+                }
             ),
         };
         let says = |then: &str| format!("its files are not all there: {why}. {then}");
         if let Some(pod) = running {
             let silent = self.silent_node(one.on, Some(pod)).await;
             let then = match (silent, node(pod)) {
-                (Some(node), _) => format!("Nothing else is fetched for it yet: {}", stuck_on(&node)),
+                (Some(node), _) => {
+                    format!("Nothing else is fetched for it yet: {}", stuck_on(&node))
+                }
                 (None, Some(node)) => format!(
                     "Tenir fetches again once the pod of that fetch, on the node `{node}`, has stopped"
                 ),
@@ -682,12 +701,14 @@ where
         // Once the charter or Tenir's image is another, the reason may be
         // gone with it.
         let changed = one.job(signs_in(job)).is_ok_and(|wanted| {
-            differs(job, &wanted, |c| {
-                serde_json::json!([c["image"], c["env"]])
-            })
+            differs(job, &wanted, |c| serde_json::json!([c["image"], c["env"]]))
         });
         let passes = kind.is_none_or(Kind::can_pass) || reason == "DeadlineExceeded";
-        let pause = if passes { DRAFT_AGAIN_AT_MOST } else { FRESH_FOR };
+        let pause = if passes {
+            DRAFT_AGAIN_AT_MOST
+        } else {
+            FRESH_FOR
+        };
         let waited = at.is_none_or(|at| {
             let since = jiff::Timestamp::now().duration_since(at);
             Duration::try_from(since).is_ok_and(|since| since >= pause)
@@ -739,7 +760,10 @@ mod tests {
         assert_eq!(over("FailureTarget", "False"), None);
         assert_eq!(over("Suspended", "True"), None);
         assert_eq!(end(&job(serde_json::json!({ "active": 1 }))), None);
-        assert_eq!(end(&job(serde_json::json!({ "succeeded": 1 }))), Some(End::Done));
+        assert_eq!(
+            end(&job(serde_json::json!({ "succeeded": 1 }))),
+            Some(End::Done)
+        );
     }
 
     #[test]

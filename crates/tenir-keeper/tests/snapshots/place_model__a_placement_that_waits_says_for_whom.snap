@@ -1,0 +1,7 @@
+---
+source: crates/tenir-keeper/tests/place_model.rs
+expression: "said.join(\"\\n\")"
+---
+accepted: Tenir is placing it on lab in #1, which was closed without a merge; to let Tenir go on, reopen it
+accepted: Tenir is placing it on lab in #1, which waits for approval
+accepted: Tenir is placing it on lab in #1, and the gate refuses it: the pull request says why

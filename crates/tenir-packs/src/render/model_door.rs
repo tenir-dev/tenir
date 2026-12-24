@@ -997,7 +997,7 @@ fn model_routes(model: &PlacedModel) -> Vec<Value> {
             (
                 "model_being_proven",
                 format!(
-                    "The model {at} serves nobody yet: its files are still being fetched, which can take hours, and its first version is proven after that. Its address answers once that version has passed its proof."
+                    "The model {at} serves nobody yet: its files are still being fetched, which can take hours, and its first version is proven after that. Its address answers once that version has passed its proof. The team {team} sees in `tenir status` how far the files are, and what stops them if something does."
                 ),
             )
         } else {

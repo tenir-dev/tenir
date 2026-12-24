@@ -3326,7 +3326,7 @@ where
             // first.
             if self.let_in_behind(change).await?
                 || self.switch_unproven(&record, change).await?
-                || self.models_moved_past(&record, change).await?
+                || Box::pin(self.models_moved_past(&record, change)).await?
             {
                 // Closed: this tick goes on as if it were not open.
             } else if change.gate == Gate::Passed {
@@ -3337,9 +3337,8 @@ where
                 });
             } else if !self.host.behind(&change.head).await? {
                 let waits = self.waiting(change.clone()).await;
-                return Ok(self
-                    .models_beside(&record, &head, change, for_models, waits)
-                    .await);
+                let models = self.models_beside(&record, &head, change, for_models, waits);
+                return Ok(Box::pin(models).await);
             } else if let Some(why) = self.door_waits_for_the_issuer(change) {
                 // Its approvals are judged again as any waiting change's.
                 self.waiting(change.clone()).await;
@@ -3430,9 +3429,8 @@ where
                     && !self.of_a_component(&stale)
                 {
                     let waits = self.waiting(stale.clone()).await;
-                    return Ok(self
-                        .models_beside(&record, &head, &stale, for_models, waits)
-                        .await);
+                    let models = self.models_beside(&record, &head, &stale, for_models, waits);
+                    return Ok(Box::pin(models).await);
                 }
                 let instead = "It leads to no change of a component now.";
                 if let Some(component) = held_by {
@@ -3450,9 +3448,9 @@ where
                 // record for it ends, as after any change. What waits, for
                 // the gate, for ops or for the cluster, holds nothing else
                 // up: the tick goes on, and says it at its end.
-                let models = self
-                    .models_part(&record, &head, &platform, for_models)
-                    .await;
+                // On the heap, since the tick holds enough already.
+                let models = self.models_part(&record, &head, &platform, for_models);
+                let models = Box::pin(models).await;
                 if let Some(status) = models.as_ref().filter(|s| for_models::acted(s)) {
                     return Ok(status.clone());
                 }
