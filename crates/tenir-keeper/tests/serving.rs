@@ -384,10 +384,22 @@ async fn the_question_says_what_is_so_of_a_removal_that_takes_long() {
     // It is asked about every object of its files but its namespace, which
     // its pack keeps.
     let brought: Vec<serde_json::Value> = {
-        let files = under_way("cert-manager", INSTALLS);
-        let file = &files["platform/lab/serving/cert-manager/cert-manager.yaml"];
-        let text = String::from_utf8(file.clone().unwrap()).unwrap();
-        serde_saphyr::from_multiple(&text).unwrap()
+        // Its last step has the files of all of them.
+        let packs = Index::builtin().unwrap();
+        let steps = &packs.get("cert-manager").unwrap().steps.install;
+        let step = &steps.last().unwrap().id;
+        let files = under_way(
+            "cert-manager",
+            &INSTALLS.replace("\"step\":\"cert-manager\"", &format!("\"step\":\"{step}\"")),
+        );
+        let its = files
+            .iter()
+            .filter(|(path, _)| path.starts_with("platform/lab/serving/cert-manager/"));
+        its.flat_map(|(_, bytes)| {
+            let text = String::from_utf8(bytes.clone().unwrap()).unwrap();
+            serde_saphyr::from_multiple::<serde_json::Value>(&text).unwrap()
+        })
+        .collect()
     };
     let stays = |kind: &str| kind == "Namespace";
     let kinds = |stay: bool| {
@@ -396,8 +408,11 @@ async fn the_question_says_what_is_so_of_a_removal_that_takes_long() {
         found.filter(|k| stays(k) == stay).collect::<Vec<_>>()
     };
     assert_eq!(kinds(true).len(), 1);
-    let asked: Vec<String> = asked.into_iter().map(|o| o.kind).collect();
-    assert_eq!(asked, kinds(false));
+    let mut asked: Vec<String> = asked.into_iter().map(|o| o.kind).collect();
+    let mut leaves = kinds(false);
+    asked.sort();
+    leaves.sort();
+    assert_eq!(asked, leaves);
 
     let why = "tenir-serving is Degraded";
     for (engine, state) in [
