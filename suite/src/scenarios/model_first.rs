@@ -111,11 +111,12 @@ const GPU: &str = "nvidia.com/gpu";
 const KEEPER: &str = "system:serviceaccount:tenir-system:tenir-keeper";
 
 /// What the keeper reads of what models run on, and of the models, in every
-/// namespace.
-const READS: [&str; 14] = [
+/// namespace. It may read `inferenceservices` too, which Tenir's KServe does
+/// not bring: of a kind that the cluster does not have, `kubectl auth can-i`
+/// asks for another right, and says no.
+const READS: [&str; 13] = [
     "llminferenceservices.serving.kserve.io",
     "llminferenceserviceconfigs.serving.kserve.io",
-    "inferenceservices.serving.kserve.io",
     "inferencepools.inference.networking.k8s.io",
     "inferenceobjectives.llm-d.ai",
     "certificates.cert-manager.io",
