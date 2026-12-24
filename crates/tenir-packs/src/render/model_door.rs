@@ -418,6 +418,21 @@ fn proving(version: &ModelVersion) -> bool {
     version.phase == ModelPhase::Proving
 }
 
+/// Whether the version's files are being fetched. The door says so of a model
+/// that has no other, and has no path of its own for the version.
+fn fetching(version: &ModelVersion) -> bool {
+    version.phase == ModelPhase::Fetching
+}
+
+/// Whether the version has pods that may be called. One whose files are
+/// being fetched has none.
+fn runs(version: &ModelVersion) -> bool {
+    match version.phase {
+        ModelPhase::Fetching => false,
+        ModelPhase::Proving | ModelPhase::Serving | ModelPhase::Leaving => true,
+    }
+}
+
 /// What a version's objects are called: `<model>-<id>`.
 pub fn version_name(model: &PlacedModel, version: &ModelVersion) -> String {
     format!("{}-{}", model.name, version.id)
@@ -977,6 +992,14 @@ fn model_routes(model: &PlacedModel) -> Vec<Value> {
                     "The model {at} is still being proven, and serves nobody yet. Its address answers once its first version is accepted."
                 ),
             )
+        } else if model.versions.iter().any(fetching) {
+            // For those hours it is not true that it is being proven.
+            (
+                "model_being_proven",
+                format!(
+                    "The model {at} serves nobody yet: its files are still being fetched, which can take hours, and its first version is proven after that. Its address answers once that version has passed its proof."
+                ),
+            )
         } else {
             (
                 "model_retired",
@@ -1178,11 +1201,11 @@ fn router_host(model: &PlacedModel, version: &ModelVersion) -> String {
 
 /// The clusters: each version's pods and its router, for as long as the
 /// record holds the version, since a version that takes no new request may
-/// still be answering old ones.
+/// still be answering old ones. One whose files are fetched has neither yet.
 fn clusters(models: &[&PlacedModel], version: &str) -> Value {
     let mut resources = vec![door::marked_cluster(version)];
     for model in models {
-        for version in &model.versions {
+        for version in model.versions.iter().filter(|v| runs(v)) {
             resources.push(pods_cluster(model, version));
             resources.push(router_cluster(model, version));
         }

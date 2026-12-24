@@ -1,0 +1,8 @@
+# A volume keeps the class it came with, and the cluster would refuse the change.
+base: models-serving-from-volumes
+modelsServed: true
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: checkpoints", outcome: refused, why: "The volume with the files of growth/answers has the class standard-rwx, and a volume keeps the class it came with" }

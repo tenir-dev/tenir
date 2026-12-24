@@ -300,6 +300,20 @@ fn the_report_says_who_pushed_only_when_others_did() {
     assert_eq!(json["pushersUnknown"], true);
 }
 
+/// A charter gives another size to the models that come after it, and moves
+/// the volume of no model that is placed: ops read nothing of volumes, on the
+/// way up and on the way back.
+#[test]
+fn a_charter_that_gives_other_volumes_speaks_of_none() {
+    for name in [
+        "model-charter-gives-larger-volumes",
+        "model-charter-gives-smaller-volumes-again",
+    ] {
+        let (_, report) = run(name);
+        assert!(!report.to_json().contains("volume"), "{}", report.to_text());
+    }
+}
+
 fn models_tree(name: &str) -> Snapshot {
     let root = common::fixtures().join("records/trees").join(name);
     Snapshot::from_dir(&root).unwrap().0
@@ -439,6 +453,58 @@ fn ops_approve_what_is_proven_and_not_each_try() {
     );
     let change = "changelog lab/prove-growth-answers-5e4673b0-2 added";
     assert_eq!(asked(&base, &head, "tenir[bot]", change), nobody);
+}
+
+/// A version whose files are fetched first is approved when it comes. Its
+/// proof then begins without another word, whatever the authority table and
+/// the budget say, and a copy more is asked for as on any trial.
+#[test]
+fn ops_approve_a_version_that_is_fetched_once() {
+    let (lab, growth) = (Name::new("lab").unwrap(), Name::new("growth").unwrap());
+    let without = |name: &str| {
+        let mut record = models_tree(name);
+        let charter = record.charters.get_mut(&lab).unwrap();
+        charter.allocations.get_mut(&growth).unwrap().proofs = None;
+        let classes = [AuthorityClass::Team, AuthorityClass::WorkloadSameVersion];
+        for class in classes {
+            charter.authority.insert(class, Authority::Ask);
+        }
+        record
+    };
+    let base = without("models-with-volumes");
+    let mut fetching = base.clone();
+    fetching.platforms = models_tree("models-fetching").platforms;
+    let placed = "workload growth/answers placed on lab";
+    assert_eq!(
+        asked(&base, &fetching, "tenir[bot]", placed),
+        ["authority.team is ask", &proving("version 5e4673b0")]
+    );
+    let mut begun = fetching.clone();
+    begun.platforms = models_tree("models-proving").platforms;
+    let models = |record: &mut Snapshot| record.platforms.remove(&lab).unwrap().models;
+    let size = models(&mut fetching.clone())[0].volume_size.clone();
+    begun.platforms.get_mut(&lab).unwrap().models[0].volume_size = size;
+    let begins = "model growth/answers has the files of its version 5e4673b0";
+    assert_eq!(
+        asked(&fetching, &begun, "tenir[bot]", begins),
+        Vec::<String>::new()
+    );
+    let said = asked(&fetching, &begun, "avery", begins);
+    assert!(
+        said[0].starts_with("refused: Tenir writes platform.yaml"),
+        "{said:#?}"
+    );
+
+    let mut more = fetching.clone();
+    more.platforms.get_mut(&lab).unwrap().models[0].versions[0].replicas = 2;
+    let replaced = "workload growth/answers replaced";
+    assert_eq!(
+        asked(&fetching, &more, "tenir[bot]", replaced),
+        [
+            "authority.workload-same-version is ask",
+            &proving("version 5e4673b0 with 2 copies"),
+        ]
+    );
 }
 
 /// The record says which charter a model is held to only when there is one.

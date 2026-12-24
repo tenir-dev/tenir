@@ -24,6 +24,7 @@ models:
       - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
       - { name: documents, slo: { ttft: 5s, tpot: 80ms, goodput: 95% } }
       - { name: batch, sheddable: true }
+    volumeSize: 192Gi
     versions:
       - id: 5e4673b0
         source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
@@ -50,6 +51,7 @@ models:
     callers: ["pod:support-apps/assistant"]
     classes:
       - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
+    volumeSize: 192Gi
     versions:
       - id: 9667cf89
         source: s3://acme-models/triage-small

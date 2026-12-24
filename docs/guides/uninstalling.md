@@ -96,6 +96,13 @@ What each step deletes:
 
   Nothing watches them any more: every check the keeper made where agents serve stops with it, such as whether the door holds its routes and can fetch each issuer's keys, and whether Agent Substrate's access policies and egress gateway are as the record wants. One of them needs your hand: the egress gateway, the Deployment `atenet-egress` in `ate-system`, trusts the authority of the door's certificate as it was when its pods started, so after that authority is rotated an agent's call to the door fails until the gateway restarts. The keeper's check named the pod to restart; without it, restart the gateway yourself after a rotation, with `kubectl -n ate-system rollout restart deployment atenet-egress`.
 - **The models' parts, where the platform has KServe.** No release of Tenir sets a model up yet. On a platform that has them, these stay: KServe in `kserve`, each team's models in `tenir-models-<team>`, the door in front of them in `tenir-models`, and the Prometheus in `tenir-prometheus` and the cert-manager in `cert-manager` that Tenir installed for them.
+- **The right to fetch models' files, and its guard, once a release fetches them.** Where the charter names `checkpoints.storageClass`, the keeper may start Jobs in each `tenir-models-<team>` whose files are fetched, by the Role `tenir-keeper-fetch` and its RoleBinding. A cluster-wide ValidatingAdmissionPolicy with its binding, `tenir-keeper-fetch-<team>`, holds that right to the Jobs that fetch. Remove the right first, in each team's namespace, and the policy after it, so that the right is never there without its guard. The models keep serving.
+
+  ```bash
+  kubectl -n tenir-models-<team> delete rolebinding,role tenir-keeper-fetch
+  kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy tenir-keeper-fetch-<team>
+  ```
+
 - **One cluster-wide grant.** The ClusterRoleBinding `tenir-agent-substrate-installer` binds `cluster-admin` to the service account `agent-substrate-installer` in the namespace `tenir-install`. Agent Substrate's install and upgrade Jobs run under it, and it does not go when they end. Delete it, and the `tenir-install` namespace, once nothing will install or upgrade Agent Substrate again:
 
   ```bash
@@ -152,6 +159,7 @@ This empties the cluster of everything Tenir brought. **It deletes data for good
 | The volume claim `data-postgres-0` in `ate-system`, 500Gi unless the charter sets another size | Agent Substrate's database: the agents' sessions and which snapshot is whose | The namespace `ate-system` |
 | The volume claim `data-ax-postgres-0` in `ax-system`, 10Gi | AX's database: the tasks and their history | The namespace `ax-system` |
 | The volume claim `data-prometheus-0` in `tenir-prometheus`, 10Gi, where the platform has KServe | 15 days of the numbers that models are judged by | The namespace `tenir-prometheus` |
+| The volume claims `<model>-checkpoints` in each `tenir-models-<team>`, where the charter names `checkpoints.storageClass` | The files of the team's models, which can be fetched again as long as their source has them | The team's namespace |
 | The Secrets in `cert-manager`, where Tenir installed it | The private keys of every `ClusterIssuer`, yours too | The namespace `cert-manager` |
 | The Secrets in each `tenir-runs-<team>` | The team's credentials, which you made there | The team's namespace |
 | `/var/lib/ate` on each node | Agent Substrate's cache of images, and its working files | The node itself |
@@ -176,7 +184,7 @@ Check which cluster `kubectl` points at, with `kubectl config current-context`: 
    ```bash
    kubectl delete namespace tenir-door --ignore-not-found
    kubectl delete namespace -l app.kubernetes.io/managed-by=tenir,tenir.dev/team
-   for policy in $(kubectl get validatingadmissionpolicybinding,validatingadmissionpolicy -o name | grep /tenir-keeper-trial-); do kubectl delete "$policy"; done
+   for policy in $(kubectl get validatingadmissionpolicybinding,validatingadmissionpolicy -o name | grep -E '/tenir-keeper-(trial|fetch)-'); do kubectl delete "$policy"; done
    ```
 
 2. What serves models, only if there is a namespace `kserve` that Tenir made: no release of Tenir makes one yet. First the models' door and Prometheus, with its numbers. Then see whether anyone still has a model on KServe:
