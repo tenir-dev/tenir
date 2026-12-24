@@ -98,7 +98,7 @@ impl From<Why> for Blind {
 }
 
 /// A time in which Prometheus read nothing of a version.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hole {
     pub from: Timestamp,
     pub to: Timestamp,
@@ -250,6 +250,13 @@ struct Answers {
     servers: Vec<Series>,
 }
 
+fn pods_of<'a>(all: &'a [(String, Page)], version: &str) -> Vec<&'a Page> {
+    all.iter()
+        .filter(|(of, _)| of == version)
+        .map(|(_, page)| page)
+        .collect()
+}
+
 /// What the answers say of the hour before `to`.
 fn read(asked: &Asked, answers: Answers, to: &Timestamp) -> Judged {
     let end = at(to);
@@ -258,20 +265,14 @@ fn read(asked: &Asked, answers: Answers, to: &Timestamp) -> Judged {
     let door = pages(answers.door)?;
     let door: Vec<&Page> = door.iter().map(|(_, page)| page).collect();
     let servers = pages(answers.servers)?;
-    let of = |all: &'_ [(String, Page)], version: &str| -> Vec<usize> {
-        (0..all.len()).filter(|i| all[*i].0 == version).collect()
-    };
     let from = |version: &Serves| version.since.as_ref().map_or(start, |s| at(s).max(start));
 
     let door_reads = reads(&door);
     let mut hole: Option<Hole> = None;
     for version in &asked.versions {
-        let of_it: Vec<&Page> = of(&routers, &version.name)
-            .into_iter()
-            .map(|i| &routers[i].1)
-            .collect();
+        let of_it = pods_of(&routers, &version.name);
         let missing = seen(&version.name, &of_it, &door_reads, from(version), end)?;
-        if missing.as_ref().map(|h| at(&h.to)) > hole.as_ref().map(|h| at(&h.to)) {
+        if missing.map(|hole| at(&hole.to)) > hole.map(|hole| at(&hole.to)) {
             hole = missing;
         }
     }
@@ -283,10 +284,7 @@ fn read(asked: &Asked, answers: Answers, to: &Timestamp) -> Judged {
     let mut single = Some(0);
     let mut until = door_until.unwrap_or(end);
     for version in &asked.versions {
-        let of_it: Vec<&Page> = of(&servers, &version.name)
-            .into_iter()
-            .map(|i| &servers[i].1)
-            .collect();
+        let of_it = pods_of(&servers, &version.name);
         let read = read_until(&of_it, end);
         until = until.min(read.unwrap_or(end));
         let answers = read.and_then(|_| of_one_token(&of_it, end));
@@ -295,8 +293,8 @@ fn read(asked: &Asked, answers: Answers, to: &Timestamp) -> Judged {
 
     let mut counted: BTreeMap<i32, Counted> = BTreeMap::new();
     for version in &asked.versions {
-        for i in of(&routers, &version.name) {
-            count(&routers[i].1, from(version), until, &mut counted)?;
+        for page in pods_of(&routers, &version.name) {
+            count(page, from(version), until, &mut counted)?;
         }
     }
     let any = counted
@@ -324,7 +322,7 @@ fn read(asked: &Asked, answers: Answers, to: &Timestamp) -> Judged {
     let none = Counted::default();
     let classes = asked.classes.iter().map(|(class, promise, priority)| {
         let counted = counted.get(priority).unwrap_or(&none);
-        let (gets, verdict) = verdict::judged(promise.as_ref(), counted, elsewhere, hole.clone());
+        let (gets, verdict) = verdict::judged(promise.as_ref(), counted, elsewhere, hole);
         OfClass {
             class: class.clone(),
             gets,
@@ -333,9 +331,9 @@ fn read(asked: &Asked, answers: Answers, to: &Timestamp) -> Judged {
     });
     Ok(Seen {
         from: time(start),
-        to: to.clone(),
+        to: *to,
         classes: classes.collect(),
-        hole: hole.clone(),
+        hole,
         door: answered(false, start),
     })
 }

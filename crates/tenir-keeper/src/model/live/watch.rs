@@ -72,10 +72,10 @@ impl Watch {
     /// the last time that it was not, or that of the first such answer.
     fn take(&mut self, mut said: Judged, now: &Timestamp) {
         match &mut said {
-            Ok(seen) => self.blind = Some(seen.to.clone()),
+            Ok(seen) => self.blind = Some(seen.to),
             Err(blind) => {
-                let first = self.blind.get_or_insert_with(|| now.clone());
-                blind.since.get_or_insert_with(|| first.clone());
+                let first = self.blind.get_or_insert(*now);
+                blind.since.get_or_insert(*first);
             }
         }
         self.said = Some(said);
