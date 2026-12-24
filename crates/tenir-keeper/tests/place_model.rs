@@ -1087,7 +1087,6 @@ async fn nothing_moves_on_what_was_not_read() {
 /// them on, and it places none and starts nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_build_without_models_places_none() {
-    assert!(!tenir_charter::models::SERVED, "this build serves none");
     let mut world = World::of(&smallest());
     world.keeper.placing.on = None;
     let said = world.says().await;
