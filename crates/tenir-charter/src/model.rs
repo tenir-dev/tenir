@@ -680,14 +680,12 @@ fn start_again(
     on: &str,
     of: impl Fn(&ModelVersion) -> bool,
 ) -> Option<String> {
-    // The ones whose files are fetched have no copy yet.
-    let runs = |v: &ModelVersion| match v.phase {
-        ModelPhase::Fetching => false,
-        ModelPhase::Proving | ModelPhase::Serving | ModelPhase::Leaving => of(v) && v.replicas > 0,
-    };
+    // One whose files are fetched has no copy yet, and one that is stopped has
+    // none now.
+    let runs = |m: &PlacedModel, v: &ModelVersion| m.runs(v) && of(v) && v.replicas > 0;
     let restart: Vec<&PlacedModel> = placed
         .iter()
-        .filter(|m| m.versions.iter().any(&runs))
+        .filter(|m| m.versions.iter().any(|v| runs(m, v)))
         .collect();
     if changed.is_empty() || restart.is_empty() {
         return None;
@@ -712,7 +710,7 @@ fn start_again(
         .filter(|m| {
             let mut answering = m.versions.iter().filter(|v| v.weight > 0 && v.replicas > 0);
             let only = answering.next().filter(|_| answering.next().is_none());
-            only.is_some_and(|v| v.replicas == 1 && runs(v))
+            only.is_some_and(|v| v.replicas == 1 && runs(m, v))
         })
         .collect();
     if !alone.is_empty() {
@@ -740,7 +738,7 @@ fn may_wait(placed: &[PlacedModel], less: &[String], gpu: &Name) -> Option<Strin
         .filter(|m| {
             m.versions
                 .iter()
-                .any(|v| v.gpu.kind == *gpu && v.phase != ModelPhase::Fetching && v.replicas > 1)
+                .any(|v| v.gpu.kind == *gpu && m.runs(v) && v.replicas > 1)
         })
         .map(|m| m.workload().to_string())
         .collect();
@@ -3120,6 +3118,13 @@ mod tests {
             "{said:#?}"
         );
         assert_eq!(told(&more, &tree("models-fetching")), Vec::<String>::new());
+        // Nor has one that is stopped, and with less for each copy none of it
+        // waits either.
+        let mut stopped = tree("models-proving");
+        entry(&mut stopped).versions[0].replicas = 2;
+        assert_eq!(told(&less, &stopped).len(), 2);
+        entry(&mut stopped).stopped = true;
+        assert_eq!(told(&less, &stopped), Vec::<String>::new());
         // The only copy that answers is on GPUs that did not change: the ones
         // that start again are those of the version that is proven.
         let mut beside = tree("models-beside");

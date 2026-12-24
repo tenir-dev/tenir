@@ -20,9 +20,13 @@ placed on lab: its files are there, and its server is starting. It waits: a node
 
 placed on lab: its files are there, and its server is starting. It waits: the cluster is adding a node with 1 `nvidia-h100-80gb`, which takes a while. Nobody has to do anything
 
+placed on lab: its files are there, and its server is starting. It waits: no node has room for it so far. A cluster that adds nodes says so within two minutes, and Tenir looks again by itself. Nobody has to do anything
+
 placed on lab: its files are there, and its server is starting. It waits: the volume with its files is not ready: volume claim tenir-models-growth/answers-checkpoints asks for 100Gi from the StorageClass standard-rwx, and was refused. Ops change what the cluster names, and it goes on by itself. The cluster says: `storageclass.storage.k8s.io "standard-rwx" not found`
 
 placed on lab: its files are there, and its server is starting. It waits: the volume `answers-checkpoints` with its files is still attached to another node, and it can be on one alone. It goes on by itself once that node lets it go. If that lasts, ops look at which pod still uses it in the namespace `tenir-models-growth`. The cluster says: `Multi-Attach error for volume "pvc-0b7c" Volume is already exclusively attached to one node and can't be attached to another`
+
+placed on lab: its files are there, and its server is starting. It waits: the server reads the model into the memory of its GPU, for which it has 60 minutes. Nobody has to do anything
 
 placed on lab: its files are there, and its server is starting. It waits: the volume `answers-checkpoints` in the namespace `tenir-models-growth` does not hold its files, and they were there. Ops look at that volume
 
@@ -30,7 +34,11 @@ placed on lab: its files are there, and its server is starting. It waits: its no
 
 placed on lab: its files are there, and its server is starting. It waits: its node cannot get the image `ghcr.io/llm-d/llm-d-cuda:v0.9.0`. Ops let the cluster's nodes read that registry, or name a Secret with a sign-in as `registry.pullSecret` in `charter/lab.yaml`. The cluster says: `failed to pull and unpack image "ghcr.io/llm-d/llm-d-cuda:v0.9.0": failed to resolve reference "ghcr.io/llm-d/llm-d-cuda:v0.9.0": failed to authorize: failed to fetch anonymous token: unexpected status: 403 Forbidden`
 
-placed on lab: its files are there, and its server is starting. It waits: the server reads the model into the memory of its GPU, for which it has 60 minutes. Nobody has to do anything
+placed on lab: its files are there, and its server is starting. Its last pod did not last: the node `gpu-1` ran low on disk and put it out. The cluster makes the next one by itself, and ops look at what fills the node `gpu-1`. If it goes on so, Tenir takes the server down and asks growth how it goes on. The cluster says: `The node was low on resource: ephemeral-storage. Threshold quantity: 10Gi, available: 8Gi. Container storage-initializer was using 131Gi, request is 0, has larger consumption of ephemeral-storage`
+
+placed on lab: its files are there, and its server is starting. Its last pod did not last: the node `gpu-1` had no GPU to give it, though the cluster had counted on one. The cluster makes the next one by itself, and ops look at the plugin that shows GPUs to Kubernetes on the node `gpu-1`. If it goes on so, Tenir takes the server down and asks growth how it goes on. The cluster says: `Pod was rejected: Allocate failed due to requested number of devices unavailable for nvidia.com/gpu. Requested: 1, Available: 0, which is unexpected`
+
+placed on lab: its files are there, and its server is starting. It waits: the server had come up, and ended after that. The cluster starts it again by itself. It said: `KeyError: 'x'`
 
 placed on lab: its files are there, and its server is starting. It waits: the server ended once while it started, and the cluster starts it again by itself. The third time, Tenir takes the server down and asks growth how it goes on. It said: `RuntimeError: NCCL error: unhandled system error`
 
@@ -40,4 +48,6 @@ placed on lab: its server is ready, and the router in front of it, which passes 
 
 placed on lab: its server is ready, and the door in front of all models is not, so nothing can call it yet. It is starting. If that lasts, ops look at the namespace `tenir-models`
 
-placed on lab: its server and its router are ready, and KServe, which runs the server, has not said so yet. KServe says: `waiting`
+placed on lab: its server and its router are ready, and KServe, which runs the server, has not said so yet. It takes a moment. Nobody has to do anything. KServe says: `waiting`
+
+placed on lab: its server and its router are ready, and KServe, which runs the server, has not said so yet after 20 minutes. Ops look at the LLMInferenceService `answers-6e814d75` in the namespace `tenir-models-growth`. KServe says: `waiting`

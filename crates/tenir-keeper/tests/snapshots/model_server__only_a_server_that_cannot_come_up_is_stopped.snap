@@ -2,14 +2,20 @@
 source: crates/tenir-keeper/tests/model_server.rs
 expression: said
 ---
-placed on lab: its server does not come up, and Tenir takes it down and asks its team in #1. What went wrong: it did not get ready in the 60 minutes that the cluster gives it before it starts it again from the beginning
+placed on lab: its server does not come up. What went wrong: it was not ready 58 minutes after it started, and after 60 the cluster starts it again from the beginning. Tenir takes it down and asks its team in #1
 
-placed on lab: its server does not come up, and Tenir takes it down and asks its team in #1. What went wrong: the model server does not know the architecture of `hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5`. It said: `ValueError: Model architectures ['Qwen9ForCausalLM'] are not supported for now`
+placed on lab: its server does not come up. What went wrong: it was not ready 60 minutes after it started, and the cluster started it again from the beginning. Tenir takes it down and asks its team in #1
 
-placed on lab: its server does not come up, and Tenir takes it down and asks its team in #1. What went wrong: 1 `nvidia-h100-80gb` does not have enough memory for this model with 3072 tokens of prompt and answer together. It said: `torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 594.00 MiB. GPU 0 has a total capacity of 79.11 GiB of which 465.00 MiB is free`
+placed on lab: its server does not come up. What went wrong: it had come up, ended, and has not come up again for an hour. It said: `KeyError: 'x'`. Tenir takes it down and asks its team in #1
 
-placed on lab: its server does not come up, and Tenir takes it down and asks its team in #1. What went wrong: a file of the model is missing or broken. It said: `FileNotFoundError: Weight files referenced in index but missing: {'/mnt/models/model-00002-of-00005.safetensors'}`
+placed on lab: its server does not come up. What went wrong: it cannot use the GPUs of its node. It said: `RuntimeError: No CUDA GPUs are available`. Tenir takes it down and asks its team in #1
 
-placed on lab: its server does not come up, and Tenir takes it down and asks its team in #1. What went wrong: it took more than the memory of the node that the charter gives it (`gpus.nvidia-h100-80gb.memoryPerGpu`, 200Gi)
+placed on lab: its server does not come up. What went wrong: the model server does not know the architecture of `hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5`. It said: `ValueError: Model architectures ['Qwen9ForCausalLM'] are not supported for now`. Tenir takes it down and asks its team in #1
 
-placed on lab: its server does not come up, and Tenir takes it down and asks its team in #1. What went wrong: it ended 3 times while it started. It said: `OSError: 401 for https://huggingface.co/x`
+placed on lab: its server does not come up. What went wrong: 1 `nvidia-h100-80gb` does not have enough memory for this model with 3072 tokens of prompt and answer together. It said: `torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 594.00 MiB. GPU 0 has a total capacity of 79.11 GiB of which 465.00 MiB is free`. Tenir takes it down and asks its team in #1
+
+placed on lab: its server does not come up. What went wrong: a file of the model is missing or broken. It said: `FileNotFoundError: Weight files referenced in index but missing: {'/mnt/models/model-00002-of-00005.safetensors'}`. Tenir takes it down and asks its team in #1
+
+placed on lab: its server does not come up. What went wrong: it took more than the memory of the node that the charter gives it (`gpus.nvidia-h100-80gb.memoryPerGpu`, 200Gi). Tenir takes it down and asks its team in #1
+
+placed on lab: its server does not come up. What went wrong: it ended 3 times while it started. It said: `OSError: 401 for https://huggingface.co/x`. Tenir takes it down and asks its team in #1

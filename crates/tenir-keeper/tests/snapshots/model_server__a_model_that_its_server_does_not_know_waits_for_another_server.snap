@@ -1,0 +1,7 @@
+---
+source: crates/tenir-keeper/tests/model_server.rs
+expression: "said.join(\"\\n\\n\")"
+---
+placed on lab: its server is stopped, and holds no GPU, though 1 `nvidia-h100-80gb` still counts in the share of growth, so that it can come back. The server of answers does not come up: the model server does not know the architecture of `hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5`. It said: `ValueError: Model architectures ['Qwen9ForCausalLM'] are not supported for now`. To go on otherwise, change `workloads/growth/answers/workload.yaml`: another model in `model.source`. To give the model up, remove `workloads/growth/answers/`. Or growth answers with `tenir decide start-growth-answers-6e814d75-1 wait`, which starts it once Tenir brings another model server, or `tenir decide start-growth-answers-6e814d75-1 leave`
+
+placed on lab: its server is stopped, as growth decided, and holds no GPU, though 1 `nvidia-h100-80gb` still counts in the share of growth, so that it can come back. It starts by itself once Tenir brings another model server, or once growth changes the source in `workloads/growth/answers/workload.yaml`

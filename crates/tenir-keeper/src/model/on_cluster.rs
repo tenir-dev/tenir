@@ -58,6 +58,9 @@ pub struct Shown {
     pub nodes: Option<Vec<Node>>,
     /// The end of the log of the container that ended, where one did.
     pub log: Option<String>,
+    /// The events or the log could not be read now, so it may look better than
+    /// it is.
+    pub unread: bool,
 }
 
 impl Shown {
@@ -251,6 +254,7 @@ impl OnCluster for Cluster {
             // of it.
             let all = ListParams::default();
             let events = self.reader.list_in::<Event>(namespace, &all).await;
+            shown.unread = events.is_err();
             shown.there.events = events.map(|l| l.items).unwrap_or_default();
             if ready {
                 return Ok(Server::Starting(Box::new(shown)));
@@ -272,6 +276,7 @@ impl OnCluster for Cluster {
                     ..LogParams::default()
                 };
                 let log = self.reader.logs(namespace, &ended.pod, &last).await;
+                shown.unread |= log.is_err();
                 shown.log = log.ok();
             }
             Ok(Server::Starting(Box::new(shown)))

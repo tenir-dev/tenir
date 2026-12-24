@@ -586,6 +586,20 @@ impl World {
         self.keeper.host.all_open_changes().await.unwrap()
     }
 
+    /// What the only open change asks the team.
+    async fn asks(&self) -> String {
+        let open = self.open().await;
+        assert_eq!(open.len(), 1);
+        let (record, _) = Snapshot::from_git(&self.bare, &open[0].head.0).unwrap();
+        let asked = record.decisions.values().next().unwrap();
+        let options = asked
+            .options
+            .iter()
+            .map(|o| format!("{}: {} {}", o.id, o.summary, o.cost));
+        let options: Vec<String> = options.collect();
+        format!("{}\n{}", asked.question, options.join("\n"))
+    }
+
     async fn titles(&self) -> Vec<String> {
         self.open().await.into_iter().map(|c| c.title).collect()
     }
@@ -617,10 +631,16 @@ impl World {
     }
 }
 
+/// The name of the server, read once: to render the record takes long, and
+/// every pod and event has the name.
 fn name() -> String {
-    let record = starting();
-    let model = &record.platforms[&lab()].models[0];
-    tenir_packs::render::model_door::version_name(model, &model.versions[0])
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let record = starting();
+        let model = &record.platforms[&lab()].models[0];
+        tenir_packs::render::model_door::version_name(model, &model.versions[0])
+    })
+    .clone()
 }
 
 const HASH: &str = "668c84f669";
@@ -879,6 +899,19 @@ fn waits() -> Vec<Shown> {
     )];
     all.push(taken);
 
+    // A cluster that adds nodes has not had the time to say so.
+    let mut new = unplaced(elsewhere);
+    new.nodes = Some(Vec::new());
+    new.there.pods[0]
+        .status
+        .as_mut()
+        .unwrap()
+        .conditions
+        .as_mut()
+        .unwrap()[0]
+        .last_transition_time = serde_json::from_value(json!(ago(30))).unwrap();
+    all.push(new);
+
     // Its volume: none, and one that another node still has
     // (pkg/controller/volume/attachdetach/reconciler/reconciler.go:396).
     let mut unbound =
@@ -910,6 +943,12 @@ fn waits() -> Vec<Shown> {
         "Multi-Attach error for volume \"pvc-0b7c\" Volume is already exclusively attached to one node and can't be attached to another",
     )];
     all.push(attached);
+    // The same warning once a container ran, or an image was pulled after it:
+    // the volume came.
+    let mut attached = reads_the_model(60);
+    attached.there.pods[0].status.as_mut().unwrap().phase = Some("Pending".into());
+    attached.there.events = vec![of_pod("FailedMount", "MountVolume.SetUp failed")];
+    all.push(attached);
     // The files that the fetch had put there.
     let since = json!({ "running": { "startedAt": ago(900) } });
     all.push(on_a_node(
@@ -929,8 +968,20 @@ fn waits() -> Vec<Shown> {
     let refused = json!({ "waiting": { "reason": "ErrImagePull", "message": format!("failed to pull and unpack image \"{image}\": failed to resolve reference \"{image}\": failed to authorize: failed to fetch anonymous token: unexpected status: 403 Forbidden") } });
     all.push(on_a_node(found_its_files(), container("main", refused)));
 
-    // It runs, it ended once, and it has started and does not answer yet.
-    all.push(reads_the_model(60));
+    // Its node put its pod away, and the next one is there.
+    all.push(put_away(
+        &[(600, "Evicted", LOW_ON_DISK)],
+        reads_the_model(60),
+    ));
+    all.push(put_away(&[(600, REFUSED, NO_GPU)], reads_the_model(60)));
+
+    // It ended once, had come up before it ended, and has started and does not
+    // answer yet.
+    all.push(ended(
+        3,
+        "Error",
+        "(APIServer pid=1) INFO:     Application startup complete.\n(APIServer pid=1) KeyError: 'x'\n",
+    ));
     all.push(ended(
         1,
         "Error",
@@ -949,8 +1000,34 @@ fn waits() -> Vec<Shown> {
     all.push(door);
     let mut unsaid = with_pod(is(true));
     unsaid.kserve = kserve("Ready", "HTTPRoutesNotReady", "waiting");
+    all.push(unsaid.clone());
+    for pod in &mut unsaid.there.pods {
+        let conditions = pod.status.as_mut().unwrap().conditions.as_mut().unwrap();
+        conditions[1].last_transition_time = serde_json::from_value(json!(ago(1210))).unwrap();
+    }
     all.push(unsaid);
     all
+}
+
+/// The kubelet's reason and message for a pod that its node puts out
+/// (pkg/kubelet/eviction/helpers.go:46), and for one whose GPU the plugin does
+/// not give (pkg/kubelet/cm/devicemanager/manager.go:666, and kubelet.go:2402).
+const LOW_ON_DISK: &str = "The node was low on resource: ephemeral-storage. Threshold quantity: 10Gi, available: 8Gi. Container storage-initializer was using 131Gi, request is 0, has larger consumption of ephemeral-storage. ";
+const REFUSED: &str = "UnexpectedAdmissionError";
+const NO_GPU: &str = "Pod was rejected: Allocate failed due to requested number of devices unavailable for nvidia.com/gpu. Requested: 1, Available: 0, which is unexpected";
+
+/// `now` with the pods that failed before it, each since so many seconds, with
+/// its reason and its message.
+fn put_away(before: &[(i64, &str, &str)], mut now: Shown) -> Shown {
+    now.there.pods[0].metadata.creation_timestamp = serde_json::from_value(json!(ago(60))).unwrap();
+    for (i, (since, reason, message)) in before.iter().enumerate() {
+        let mut pod = server(json!({ "phase": "Failed", "reason": reason, "message": message }));
+        pod.metadata.name = Some(format!("{}-kserve-{HASH}-{i}", name()));
+        pod.metadata.creation_timestamp = serde_json::from_value(json!(ago(*since))).unwrap();
+        pod.spec.as_mut().unwrap().node_name = Some("gpu-1".into());
+        now.there.pods.push(pod);
+    }
+    now
 }
 
 /// One line for each cause, which says whose turn it is. No two that may follow
@@ -1008,7 +1085,152 @@ async fn a_server_that_fetches_its_files_says_so() {
         on_a_node(container("storage-initializer", done), runs),
     );
     said.push(world.says().await);
-    assert!(world.titles().await.is_empty());
+    // The fetch ended, however often, a moment ago: only what it says decides
+    // who acts, and nothing stops the server.
+    for (times, hub) in [
+        (
+            40,
+            "An error happened while trying to locate the files on the Hub",
+        ),
+        (
+            3,
+            "Cannot access gated repo for url https://huggingface.co/x.",
+        ),
+        (3, "Invalid credentials in Authorization header"),
+        (3, "Repository Not Found for url: https://huggingface.co/x."),
+        (3, "Revision Not Found for url: https://huggingface.co/x."),
+        (3, "Access to this resource is disabled."),
+        (3, "OSError: [Errno 28] No space left on device"),
+    ] {
+        world.on.shows("answers", fetch_ended(times, (90, 60), hub));
+        said.push(world.says().await);
+    }
+    // One that got on for an hour, and then ended, has an hour from there.
+    world.on.shows("answers", fetch_ended(2, (9000, 1800), ""));
+    world.says().await;
+    assert!(world.titles().await.is_empty(), "{said:#?}");
+    insta::assert_snapshot!(said.join("\n\n"));
+}
+
+/// The fetch in the server's pod ended so often, last with the answer `hub`;
+/// that run began and ended so many seconds ago.
+fn fetch_ended(times: u32, (began, finished): (i64, i64), hub: &str) -> Shown {
+    let mut first = container(
+        "storage-initializer",
+        json!({ "waiting": { "reason": "CrashLoopBackOff", "message": "back-off" } }),
+    );
+    first["restartCount"] = json!(times - 1);
+    first["lastState"] = json!({ "terminated": {
+        "exitCode": 1, "reason": "Error", "startedAt": ago(began), "finishedAt": ago(finished),
+    } });
+    let mut shown = on_a_node(first, initializing());
+    // python/storage/kserve_storage/storage_errors.py:43
+    shown.log = Some(format!(
+        "2026-12-24 11:12:13.123 1 storage.initializer ERROR [storage_errors.py:raise_storage_error():43] HuggingFace error for hf://Qwen/Qwen3-8B: 404 Client Error.\n\n{hub}\nRuntimeError: Failed to connect to HuggingFace endpoint 'Qwen/Qwen3-8B'.\n"
+    ));
+    shown
+}
+
+/// A fetch in the pod holds its GPUs, so it is given up once it has failed for
+/// an hour, or took twelve in one run. Another try downloads everything again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_that_fails_for_an_hour_is_stopped() {
+    let record = record(false, |charter| {
+        charter.replace("storageClass: standard-rwx, ", "")
+    });
+    let record = ready(&record);
+    let world = World::of(&placing(&record, vec![proving("answers", &record)]));
+    world.hold("platform/lab/platform.yaml", Gate::Pending);
+    let since = json!({ "running": { "startedAt": ago(12 * 3600 + 60) } });
+    let whole = on_a_node(container("storage-initializer", since), initializing());
+    let mut said = Vec::new();
+    for shown in [
+        whole,
+        fetch_ended(9, (3700, 3690), "An error happened"),
+        fetch_ended(
+            9,
+            (3700, 3690),
+            "Cannot access gated repo for url https://x.",
+        ),
+        fetch_ended(9, (3700, 3690), "Revision Not Found for url: https://x."),
+    ] {
+        world.on.shows("answers", shown);
+        world.says().await;
+        said.push(world.asks().await);
+        let opened = world.open().await[0].change.clone();
+        // It is running again for a moment, and has not got on by that.
+        let mut again = fetch_ended(10, (90, 60), "An error happened");
+        again.there.pods[0]
+            .status
+            .as_mut()
+            .unwrap()
+            .init_container_statuses
+            .as_mut()
+            .unwrap()[0]
+            .state =
+            serde_json::from_value(json!({ "running": { "startedAt": ago(20) } })).unwrap();
+        world.on.shows("answers", again);
+        world.says().await;
+        assert_eq!(world.open().await[0].change, opened);
+        // It gets on: the change goes.
+        let since = json!({ "running": { "startedAt": ago(400) } });
+        world.on.shows(
+            "answers",
+            on_a_node(container("storage-initializer", since), initializing()),
+        );
+        world.says().await;
+        assert!(world.titles().await.is_empty());
+    }
+    insta::assert_snapshot!(said.join("\n\n"));
+}
+
+/// A node that puts the pod out, or a plugin that gives it no GPU, ends a start
+/// like any other: three times for one reason, over ten minutes. What came
+/// before the server was up, or before the charter gave it something else,
+/// does not count.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_whose_pods_are_put_away_is_stopped() {
+    let world = World::of(&starting());
+    world.hold("platform/lab/platform.yaml", Gate::Pending);
+    let disk = |since| (since, "Evicted", LOW_ON_DISK);
+    let gpu = |since| (since, REFUSED, NO_GPU);
+    let now = || reads_the_model(30);
+    let mut was_up = put_away(&[disk(9000), disk(8000), disk(7000)], now());
+    // The pod that is there was up until a moment ago.
+    let up = was_up.there.pods[0].status.as_mut().unwrap();
+    up.start_time = serde_json::from_value(json!(ago(6000))).unwrap();
+    up.conditions.as_mut().unwrap()[1].last_transition_time =
+        serde_json::from_value(json!(ago(50))).unwrap();
+    let mut other = put_away(&[disk(9000), disk(8000), disk(7000)], now());
+    let labels = other.there.pods[0].metadata.labels.as_mut().unwrap();
+    labels.insert("pod-template-hash".into(), "7d4b9c".into());
+    for (case, shown) in [
+        ("twice", put_away(&[disk(9000), disk(8000)], now())),
+        // As a plugin that starts again does.
+        ("in seconds", put_away(&[gpu(70), gpu(69), gpu(68)], now())),
+        (
+            "for other reasons",
+            put_away(&[disk(9000), disk(8000), gpu(7000)], now()),
+        ),
+        ("it was up", was_up),
+        ("the charter changed", other),
+    ] {
+        world.on.shows("answers", shown);
+        let says = world.says().await;
+        assert!(world.titles().await.is_empty(), "{case}: {says}");
+    }
+    let mut said = Vec::new();
+    for shown in [
+        put_away(&[disk(9000), disk(8000), disk(7000)], now()),
+        put_away(&[gpu(9000), gpu(8000), gpu(7000), gpu(6000)], now()),
+    ] {
+        world.on.shows("answers", shown);
+        world.says().await;
+        said.push(world.asks().await);
+        world.on.shows("answers", now());
+        world.says().await;
+        assert!(world.titles().await.is_empty());
+    }
     insta::assert_snapshot!(said.join("\n\n"));
 }
 
@@ -1016,7 +1238,7 @@ async fn a_server_that_fetches_its_files_says_so() {
 /// cure uses none of it, and a server that came up once is no slow one.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_server_that_cannot_come_up_is_stopped() {
-    let world = World::of(&starting());
+    let mut world = World::of(&starting());
     world.hold("platform/lab/platform.yaml", Gate::Pending);
     let stays = async |shown: Shown| {
         world.on.shows("answers", shown);
@@ -1033,7 +1255,36 @@ async fn only_a_server_that_cannot_come_up_is_stopped() {
     // pass.
     stays(ended(1, "Error", &log(TOO_LARGE))).await;
     stays(ended(1, "OOMKilled", "")).await;
+    // The second end, and the first for this cause.
+    stays(ended(2, "Error", &log(TOO_LARGE))).await;
     stays(ended(2, "Error", &log("RuntimeError: NCCL error"))).await;
+    // It had come up, by its log or by its hours, however often it ended.
+    let log_of_one_up = "INFO:     Application startup complete.\nKeyError: 'x'";
+    stays(ended(9, "Error", log_of_one_up)).await;
+    let mut long = ended(9, "Error", &log("KeyError: 'x'"));
+    let status = long.there.pods[0].status.as_mut().unwrap();
+    let last = status.container_statuses.as_mut().unwrap()[0]
+        .last_state
+        .as_mut();
+    last.unwrap().terminated.as_mut().unwrap().started_at =
+        serde_json::from_value(json!(ago(9000))).unwrap();
+    stays(long).await;
+    // It was up until half an hour ago, and then until more than one.
+    let was_up = |until: i64| {
+        let mut shown = ended(9, "Error", &log("KeyError: 'x'"));
+        let status = shown.there.pods[0].status.as_mut().unwrap();
+        status.start_time = serde_json::from_value(json!(ago(20_000))).unwrap();
+        status.conditions.as_mut().unwrap()[1].last_transition_time =
+            serde_json::from_value(json!(ago(until))).unwrap();
+        shown
+    };
+    stays(was_up(1800)).await;
+    // The hour is the cluster's, where the keeper's clock is ahead of it.
+    let mut ahead = reads_the_model(59 * 60);
+    let mut probe = of_pod("Unhealthy", "Startup probe failed: connection refused");
+    probe.last_timestamp = serde_json::from_value(json!(ago(20 * 60))).unwrap();
+    ahead.there.events = vec![probe];
+    stays(ahead).await;
     // Up for hours, and not ready for a moment.
     let mut up = container("main", json!({ "running": { "startedAt": ago(3 * 3600) } }));
     up["started"] = json!(true);
@@ -1053,6 +1304,8 @@ async fn only_a_server_that_cannot_come_up_is_stopped() {
     for shown in [
         reads_the_model(59 * 60),
         again,
+        was_up(3700),
+        ended(2, "Error", &log("RuntimeError: No CUDA GPUs are available")),
         ended(1, "Error", &log(UNKNOWN_ARCHITECTURE)),
         ended(2, "Error", &log(TOO_LARGE)),
         ended(2, "Error", &log(missing)),
@@ -1064,12 +1317,13 @@ async fn only_a_server_that_cannot_come_up_is_stopped() {
             &log("OSError: 401 for https://avery:s3cr3tpassw0rd@huggingface.co/x"),
         ),
     ] {
+        // What it saw of an earlier end would count as another cause.
+        world.starts_again();
         world.on.shows("answers", shown);
         said.push(world.says().await);
         assert_eq!(world.open().await.len(), 1);
     }
-    assert_eq!(said[0], said[1]);
-    let said = said[1..].join("\n\n");
+    let said = said.join("\n\n");
     assert!(!said.contains("s3cr3tpassw0rd"), "{said}");
     insta::assert_snapshot!(said);
 
@@ -1336,4 +1590,179 @@ async fn a_model_that_serves_is_never_stopped() {
             .any(|e| e.contains("only a model whose every version is proving can be stopped")),
         "{errors:?}"
     );
+}
+
+/// Of a version that serves and one on trial beside it, neither is stopped when
+/// the second does not come up: `stopped` would take away the first too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_that_serves_keeps_the_one_beside_it_from_being_stopped() {
+    let record = ready(&record(false, |charter| charter));
+    let mut both = proving("answers", &record);
+    let mut serves = both.versions[0].clone();
+    serves.max_model_len = 4096;
+    serves.id = serves.computed_id();
+    serves.phase = ModelPhase::Serving;
+    serves.weight = 100;
+    both.versions.insert(0, serves);
+    let world = World::of(&placing(&record, vec![both]));
+    world
+        .on
+        .shows("answers", ended(5, "Error", &log(UNKNOWN_ARCHITECTURE)));
+    assert_eq!(world.says().await, "it serves its callers on lab");
+    world.goes_on(2).await;
+    assert!(world.titles().await.is_empty());
+    assert!(!world.is_stopped().await);
+}
+
+/// A tick that cannot read the server knows nothing new of it, so the change
+/// that stops it stays as people approved it, and is not merged by that tick.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_that_cannot_read_holds_an_open_stop() {
+    let world = World::of(&starting());
+    world.hold("platform/lab/platform.yaml", Gate::Pending);
+    let ends = || ended(3, "Error", &log(TOO_LARGE));
+    world.on.shows("answers", ends());
+    world.says().await;
+    let opened = world.open().await[0].clone();
+    world.keeper.host.approve(&opened.change, "avery").unwrap();
+    world.lets_go();
+    let mut half = ended(1, "Error", "");
+    half.unread = true;
+    for unread in [
+        Server::Refused("pods is forbidden".into()),
+        Server::Starting(Box::new(half)),
+    ] {
+        world.on.has().insert("answers".into(), unread);
+        world.goes_on_alone(2).await;
+        let open = world.open().await;
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].change, opened.change);
+        assert_eq!(open[0].head, opened.head);
+        assert_eq!(open[0].approvals.len(), 1);
+        assert!(!world.is_stopped().await);
+    }
+    world.on.shows("answers", ends());
+    world.goes_on_alone(1).await;
+    assert!(world.is_stopped().await);
+}
+
+/// What the team left stopped stays so until it changes something itself: no
+/// change of the charter and no other model's leaving starts it, though Tenir
+/// would choose another GPU for the same file by then. An open question is not
+/// withdrawn by either.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_team_starts_a_stopped_model_again() {
+    let l4 = "allocation: { gpus: { nvidia-h100-80gb: 1, nvidia-l4: 4 } }";
+    let file = model("answers").replace("allocation: { gpus: { nvidia-h100-80gb: 1 } }", l4);
+    let base = with(
+        &record(false, |charter| charter),
+        &text(MODEL, file.clone()),
+    );
+    let second = model("drafts").replace(SHOP, &SHOP.replace("Qwen3-8B", "Qwen3-4B"));
+    let both = ready(&with(&base, &text(SECOND, second)));
+    let models = vec![proving("answers", &both), proving("drafts", &both)];
+    let world = World::of(&placing(&both, models));
+    world.on.has().insert("drafts".into(), Server::Ready);
+    world
+        .on
+        .shows("answers", ended(2, "Error", &log(TOO_LARGE)));
+    world.goes_on(3).await;
+    assert!(world.is_stopped().await);
+    world.on.goes("answers");
+    let first = format!("start-growth-{}-1", name());
+
+    let stays = async |what: &str| {
+        let before = world.placed("answers").await.unwrap();
+        world.goes_on(3).await;
+        assert_eq!(world.placed("answers").await.unwrap(), before, "{what}");
+        let asked = world.decisions().await;
+        assert_eq!(asked.len(), 1, "{what}");
+        assert_eq!(asked[&first].withdrawn, None, "{what}");
+    };
+    let charter = async |edit: &dyn Fn(String) -> String| {
+        let file = String::from_utf8(world.main().await.files[CHARTER].clone()).unwrap();
+        let edited = edit(file.clone());
+        assert_ne!(file, edited);
+        world.commit(&text(CHARTER, edited), "Ops change the charter");
+    };
+    // Another memory of the GPU, by which Tenir chooses among the types.
+    charter(&|c| c.replacen("memory: 80Gi", "memory: 20Gi", 1)).await;
+    stays("the charter changed while the team is asked").await;
+    world.answers(&first, "leave").await;
+    stays("the team left it").await;
+    charter(&|c| c.replacen("memory: 20Gi", "memory: 80Gi", 1)).await;
+    stays("the charter changed").await;
+    world.commit(&Files::from([(SECOND.to_owned(), None)]), "It goes");
+    stays("another model left").await;
+    // The team lets it hold more: that is its own change.
+    let more = file.replace("nvidia-l4: 4", "nvidia-l4: 3");
+    world.commit(&text(MODEL, more), "Fewer of the small ones");
+    world.goes_on(3).await;
+    assert!(!world.is_stopped().await);
+}
+
+/// The model server that does not know a model does not know it the next time,
+/// so no `retry` is offered: `wait` starts it once a release brings another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_its_server_does_not_know_waits_for_another_server() {
+    let mut world = World::of(&starting());
+    world
+        .on
+        .shows("answers", ended(1, "Error", &log(UNKNOWN_ARCHITECTURE)));
+    world.goes_on_alone(3).await;
+    assert!(world.is_stopped().await);
+    world.on.goes("answers");
+    let first = format!("start-growth-{}-1", name());
+    let options = &world.decisions().await[&first].options;
+    let options: Vec<&str> = options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(options, ["wait", "leave"]);
+    let mut said = vec![world.says().await];
+    world.answers(&first, "wait").await;
+    said.push(world.says().await);
+    world.goes_on(2).await;
+    assert!(world.is_stopped().await);
+
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/kserve/pack.yaml");
+    let pack = std::fs::read_to_string(file).unwrap();
+    let next = pack.replace("094fb7bc", "194fb7bc");
+    assert_ne!(pack, next);
+    // The gate of this test has this release's packs alone.
+    world.hold("platform/lab/", Gate::Passed);
+    world.moves_to(Index::builtin_with([("kserve/pack.yaml".to_owned(), next)]).unwrap());
+    world.goes_on(6).await;
+    assert!(!world.is_stopped().await);
+    insta::assert_snapshot!(said.join("\n\n"));
+}
+
+/// The stop of a server goes only once the new placement is there: a model
+/// whose file moved on keeps it while that placement is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_goes_only_for_a_placement_that_comes() {
+    let world = World::of(&starting());
+    world.hold("platform/lab/platform.yaml", Gate::Pending);
+    world
+        .on
+        .shows("answers", ended(2, "Error", &log(TOO_LARGE)));
+    world.says().await;
+    let stop = world.open().await[0].change.clone();
+    let shorter = model("answers").replace("prompt: 2000", "prompt: 500");
+    world.commit(&text(MODEL, shorter), "Shorter prompts");
+    world.goes_on_alone(2).await;
+    let open = world.open().await;
+    assert_eq!(open.len(), 2, "{open:#?}");
+    // The placement is closed: the stop goes on, and the model is placed by its
+    // file from there.
+    let place = open.iter().find(|c| c.change != stop).unwrap();
+    world.keeper.host.close(&place.change).unwrap();
+    world.lets_go();
+    world.goes_on_alone(3).await;
+    assert!(world.is_stopped().await);
+    let says = world.says().await;
+    assert!(says.contains("was closed without a merge"), "{says}");
+    world.keeper.host.reopen(&place.change).unwrap();
+    world.on.goes("answers");
+    world.goes_on_alone(3).await;
+    let placed = world.placed("answers").await.unwrap();
+    assert!(!placed.stopped);
+    assert_eq!(placed.versions[0].max_model_len, 1024);
 }

@@ -1043,11 +1043,12 @@ fn model_routes(model: &PlacedModel) -> Vec<Value> {
                 ),
             )
         } else if model.stopped {
-            // Nor is it now, and the callers cannot see why.
+            // Nor is it now, and the callers cannot see why. They read the same
+            // while the team is asked and once it left the server stopped.
             (
                 "model_being_proven",
                 format!(
-                    "The model {at} serves nobody yet: its server did not come up, and the team {team} decides how it goes on. Its address answers once a version of it has passed its proof. The team sees in `tenir status` what went wrong."
+                    "The model {at} serves nobody yet: its server did not come up, and it is stopped. Its address answers once a version of it has passed its proof. The team {team} sees in `tenir status` what went wrong and how it goes on."
                 ),
             )
         } else {

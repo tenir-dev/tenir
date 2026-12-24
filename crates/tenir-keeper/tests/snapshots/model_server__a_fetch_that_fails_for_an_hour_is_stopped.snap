@@ -1,0 +1,19 @@
+---
+source: crates/tenir-keeper/tests/model_server.rs
+expression: "said.join(\"\\n\\n\")"
+---
+The server of answers does not come up: its files did not all come from Hugging Face in 12 hours, and it holds 1 `nvidia-h100-80gb` meanwhile. To go on otherwise, change `workloads/growth/answers/workload.yaml`: another model in `model.source`. To give the model up, remove `workloads/growth/answers/`.
+retry: Start its server again, once Hugging Face can be reached. It takes 1 `nvidia-h100-80gb` while it downloads the model again. If that fails for another hour, growth is asked again.
+leave: Leave its server stopped. Nobody can call the model. Its file stays accepted.
+
+The server of answers does not come up: its files do not come from Hugging Face. That has lasted for an hour, and the server holds 1 `nvidia-h100-80gb` meanwhile. It said: `RuntimeError: Failed to connect to HuggingFace endpoint 'Qwen/Qwen3-8B'`. To go on otherwise, change `workloads/growth/answers/workload.yaml`: another model in `model.source`. To give the model up, remove `workloads/growth/answers/`.
+retry: Start its server again, once Hugging Face can be reached. It takes 1 `nvidia-h100-80gb` while it downloads the model again. If that fails for another hour, growth is asked again.
+leave: Leave its server stopped. Nobody can call the model. Its file stays accepted.
+
+The server of answers does not come up: Hugging Face gives `hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5` only to accounts that were given access. That has lasted for an hour, and the server holds 1 `nvidia-h100-80gb` meanwhile. It said: `Cannot access gated repo for url https://x`. Ops put the token of such an account into the Secret `hf-token` in the namespace `tenir-models-growth`, and `retry` starts it after that. To go on otherwise, change `workloads/growth/answers/workload.yaml`: another model in `model.source`. To give the model up, remove `workloads/growth/answers/`.
+retry: Start its server again, once ops have done their part. It takes 1 `nvidia-h100-80gb` while it downloads the model again, and ends the same way before that.
+leave: Leave its server stopped. Nobody can call the model. Its file stays accepted.
+
+The server of answers does not come up: Hugging Face no longer has the commit of `hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5`. That has lasted for an hour, and the server holds 1 `nvidia-h100-80gb` meanwhile. It said: `Revision Not Found for url: https://x`. To go on otherwise, change `workloads/growth/answers/workload.yaml`: another commit of the model, or another model, in `model.source`. To give the model up, remove `workloads/growth/answers/`.
+retry: Start its server again, once Hugging Face has the model again. It takes 1 `nvidia-h100-80gb` while it downloads the model again, and ends the same way before that.
+leave: Leave its server stopped. Nobody can call the model. Its file stays accepted.

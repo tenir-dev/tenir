@@ -205,7 +205,7 @@ pub(crate) fn at(time: &Time) -> Option<jiff::Timestamp> {
 }
 
 /// When an event was last seen.
-fn last_seen(event: &Event) -> Option<jiff::Timestamp> {
+pub(crate) fn last_seen(event: &Event) -> Option<jiff::Timestamp> {
     [
         event.last_timestamp.as_ref().and_then(at),
         event
@@ -263,6 +263,12 @@ impl Seen {
                 && within(last_seen(e), NODE_COMES_WITHIN, now)
         })
     }
+}
+
+/// Whether a pod that got no node at `since` may still get one: a cluster that
+/// adds nodes has not had the time to say so. Without a time it is new.
+pub(crate) fn may_get_a_node(since: Option<jiff::Timestamp>, now: jiff::Timestamp) -> bool {
+    since.is_none() || within(since, NODE_WITHIN, now)
 }
 
 fn name(meta: &ObjectMeta) -> String {
@@ -515,7 +521,7 @@ fn rooms(namespace: &str, seen: &Seen, now: jiff::Timestamp) -> Option<Waiting> 
         return Some(unsaid(namespace, short, what));
     };
     let comes = seen.node_comes(pod, now);
-    let new = since.is_none() || within(*since, NODE_WITHIN, now);
+    let new = may_get_a_node(*since, now);
     Some(Waiting {
         namespace: namespace.to_owned(),
         cause: Cause::Room,
