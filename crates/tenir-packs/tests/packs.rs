@@ -2016,7 +2016,7 @@ fn models_have_a_project_and_an_application_on_the_cluster_s_own_kserve() {
             .unwrap_or_else(|e| panic!("{e:#?}"))
     };
     let door = of(
-        "  - name: model-door\n    pack: model-door\n    version: v1.38.1\n    reason: Models need it.\n",
+        "  - name: model-door\n    pack: model-door\n    version: v1.38.9\n    reason: Models need it.\n",
     );
     let kserve = with_kserve(false);
     let neither = of("");
