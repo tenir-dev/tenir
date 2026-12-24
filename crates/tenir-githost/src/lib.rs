@@ -220,7 +220,8 @@ pub trait GitHost {
     /// files on main's head, in place of what the branch had at `head`, and
     /// gives the pull request `change`'s title and body. An approval was of
     /// the head it saw, so none counts for the new one. A branch that is no
-    /// longer at `head` is not replaced.
+    /// longer at `head` is not replaced. An empty body leaves the one that is
+    /// there.
     fn rebuild_change(
         &self,
         on: &ChangeRef,
@@ -277,6 +278,29 @@ pub trait GitHost {
         change: &ChangeRef,
         body: &str,
     ) -> impl Future<Output = Result<(), Error>> + Send;
+    /// All that the gate says of `change`, which it did not pass: which of its
+    /// changes are allowed, which wait and for whom, and which are refused.
+    /// On GitHub [`ChangeStatus::gate`] has the check's title alone. `None`
+    /// when the gate passed it or has not judged it.
+    fn gate_report(
+        &self,
+        change: &ChangeStatus,
+    ) -> impl Future<Output = Result<Option<String>, Error>> + Send {
+        let report = match &change.gate {
+            Gate::Failed { summary } => Some(summary.clone()),
+            Gate::Pending | Gate::Passed => None,
+        };
+        async { Ok(report) }
+    }
+    /// Whether `change` merges into main without a conflict, as both are now.
+    /// `None` when the host cannot say, or cannot say yet.
+    fn merges(
+        &self,
+        change: &ChangeStatus,
+    ) -> impl Future<Output = Result<Option<bool>, Error>> + Send {
+        let _ = change;
+        async { Ok(None) }
+    }
     /// Who brought `revision`, a commit of the main branch: the pull
     /// request merged as it, or who pushed it; `None` when the host cannot
     /// say, or cannot say yet: the keeper asks again for a while. A host

@@ -275,6 +275,23 @@ fn run_with(dir: &Path, args: &[&str], env: &[(&str, String)]) -> Result<String,
     }
 }
 
+/// Whether `ours` and `theirs`, commits of the repository in `dir`, merge
+/// without a conflict. It changes no branch and no file.
+pub fn merges(dir: &Path, ours: &str, theirs: &str) -> Result<bool, Error> {
+    let output = Command::new("git")
+        .args(["merge-tree", "--write-tree", "--name-only", ours, theirs])
+        .current_dir(dir)
+        .output()?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Error::Git {
+            args: "merge-tree".to_owned(),
+            message: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        }),
+    }
+}
+
 /// The git subcommand among its arguments: the first that is not an option
 /// before it, nor the value of `-c` or `-C`.
 fn subcommand<'a>(args: &[&'a str]) -> &'a str {
