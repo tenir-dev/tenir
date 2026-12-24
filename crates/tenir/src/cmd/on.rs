@@ -102,8 +102,10 @@ impl Session {
                 said.merged(opened.number, None)
             }
             Host::GitHub(github) => {
-                let opened = self.block_on(github.open(&change))?;
-                said.asked(opened.number, opened.url.as_deref())
+                let opened = self.block_on(github.open(self.login.as_str(), &change))?;
+                let mut lines = said.asked(opened.number, opened.url.as_deref());
+                lines.extend(self.block_on(github.gate_stands_still()));
+                lines
             }
         };
         Ok(lines.join("\n"))
@@ -113,13 +115,17 @@ impl Session {
     pub fn open_only(&self, change: NewChange) -> anyhow::Result<String> {
         match &self.host {
             Host::Local(local) => {
-                let opened = local.open_change_as(change, self.login.as_str())?;
-                Ok(format!("pull request #{}", opened.number))
+                let number = host::open_only_local(local, self.login.as_str(), change)?;
+                Ok(format!("pull request #{number}"))
             }
             Host::GitHub(github) => {
-                let opened = self.block_on(github.open(&change))?;
+                let opened = self.block_on(github.open(self.login.as_str(), &change))?;
+                let still = self
+                    .block_on(github.gate_stands_still())
+                    .map(|why| format!("\n{why}"))
+                    .unwrap_or_default();
                 Ok(format!(
-                    "pull request #{}: {}",
+                    "pull request #{}: {}{still}",
                     opened.number,
                     opened.url.unwrap_or_default()
                 ))

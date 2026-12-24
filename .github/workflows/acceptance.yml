@@ -179,12 +179,14 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       # A runner's disk has less room than the kind nodes and the platform's
-      # images take. These toolchains are not used here.
+      # images take. These toolchains are not used here. They go while the
+      # cluster is made: that takes minutes either way, and what the disk has
+      # free as the job starts lasts longer than that.
       - name: Room on the disk
         if: matrix.cluster
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
+          sudo nohup rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

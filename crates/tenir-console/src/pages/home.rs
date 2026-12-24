@@ -15,7 +15,7 @@ use axum::response::Response;
 use serde::Serialize;
 use tenir_chat::{Matter, MatterKind, words};
 
-use super::tenir::{Sentence, sentence};
+use super::tenir::{Sentence, brief, sentence};
 use super::{Crews, Looked, Shell, record_facts};
 use crate::server::{Console, no_session};
 
@@ -271,7 +271,7 @@ pub async fn page(
                 name: name.to_owned(),
                 href: workload_href(&view.workload),
                 state: view.state.clone(),
-                because: view.because.clone(),
+                because: brief(status, &view.because),
                 more,
             });
     }

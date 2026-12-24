@@ -162,6 +162,7 @@ fn views() -> Views {
                 ],
                 fallback: "Runs continue at 2Gi.".into(),
                 opened_at: "2026-11-20T07:00:03Z".into(),
+                answered_in: Vec::new(),
             },
         ],
         changes: Vec::new(),

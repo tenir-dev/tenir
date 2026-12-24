@@ -470,7 +470,7 @@ fn part(namespace: &str) -> Option<&'static str> {
 async fn under_way(state: &State, api: &str, cluster: &str) -> Result<Recorded, String> {
     in_time(async {
         let team = state.chosen.team.as_deref().unwrap_or(plan::DEFAULT_TEAM);
-        let ctx = approve::Ctx::of(state, api, cluster, team).await?;
+        let ctx = approve::Ctx::of(state, api, cluster, team, None).await?;
         let (pulls, platform) = tokio::try_join!(ctx.record.open(), ctx.record.platform())?;
         let undo = pulls
             .iter()

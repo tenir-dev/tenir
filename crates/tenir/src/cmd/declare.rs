@@ -253,9 +253,7 @@ pub fn run(args: &Declare) -> anyhow::Result<ExitCode> {
     let session = args.on.session()?;
     let change = what.declare(&session.record()?, &session.login)?;
     let title = change.title.clone();
-    let opened = session
-        .open_only(change)
-        .context("opening the declaration")?;
+    let opened = session.open_only(change)?;
     println!("{title} is {opened}");
     Ok(ExitCode::SUCCESS)
 }
