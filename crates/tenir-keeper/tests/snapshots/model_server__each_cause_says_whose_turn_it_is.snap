@@ -28,17 +28,19 @@ placed on lab: its files are there, and its server is starting. It waits: the vo
 
 placed on lab: its files are there, and its server is starting. It waits: the server reads the model into the memory of its GPU, for which it has 60 minutes. Nobody has to do anything
 
-placed on lab: its files are there, and its server is starting. It waits: the volume `answers-checkpoints` in the namespace `tenir-models-growth` does not hold its files, and they were there. Ops look at that volume
+placed on lab: its files are there, and its server is starting. It waits: the folder `9c925d64d727` of the volume `answers-checkpoints` in the namespace `tenir-models-growth` does not hold its files, and they were there. Ops look at that folder
 
 placed on lab: its files are there, and its server is starting. It waits: its node gets the image of the server, which is large and takes long the first time. Nobody has to do anything
 
 placed on lab: its files are there, and its server is starting. It waits: its node cannot get the image `ghcr.io/llm-d/llm-d-cuda:v0.9.0`. Ops let the cluster's nodes read that registry, or name a Secret with a sign-in as `registry.pullSecret` in `charter/lab.yaml`. The cluster says: `failed to pull and unpack image "ghcr.io/llm-d/llm-d-cuda:v0.9.0": failed to resolve reference "ghcr.io/llm-d/llm-d-cuda:v0.9.0": failed to authorize: failed to fetch anonymous token: unexpected status: 403 Forbidden`
 
-placed on lab: its files are there, and its server is starting. Its last pod did not last: the node `gpu-1` ran low on disk and put it out. The cluster makes the next one by itself, and ops look at what fills the node `gpu-1`. If it goes on so, Tenir takes the server down and asks growth how it goes on. The cluster says: `The node was low on resource: ephemeral-storage. Threshold quantity: 10Gi, available: 8Gi. Container storage-initializer was using 131Gi, request is 0, has larger consumption of ephemeral-storage`
+placed on lab: its files are there, and its server is starting. Its last copy did not last: the node `gpu-1` ran low on disk and put it out. The cluster makes the next one by itself, and ops look at what fills the node `gpu-1`. If it goes on so, Tenir takes the server down and asks growth how it goes on. The cluster says: `The node was low on resource: ephemeral-storage. Threshold quantity: 10Gi, available: 8Gi. Container storage-initializer was using 131Gi, request is 0, has larger consumption of ephemeral-storage`
 
-placed on lab: its files are there, and its server is starting. Its last pod did not last: the node `gpu-1` had no GPU to give it, though the cluster had counted on one. The cluster makes the next one by itself, and ops look at the plugin that shows GPUs to Kubernetes on the node `gpu-1`. If it goes on so, Tenir takes the server down and asks growth how it goes on. The cluster says: `Pod was rejected: Allocate failed due to requested number of devices unavailable for nvidia.com/gpu. Requested: 1, Available: 0, which is unexpected`
+placed on lab: its files are there, and its server is starting. Its last copy did not last: the node `gpu-1` had no GPU to give it, though the cluster had counted on one. The cluster makes the next one by itself, and ops look at the plugin that shows GPUs to Kubernetes on the node `gpu-1`. If it goes on so, Tenir takes the server down and asks growth how it goes on. The cluster says: `Pod was rejected: Allocate failed due to requested number of devices unavailable for nvidia.com/gpu. Requested: 1, Available: 0, which is unexpected`
 
 placed on lab: its files are there, and its server is starting. It waits: the server had come up, and ended after that. The cluster starts it again by itself. It said: `KeyError: 'x'`
+
+placed on lab: its files are there, and its server is starting. It waits: the server comes up and ends again, and has ended 3 times by now. The cluster starts it again by itself, and ops look at the pod `answers-6e814d75-kserve-668c84f669-5bt8x` in the namespace `tenir-models-growth`. It said: `KeyError: 'x'`
 
 placed on lab: its files are there, and its server is starting. It waits: the server ended once while it started, and the cluster starts it again by itself. The third time, Tenir takes the server down and asks growth how it goes on. It said: `RuntimeError: NCCL error: unhandled system error`
 

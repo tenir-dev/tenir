@@ -762,10 +762,13 @@ fn node(gpus: Option<&str>) -> Node {
     .unwrap()
 }
 
-/// The state of a pod whose container `name` is in `state`, before any end.
+/// The state of a pod whose container `name` is in `state`, before any end. The
+/// kubelet calls one that runs started where it has no startup probe, and only
+/// the server's own has one (pkg/kubelet/prober/prober_manager.go).
 fn container(name: &str, state: Value) -> Value {
+    let started = name != "main" && !state["running"].is_null();
     json!({
-        "name": name, "image": "x", "imageID": "", "ready": false, "started": false,
+        "name": name, "image": "x", "imageID": "", "ready": false, "started": started,
         "restartCount": 0, "state": state, "lastState": {},
     })
 }
@@ -807,6 +810,13 @@ fn reads_the_model(seconds: i64) -> Shown {
         found_its_files(),
         container("main", json!({ "running": { "startedAt": ago(seconds) } })),
     )
+}
+
+/// A node was found for the server a moment ago, and has not let it in yet.
+fn has_its_node() -> Shown {
+    with_pod(json!({ "phase": "Pending", "conditions": [
+        { "type": "PodScheduled", "status": "True" },
+    ] }))
 }
 
 /// The server ended `times` times, last with `log`, and the kubelet waits
@@ -973,15 +983,17 @@ fn waits() -> Vec<Shown> {
         &[(600, "Evicted", LOW_ON_DISK)],
         reads_the_model(60),
     ));
-    all.push(put_away(&[(600, REFUSED, NO_GPU)], reads_the_model(60)));
+    all.push(put_away(&[(600, REFUSED, NO_GPU)], has_its_node()));
 
-    // It ended once, had come up before it ended, and has started and does not
-    // answer yet.
-    all.push(ended(
-        3,
-        "Error",
-        "(APIServer pid=1) INFO:     Application startup complete.\n(APIServer pid=1) KeyError: 'x'\n",
-    ));
+    // It had come up before it ended, and does that again and again. It ended
+    // once while it started, and has started and does not answer yet.
+    for times in [2, 3] {
+        all.push(ended(
+            times,
+            "Error",
+            "(APIServer pid=1) INFO:     Application startup complete.\n(APIServer pid=1) KeyError: 'x'\n",
+        ));
+    }
     all.push(ended(
         1,
         "Error",
@@ -1143,6 +1155,31 @@ async fn a_fetch_that_fails_for_an_hour_is_stopped() {
     world.hold("platform/lab/platform.yaml", Gate::Pending);
     let since = json!({ "running": { "startedAt": ago(12 * 3600 + 60) } });
     let whole = on_a_node(container("storage-initializer", since), initializing());
+    let runs_again = |ended: (i64, i64)| {
+        let mut again = fetch_ended(10, ended, "An error happened");
+        let status = again.there.pods[0].status.as_mut().unwrap();
+        let first = &mut status.init_container_statuses.as_mut().unwrap()[0];
+        first.state =
+            serde_json::from_value(json!({ "running": { "startedAt": ago(20) } })).unwrap();
+        first.started = Some(true);
+        again
+    };
+    // It has failed for less than an hour, and runs again for a moment: it
+    // fails still.
+    world
+        .on
+        .shows("answers", fetch_ended(8, (3000, 2990), "An error happened"));
+    world.says().await;
+    world.on.shows("answers", runs_again((90, 60)));
+    let says = world.says().await;
+    assert!(says.contains("do not come from Hugging Face"), "{says}");
+    assert!(world.titles().await.is_empty(), "{says}");
+    // Its memory was too little, whatever it wrote before.
+    let mut killed = fetch_ended(9, (3700, 3690), "An error happened");
+    let status = killed.there.pods[0].status.as_mut().unwrap();
+    let first = &mut status.init_container_statuses.as_mut().unwrap()[0];
+    let last = first.last_state.as_mut().unwrap().terminated.as_mut();
+    last.unwrap().reason = Some("OOMKilled".into());
     let mut said = Vec::new();
     for shown in [
         whole,
@@ -1153,23 +1190,14 @@ async fn a_fetch_that_fails_for_an_hour_is_stopped() {
             "Cannot access gated repo for url https://x.",
         ),
         fetch_ended(9, (3700, 3690), "Revision Not Found for url: https://x."),
+        killed,
     ] {
         world.on.shows("answers", shown);
         world.says().await;
         said.push(world.asks().await);
         let opened = world.open().await[0].change.clone();
         // It is running again for a moment, and has not got on by that.
-        let mut again = fetch_ended(10, (90, 60), "An error happened");
-        again.there.pods[0]
-            .status
-            .as_mut()
-            .unwrap()
-            .init_container_statuses
-            .as_mut()
-            .unwrap()[0]
-            .state =
-            serde_json::from_value(json!({ "running": { "startedAt": ago(20) } })).unwrap();
-        world.on.shows("answers", again);
+        world.on.shows("answers", runs_again((90, 60)));
         world.says().await;
         assert_eq!(world.open().await[0].change, opened);
         // It gets on: the change goes.
@@ -1195,6 +1223,16 @@ async fn a_server_whose_pods_are_put_away_is_stopped() {
     let disk = |since| (since, "Evicted", LOW_ON_DISK);
     let gpu = |since| (since, REFUSED, NO_GPU);
     let now = || reads_the_model(30);
+    let pulls = json!({ "waiting": { "reason": "PodInitializing" } });
+    // Each was put out ten minutes after it was made, and the next one was made
+    // `made` seconds ago, and runs since `runs`.
+    let since = |made: i64, runs: i64| {
+        let before = [disk(made + 1800), disk(made + 1200), disk(made + 600)];
+        let mut shown = put_away(&before, reads_the_model(runs));
+        shown.there.pods[0].metadata.creation_timestamp =
+            serde_json::from_value(json!(ago(made))).unwrap();
+        shown
+    };
     let mut was_up = put_away(&[disk(9000), disk(8000), disk(7000)], now());
     // The pod that is there was up until a moment ago.
     let up = was_up.there.pods[0].status.as_mut().unwrap();
@@ -1212,6 +1250,23 @@ async fn a_server_whose_pods_are_put_away_is_stopped() {
             "for other reasons",
             put_away(&[disk(9000), disk(8000), gpu(7000)], now()),
         ),
+        // It has its GPU by now, however long that took.
+        (
+            "it runs after a hiccup",
+            put_away(&[gpu(670), gpu(669), gpu(668)], reads_the_model(660)),
+        ),
+        (
+            "it still runs",
+            put_away(&[gpu(3010), gpu(3009), gpu(3008)], reads_the_model(3000)),
+        ),
+        (
+            "it has its GPU",
+            put_away(
+                &[gpu(9000), gpu(8000), gpu(7000)],
+                on_a_node(container("wait-for-checkpoint", pulls), initializing()),
+            ),
+        ),
+        ("it runs for longer than they did", since(3200, 700)),
         ("it was up", was_up),
         ("the charter changed", other),
     ] {
@@ -1222,7 +1277,11 @@ async fn a_server_whose_pods_are_put_away_is_stopped() {
     let mut said = Vec::new();
     for shown in [
         put_away(&[disk(9000), disk(8000), disk(7000)], now()),
-        put_away(&[gpu(9000), gpu(8000), gpu(7000), gpu(6000)], now()),
+        // They ran before they were put out, so the next one that runs tells
+        // nothing yet.
+        since(550, 500),
+        // Eleven minutes, and none that runs.
+        put_away(&[gpu(760), gpu(430), gpu(90)], has_its_node()),
     ] {
         world.on.shows("answers", shown);
         world.says().await;
@@ -1454,6 +1513,13 @@ async fn a_changed_file_answers_the_question() {
     let asks = world.says().await;
     let caller = model("answers").replace("[\"pod:helpdesk/web\"]", "[\"pod:helpdesk/chat\"]");
     world.commit(&text(MODEL, caller), "Another caller");
+    world.hold("platform/lab/platform.yaml", Gate::Pending);
+    world.says().await;
+    assert_eq!(
+        world.says().await,
+        "placed on lab: its server stays stopped, and Tenir writes what changed in its file into the platform in #2"
+    );
+    world.lets_go();
     world.goes_on(3).await;
     assert_eq!(world.says().await, asks);
     assert!(world.is_stopped().await);

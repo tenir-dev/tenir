@@ -238,6 +238,8 @@ enum Step {
     Starts,
     Stops,
     StartsAgain,
+    /// Its server stays stopped, and its callers change.
+    Follows,
     TakesOff,
 }
 
@@ -250,6 +252,7 @@ impl Step {
             Self::Starts => format!("placed on {cluster}: its files are there, and "),
             Self::Stops => format!("placed on {cluster}: its server does not come up, and "),
             Self::StartsAgain => format!("placed on {cluster}: its server was stopped, and "),
+            Self::Follows => format!("placed on {cluster}: its server stays stopped, and "),
             Self::TakesOff => "no longer accepted: ".to_owned(),
         }
     }
@@ -262,6 +265,7 @@ impl Step {
             Self::Starts => "starts its server".to_owned(),
             Self::Stops => "takes it down and asks its team".to_owned(),
             Self::StartsAgain => "starts it again".to_owned(),
+            Self::Follows => "writes what changed in its file into the platform".to_owned(),
             Self::TakesOff => format!("takes it off {cluster}"),
         }
     }
@@ -271,7 +275,7 @@ impl Step {
         let does = match self {
             Self::Places => format!("is placing it on {cluster}"),
             Self::PlacesAgain => format!("is placing it on {cluster} again"),
-            Self::Starts | Self::Stops | Self::StartsAgain => self.does(cluster),
+            Self::Starts | Self::Stops | Self::StartsAgain | Self::Follows => self.does(cluster),
             Self::TakesOff => format!("is taking it off {cluster}"),
         };
         let at = at.map_or_else(String::new, |at| format!(" in {at}"));
@@ -787,7 +791,7 @@ where
                 model.team
             ),
             next: Next::Now(Box::new(next)),
-            step: Step::PlacesAgain,
+            step: Step::Follows,
             why: None,
             decisions: Vec::new(),
             workload,

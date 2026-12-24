@@ -346,12 +346,11 @@ pub(super) fn asked(
 }
 
 /// The most tokens of a prompt and its answer together with which the server is
-/// another one than that of `version`, and one that fits where it said what
-/// does.
-fn shorter(version: &ModelVersion, holds: Option<u32>) -> Option<u64> {
+/// another one than that of `version`, and one that fits, as it said that it
+/// has the memory for `holds` of them.
+fn shorter(version: &ModelVersion, holds: u32) -> Option<u64> {
     let below = u64::from(version.max_model_len).checked_sub(1)?;
-    let most = holds.map_or(below, |holds| below.min(holds.into()));
-    let most = most / LENGTH_STEP * LENGTH_STEP;
+    let most = below.min(holds.into()) / LENGTH_STEP * LENGTH_STEP;
     (most > 0).then_some(most)
 }
 
@@ -366,7 +365,9 @@ fn ways(charter: &Charter, model: &PlacedModel, version: &ModelVersion, fails: &
     // whatever the team allows.
     let helps = |of: &GpuType, now: &GpuType| match kind {
         Kind::GpuMemory => of.memory > now.memory,
-        Kind::Memory => of.memory >= now.memory && of.memory_per_gpu > now.memory_per_gpu,
+        Kind::Memory | Kind::Fetch(Fetch::Memory) => {
+            of.memory >= now.memory && of.memory_per_gpu > now.memory_per_gpu
+        }
         Kind::Driver | Kind::PutAway | Kind::Unknown => of.memory >= now.memory,
         // The same files are read the same way on any GPU.
         _ => false,
@@ -380,9 +381,9 @@ fn ways(charter: &Charter, model: &PlacedModel, version: &ModelVersion, fails: &
         others.join(" or ")
     });
     let mut ways = Vec::new();
-    if matches!(kind, Kind::GpuMemory | Kind::Unknown)
-        && let Some(most) = shorter(version, fails.holds)
-    {
+    // Where the server does not say that its cache is what was too small, the
+    // model itself may not fit, and no shorter call helps.
+    if let Some(most) = fails.holds.and_then(|holds| shorter(version, holds)) {
         ways.push(format!(
             "a shorter prompt or answer in `traffic`, of {most} tokens at most together"
         ));
@@ -503,7 +504,7 @@ mod tests {
         for model in platform.models.iter().rev() {
             let version = &model.versions[0];
             let ops = |does: &str| Some(does.to_owned());
-            for (kind, ops) in [
+            for (kind, ops, holds) in [
                 (Kind::Architecture, None),
                 (Kind::GpuMemory, None),
                 (Kind::Files, None),
@@ -513,15 +514,20 @@ mod tests {
                 (Kind::Driver, ops("look at the driver")),
                 (Kind::PutAway, ops("look at the node")),
                 (Kind::Fetch(Fetch::Access), ops("put the token there")),
+                (Kind::Fetch(Fetch::Memory), ops("give it more memory")),
                 (Kind::Fetch(Fetch::Revision), None),
                 (Kind::Fetch(Fetch::Passes), None),
                 (Kind::Unknown, None),
-            ] {
+            ]
+            .map(|(kind, ops)| (kind, ops, None))
+            .into_iter()
+            .chain([(Kind::GpuMemory, None, Some(2500))])
+            {
                 let fails = Fails {
                     kind,
                     why: "why".into(),
                     ops,
-                    holds: None,
+                    holds,
                 };
                 let made = Made {
                     set: "set".into(),
@@ -547,12 +553,12 @@ mod tests {
         let platform = &record.platforms[&Name::new("lab").unwrap()];
         let mut version = platform.models[0].versions[0].clone();
         for (len, holds, most) in [
-            (3072, None, Some(2048)),
+            (3072, 3071, Some(2048)),
             // The longest that the model reads need be no multiple.
-            (40_000, None, Some(39_936)),
-            (40_960, Some(28_480), Some(27_648)),
-            (1024, None, None),
-            (3072, Some(900), None),
+            (40_000, 50_000, Some(39_936)),
+            (40_960, 28_480, Some(27_648)),
+            (1024, 1023, None),
+            (3072, 900, None),
         ] {
             version.max_model_len = len;
             assert_eq!(shorter(&version, holds), most, "{len}");
