@@ -2626,6 +2626,7 @@ mod tests {
 
         // Ops approved the file beyond the share, which had none of its GPU.
         let mut serving = tree("models-serving");
+        assert!(serving.workloads.remove(&notes).is_some());
         let said = judged(&[L4], &[], &serving).unwrap();
         assert_eq!(
             said,
