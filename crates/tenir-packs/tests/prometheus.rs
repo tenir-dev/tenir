@@ -21,6 +21,7 @@ const MODELS: &str = r#"models:
     name: assistant
     servedName: support-assistant
     callers: ["pod:helpdesk/portal"]
+    volumeSize: 192Gi
     classes:
       - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
     versions:
@@ -36,6 +37,7 @@ const MODELS: &str = r#"models:
     name: triage
     servedName: triage
     callers: ["pod:helpdesk/portal"]
+    volumeSize: 192Gi
     classes:
       - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
     versions:
@@ -51,6 +53,7 @@ const MODELS: &str = r#"models:
     name: writer
     servedName: writer
     callers: ["pod:growth-apps/mail"]
+    volumeSize: 192Gi
     classes:
       - { name: mail, slo: { ttft: 5s, tpot: 80ms, goodput: 95% } }
     versions:

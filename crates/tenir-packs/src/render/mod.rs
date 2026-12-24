@@ -16,7 +16,7 @@ pub mod session_driver;
 mod system;
 mod waiting;
 mod workload;
-mod yaml;
+pub(crate) mod yaml;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -419,10 +419,11 @@ fn under_base_charters(head: &Snapshot, base: &Snapshot) -> Snapshot {
 }
 
 /// As `check_change`, except that a change bringing a cluster's tree back
-/// to the revision where the change under way on `base` began is a revert:
+/// to the revision where a change under way on `base` began is a revert:
 /// a release renders only its own versions, so the tree is judged by being
 /// that revision's, byte for byte, as `earlier` reads it. The revision comes
-/// from `base`, never from the change.
+/// from `base`, never from the change. Two changes can be under way, one of
+/// them of what only models need, and either can go back.
 pub fn check_change_reverting(
     base: &Snapshot,
     head: &Snapshot,
@@ -432,17 +433,11 @@ pub fn check_change_reverting(
 ) -> Vec<Mismatch> {
     let mut mismatches = check_change(base, head, packs, marks);
     for (cluster, platform) in &base.platforms {
-        let Some(from) = platform
+        let began: BTreeSet<&str> = platform
             .components
             .iter()
-            .filter_map(|c| c.change.as_ref())
-            .find_map(|change| change.from.clone())
-        else {
-            continue;
-        };
-        let Some(to) = earlier(&from) else {
-            continue;
-        };
+            .filter_map(|c| c.change.as_ref()?.from.as_deref())
+            .collect();
         let prefix = format!("platform/{cluster}/");
         let tree = |snapshot: &Snapshot| -> Vec<(String, Vec<u8>)> {
             snapshot
@@ -452,7 +447,11 @@ pub fn check_change_reverting(
                 .map(|(path, bytes)| (path.clone(), bytes.clone()))
                 .collect()
         };
-        if tree(head) == tree(&to) {
+        let goes_back = began
+            .into_iter()
+            .filter_map(earlier)
+            .any(|to| tree(head) == tree(&to));
+        if goes_back {
             mismatches.retain(|m| !m.path.starts_with(&prefix));
         }
     }

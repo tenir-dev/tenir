@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use tenir_charter::PackIndex;
 use tenir_record::from_yaml;
@@ -14,6 +15,7 @@ use tenir_record::platform::Phase;
 use tenir_record::{ChangeClass, UndoKind};
 
 use crate::model::{Pack, Step};
+use crate::render::yaml::{self, Object};
 
 /// Every file under `packs/` in this build, by its path below `packs/`.
 const BUILTIN: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/packs.rs"));
@@ -30,7 +32,22 @@ pub struct IndexError {
 pub struct Index {
     packs: BTreeMap<Name, Pack>,
     /// The other files of each pack, by pack and path below its directory.
-    files: BTreeMap<(Name, String), String>,
+    files: BTreeMap<(Name, String), Arc<PackFile>>,
+}
+
+/// One of a pack's files.
+#[derive(Debug)]
+struct PackFile {
+    text: String,
+    /// The objects of an upstream manifest, once they were asked for. The
+    /// manifests are megabytes, and each render needs them all.
+    objects: OnceLock<Result<Vec<Object>, String>>,
+}
+
+impl PartialEq for PackFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
 }
 
 impl Index {
@@ -133,7 +150,11 @@ impl Index {
         for (dir, file, text) in others {
             match packs.keys().find(|name| name.as_str() == dir) {
                 Some(name) => {
-                    files.insert((name.clone(), file), text);
+                    let file_of_pack = PackFile {
+                        text,
+                        objects: OnceLock::new(),
+                    };
+                    files.insert((name.clone(), file), Arc::new(file_of_pack));
                 }
                 None => errors.push(IndexError {
                     file: format!("packs/{dir}/{file}"),
@@ -157,10 +178,21 @@ impl Index {
 
     /// One of a pack's files, by its path below the pack's directory.
     pub fn file(&self, pack: &str, path: &str) -> Option<&str> {
+        self.pack_file(pack, path).map(|file| file.text.as_str())
+    }
+
+    /// The objects of one of a pack's upstream manifests, which no template
+    /// makes: they are read once, for every copy of this index.
+    pub(crate) fn upstream(&self, pack: &str, path: &str) -> Option<&Result<Vec<Object>, String>> {
+        let file = self.pack_file(pack, path)?;
+        Some(file.objects.get_or_init(|| yaml::documents(&file.text)))
+    }
+
+    fn pack_file(&self, pack: &str, path: &str) -> Option<&PackFile> {
         self.files
             .iter()
             .find(|((name, file), _)| name.as_str() == pack && file == path)
-            .map(|(_, text)| text.as_str())
+            .map(|(_, file)| file.as_ref())
     }
 
     /// These packs but the ones named.

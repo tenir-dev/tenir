@@ -54,8 +54,8 @@ pub struct Seen {
     /// name. The keeper says so once it has tried: no read of the cluster
     /// does.
     pub unpinned: Vec<String>,
-    /// Those of [`OWN_NAMESPACES`] that the cluster has and Tenir did not
-    /// bring.
+    /// The namespaces that Tenir's own packs for models take, of those that
+    /// the cluster has and Tenir did not bring.
     pub namespaces: Vec<String>,
     pub served: Served,
 }

@@ -347,22 +347,19 @@ fn component_files(
                 }
                 continue;
             }
-            let Some(text) = packs.file(pack.name.as_str(), &source) else {
+            let read = if source.starts_with("upstream/") {
+                packs.upstream(pack.name.as_str(), &source).cloned()
+            } else {
+                packs.file(pack.name.as_str(), &source).map(|text| {
+                    let text = env.render_named_str(&source_path, text, context.clone());
+                    yaml::documents(&text.map_err(|e| e.to_string())?)
+                })
+            };
+            let Some(read) = read else {
                 errors.push(RenderError::new(source_path, "is missing"));
                 continue;
             };
-            let text = if source.starts_with("upstream/") {
-                text.to_owned()
-            } else {
-                match env.render_named_str(&source_path, text, context.clone()) {
-                    Ok(text) => text,
-                    Err(e) => {
-                        errors.push(RenderError::new(source_path, e.to_string()));
-                        continue;
-                    }
-                }
-            };
-            let mut objects = match yaml::documents(&text) {
+            let mut objects = match read {
                 Ok(objects) => objects,
                 Err(message) => {
                     errors.push(RenderError::new(source_path, message));

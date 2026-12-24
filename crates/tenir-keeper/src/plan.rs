@@ -461,9 +461,11 @@ fn plan_by(
                 .map(|why| format!("The door's removal waits: {why}")),
         );
     }
-    let leaving = removals(table, record, cluster, packs, &needs, inputs, &mut blocked);
+    let mut leaving = removals(table, record, cluster, packs, &needs, inputs, &mut blocked);
+    leaving.retain(|c| part.holds(c.component.pack.as_str()));
     if needs.is_empty() {
         // No workload of any type is left.
+        settings.retain(|s: &Settings| part.holds(s.component.pack.as_str()));
         return Plan {
             summary: settings
                 .iter()
@@ -832,9 +834,9 @@ fn plan_by(
         });
     }
     order(&mut components, packs);
+    components.retain(|c| part.holds(c.component.pack.as_str()));
     // What no workload needs any more comes out, after what is installed.
     components.extend(leaving);
-    components.retain(|c| part.holds(c.component.pack.as_str()));
     settings.retain(|s: &Settings| part.holds(s.component.pack.as_str()));
     let copies = charter
         .registry()
@@ -2014,6 +2016,7 @@ pub(crate) fn privileges(pack: &Pack, component: &Component) -> Vec<String> {
         "argo-cd" => vec!["Argo CD applies system/ with cluster-wide rights.".into()],
         "cert-manager" => vec![
             "cert-manager reads and writes every Secret on the cluster, so whoever controls it can take over the cluster. It makes the certificates of KServe's webhook and of the door in front of models, and of anyone else who asks it for one.".into(),
+            "Where a cert-manager that was removed left its kinds behind, this one replaces them with its own, and looks after the certificates that they still hold.".into(),
         ],
         "model-door" => {
             let mut lines = vec![

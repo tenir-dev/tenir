@@ -2010,6 +2010,21 @@ fn models_have_a_project_and_an_application_on_the_cluster_s_own_kserve() {
     );
     let kserve = with_kserve(false);
     let neither = of("");
+    // The door also brings the application of what serves models, and the pack
+    // that stands in for KServe does not.
+    let objects = |tree: &Generated, file: &str| -> Vec<Value> {
+        let mut objects = objects(tree, file);
+        objects.retain(|o| o["metadata"]["name"] != "tenir-serving");
+        for rule in objects.iter_mut().filter_map(|o| o["rules"].as_array_mut()) {
+            for names in rule
+                .iter_mut()
+                .filter_map(|r| r["resourceNames"].as_array_mut())
+            {
+                names.retain(|name| name != "tenir-serving");
+            }
+        }
+        objects
+    };
     for file in [
         "platform/lab/system/argo-cd/projects.yaml",
         "platform/lab/system/argo-cd/applications.yaml",

@@ -661,6 +661,25 @@ fn what_models_run_on_leaves_after_the_last_model_kserve_before_cert_manager() {
     assert!(planned(&record, &serving(&[])).is_empty());
 }
 
+/// The last model was the last workload of all: what it ran on leaves, and
+/// that holds no other change of the platform.
+#[test]
+fn the_last_removals_are_the_models_part_alone() {
+    let mut record = running();
+    record.workloads.clear();
+    let of = |of| {
+        let packs = Index::builtin().unwrap();
+        part(of, &record, &lab(), &packs, &inputs(seen()))
+    };
+    let (rest, models) = (of(Part::Platform), of(Part::Models));
+    assert_eq!(names(&rest, Phase::Remove), Vec::<&str>::new());
+    assert_eq!(
+        names(&models, Phase::Remove),
+        names(&of(Part::All), Phase::Remove)
+    );
+    assert!(names(&models, Phase::Remove).contains(&"prometheus"));
+}
+
 /// `record` with the charter's pins.
 fn pinning(record: &Snapshot, pins: serde_json::Value) -> Snapshot {
     let mut record = record.clone();
