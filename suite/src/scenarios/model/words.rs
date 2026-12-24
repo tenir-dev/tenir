@@ -4,9 +4,9 @@
 //! What `tenir status` tells a team of its model on its way, held to what the
 //! team should read: each state in its own words, in order, none left out.
 //!
-//! The words are the product's, as its own test keeps them
-//! (`crates/tenir-keeper/tests/snapshots/place_model__*.snap`), so a sentence
-//! that changes there changes here too.
+//! The words are the product's, as its own tests keep them
+//! (`crates/tenir-keeper/tests/snapshots/place_model__*.snap` and
+//! `model_server__*.snap`), so a sentence that changes there changes here too.
 
 use std::time::{Duration, Instant};
 
@@ -86,6 +86,15 @@ const WORDS: [(State, &str, &[&str]); 10] = [
         &[
             "placed on lab: its server is starting",
             "placed on lab: its files are there, and its server is starting. It waits: *",
+            "placed on lab: its files are there, and its server is starting. It is not on the cluster yet. Ops look at whether Argo CD has applied *",
+            "placed on lab: its files are there, and its server is starting. Its last copy did not last*",
+            // Without a storage class, the server fetches them itself.
+            "placed on lab: its server is starting, and fetches its files first*",
+            "placed on lab: its server fetches its files now, and starts once they are there. *",
+            // It is up, and what is around it is not.
+            "placed on lab: its server is ready, and the router in front of it, which passes it each call, is not*",
+            "placed on lab: its server is ready, and the door in front of all models is not, so nothing can call it yet*",
+            "placed on lab: its server and its router are ready, and KServe, which runs the server, has not said so yet*",
         ],
     ),
     (
@@ -105,9 +114,19 @@ const WORDS: [(State, &str, &[&str]); 10] = [
     (State::Gone, "its file is gone from the record", &[]),
 ];
 
+/// What a team reads of a model whose server does not come up, from the stop to
+/// the next start. No model that goes its way comes here.
+const STOPPED: [&str; 5] = [
+    "placed on lab: its server does not come up. What went wrong: *. Tenir takes it down and asks its team*",
+    "placed on lab: its server is stopped, and holds no GPU, *",
+    "placed on lab: its server is stopped, as * decided, and holds no GPU, *",
+    "placed on lab: its server stays stopped, and Tenir writes what changed in its file into the platform*",
+    "placed on lab: its server was stopped, and Tenir starts it again*",
+];
+
 /// What a team may read while Hugging Face, or the cluster, gives the keeper
 /// no answer: true, of no state of its own, and gone once there is one.
-const PASSING: [&str; 8] = [
+const PASSING: [&str; 9] = [
     "Tenir has not read it yet in #*: Hugging Face gave no answer about *",
     "Hugging Face does not answer now; what Tenir last said in #* holds",
     "accepted: Tenir could not read the model yet, and asks again by itself: Hugging Face gave no answer about *",
@@ -116,6 +135,7 @@ const PASSING: [&str; 8] = [
     "placed on lab: its files are being fetched. The cluster does not say now how far that is, and Tenir asks again by itself",
     "no longer accepted: Tenir takes it off lab once it knows that no fetch of its files runs. The cluster does not say so now, and Tenir asks again by itself",
     "placed on lab: its files are there. Tenir cannot see its server now, and asks again by itself",
+    "placed on lab: Tenir cannot see its server now, and asks again by itself",
 ];
 const SLOW_DOWN: &str =
     "placed on lab: its files are not all there: Hugging Face asks Tenir to slow down*";
@@ -251,6 +271,11 @@ impl Words {
                     "after {:?} it went back to {state:?}: \"{line}\"",
                     self.now
                 ));
+                return Some(Told::Wrong);
+            }
+            (None, None) if STOPPED.iter().any(|words| fits(words, line)) => {
+                self.wrong
+                    .push(format!("its server did not come up: \"{line}\""));
                 return Some(Told::Wrong);
             }
             (None, None) => {
@@ -417,6 +442,44 @@ mod tests {
             "{}",
             wrong[1]
         );
+    }
+
+    /// The sentences that the keeper's own tests keep of a server that is not
+    /// ready, or not there.
+    fn kept(of: &str) -> Vec<String> {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../crates/tenir-keeper/tests/snapshots/model_server__"
+        );
+        let file = std::fs::read_to_string(format!("{dir}{of}.snap")).expect("the snapshot");
+        let lines = file.lines().filter(|l| l.starts_with("placed on lab: "));
+        let lines: Vec<String> = lines.map(str::to_owned).collect();
+        assert!(!lines.is_empty(), "{of}");
+        lines
+    }
+
+    #[test]
+    fn a_server_that_is_not_ready_is_on_its_way_and_a_stopped_one_is_not() {
+        for of in [
+            "each_cause_says_whose_turn_it_is",
+            "a_server_that_fetches_its_files_says_so",
+        ] {
+            for line in kept(of) {
+                assert!(is_of(State::ServerStarts, true, &line), "{line}");
+            }
+        }
+        for of in [
+            "only_a_server_that_cannot_come_up_is_stopped",
+            "a_server_that_does_not_come_up_is_stopped_and_its_team_asked_once",
+            "a_model_that_its_server_does_not_know_waits_for_another_server",
+        ] {
+            for line in kept(of) {
+                let mut words = read(&WHOLE_WAY[..15]);
+                assert_eq!(words.hear(&line, false), Some(Told::Wrong), "{line}");
+                let wrong = words.wrong();
+                assert!(wrong[0].contains("did not come up"), "{}", wrong[0]);
+            }
+        }
     }
 
     #[test]
