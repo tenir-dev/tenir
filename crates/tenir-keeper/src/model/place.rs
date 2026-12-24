@@ -76,6 +76,14 @@ pub(crate) fn of_a_model(rest: &str) -> bool {
         .any(|k| rest.starts_with(k))
 }
 
+/// Whether `rest` is of a change that holds the proof of a model on `cluster`,
+/// or a question about that. Such a change may touch nothing of the platform.
+pub(crate) fn of_a_proof(rest: &str, cluster: &Name) -> bool {
+    let kind = [PROVE, ASK].iter().find_map(|k| rest.strip_prefix(k));
+    let here = kind.and_then(|rest| rest.strip_prefix(cluster.as_str()));
+    here.is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// The branch of the change that places `accepted`, the file of `workload`:
 /// one for each file, so that a placement that a person closed holds back no
 /// later one.

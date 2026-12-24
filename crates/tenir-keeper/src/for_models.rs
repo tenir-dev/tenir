@@ -188,6 +188,14 @@ where
             .is_some_and(|rest| plan::of_models(rest) || place::of_a_model(rest))
     }
 
+    /// Whether `branch` is of a change about the proof of a model on this
+    /// cluster.
+    pub(crate) fn of_a_proof(&self, branch: &str) -> bool {
+        branch
+            .strip_prefix(&self.branch_prefix)
+            .is_some_and(|rest| place::of_a_proof(rest, &self.cluster))
+    }
+
     /// Whether `found`, an open pull request on a branch of Tenir's, merges
     /// now: Tenir's own, once its gate passed. One for models that main moved
     /// past is built again first: Tenir goes on with the rest of the platform

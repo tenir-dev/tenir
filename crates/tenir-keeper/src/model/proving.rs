@@ -55,7 +55,7 @@ use super::proof::{
 use crate::checks::waits::quote;
 use crate::execute::Checker;
 use crate::{Keeper, RecordSource};
-use asked::{About, Ends, Hours, about_hours, recorded, spends, withdrawn};
+use asked::{About, Ends, Hours, about_hours, misses, recorded, spends, withdrawn};
 pub(super) use asked::{Left, left};
 use week::Room;
 
@@ -777,7 +777,7 @@ where
                     Ends::Untold(why) => format!(
                         "Tenir could not measure it, which is its own trouble and not the model's: {why}"
                     ),
-                    Ends::Missed => entry.1.reason.clone(),
+                    Ends::Missed => misses(&entry.1),
                 };
                 let mut lead = self.lead(&proving, does, body, next, Some(entry));
                 lead.why = Some(why);
@@ -1107,7 +1107,10 @@ where
 
     fn proves_on(&self, kind: &str, of: &Proving<'_>) -> String {
         let (workload, id) = (of.workload(), &of.version.id);
-        format!("{}{kind}{workload}-{id}-{}", self.branch_prefix, of.number)
+        format!(
+            "{}{kind}{}/{workload}-{id}-{}",
+            self.branch_prefix, self.cluster, of.number
+        )
     }
 
     /// Has the model lead to `lead`, the end of its proof, which also ends the

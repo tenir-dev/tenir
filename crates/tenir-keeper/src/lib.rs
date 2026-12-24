@@ -3293,7 +3293,9 @@ where
         }
         self.draft_models(&record, &head, charter).await?;
         // Every step of a change rewrites platform.yaml, so Tenir's open
-        // changes for the cluster are the ones that touch it.
+        // changes for the cluster are the ones that touch it. Those of a
+        // model's proof may not: one can hold a question alone, or what the
+        // proof took. Their branches name the cluster.
         let platform_path = RecordPath::Platform {
             cluster: self.cluster.clone(),
         };
@@ -3302,9 +3304,9 @@ where
             .await?
             .into_iter()
             .filter(|c| {
-                c.paths
-                    .iter()
-                    .any(|p| tenir_githost::is_under(p, &platform_path))
+                let mut paths = c.paths.iter();
+                paths.any(|p| tenir_githost::is_under(p, &platform_path))
+                    || self.of_a_proof(&c.change.branch)
             })
             .filter(|c| c.change.branch.starts_with(&self.branch_prefix) && self.own(&record, c))
             .collect();

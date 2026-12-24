@@ -1,0 +1,16 @@
+---
+source: crates/tenir-keeper/tests/prove_model.rs
+expression: "steady(&said.join(\"\\n\\n\"))"
+---
+placed on lab: what is to be proven has changed, and Tenir writes down what its last proof took, before it proves it again in #1
+
+prove-growth-answers-6e814d75-1
+The proof of growth/answers@6e814d75 is given up without a verdict: the record says something else by now than what was to be proven
+- Failed chat: a Job without a result, which says nothing of the model
+  - Unknown result: it proved what the record said then (sha256:75a8a92e9355c059370e014878327665ab2c01d29408f887f09fa8eb53b445c6), and the record says something else by now (sha256:73f9b850ca86110fbf4e76f30e6d73575958f967c7cfe78efa510d714eef71db)
+  - Passed gpu-time: 540 GPU-seconds, 0.15 GPU-hours
+  - Passed server at stage 1: 41.2% of its cache in use at most, 75.0% of the prompts' tokens found there, 0 times a request gave its place to another; Prometheus has no number for the queue
+  - Passed server at stage 2: 41.2% of its cache in use at most, 75.0% of the prompts' tokens found there, 0 times a request gave its place to another; Prometheus has no number for the queue
+
+prove-growth-answers-6e814d75-2
+The proof of growth/answers@6e814d75 is given up without a verdict: the record no longer accepts the model

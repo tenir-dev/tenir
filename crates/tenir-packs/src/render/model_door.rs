@@ -1048,7 +1048,7 @@ fn model_routes(model: &PlacedModel) -> Vec<Value> {
             (
                 "model_being_proven",
                 format!(
-                    "The model {at} serves nobody yet: its server did not come up, and it is stopped. Its address answers once a version of it has passed its proof. The team {team} sees in `tenir status` what went wrong and how it goes on."
+                    "The model {at} serves nobody yet: its server is stopped, since it did not come up or its proof did not let its callers in. Its address answers once a version of it has passed its proof. The team {team} sees in `tenir status` what went wrong and how it goes on."
                 ),
             )
         } else {

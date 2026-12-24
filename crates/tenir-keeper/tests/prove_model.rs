@@ -1112,7 +1112,7 @@ async fn a_team_s_models_are_proven_one_after_the_other() {
     assert_eq!(parts(&world), ["answers: chat-1"]);
     world.on.has().gone.clear();
     let (_, waits) = world.tick("drafts").await;
-    insta::assert_snapshot!(waits, @"");
+    insta::assert_snapshot!(waits, @"placed on lab: its server is ready, and nobody may call it before it is proven. Tenir proves it after growth/answers: it proves one model of a team at a time");
     assert_eq!(world.on.started().len(), 1);
     // The first waits for its merge, and the second begins.
     world.hold("changelog/", Gate::Pending);

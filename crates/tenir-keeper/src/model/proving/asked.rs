@@ -16,7 +16,7 @@
 //! model anew, and nothing else does.
 
 use tenir_packs::render::model_proof::load::proven;
-use tenir_record::changelog::{ChangelogEntry, CheckResult, Outcome, StepResult};
+use tenir_record::changelog::{ChangelogEntry, CheckRecord, CheckResult, Outcome, StepResult};
 use tenir_record::charter::Charter;
 use tenir_record::decision::{Crew, Decision, DecisionKind, DecisionOption, Withdrawn};
 use tenir_record::model::{ModelVersion, PlacedModel};
@@ -401,7 +401,7 @@ impl About<'_> {
                 SPEND,
                 "Prove it now, beyond the week's limit.",
                 format!(
-                    "Up to {} GPU-hours, for all that is left of this proof.",
+                    "About {} GPU-hours, for all that is left of this proof.",
                     hours(whole)
                 ),
             )?,
@@ -443,6 +443,15 @@ fn missed(entry: &ChangelogEntry) -> String {
         (!at.is_empty()).then(|| format!("{}. That was at {}", step.summary, at.join(", and at ")))
     });
     steps.collect::<Vec<_>>().join(". ")
+}
+
+/// Which class missed what and by how much, for the status.
+pub(super) fn misses(entry: &ChangelogEntry) -> String {
+    let failed = |c: &CheckRecord| c.result == CheckResult::Failed;
+    let steps = entry.steps.iter();
+    let steps = steps.filter(|step| step.checks.iter().any(failed));
+    let said: Vec<&str> = steps.map(|step| step.summary.as_str()).collect();
+    said.join(". ")
 }
 
 /// What ops said about the GPU time of the proof `number`.

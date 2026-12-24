@@ -83,7 +83,7 @@ impl Room {
 
     pub(super) fn words(&self, team: &Name) -> String {
         format!(
-            "the charter gives {team} {} GPU-hours a week for proofs, those of the last seven days took {}, and the next part of this one takes up to {}",
+            "the charter gives {team} {} GPU-hours a week for proofs, those of the last seven days took {}, and the next part of this one takes about {}",
             hours(self.limit),
             hours(self.spent),
             hours(self.needs)

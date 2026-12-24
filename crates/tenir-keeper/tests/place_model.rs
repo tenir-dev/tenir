@@ -849,7 +849,7 @@ async fn a_model_is_placed_fetched_and_started_once() {
     assert!(world.on.jobs().is_empty(), "its Job is gone");
     world.on.has().ready.push("answers".into());
     let (status, now) = world.tick("answers").await;
-    assert!(matches!(status, Status::Idle { .. }), "{status:?}");
+    assert!(matches!(status, Status::Materialising { .. }), "{status:?}");
     said.push(now);
     assert!(world.titles().await.is_empty());
     insta::assert_snapshot!(said.join("\n"));

@@ -1,0 +1,21 @@
+---
+source: crates/tenir-keeper/tests/prove_model.rs
+expression: "steady(&said.join(\"\\n\\n\"))"
+---
+placed on lab: it is being proven, and nobody may call it before that is over. Tenir sends it the calls of its class chat alone, part 1 of 1. From now on it takes 1 hour and 56 minutes at most, when no part has to run again. This part runs again, since it had no result: the load generator was held up
+
+placed on lab: it is being proven, and nobody may call it before that is over. Tenir sends it the calls of its class chat alone, part 1 of 1. From now on it takes 1 hour and 56 minutes at most, when no part has to run again. This part runs again, since it had no result: the pod of the proof ended or went away without a word
+
+placed on lab: its server is stopped, and holds no GPU, though 1 `nvidia-h100-80gb` still counts in the share of growth, so that it can come back. Tenir could not measure answers of growth, and that is its own trouble and not the model's: the load generator was held up. The model is not open to its callers. Ops answer with `tenir decide proof-growth-answers-6e814d75-1 retry`, which proves it again as it is, or `tenir decide proof-growth-answers-6e814d75-1 leave`
+
+prove-growth-answers-6e814d75-1
+The proof of growth/answers@6e814d75 is given up without a verdict: the load generator was held up
+- Failed chat: a Job without a result, which says nothing of the model
+  - Unknown result: the load generator was held up
+  - Passed gpu-time: 540 GPU-seconds, 0.15 GPU-hours
+- Failed chat: a Job without a result, which says nothing of the model
+  - Unknown result: the pod of the proof ended or went away without a word
+  - Passed gpu-time: 540 GPU-seconds, 0.15 GPU-hours
+- Failed chat: a Job without a result, which says nothing of the model
+  - Unknown result: the load generator was held up
+  - Passed gpu-time: 540 GPU-seconds, 0.15 GPU-hours
