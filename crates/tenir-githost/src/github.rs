@@ -1320,6 +1320,8 @@ struct Done {
     number: Option<u64>,
     /// Whether main was brought into it.
     main: bool,
+    /// Whether GitHub took on to bring main into it, and was not seen to.
+    updating: bool,
     committed: bool,
     approved: bool,
     /// Whether GitHub's answer to the approval was lost.
@@ -1335,6 +1337,10 @@ impl Done {
         };
         let done: Vec<&str> = [
             (self.main, "main is brought into it"),
+            (
+                self.updating && !self.main,
+                "whether main is brought into it is not known",
+            ),
             (
                 self.committed,
                 "Tenir's draft is committed to it in your name",
@@ -1530,6 +1536,7 @@ async fn prepare(
                 },
             ));
         }
+        done.updating = true;
         let mut updated = None;
         for _ in 0..30 {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -1675,14 +1682,32 @@ async fn prepare(
     };
     done.committed = committed.is_some();
     if let Some(committed) = &committed {
-        // GitHub moves the pull request a moment after its branch.
+        // GitHub moves the pull request a moment after its branch, and takes
+        // no approval of the commit before. A read that fails says nothing
+        // of that, and one after another means that GitHub is away.
+        const FAILED_READS_MAX: u32 = 5;
+        let mut failed = 0;
+        let mut moved = false;
         for _ in 0..30 {
-            let now = head_of(client, base, number).await;
-            if now.is_ok_and(|now| now == head) {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            } else {
-                break;
+            match head_of(client, base, number).await {
+                Ok(now) if now == head => failed = 0,
+                Ok(_) => {
+                    moved = true;
+                    break;
+                }
+                Err(e) => {
+                    failed += 1;
+                    if failed == FAILED_READS_MAX {
+                        return Err(e);
+                    }
+                }
             }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if !moved {
+            return Err(Error::Host(format!(
+                "Tenir's draft is committed to the branch of {at} in your name, and GitHub does not show it on the pull request yet, so nothing is approved or merged: accept again in a moment, and it goes on from there"
+            )));
         }
         head.clone_from(committed);
     }

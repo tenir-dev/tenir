@@ -630,9 +630,13 @@ where
         let workload = subject.workload;
         let refused = declare::marked(&comments, charter, declare::REFUSED);
         if let Some(reason) = declare::refusal(charter, workload, &status.author) {
-            if !refused {
+            // Said again when somebody edited it, and no more often than
+            // anything else that Tenir says again.
+            let again = self.declared.answered_again(status);
+            if !refused && again <= HOLD_COMMENTS_MAX {
                 let body = format!("{reason}\n\n{}", declare::REFUSED);
                 self.host.comment(&status.change, &body).await?;
+                self.declared.answers_again(status, again + 1);
             }
             self.declared.say(status, Some(reason));
             return Ok(());

@@ -1059,6 +1059,9 @@ async fn declared(server: &MockServer) {
 enum Then {
     /// It moves to the commit.
     Lands,
+    /// It moves, and the pull request only after GitHub showed the old head
+    /// twice, with failed reads in between.
+    LandsSlowly,
     /// It moves, and GitHub's answer to it is lost.
     LandsUnsaid,
     /// Somebody pushed before the commit was made.
@@ -1071,24 +1074,39 @@ enum Then {
     Gone,
 }
 
-/// What #7's branch is at, and how often it was read or moved.
+/// What #7's branch is at.
 #[derive(Clone)]
 struct Branch(std::sync::Arc<std::sync::Mutex<&'static str>>, Then);
+
+/// What a read of #7 meets, one after another, once its branch moved slowly:
+/// the old head, one failure with each of the client's own tries, and the old
+/// head again.
+const SLOWLY: [&str; 6] = ["slow", "bad 1", "bad 2", "bad 3", "bad 4", "slow again"];
 
 impl wiremock::Respond for Branch {
     fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
         let mut head = self.0.lock().unwrap();
         let bad = || ResponseTemplate::new(502).set_body_string("<html>Bad Gateway</html>");
         if request.method.as_str() == "GET" {
-            if head.is_empty() {
-                return bad();
+            let shown = *head;
+            if let Some(at) = SLOWLY.iter().position(|step| *step == shown) {
+                *head = SLOWLY.get(at + 1).copied().unwrap_or("accepted1");
             }
+            let shown = match shown {
+                shown if shown.is_empty() || shown.starts_with("bad") => return bad(),
+                shown if shown.starts_with("slow") => "draft123",
+                shown => shown,
+            };
             return ResponseTemplate::new(200)
-                .set_body_json(json!({ "number": 7, "state": "open", "head": { "sha": *head } }));
+                .set_body_json(json!({ "number": 7, "state": "open", "head": { "sha": shown } }));
         }
         match self.1 {
             Then::Lands => {
                 *head = "accepted1";
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+            Then::LandsSlowly => {
+                *head = SLOWLY[0];
                 ResponseTemplate::new(200).set_body_json(json!({}))
             }
             Then::LandsUnsaid => {
@@ -2216,6 +2234,11 @@ async fn accept_waiting(
 /// name: the new head is `accepted1`, whose checks are `runs` in turn, the
 /// last of them from then on.
 async fn drafted(server: &MockServer, runs: &[serde_json::Value]) {
+    drafted_and(server, runs, Then::Lands).await;
+}
+
+/// [`drafted`], with what becomes of the branch then.
+async fn drafted_and(server: &MockServer, runs: &[serde_json::Value], then: Then) {
     declarations(server, json!([])).await;
     declared(server).await;
     Mock::given(method("GET"))
@@ -2230,7 +2253,7 @@ async fn drafted(server: &MockServer, runs: &[serde_json::Value]) {
         (NOTES, "kind: Workload\nteam: growth\n# drafted\n"),
         (SAYS, "goal: Say it\n"),
     ];
-    takes_a_draft(server, &files, Then::Lands).await;
+    takes_a_draft(server, &files, then).await;
     checks_in_turn(server, "accepted1", runs).await;
 }
 
@@ -3216,6 +3239,29 @@ async fn accept_says_what_is_done_when_github_fails() {
         )
     );
 
+    // GitHub took it on, and fails before it shows it.
+    let server = MockServer::start().await;
+    declarations(&server, json!([])).await;
+    behind(&server, 2).await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{REPO}/pulls/7/update-branch")))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/pulls/7")))
+        .respond_with(bad())
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let said = accept(&server, &notes(Some(424242))).await.unwrap_err();
+    assert_eq!(
+        said.to_string(),
+        format!(
+            "{gone}. On pull request #7, whether main is brought into it is not known, and nothing is merged: {again}"
+        )
+    );
+
     // The answer to that was lost.
     let server = MockServer::start().await;
     declarations(&server, json!([])).await;
@@ -3242,6 +3288,30 @@ async fn accept_says_what_is_done_when_github_fails() {
     let said = gone.await.unwrap_err().to_string();
     assert!(said.starts_with("GitHub gave no answer: "), "{said}");
     assert!(said.ends_with(&format!(". {none}: {again}")), "{said}");
+}
+
+/// The approval waits until the pull request shows the draft's commit: a read
+/// that fails before that does not stand for it.
+#[tokio::test]
+async fn the_approval_waits_for_the_draft_on_the_pull_request() {
+    let server = MockServer::start().await;
+    drafted_and(&server, &[json!([])], Then::LandsSlowly).await;
+    let refused = accept(&server, &notes(Some(424242))).await.unwrap_err();
+    assert!(refused.to_string().contains("it is approved"), "{refused}");
+    let asked = server.received_requests().await.unwrap();
+    let at = |verb: &str, end: &str| {
+        let is = |r: &wiremock::Request| r.method.as_str() == verb && r.url.path().ends_with(end);
+        asked.iter().position(is).unwrap()
+    };
+    let (committed, approved) = (
+        at("PATCH", "/heads/declare/growth/notes"),
+        at("POST", "/pulls/7/reviews"),
+    );
+    let reads = asked[committed..approved]
+        .iter()
+        .filter(|r| r.url.path().ends_with("/pulls/7"))
+        .count();
+    assert_eq!(reads, SLOWLY.len() + 1);
 }
 
 /// [`drafted`], where `path` is left for the test to answer.

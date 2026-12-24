@@ -929,11 +929,12 @@ async fn an_edited_answer_is_given_again() {
         ("unread", broken()),
         ("beside a task", broken()),
         ("no type", broken()),
+        ("not the team's", broken()),
     ] {
-        let change = if case == "question" {
-            desk.bare().await.0
-        } else {
-            desk.assistant()
+        let change = match case {
+            "question" => desk.bare().await.0,
+            "not the team's" => desk.declare_as("alice", QWEN, &CALLERS, TRAFFIC),
+            _ => desk.assistant(),
         };
         match case {
             "unread" => desk.push(&change, FILE, &format!("{SERVES}: [\n")),
@@ -945,7 +946,7 @@ async fn an_edited_answer_is_given_again() {
         let first = desk.only(&change).await;
         for round in 1..=3 {
             edit(&desk, &change, round - 1);
-            if case != "beside a task" && case != "no type" && case != "unread" {
+            if ["card", "question", "refusal", "outage"].contains(&case) {
                 let why = desk.accept(&change, FILE).await.unwrap_err();
                 assert!(why.contains(words), "{case}: {why}");
             }
