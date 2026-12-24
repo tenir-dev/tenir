@@ -717,7 +717,7 @@ pub fn already_leaving(decision: &mut Decision, component: &Component, state: &s
     );
 }
 
-/// Whether ops answered [`WAIT`] to the failure of the last try of the step
+/// Whether ops answered `WAIT` to the failure of the last try of the step
 /// that `change` is at, or Tenir took that question back.
 pub fn waits_for_the_engine(record: &Snapshot, cluster: &Name, change: &InChange) -> bool {
     let step = change.step.as_str();
