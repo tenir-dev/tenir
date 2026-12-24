@@ -274,7 +274,7 @@ fn has_no_claim(there: &Seen, claim: &str) -> bool {
 }
 
 /// The Secret, or the key of it, that `message` says is missing.
-fn lacks_a_key(
+pub(super) fn lacks_a_key(
     message: &str,
     secret: &str,
     namespace: &str,

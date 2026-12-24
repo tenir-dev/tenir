@@ -2123,6 +2123,7 @@ mod tests {
                 callers,
                 classes,
                 volume_size: None,
+                stopped: false,
                 versions: vec![version],
             });
             (base, head)

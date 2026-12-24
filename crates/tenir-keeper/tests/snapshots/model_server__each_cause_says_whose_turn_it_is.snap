@@ -1,0 +1,43 @@
+---
+source: crates/tenir-keeper/tests/model_server.rs
+expression: said
+---
+placed on lab: its files are there, and its server is starting
+
+placed on lab: its files are there, and its server is starting. It waits: KServe, which runs the server, cannot make it. Ops look at the LLMInferenceService `answers-6e814d75` in the namespace `tenir-models-growth`. KServe says: `config "kserve-config-llm-template" not found in namespaces [tenir-models-growth kserve]`
+
+placed on lab: its files are there, and its server is starting. It waits: the Secret `hf-token` is not in the namespace `tenir-models-growth`. Ops make it there, with the key `HF_TOKEN`
+
+placed on lab: its files are there, and its server is starting. It waits: the quota of growth's models has no room for this server. It goes on by itself once another server of growth has stopped, or once ops give growth more in `allocations.growth.gpus` of `charter/lab.yaml`. The quota is `tenir-models` in the namespace `tenir-models-growth`. The cluster says: `Error creating: pods "…" is forbidden: exceeded quota: tenir-models, requested: requests.nvidia.com/gpu=1, used: requests.nvidia.com/gpu=2, limited: requests.nvidia.com/gpu=2`
+
+placed on lab: its files are there, and its server is starting. It waits: the cluster has no node with `nvidia-h100-80gb`. Ops add one, or correct `gpus.nvidia-h100-80gb.nodes` in `charter/lab.yaml`: it says that such a node has the label `cloud.google.com/gke-accelerator=nvidia-h100-80gb`
+
+placed on lab: its files are there, and its server is starting. It waits: the cluster sees no GPU on its nodes for `nvidia-h100-80gb`. Ops look at whether the plugin that shows GPUs to Kubernetes runs on `gpu-1`
+
+placed on lab: its files are there, and its server is starting. It waits: every `nvidia-h100-80gb` of the cluster is taken. It goes on by itself once one is free on one node. Ops stop something that holds one, or add a node, if it should not wait. The scheduler says: `0/3 nodes are available: 1 Insufficient nvidia.com/gpu, 2 node(s) didn't match Pod's node affinity/selector`
+
+placed on lab: its files are there, and its server is starting. It waits: a node with a free `nvidia-h100-80gb` has too little CPU or memory left beside it. Ops free some there, or ask for less in `gpus.nvidia-h100-80gb.cpuPerGpu` and `gpus.nvidia-h100-80gb.memoryPerGpu` of `charter/lab.yaml`. The scheduler says: `0/1 nodes are available: 1 Insufficient memory`
+
+placed on lab: its files are there, and its server is starting. It waits: the cluster is adding a node with 1 `nvidia-h100-80gb`, which takes a while. Nobody has to do anything
+
+placed on lab: its files are there, and its server is starting. It waits: the volume with its files is not ready: volume claim tenir-models-growth/answers-checkpoints asks for 100Gi from the StorageClass standard-rwx, and was refused. Ops change what the cluster names, and it goes on by itself. The cluster says: `storageclass.storage.k8s.io "standard-rwx" not found`
+
+placed on lab: its files are there, and its server is starting. It waits: the volume `answers-checkpoints` with its files is still attached to another node, and it can be on one alone. It goes on by itself once that node lets it go. If that lasts, ops look at which pod still uses it in the namespace `tenir-models-growth`. The cluster says: `Multi-Attach error for volume "pvc-0b7c" Volume is already exclusively attached to one node and can't be attached to another`
+
+placed on lab: its files are there, and its server is starting. It waits: the volume `answers-checkpoints` in the namespace `tenir-models-growth` does not hold its files, and they were there. Ops look at that volume
+
+placed on lab: its files are there, and its server is starting. It waits: its node gets the image of the server, which is large and takes long the first time. Nobody has to do anything
+
+placed on lab: its files are there, and its server is starting. It waits: its node cannot get the image `ghcr.io/llm-d/llm-d-cuda:v0.9.0`. Ops let the cluster's nodes read that registry, or name a Secret with a sign-in as `registry.pullSecret` in `charter/lab.yaml`. The cluster says: `failed to pull and unpack image "ghcr.io/llm-d/llm-d-cuda:v0.9.0": failed to resolve reference "ghcr.io/llm-d/llm-d-cuda:v0.9.0": failed to authorize: failed to fetch anonymous token: unexpected status: 403 Forbidden`
+
+placed on lab: its files are there, and its server is starting. It waits: the server reads the model into the memory of its GPU, for which it has 60 minutes. Nobody has to do anything
+
+placed on lab: its files are there, and its server is starting. It waits: the server ended once while it started, and the cluster starts it again by itself. The third time, Tenir takes the server down and asks growth how it goes on. It said: `RuntimeError: NCCL error: unhandled system error`
+
+placed on lab: its files are there, and its server is starting. It waits: the server has read the model, and is about to answer. Nobody has to do anything
+
+placed on lab: its server is ready, and the router in front of it, which passes it each call, is not. It is starting. If that lasts, ops look at the namespace `tenir-models-growth`
+
+placed on lab: its server is ready, and the door in front of all models is not, so nothing can call it yet. It is starting. If that lasts, ops look at the namespace `tenir-models`
+
+placed on lab: its server and its router are ready, and KServe, which runs the server, has not said so yet. KServe says: `waiting`

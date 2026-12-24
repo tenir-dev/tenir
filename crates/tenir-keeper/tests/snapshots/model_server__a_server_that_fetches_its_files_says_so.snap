@@ -1,0 +1,9 @@
+---
+source: crates/tenir-keeper/tests/model_server.rs
+expression: "said.join(\"\\n\\n\")"
+---
+placed on lab: its server is starting, and fetches its files first. It waits: the cluster has no node with `nvidia-h100-80gb`. Ops add one, or correct `gpus.nvidia-h100-80gb.nodes` in `charter/lab.yaml`: it says that such a node has the label `cloud.google.com/gke-accelerator=nvidia-h100-80gb`
+
+placed on lab: its server fetches its files now, and starts once they are there. That can take hours. Nobody has to do anything
+
+placed on lab: its files are there, and its server is starting. It waits: the server reads the model into the memory of its GPU, for which it has 60 minutes. Nobody has to do anything

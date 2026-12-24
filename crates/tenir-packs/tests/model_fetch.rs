@@ -192,6 +192,38 @@ fn the_door_says_that_a_model_s_files_are_fetched() {
     assert_eq!(callers(&fetching), ["support-apps"]);
 }
 
+/// A version whose server did not come up holds no GPU: nothing of it runs,
+/// its files stay in their volume, and the door has no route to it. Who calls
+/// the model reads that it serves nobody yet.
+#[test]
+fn a_model_that_is_stopped_holds_no_gpu_and_keeps_its_files() {
+    let stopped = |platform: &mut Platform, _: &mut Charter| platform.models[1].stopped = true;
+    let (proving, tree) = (rendered(|_, _| {}), rendered(stopped));
+    // What stays on the cluster is what a version has while it is fetched.
+    assert_eq!(paths(&tree), paths(&rendered(fetching)));
+    for path in paths(&tree) {
+        assert_eq!(text(&tree, &path), text(&proving, &path), "{path}");
+    }
+    assert!(paths(&tree).contains(&"platform/lab/models/support/triage/checkpoints.yaml".into()));
+
+    let of_door = tree
+        .files
+        .iter()
+        .filter(|(p, _)| p.to_string().contains("/door/"));
+    let door: String = of_door
+        .map(|(_, bytes)| String::from_utf8(bytes.clone()).unwrap())
+        .collect();
+    assert!(!door.contains("9667cf89"), "{door}");
+    assert!(door.contains("The model support/triage serves nobody yet: its server did not come up, and the team support decides how it goes on. Its address answers once a version of it has passed its proof. The team sees in `tenir status` what went wrong."));
+    for untrue in ["is still being proven", "was retired. Ask the team support"] {
+        assert!(!door.contains(untrue), "{untrue}");
+    }
+    let record = record(stopped);
+    let models = &record.platforms[&lab()].models;
+    let config = model_door::config(&models[1..], "https://issuer.example");
+    assert_eq!(config.callers, ["support-apps"]);
+}
+
 /// What could not run is told before its files are fetched.
 #[test]
 fn what_could_not_run_is_not_fetched() {
