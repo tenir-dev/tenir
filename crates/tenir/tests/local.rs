@@ -391,13 +391,21 @@ fn drafted_summarizer() -> String {
 /// card on it with the drafted file; then mallory's comment with a draft of
 /// her own.
 async fn declared_and_drafted(dir: &tempfile::TempDir) -> (LocalHost, tenir_githost::ChangeRef) {
+    declared_and_drafted_on(dir, &lab_record()).await
+}
+
+/// The same, where main holds `record`.
+async fn declared_and_drafted_on(
+    dir: &tempfile::TempDir,
+    record: &Files,
+) -> (LocalHost, tenir_githost::ChangeRef) {
     let identity = Identity {
         name: "tenir[bot]".into(),
         email: "tenir@example.test".into(),
     };
     let host = LocalHost::create(
         dir.path(),
-        &lab_record(),
+        record,
         "tenir[bot]",
         identity,
         Box::new(|_| Gate::Pending),
@@ -530,6 +538,73 @@ async fn accept_leaves_a_file_the_person_changed_after_the_card() {
         String::from_utf8_lossy(&record.files["workloads/growth/summarizer/workload.yaml"]),
         theirs
     );
+}
+
+/// A model that Tenir has just said it cannot serve is not accepted on the
+/// card it had before: nothing is committed or approved, and the person is
+/// told what to read.
+#[tokio::test]
+async fn accept_leaves_a_model_that_tenir_cannot_serve() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let identity = Identity {
+        name: "tenir[bot]".into(),
+        email: "tenir@example.test".into(),
+    };
+    let host = LocalHost::create(
+        dir.path(),
+        &lab_record(),
+        "tenir[bot]",
+        identity,
+        Box::new(|_| Gate::Passed),
+    )
+    .unwrap();
+    let path = "workloads/growth/search/workload.yaml";
+    let file = b"kind: Workload\nversion: v1alpha1\ntype: model\nteam: growth\nmodel: { source: \"hf://x/y\" }\n";
+    let change = host
+        .open_change_as(
+            tenir_githost::NewChange {
+                branch: "declare/growth/search".into(),
+                title: "Declare growth/search".into(),
+                body: String::new(),
+                files: [(path.to_owned(), Some(file.to_vec()))].into(),
+            },
+            "alice",
+        )
+        .unwrap();
+    let card = tenir_githost::drafted::Draft {
+        on: host.change(&change).await.unwrap().head,
+        files: [(path.to_owned(), file.to_vec())].into(),
+    };
+    let card = format!("The card.\n\n{}", card.section().unwrap());
+    host.comment(&change, &card).await.unwrap();
+    let cannot = "It does not fit.\n\n<!-- tenir:model cannot -->";
+    host.comment(&change, cannot).await.unwrap();
+
+    let root = dir.path().to_str().unwrap();
+    let accept = [
+        "accept",
+        "growth/search",
+        "--local",
+        root,
+        "--as",
+        "alice",
+        "--no-wait",
+    ];
+    let main = host.head().await.unwrap();
+    let out = tenir(&accept);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        said.contains("Tenir's newest answer on the pull request is not a card, and a model is accepted on its card"),
+        "{said}"
+    );
+    assert_eq!(host.head().await.unwrap(), main);
+
+    // Once that is settled and its card is there, the gate has the word.
+    host.comment(&change, &card).await.unwrap();
+    let out = tenir(&accept);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("waits on the gate"), "{said}");
 }
 
 /// With the gate failing the declaration, `tenir accept` ends with the
@@ -1274,4 +1349,45 @@ async fn accept_stops_when_the_image_at_the_head_is_not_the_card_s() {
         error.contains("Tenir posts a new card for the image at the head"),
         "{error}"
     );
+}
+
+/// `tenir accept` reads the pull request again right before it merges: what
+/// somebody pushed while it was accepted, here once the draft is committed,
+/// takes a model out beside the task, and that takes a pull request of its own.
+#[tokio::test]
+async fn accept_reads_the_pull_request_again_before_it_merges() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::TempDir::new().unwrap();
+    let model = "workloads/growth/search/workload.yaml";
+    let file = b"kind: Workload\nversion: v1alpha1\ntype: model\nteam: growth\nmodel: { source: \"hf://x/y\" }\n";
+    let mut record = lab_record();
+    record.insert(model.to_owned(), Some(file.to_vec()));
+    let (host, _) = declared_and_drafted_on(&dir, &record).await;
+    let hook = host.repository().join("hooks/post-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let script = format!(
+        "#!/bin/sh\nset -e\nexport GIT_WORK_TREE=\"$PWD\" GIT_INDEX_FILE=\"$PWD/of-the-hook\"\nexport GIT_AUTHOR_NAME=bob GIT_AUTHOR_EMAIL=bob@example.test GIT_COMMITTER_NAME=bob GIT_COMMITTER_EMAIL=bob@example.test\non=refs/heads/declare/growth/summarizer\ngit read-tree $on\ngit update-index --force-remove {model}\ngit update-ref $on $(git commit-tree $(git write-tree) -p $on -m 'Take it out')\n"
+    );
+    std::fs::write(&hook, script).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let main = host.head().await.unwrap();
+    let root = dir.path().to_str().unwrap();
+    let out = tenir(&[
+        "accept",
+        "growth/summarizer",
+        "--local",
+        root,
+        "--as",
+        "alice",
+    ]);
+    let (said, why) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(said.contains("committed Tenir's draft"), "{said}");
+    assert!(
+        why.contains("the pull request changes `growth/search` and `growth/summarizer`, and a model is answered and accepted by itself"),
+        "{said}\n{why}"
+    );
+    assert_eq!(host.head().await.unwrap(), main);
 }

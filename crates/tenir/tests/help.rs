@@ -35,3 +35,28 @@ fn a_command_s_help_ends_with_an_example() {
         "{help}"
     );
 }
+
+/// Nothing serves a model yet: the command says so, and opens nothing.
+#[test]
+fn a_model_is_not_declared_until_models_are_ready() {
+    for more in [&["--dry-run"][..], &["--traffic", "no-such-file.yaml"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_tenir"))
+            .args([
+                "declare",
+                "--model",
+                "hf://Qwen/Qwen3-8B",
+                "--team",
+                "support",
+            ])
+            .args(more)
+            .output()
+            .expect("run tenir");
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        let said = String::from_utf8(out.stderr).expect("utf-8 output");
+        assert!(
+            said.contains("does not serve models yet, so nothing was opened"),
+            "{more:?}: {said}"
+        );
+    }
+}

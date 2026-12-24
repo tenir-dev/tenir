@@ -1,0 +1,10 @@
+# It holds no GPU yet, and it is counted as if it did: what could not be placed is not fetched.
+base: models-serving-from-volumes
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, class: workload-same-version }
+errors:
+  - "places growth/answers on 3 nvidia-h100-80gb, all its versions and copies together, and its accepted file allows 2"

@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Pod;
+use tenir_cluster::for_models::{Seen, Served, There};
 use tenir_keeper::checks::platform::{
     ArgsRolled, Bindings, InitState, JobState, LeaseRead, LiveObject, PlatformChecks, PodAddress,
     PolicyRead, PoolState, Probe, PullWait, RollState, Workload,
@@ -55,6 +56,7 @@ fn built_with(packs: &Index, tree: &str, also: &[&str]) -> Snapshot {
         registry_endpoints: Vec::new(),
         registry_read: false,
         issuer: Default::default(),
+        for_models: None,
     };
     let planned = plan(&record, &lab(), packs, &inputs);
     let platform = record.platforms.get_mut(&lab()).unwrap();
@@ -88,6 +90,7 @@ struct Fake {
     missing: BTreeSet<(String, String)>,
     /// The custom resource definitions the cluster does not have.
     missing_kinds: BTreeSet<String>,
+    for_models: Seen,
     /// What a GET answers, by path, where not 200: the status and the body.
     answers: BTreeMap<String, (u16, String)>,
     extra: Vec<(String, LiveObject)>,
@@ -207,6 +210,7 @@ impl Fake {
         }
         Fake {
             missing_kinds: BTreeSet::new(),
+            for_models: nothing_for_models(),
             leases: BTreeMap::new(),
             lease_reads: std::sync::atomic::AtomicU64::new(0),
             leases_unreadable: false,
@@ -356,6 +360,15 @@ impl Probe for Fake {
                 }
                 read
             }))
+    }
+    async fn for_models(
+        &self,
+        _: &tenir_cluster::for_models::Asked,
+    ) -> Result<tenir_cluster::for_models::Seen, String> {
+        if self.unreachable {
+            return Err("the API server did not answer".into());
+        }
+        Ok(self.for_models.clone())
     }
     async fn missing_crds(&self, names: &[String]) -> Result<Vec<String>, String> {
         if self.unreachable {
@@ -961,138 +974,125 @@ async fn the_survey_adopts_substrate_at_the_pinned_release_and_refuses_the_rest(
     );
 }
 
-/// A cluster keeps the cert-manager or the KServe it has: Tenir installs
-/// neither over it, nor over one it could not look for.
+/// A cluster with nothing that models run on.
+fn nothing_for_models() -> Seen {
+    Seen {
+        cert_manager: There::Nothing,
+        kserve: There::Nothing,
+        router_kinds: Vec::new(),
+        default_storage_class: Some("standard".into()),
+        no_application: Vec::new(),
+        unpinned: Vec::new(),
+        namespaces: Vec::new(),
+        served: Served::Read(Vec::new()),
+    }
+}
+
+/// The last look before an install: a cluster keeps the cert-manager or the
+/// KServe that came since the plan, and Tenir installs neither over one it
+/// could not look for.
 #[tokio::test]
 async fn the_survey_installs_no_second_cert_manager_and_no_second_kserve() {
     use tenir_keeper::adopt::Found;
     let packs = Index::builtin().unwrap();
-    let component = |pack: &str| -> tenir_record::platform::Component {
-        serde_json::from_value(serde_json::json!({
+    let survey = async |pack: &str, named: &str, seen: Option<Seen>| {
+        let mut component = serde_json::json!({
             "name": pack,
             "pack": pack,
             "version": packs.get(pack).unwrap().pin.version(),
             "reason": "A model needs it.",
-        }))
-        .unwrap()
-    };
-    for (pack, kinds, says) in [
-        (
-            "cert-manager",
-            &[
-                "certificaterequests.cert-manager.io",
-                "certificates.cert-manager.io",
-                "challenges.acme.cert-manager.io",
-                "clusterissuers.cert-manager.io",
-                "issuers.cert-manager.io",
-                "orders.acme.cert-manager.io",
-            ][..],
-            "Tenir installs no cert-manager over another",
-        ),
-        (
-            "kserve",
-            &[
-                "clusterstoragecontainers.serving.kserve.io",
-                "inferenceservices.serving.kserve.io",
-                "llminferenceserviceconfigs.serving.kserve.io",
-                "llminferenceservices.serving.kserve.io",
-            ][..],
-            "Tenir installs no KServe over another",
-        ),
-    ] {
-        let survey = async |fake: Fake| {
-            checks(fake)
-                .survey(&lab(), &component(pack), packs.get(pack).unwrap())
-                .await
-        };
-        let missing = |but: Option<&str>| {
-            let mut fake = Fake::healthy(&packs);
-            fake.missing_kinds = kinds
-                .iter()
-                .chain(&ROUTER_KINDS)
-                .filter(|kind| Some(**kind) != but)
-                .map(ToString::to_string)
-                .collect();
-            fake
-        };
-        assert_eq!(survey(missing(None)).await, Found::Nothing, "{pack}");
-        for kind in kinds {
-            let Found::Foreign { difference } = survey(missing(Some(kind))).await else {
-                panic!("{pack}: {kind} is there");
-            };
-            assert!(difference.contains(kind), "{difference}");
-            assert!(difference.contains(says), "{difference}");
+        });
+        if !named.is_empty() {
+            component["parameters"] = serde_json::json!({ "crdsInCluster": named });
         }
-        let mut unread = Fake::healthy(&packs);
-        unread.unreachable = true;
-        assert!(
-            matches!(survey(unread).await, Found::Foreign { difference } if difference.contains("could not be read")),
-            "{pack}"
-        );
-    }
-}
-
-/// The kinds of a model's router, which a cluster may have without KServe.
-const ROUTER_KINDS: [&str; 2] = [
-    "inferenceobjectives.llm-d.ai",
-    "inferencepools.inference.networking.k8s.io",
-];
-
-/// A cluster that brings a kind of a model's router, as GKE does, keeps it:
-/// KServe is installed only once the platform file names each one that is
-/// there.
-#[tokio::test]
-async fn the_survey_applies_no_router_kind_over_the_cluster_s_own() {
-    use tenir_keeper::adopt::Found;
-    let packs = Index::builtin().unwrap();
-    let survey = async |there: &[&str], named: &str| {
+        let component: tenir_record::platform::Component =
+            serde_json::from_value(component).unwrap();
         let mut fake = Fake::healthy(&packs);
-        fake.missing_kinds = [
-            "clusterstoragecontainers.serving.kserve.io",
-            "inferenceservices.serving.kserve.io",
-            "llminferenceserviceconfigs.serving.kserve.io",
-            "llminferenceservices.serving.kserve.io",
-        ]
-        .iter()
-        .chain(&ROUTER_KINDS)
-        .filter(|kind| !there.contains(kind))
-        .map(ToString::to_string)
-        .collect();
-        let component = serde_json::from_value(serde_json::json!({
-            "name": "kserve",
-            "pack": "kserve",
-            "version": packs.get("kserve").unwrap().pin.version(),
-            "parameters": { "crdsInCluster": named },
-            "reason": "A model needs it.",
-        }))
-        .unwrap();
-        checks(fake)
-            .survey(&lab(), &component, packs.get("kserve").unwrap())
+        match seen {
+            Some(seen) => fake.for_models = seen,
+            None => fake.unreachable = true,
+        }
+        match checks(fake)
+            .survey(&lab(), &component, packs.get(pack).unwrap())
             .await
+        {
+            Found::Nothing => None,
+            Found::Foreign { difference } => Some(difference),
+            Found::Adoptable { .. } => panic!("{pack} is never adopted"),
+        }
     };
-    let [objectives, pools] = ROUTER_KINDS;
-    let both = ROUTER_KINDS.join(",");
+    for pack in ["cert-manager", "kserve"] {
+        let with = |there: There| {
+            let mut seen = nothing_for_models();
+            if pack == "kserve" {
+                seen.kserve = there;
+            } else {
+                seen.cert_manager = there;
+            }
+            Some(seen)
+        };
+        assert_eq!(survey(pack, "", with(There::Nothing)).await, None);
+        let usable = There::Usable {
+            version: "v1.2.3".into(),
+            namespace: "certs".into(),
+        };
+        let said = survey(pack, "", with(usable)).await.unwrap();
+        assert!(
+            said.contains("v1.2.3, in namespace certs, which came since this was planned"),
+            "{said}"
+        );
+        assert_eq!(
+            survey(pack, "", with(There::Unusable("it is broken".into())))
+                .await
+                .as_deref(),
+            Some("it is broken")
+        );
+        let said = survey(pack, "", with(There::Tenirs)).await.unwrap();
+        assert!(said.contains("is still on the cluster"), "{said}");
+        let said = survey(pack, "", None).await.unwrap();
+        assert!(said.contains("could not be read"), "{said}");
+    }
+    // A namespace that a removal would delete with everything in it.
+    for (pack, namespace, what) in [
+        ("kserve", "kserve", "KServe"),
+        ("model-door", "tenir-models", "the door in front of models"),
+        ("prometheus", "tenir-prometheus", "Tenir's Prometheus"),
+    ] {
+        let mut seen = nothing_for_models();
+        assert_eq!(survey(pack, "", Some(seen.clone())).await, None);
+        seen.namespaces = vec![namespace.into()];
+        assert_eq!(
+            survey(pack, "", Some(seen.clone())).await,
+            Some(format!(
+                "the cluster has a namespace {namespace} that Tenir did not make, and a removal of {what} would delete everything in it. Tenir installs nothing there: delete the namespace once nobody needs what is in it"
+            ))
+        );
+        // It is in the way of its own pack alone.
+        assert_eq!(survey("cert-manager", "", Some(seen)).await, None);
+    }
+    let [objectives, pools] = [
+        "inferenceobjectives.llm-d.ai",
+        "inferencepools.inference.networking.k8s.io",
+    ];
+    let with = |kinds: &[&str]| {
+        let mut seen = nothing_for_models();
+        seen.router_kinds = kinds.iter().map(ToString::to_string).collect();
+        Some(seen)
+    };
+    let both = format!("{objectives},{pools}");
+    assert_eq!(survey("kserve", pools, with(&[pools])).await, None);
+    assert_eq!(
+        survey("kserve", &both, with(&[objectives, pools])).await,
+        None
+    );
     for (there, named) in [
         (&[pools][..], ""),
-        (&[objectives], ""),
         (&[pools], objectives),
-        (&ROUTER_KINDS, pools),
-        // The renderer splits at the commas alone, so a space hides a name.
-        (
-            &ROUTER_KINDS,
-            "inferenceobjectives.llm-d.ai, inferencepools.inference.networking.k8s.io",
-        ),
+        (&[objectives, pools], pools),
     ] {
-        let Found::Foreign { difference } = survey(there, named).await else {
-            panic!("{there:?} with {named:?} is applied over");
-        };
-        for kind in there {
-            assert!(difference.contains(kind), "{difference}");
-        }
+        let said = survey("kserve", named, with(there)).await.unwrap();
+        assert!(said.contains("which are not Tenir's"), "{said}");
     }
-    assert_eq!(survey(&[pools], pools).await, Found::Nothing);
-    assert_eq!(survey(&ROUTER_KINDS, &both).await, Found::Nothing);
-    assert_eq!(survey(&[], "").await, Found::Nothing);
 }
 
 /// What the install step's check of its Job, and the words about its tries,

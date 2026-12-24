@@ -300,6 +300,20 @@ fn the_report_says_who_pushed_only_when_others_did() {
     assert_eq!(json["pushersUnknown"], true);
 }
 
+/// A charter gives another size to the models that come after it, and moves
+/// the volume of no model that is placed: ops read nothing of volumes, on the
+/// way up and on the way back.
+#[test]
+fn a_charter_that_gives_other_volumes_speaks_of_none() {
+    for name in [
+        "model-charter-gives-larger-volumes",
+        "model-charter-gives-smaller-volumes-again",
+    ] {
+        let (_, report) = run(name);
+        assert!(!report.to_json().contains("volume"), "{}", report.to_text());
+    }
+}
+
 fn models_tree(name: &str) -> Snapshot {
     let root = common::fixtures().join("records/trees").join(name);
     Snapshot::from_dir(&root).unwrap().0
@@ -441,12 +455,64 @@ fn ops_approve_what_is_proven_and_not_each_try() {
     assert_eq!(asked(&base, &head, "tenir[bot]", change), nobody);
 }
 
+/// A version whose files are fetched first is approved when it comes. Its
+/// proof then begins without another word, whatever the authority table and
+/// the budget say, and a copy more is asked for as on any trial.
+#[test]
+fn ops_approve_a_version_that_is_fetched_once() {
+    let (lab, growth) = (Name::new("lab").unwrap(), Name::new("growth").unwrap());
+    let without = |name: &str| {
+        let mut record = models_tree(name);
+        let charter = record.charters.get_mut(&lab).unwrap();
+        charter.allocations.get_mut(&growth).unwrap().proofs = None;
+        let classes = [AuthorityClass::Team, AuthorityClass::WorkloadSameVersion];
+        for class in classes {
+            charter.authority.insert(class, Authority::Ask);
+        }
+        record
+    };
+    let base = without("models-with-volumes");
+    let mut fetching = base.clone();
+    fetching.platforms = models_tree("models-fetching").platforms;
+    let placed = "workload growth/answers placed on lab";
+    assert_eq!(
+        asked(&base, &fetching, "tenir[bot]", placed),
+        ["authority.team is ask", &proving("version 5e4673b0")]
+    );
+    let mut begun = fetching.clone();
+    begun.platforms = models_tree("models-proving").platforms;
+    let models = |record: &mut Snapshot| record.platforms.remove(&lab).unwrap().models;
+    let size = models(&mut fetching.clone())[0].volume_size.clone();
+    begun.platforms.get_mut(&lab).unwrap().models[0].volume_size = size;
+    let begins = "model growth/answers has the files of its version 5e4673b0";
+    assert_eq!(
+        asked(&fetching, &begun, "tenir[bot]", begins),
+        Vec::<String>::new()
+    );
+    let said = asked(&fetching, &begun, "avery", begins);
+    assert!(
+        said[0].starts_with("refused: Tenir writes platform.yaml"),
+        "{said:#?}"
+    );
+
+    let mut more = fetching.clone();
+    more.platforms.get_mut(&lab).unwrap().models[0].versions[0].replicas = 2;
+    let replaced = "workload growth/answers replaced";
+    assert_eq!(
+        asked(&fetching, &more, "tenir[bot]", replaced),
+        [
+            "authority.workload-same-version is ask",
+            &proving("version 5e4673b0 with 2 copies"),
+        ]
+    );
+}
+
 /// The record says which charter a model is held to only when there is one.
 #[test]
 fn a_charter_answers_for_the_models_only_when_it_is_the_only_one() {
     let lab = Name::new("lab").unwrap();
-    let judged = |others: bool| {
-        let mut base = models_tree("models-serving");
+    let judged = |others: bool, tree: &str| {
+        let mut base = models_tree(tree);
         if others {
             let mut other = base.charters[&lab].clone();
             other.cluster = Name::new("prod").unwrap();
@@ -456,11 +522,18 @@ fn a_charter_answers_for_the_models_only_when_it_is_the_only_one() {
         head.charters.get_mut(&lab).unwrap().gpus.clear();
         asked(&base, &head, "avery", "charter lab changed")
     };
-    let alone = judged(false);
+    let alone = judged(false, "models-accepted");
     assert!(
         alone[0].starts_with("refused: the change would break what the record accepts"),
         "{alone:#?}"
     );
     // With another, the gate cannot tell which of them the model is held to.
-    assert_eq!(judged(true), ["only ops change the charter"]);
+    let both = judged(true, "models-accepted");
+    assert_eq!(both, ["only ops change the charter"]);
+    // One that is placed is written from the charter of its cluster.
+    let placed = judged(true, "models-serving");
+    assert!(
+        placed[0].contains("gpus no longer describes nvidia-h100-80gb, which its version 5e4673b0 runs on. Ops can keep what the charter says there"),
+        "{placed:#?}"
+    );
 }

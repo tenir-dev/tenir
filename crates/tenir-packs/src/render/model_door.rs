@@ -21,7 +21,8 @@
 //! 5. That version's router is asked which pod should answer. It is shown the
 //!    headers it needs and no other ([`ROUTER_HEADERS`]), so nothing else that
 //!    a caller sends can steer it. While it does not answer, any ready pod of
-//!    the version does.
+//!    the version does. It hears nothing of a request that the door refused
+//!    before this step.
 //! 6. The pod is called. A connection that fails is tried on another pod.
 //!
 //! What moves with the record is two files of one ConfigMap,
@@ -243,7 +244,7 @@ pub struct Config {
 /// The door's files for the platform's models. Without a `model-door`
 /// component it is empty, and nothing reads it.
 pub(super) fn config_of(platform: &Platform, packs: &Index) -> Config {
-    if !on(platform) {
+    if !on(platform, packs) {
         return Config::default();
     }
     let parameter = |pack: &str, name: &str| door::parameter(platform, packs, pack, name);
@@ -257,8 +258,12 @@ pub(super) fn config_of(platform: &Platform, packs: &Index) -> Config {
     config
 }
 
-fn on(platform: &Platform) -> bool {
-    platform.components.iter().any(|c| c.pack.as_str() == PACK)
+/// Whether the platform has the door. Its removal takes its namespace first,
+/// and what is in it goes in the same commit.
+fn on(platform: &Platform, packs: &Index) -> bool {
+    platform.components.iter().any(|c| {
+        c.pack.as_str() == PACK && !packs.get(PACK).is_some_and(|pack| pack.leaves_first(c))
+    })
 }
 
 /// The version of the routes that `platform` renders, which every pod of the
@@ -414,6 +419,21 @@ fn proving(version: &ModelVersion) -> bool {
     version.phase == ModelPhase::Proving
 }
 
+/// Whether the version's files are being fetched. The door says so of a model
+/// that has no other, and has no path of its own for the version.
+fn fetching(version: &ModelVersion) -> bool {
+    version.phase == ModelPhase::Fetching
+}
+
+/// Whether the version has pods that may be called. One whose files are
+/// being fetched has none.
+fn runs(version: &ModelVersion) -> bool {
+    match version.phase {
+        ModelPhase::Fetching => false,
+        ModelPhase::Proving | ModelPhase::Serving | ModelPhase::Leaving => true,
+    }
+}
+
 /// What a version's objects are called: `<model>-<id>`.
 pub fn version_name(model: &PlacedModel, version: &ModelVersion) -> String {
     format!("{}-{}", model.name, version.id)
@@ -421,7 +441,12 @@ pub fn version_name(model: &PlacedModel, version: &ModelVersion) -> String {
 
 /// The Service of a version's router, in the namespace of its team's models.
 pub fn router_service(model: &PlacedModel, version: &ModelVersion) -> String {
-    format!("{}-router", version_name(model, version))
+    router_of(&version_name(model, version))
+}
+
+/// What the router of the version called `version` is called.
+pub fn router_of(version: &str) -> String {
+    format!("{version}-router")
 }
 
 /// The headless Service of a version's pods, there too.
@@ -501,6 +526,73 @@ fn removals(prefixes: &[&str], headers: &[&str]) -> Vec<Value> {
         .collect()
 }
 
+/// The question to a version's router. The cluster named here is asked
+/// nothing: each version names its own ([`ask_router`]).
+fn question() -> Value {
+    json!({
+        "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor"),
+        "grpc_service": { "envoy_grpc": { "cluster_name": "key_relay" } },
+        // Without its router a version still answers.
+        "failure_mode_allow": true,
+        // The router's answer changes the request's headers. Without
+        // this the route, and the version with it, is picked again.
+        "route_cache_action": "RETAIN",
+        "forward_rules": { "allowed_headers": {
+            "patterns": ROUTER_HEADERS.iter().map(|name| json!({ "exact": name })).collect::<Vec<_>>(),
+        } },
+        // Without this Envoy drops the router's choice and says
+        // nothing.
+        "metadata_options": { "receiving_namespaces": { "untyped": [CHOICE_NAMESPACE] } },
+        "processing_mode": {
+            "request_header_mode": "SEND",
+            "response_header_mode": "SEND",
+            "request_body_mode": "FULL_DUPLEX_STREAMED",
+            "response_body_mode": "FULL_DUPLEX_STREAMED",
+            "request_trailer_mode": "SEND",
+            "response_trailer_mode": "SEND",
+        },
+    })
+}
+
+/// A filter that exists only for a request that every filter before it let
+/// through. Envoy sends a reply of its own, such as a refusal, back through
+/// all the filters, also those that never saw the request. The question would
+/// then open a stream to the router for the reply alone, so whoever reaches the
+/// door could load a model's router and spoil its numbers with calls that are
+/// refused.
+///
+/// The filter is made when its match on the request's path succeeds. Each route
+/// that asks a router begins with `/`, so each of its requests matches; one that
+/// did not would get any ready pod, and no word of it. A reply to a request that
+/// did not come this far has no request headers to match on. The answers to the
+/// requests that did, the door's own among them, pass through the filter as they
+/// would without this.
+fn once_a_request_came_through(name: &str, filter: Value) -> Value {
+    json!({
+        "@type": format!("{TYPE_URL}/envoy.extensions.common.matching.v3.ExtensionWithMatcher"),
+        "extension_config": {
+            "name": "composite",
+            "typed_config": { "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.composite.v3.Composite") },
+        },
+        "xds_matcher": { "matcher_tree": {
+            "input": {
+                "name": "path",
+                "typed_config": {
+                    "@type": format!("{TYPE_URL}/envoy.type.matcher.v3.HttpRequestHeaderMatchInput"),
+                    "header_name": ":path",
+                },
+            },
+            "prefix_match_map": { "map": { "/": { "action": {
+                "name": name,
+                "typed_config": {
+                    "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.composite.v3.ExecuteFilterAction"),
+                    "typed_config": { "name": name, "typed_config": filter },
+                },
+            } } } },
+        } },
+    })
+}
+
 /// The door's own listener.
 fn listener(issuer: &str) -> Value {
     // What a caller sent that steers the router, says where it calls from, or
@@ -564,33 +656,11 @@ fn listener(issuer: &str) -> Value {
             },
         }),
         // Off until the version a route picked turns it on, with its own
-        // router. The cluster named here is asked nothing.
+        // router.
         json!({
             "name": ROUTER_FILTER,
             "disabled": true,
-            "typed_config": {
-                "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor"),
-                "grpc_service": { "envoy_grpc": { "cluster_name": "key_relay" } },
-                // Without its router a version still answers.
-                "failure_mode_allow": true,
-                // The router's answer changes the request's headers. Without
-                // this the route, and the version with it, is picked again.
-                "route_cache_action": "RETAIN",
-                "forward_rules": { "allowed_headers": {
-                    "patterns": ROUTER_HEADERS.iter().map(|name| json!({ "exact": name })).collect::<Vec<_>>(),
-                } },
-                // Without this Envoy drops the router's choice and says
-                // nothing.
-                "metadata_options": { "receiving_namespaces": { "untyped": [CHOICE_NAMESPACE] } },
-                "processing_mode": {
-                    "request_header_mode": "SEND",
-                    "response_header_mode": "SEND",
-                    "request_body_mode": "FULL_DUPLEX_STREAMED",
-                    "response_body_mode": "FULL_DUPLEX_STREAMED",
-                    "request_trailer_mode": "SEND",
-                    "response_trailer_mode": "SEND",
-                },
-            },
+            "typed_config": once_a_request_came_through(ROUTER_FILTER, question()),
         }),
         door::router_filter(),
     ];
@@ -973,6 +1043,14 @@ fn model_routes(model: &PlacedModel) -> Vec<Value> {
                     "The model {at} is still being proven, and serves nobody yet. Its address answers once its first version is accepted."
                 ),
             )
+        } else if model.versions.iter().any(fetching) {
+            // For those hours it is not true that it is being proven.
+            (
+                "model_being_proven",
+                format!(
+                    "The model {at} serves nobody yet: its files are still being fetched, which can take hours, and its first version is proven after that. Its address answers once that version has passed its proof. The team {team} sees in `tenir status` how far the files are, and what stops them if something does."
+                ),
+            )
         } else {
             (
                 "model_retired",
@@ -1174,11 +1252,11 @@ fn router_host(model: &PlacedModel, version: &ModelVersion) -> String {
 
 /// The clusters: each version's pods and its router, for as long as the
 /// record holds the version, since a version that takes no new request may
-/// still be answering old ones.
+/// still be answering old ones. One whose files are fetched has neither yet.
 fn clusters(models: &[&PlacedModel], version: &str) -> Value {
     let mut resources = vec![door::marked_cluster(version)];
     for model in models {
-        for version in &model.versions {
+        for version in model.versions.iter().filter(|v| runs(v)) {
             resources.push(pods_cluster(model, version));
             resources.push(router_cluster(model, version));
         }
@@ -1609,7 +1687,10 @@ mod tests {
             .find(|f| f["name"] == ROUTER_FILTER)
             .unwrap();
         assert_eq!(ask["disabled"], true);
-        let ask = &ask["typed_config"];
+        // Made for a request that came this far, and for no reply to another.
+        let made = &ask["typed_config"]["xds_matcher"]["matcher_tree"];
+        assert_eq!(made["input"]["typed_config"]["header_name"], ":path");
+        let ask = &made["prefix_match_map"]["map"]["/"]["action"]["typed_config"]["typed_config"]["typed_config"];
         assert_eq!(
             ask["metadata_options"],
             json!({ "receiving_namespaces": { "untyped": ["envoy.lb"] } })

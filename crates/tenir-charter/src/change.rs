@@ -221,6 +221,15 @@ pub enum Change {
         workload: WorkloadRef,
         version: Name,
     },
+    /// The files of a version of a placed model are in their volume, and its
+    /// proof begins: it goes from `fetching` to `proving`, and nothing else
+    /// of the entry changes. Tenir's own: the version came with the
+    /// charter's approval, for the GPUs that it now takes.
+    ModelFetched {
+        cluster: Name,
+        workload: WorkloadRef,
+        version: String,
+    },
     /// The first version of a placed model passed its proof and answers the
     /// model's callers: it goes from `proving` to `serving` with every call
     /// its own, and nothing else of the entry changes. Tenir's own, as the
@@ -233,7 +242,8 @@ pub enum Change {
         version: String,
     },
 
-    /// A file under `system/`, `apps/`, `ax/` or `models/`, or `REBUILD.md`.
+    /// A file under `system/`, `serving/`, `apps/`, `ax/` or `models/`, or
+    /// `REBUILD.md`.
     Generated {
         path: String,
         how: FileChange,
@@ -392,6 +402,14 @@ impl fmt::Display for Change {
             } => write!(
                 f,
                 "agent {workload} drops its version {version} on {cluster}"
+            ),
+            Change::ModelFetched {
+                cluster,
+                workload,
+                version,
+            } => write!(
+                f,
+                "model {workload} has the files of its version {version} on {cluster}, and proves it"
             ),
             Change::ModelServes {
                 cluster,
@@ -761,13 +779,22 @@ fn platform_changes(
             }),
             (Some(_), None) => out.push(Change::WorkloadUnplaced { cluster, workload }),
             (Some(before), Some(after)) if before != after => {
-                out.push(match crate::model::opened(before, after) {
-                    Some(version) => Change::ModelServes {
+                let (fetched, opened) = (
+                    crate::model::fetched(before, after),
+                    crate::model::opened(before, after),
+                );
+                out.push(match (fetched, opened) {
+                    (Some(version), _) => Change::ModelFetched {
                         cluster,
                         workload,
                         version,
                     },
-                    None => Change::WorkloadReplaced {
+                    (None, Some(version)) => Change::ModelServes {
+                        cluster,
+                        workload,
+                        version,
+                    },
+                    (None, None) => Change::WorkloadReplaced {
                         cluster,
                         workload,
                         fields: changed_fields(before, after, &[]),
@@ -849,13 +876,16 @@ fn platform_changes(
                 }
                 // Opening a change at a step, moving to the next, or running
                 // the step under way again, which takes its Jobs out of the
-                // tree and brings them back, is judged by that step; the
-                // marker's other fields stay notes.
+                // tree and brings them back, is judged by that step. So is
+                // going on to another version, or in another change, at the
+                // same step. The marker's other fields stay notes.
                 let stepped = h.change.as_ref().filter(|now| {
                     b.change.as_ref().is_none_or(|before| {
                         before.step != now.step
                             || before.phase != now.phase
                             || before.rerun != now.rerun
+                            || before.target != now.target
+                            || before.entry != now.entry
                     })
                 });
                 if let Some(now) = stepped {
@@ -873,6 +903,8 @@ fn platform_changes(
                         moved.step = now.step.clone();
                         moved.phase = now.phase;
                         moved.rerun = now.rerun;
+                        moved.target = now.target.clone();
+                        moved.entry = now.entry.clone();
                         &moved == now
                     }
                     // A marker that opens is the step's change.

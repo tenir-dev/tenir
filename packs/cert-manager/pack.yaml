@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 kind: Pack
 name: cert-manager
+tree: serving
 pin:
   release: v1.21.4
 # What the certificates of KServe's webhook come from. Only models need it.
@@ -23,8 +24,8 @@ pin:
 # upgrades or removes it. This pack is then no component of the platform, as
 # the argo-cd pack is none on a cluster with a GitOps engine. A second
 # cert-manager would take over the first one's cluster-wide kinds, roles and
-# webhooks, so the keeper stops before it installs this pack on a cluster that
-# has cert-manager's kinds (crates/tenir-keeper/src/checks/platform.rs,
+# webhooks, so the keeper looks once more before it opens this pack's install,
+# and stops where one has come since (crates/tenir-keeper/src/checks/platform.rs,
 # `survey`).
 images:
   controller: quay.io/jetstack/cert-manager-controller:v1.21.4@sha256:797e6681925f16de9db1661c1aa59404ee47588e0a0a2ab2223a5747bc81a287

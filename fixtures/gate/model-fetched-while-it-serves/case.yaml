@@ -1,0 +1,10 @@
+# No phase leads back to fetching.
+base: models-serving-from-volumes
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, class: workload-same-version }
+errors:
+  - "makes version 5e4673b0 of growth/answers fetching, and it is serving: the files of a version are fetched once"

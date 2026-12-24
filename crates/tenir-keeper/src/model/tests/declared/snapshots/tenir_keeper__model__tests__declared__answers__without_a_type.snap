@@ -1,0 +1,35 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared/answers.rs
+expression: all
+---
+## missing
+
+Tenir waits for a file that it can read: workloads/support/triage/workload.yaml: type: missing field `type`: write `task`, `agent` or `model`.
+
+Mend it in this pull request, and Tenir goes on.
+
+<!-- tenir:workload without-a-type -->
+
+status: Tenir waits in #1 for a file that it can read: workloads/support/triage/workload.yaml: type: missing field `type`: write `task`, `agent` or `model`
+
+
+## misspelt
+
+Tenir waits for a file that it can read: workloads/support/triage/workload.yaml: type: unknown variant `tsak`, expected one of `task`, `agent`, `model`.
+
+Mend it in this pull request, and Tenir goes on.
+
+<!-- tenir:workload without-a-type -->
+
+status: Tenir waits in #1 for a file that it can read: workloads/support/triage/workload.yaml: type: unknown variant `tsak`, expected one of `task`, `agent`, `model`
+
+
+## empty
+
+Tenir waits for a file that it can read: workloads/support/triage/workload.yaml: type: missing field `type`: write `task`, `agent` or `model`.
+
+Mend it in this pull request, and Tenir goes on.
+
+<!-- tenir:workload without-a-type -->
+
+status: Tenir waits in #1 for a file that it can read: workloads/support/triage/workload.yaml: type: missing field `type`: write `task`, `agent` or `model`

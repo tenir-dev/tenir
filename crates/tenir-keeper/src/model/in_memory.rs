@@ -37,6 +37,12 @@ impl InMemory {
         self
     }
 
+    /// With this tag on its commit.
+    pub fn tagged(mut self, tag: &str) -> Self {
+        self.revisions.push(tag.into());
+        self
+    }
+
     /// Read with a credential.
     pub fn with_credential(mut self) -> Self {
         self.credential = true;
@@ -105,7 +111,8 @@ impl Source for InMemory {
         Ok(self.files.values().map(|(file, _)| file.clone()).collect())
     }
 
-    async fn read(&self, commit: &str, path: &str, at_most: u64) -> Result<Vec<u8>, SourceError> {
+    async fn read(&self, commit: &str, file: &File, at_most: u64) -> Result<Vec<u8>, SourceError> {
+        let path = &file.path;
         let size = self.file(commit, path)?.0.size;
         if size > at_most {
             return Err(SourceError::TooLarge);

@@ -44,10 +44,63 @@ spec:
   namespaceResourceWhitelist:
     - { group: "", kind: ConfigMap }
     - { group: batch, kind: CronJob }
-{%- if "kserve" in installed %}
+{%- if serving %}
+---
+{#- What only models need, from before its first install until its last
+    removal has ended. #}
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: tenir-serving
+  namespace: {{ params.namespace }}
+spec:
+  description: What models run on, from platform/{{ cluster }}/serving/, the cluster-wide kinds that it brings and its own namespaces.
+  sourceRepos:
+    - {{ params.recordRepository | tojson }}
+  # cert-manager keeps the leases of its two controllers in kube-system, and
+  # has a role for each there.
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: cert-manager
+    - server: https://kubernetes.default.svc
+      namespace: kserve
+    - server: https://kubernetes.default.svc
+      namespace: kube-system
+    - server: https://kubernetes.default.svc
+      namespace: tenir-models
+    - server: https://kubernetes.default.svc
+      namespace: tenir-prometheus
+  # The kinds that cert-manager, KServe, the door in front of models and
+  # Prometheus bring, and no other. Argo CD does not delete an object of a kind
+  # that is not here, so a kind that a release no longer brings leaves this
+  # list one release later.
+  clusterResourceWhitelist:
+    - { group: "", kind: Namespace }
+    - { group: admissionregistration.k8s.io, kind: MutatingWebhookConfiguration }
+    - { group: admissionregistration.k8s.io, kind: ValidatingWebhookConfiguration }
+    - { group: apiextensions.k8s.io, kind: CustomResourceDefinition }
+    - { group: rbac.authorization.k8s.io, kind: ClusterRole }
+    - { group: rbac.authorization.k8s.io, kind: ClusterRoleBinding }
+  namespaceResourceWhitelist:
+    - { group: "", kind: ConfigMap }
+    - { group: "", kind: Service }
+    - { group: "", kind: ServiceAccount }
+    - { group: apps, kind: Deployment }
+    - { group: apps, kind: StatefulSet }
+    - { group: batch, kind: Job }
+    - { group: cert-manager.io, kind: Certificate }
+    - { group: cert-manager.io, kind: Issuer }
+    - { group: networking.k8s.io, kind: NetworkPolicy }
+    - { group: policy, kind: PodDisruptionBudget }
+    - { group: rbac.authorization.k8s.io, kind: Role }
+    - { group: rbac.authorization.k8s.io, kind: RoleBinding }
+    - { group: serving.kserve.io, kind: LLMInferenceServiceConfig }
+{%- endif %}
+{%- if servesModels %}
 ---
 {#- Only a platform that has KServe can serve a model, so the project comes
-    when KServe is installed and goes with it. Nothing keeps Argo CD from
+    when KServe is installed and goes with it. On a KServe that the cluster
+    had, it comes and goes with the door in front of models. Nothing keeps Argo CD from
     pruning it, unlike the two above. #}
 apiVersion: argoproj.io/v1alpha1
 kind: AppProject

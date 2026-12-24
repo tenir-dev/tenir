@@ -55,7 +55,7 @@ rules:
       - storage.k8s.io
     resources: ["*"]
     verbs: [get, list, watch]
-{%- if "kserve" in installed %}
+{%- if servesModels %}
   # What a model is served with, by name: other kinds of these groups, such as
   # KEDA's TriggerAuthentication, can hold a credential.
   - apiGroups: [cert-manager.io]
@@ -71,7 +71,7 @@ rules:
     resources: [inferenceobjectives]
     verbs: [get, list, watch]
   - apiGroups: [serving.kserve.io]
-    resources: [llminferenceserviceconfigs, llminferenceservices]
+    resources: [inferenceservices, llminferenceserviceconfigs, llminferenceservices]
     verbs: [get, list, watch]
 {%- endif %}
   - nonResourceURLs: [/version, /api, /api/*, /apis, /apis/*]
@@ -115,6 +115,14 @@ rules:
   - apiGroups: [""]
     resources: [secrets]
     resourceNames: {{ webhooks | tojson }}
+    verbs: [get]
+{% endif %}
+{% if checkpointsSecret %}
+  # The Hugging Face token of the models whose files ask for a sign-in, in
+  # the Secret that the charter names.
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ checkpointsSecret | tojson }}]
     verbs: [get]
 {% endif %}
   - apiGroups: [""]

@@ -17,13 +17,14 @@ The rights that hold this, all rendered from the `tenir` pack and the renderer:
 
 | Grant | What it allows |
 | --- | --- |
-| ClusterRole `tenir-reader` | `get`, `list` and `watch` on the core group without `secrets`, and on a fixed list of other groups, none of which holds Secrets. On a platform that has KServe, also on the kinds a model is served with, each by name. No write. |
+| ClusterRole `tenir-reader` | `get`, `list` and `watch` on the core group without `secrets`, and on a fixed list of other groups, none of which holds Secrets. On a platform that can serve a model, also on the kinds a model is served with, each by name. No write. |
 | Role `tenir-keeper-pin` in Argo CD's namespace | `patch` on Tenir's applications, by name, to pin them to the commit the keeper accepted. |
 | Role `tenir-keeper` in `tenir-system` | Jobs, CronJobs and ConfigMaps; deleting pods; reading pod logs; events and leases. Secrets only by name: the webhook Secrets the charter's `notify` names, and no other. |
 | Role `tenir-keeper-runs` in each runs namespace | `create` on Jobs, and nothing else. |
+| Role `tenir-keeper-fetch` in the namespace of a team's models, where the charter names a class for their volumes | Creating, following and deleting Jobs, and reading pods and their logs. An admission policy admits only the Job that fetches the files of a model that the record places. |
 | Pod Security on `tenir-system` | The `restricted` level is enforced, so a Job the keeper makes cannot mount the node. |
 
-The GitOps engine applies the record in two Argo CD projects: `tenir-system`, which takes `platform/<cluster>/system/` with cluster-wide kinds, and `tenir-apps`, which takes `platform/<cluster>/apps/` and admits only ConfigMaps and CronJobs, only in `tenir-runs-*` namespaces. A platform that has KServe has a third, `tenir-models`, which takes `platform/<cluster>/models/` and admits only the kinds a model is served with, only in the models' namespaces.
+The GitOps engine applies the record in two Argo CD projects: `tenir-system`, which takes `platform/<cluster>/system/` with cluster-wide kinds, and `tenir-apps`, which takes `platform/<cluster>/apps/` and admits only ConfigMaps and CronJobs, only in `tenir-runs-*` namespaces. A platform with what models run on has a third, `tenir-serving`, which takes `platform/<cluster>/serving/` and admits the kinds that cert-manager, KServe, the door in front of models and Prometheus bring, cluster-wide ones included, only in their namespaces. One that can serve a model has a fourth, `tenir-models`, which takes `platform/<cluster>/models/` and admits only the kinds a model is served with, only in the models' namespaces.
 
 ## Consequences
 

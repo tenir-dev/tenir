@@ -197,6 +197,24 @@ impl Quantity {
         self.millis
     }
 
+    /// An amount of memory from MiB, in Gi where that is a whole number.
+    pub fn of_mi(mi: u64) -> Self {
+        let text = if mi.is_multiple_of(1_024) {
+            format!("{}Gi", mi / 1_024)
+        } else {
+            format!("{mi}Mi")
+        };
+        Self {
+            text,
+            millis: u128::from(mi) * (1 << 20) * 1_000,
+        }
+    }
+
+    /// An amount of memory in whole MiB, rounded down.
+    pub fn whole_mi(&self) -> u64 {
+        u64::try_from(self.millis / 1000 / (1 << 20)).unwrap_or(u64::MAX)
+    }
+
     pub fn as_str(&self) -> &str {
         &self.text
     }
@@ -862,6 +880,7 @@ pub struct ModelSource {
 
 impl ModelSource {
     const HUGGING_FACE: &'static str = "hf://";
+    const VOLUME: &'static str = "pvc://";
 
     pub fn parse(text: &str) -> Result<Self, String> {
         let not = |why: &str| Err(format!("{text:?} is not where a model is: {why}"));
@@ -921,7 +940,7 @@ impl ModelSource {
                     "s3:// is followed by a bucket and a folder in it, such as s3://acme-models/qwen3-8b",
                 );
             }
-        } else if let Some(rest) = source.strip_prefix("pvc://") {
+        } else if let Some(rest) = source.strip_prefix(Self::VOLUME) {
             let (claim, path) = rest.split_once('/').unwrap_or((rest, ""));
             if StorageClassName::parse(claim).is_err() || !(path.is_empty() || folder(path)) {
                 return not(
@@ -949,6 +968,18 @@ impl ModelSource {
             .strip_prefix(Self::HUGGING_FACE)?
             .split_once(':')
             .map(|(_, revision)| revision)
+    }
+
+    /// Whether the files are in a volume of the team's models already, so
+    /// that nothing fetches them.
+    pub fn is_a_volume(&self) -> bool {
+        self.text.starts_with(Self::VOLUME)
+    }
+
+    /// The claim of the volume that the files are in already, when they are.
+    pub fn claim(&self) -> Option<&str> {
+        let rest = self.text.strip_prefix(Self::VOLUME)?;
+        rest.split('/').next()
     }
 
     /// Why the source does not say for good which files it means, if it does

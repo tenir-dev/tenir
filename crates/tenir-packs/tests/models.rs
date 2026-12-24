@@ -47,7 +47,7 @@ fn platform(files: &mut BTreeMap<String, Vec<u8>>, edit: impl Fn(&str) -> String
 
 /// Every object of a component, with its file.
 fn objects(tree: &Generated, component: &str) -> Vec<(String, Value)> {
-    under(tree, &format!("system/{component}/"))
+    under(tree, &format!("serving/{component}/"))
 }
 
 /// Every object of the files under `folder`, with its file.
@@ -641,17 +641,17 @@ fn the_door_in_front_of_models() {
     let mut tree = rendered(|_| {});
     tree.files.retain(|path, _| {
         let path = path.to_string();
-        path.contains("/system/model-door/") || path.contains("/models/door/")
+        path.contains("/serving/model-door/") || path.contains("/models/door/")
     });
     let paths: Vec<String> = tree.files.keys().map(ToString::to_string).collect();
     assert_eq!(
         paths,
         [
-            "platform/lab/system/model-door/certificate.yaml",
-            "platform/lab/system/model-door/config.yaml",
-            "platform/lab/system/model-door/door.yaml",
-            "platform/lab/system/model-door/namespace.yaml",
-            "platform/lab/system/model-door/network-policy.yaml",
+            "platform/lab/serving/model-door/certificate.yaml",
+            "platform/lab/serving/model-door/config.yaml",
+            "platform/lab/serving/model-door/door.yaml",
+            "platform/lab/serving/model-door/namespace.yaml",
+            "platform/lab/serving/model-door/network-policy.yaml",
             "platform/lab/models/door/door-routes.yaml",
             "platform/lab/models/door/network-policy.yaml",
         ]

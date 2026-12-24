@@ -3381,6 +3381,8 @@ struct World {
     /// Each request: method, path and query, token, body.
     seen: Vec<(String, String, String, Value)>,
     commits: u32,
+    /// The files of each tree made for a commit.
+    trees: Vec<Value>,
     /// The branches other than main, with their heads.
     branches: std::collections::BTreeMap<String, String>,
     /// The record's variables for its workflows.
@@ -3400,6 +3402,7 @@ impl World {
             pending: Default::default(),
             seen: Vec::new(),
             commits: 0,
+            trees: Vec::new(),
             branches: Default::default(),
             variables: Default::default(),
             variables_refused: false,
@@ -3962,6 +3965,32 @@ impl World {
                     Some(text) => ok(Self::content(&path, &text)),
                     None => missing(),
                 }
+            }
+            ("GET", ["git", "commits", on]) => ok(json!({ "tree": { "sha": on } })),
+            ("POST", ["git", "trees"]) => {
+                self.trees.push(body["tree"].clone());
+                let tree = sha(0xe000 + self.commits);
+                ResponseTemplate::new(201).set_body_json(json!({ "sha": tree }))
+            }
+            // Its files are those of the last tree.
+            ("POST", ["git", "commits"]) => {
+                self.commits += 1;
+                let head = sha(0xd000 + self.commits);
+                ResponseTemplate::new(201).set_body_json(json!({ "sha": head }))
+            }
+            ("PATCH", ["git", "refs", "heads", branch @ ..]) => {
+                let branch = branch.join("/");
+                let files = self.trees.last().cloned().unwrap_or_default();
+                let mut pulls = self.pulls.values_mut();
+                let Some(pr) = pulls.find(|p| p.branch == branch && p.open) else {
+                    return missing();
+                };
+                for file in files.as_array().into_iter().flatten() {
+                    let text = |field: &str| file[field].as_str().unwrap_or_default().to_owned();
+                    pr.files.insert(text("path"), text("content"));
+                }
+                pr.head = body["sha"].as_str().unwrap_or_default().to_owned();
+                ok(json!({}))
             }
             ("PUT", ["contents", ..]) => {
                 use base64::Engine as _;
@@ -6820,9 +6849,11 @@ fn everything_of_tenir_s() -> Vec<String> {
     vec![
         format!("{argo}/applications/tenir-system"),
         format!("{argo}/applications/tenir-apps"),
+        format!("{argo}/applications/tenir-serving"),
         format!("{argo}/applications/tenir-models"),
         format!("{argo}/appprojects/tenir-system"),
         format!("{argo}/appprojects/tenir-apps"),
+        format!("{argo}/appprojects/tenir-serving"),
         format!("{argo}/appprojects/tenir-models"),
         RECORD_KEY.to_owned(),
         format!("{rbac}/namespaces/argocd/rolebindings/tenir-keeper-pin"),
@@ -7022,6 +7053,7 @@ async fn down_takes_off_an_install_that_stopped_part_way() {
         s.key = None;
         s.missing = vec![
             "tenir-apps",
+            "tenir-serving",
             "tenir-models",
             "tenir-keeper-pin",
             "tenir-reader",
@@ -7220,14 +7252,19 @@ async fn down_that_is_refused_part_way_says_what_went() {
     assert_eq!(output.status.code(), Some(1), "{}", both(&output));
     let text = both(&output);
     assert!(
-        text.contains("Tenir is only partly removed: Application argocd/tenir-system, Application argocd/tenir-apps, Application argocd/tenir-models, AppProject argocd/tenir-system, AppProject argocd/tenir-apps, AppProject argocd/tenir-models, Secret argocd/tenir-record-repository went. Once the cause is fixed, run tenir onboard down again")
+        text.contains("Tenir is only partly removed: Application argocd/tenir-system, Application argocd/tenir-apps, Application argocd/tenir-serving, Application argocd/tenir-models, AppProject argocd/tenir-system, AppProject argocd/tenir-apps, AppProject argocd/tenir-serving, AppProject argocd/tenir-models, Secret argocd/tenir-record-repository went. Once the cause is fixed, run tenir onboard down again")
             && !text.contains("Tenir is off lab"),
         "{text}"
     );
     assert!(sample.state()["done"].get("install").is_some());
     stood.change(|s| {
         s.refused = None;
-        s.missing = vec!["tenir-system", "tenir-apps", "tenir-models"];
+        s.missing = vec![
+            "tenir-system",
+            "tenir-apps",
+            "tenir-serving",
+            "tenir-models",
+        ];
     });
     let said = sample.taken_down();
     assert!(
@@ -7324,7 +7361,12 @@ async fn a_secret_of_the_record_left_behind_is_said() {
     assert!(!stood.deleted().contains(&TENIR_NAMESPACE.to_owned()));
     stood.change(|s| {
         s.refused = None;
-        s.missing = vec!["tenir-system", "tenir-apps", "tenir-models"];
+        s.missing = vec![
+            "tenir-system",
+            "tenir-apps",
+            "tenir-serving",
+            "tenir-models",
+        ];
     });
     let said = sample.taken_down();
     assert!(

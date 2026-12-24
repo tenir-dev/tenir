@@ -1330,8 +1330,12 @@ async fn a_card_another_account_edited_into_tenir_s_comment_is_not_tenir_s() {
     let (_, text) = drafted(&said(&keeper, &alice).await).expect("Tenir's own card");
     assert!(text.contains("@sha256:cccc"), "{text}");
     let comments = keeper.host.comments(&alice).await.unwrap();
-    let latest = tenir_githost::drafted::latest(&comments, "tenir[bot]").expect("a card");
-    assert!(!latest.body.contains("dddd"), "{}", latest.body);
+    let answers = tenir_githost::drafted::Answers {
+        comments: &comments,
+        bot: "tenir[bot]",
+    };
+    let latest = answers.newest_of_any().said().expect("a card");
+    assert!(!latest.contains("dddd"), "{latest}");
 }
 
 /// A card made without reading the image, as a keeper before this one made

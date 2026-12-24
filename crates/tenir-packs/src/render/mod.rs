@@ -9,21 +9,25 @@ pub mod argo;
 pub mod door;
 pub mod model;
 pub mod model_door;
+pub mod model_fetch;
 mod patch;
 mod rebuild;
 pub mod session_driver;
 mod system;
 mod waiting;
 mod workload;
-mod yaml;
+pub(crate) mod yaml;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
+use tenir_record::changelog::Outcome;
+use tenir_record::layout::Tree;
 use tenir_record::{Name, RecordPath, Snapshot};
 
 use crate::Index;
+use crate::model::PackTree;
 
 pub use argo::ArgoCd;
 pub use workload::{CREDENTIAL_LABEL, TEMPLATE_PATH, TaskTemplate, runs_namespace, version_name};
@@ -88,7 +92,7 @@ pub struct Mismatch {
     pub message: String,
 }
 
-/// Every generated file under `system/`, `apps/`, `ax/` and `models/`, and `REBUILD.md`,
+/// Every generated file under the trees of a cluster's platform, and `REBUILD.md`,
 /// that differs from the render of the record's sources, is missing, or has
 /// no source; and everything that cannot be rendered. Empty when the
 /// generated tree is exactly the render.
@@ -243,11 +247,15 @@ fn rendered(
         .unwrap_or_default();
     let charted = system::Charted {
         webhooks,
+        checkpoints_secret: charter
+            .and_then(|c| c.checkpoints.as_ref()?.read_secret.as_ref())
+            .map(ToString::to_string),
         slack: charter.is_some_and(|c| c.slack.is_some()),
         console: charter.and_then(|c| c.console.clone()),
         door: door::config_of(platform, packs),
         model_door: model_door::config_of(platform, packs),
         prometheus: model::numbers_namespace(platform, charter).map(str::to_owned),
+        serving: serving_is_applied(record, cluster, platform, packs),
         registry: charter
             .and_then(|c| c.registry.clone())
             .or_else(|| bootstrap.cloned()),
@@ -295,6 +303,54 @@ fn rendered(
     )?;
     tree.files.insert(notes_path, notes.into_bytes());
     Ok(tree)
+}
+
+/// Whether the GitOps engine has an application for `serving/`: while the
+/// platform has a component there, and after the last one until a removal has
+/// ended, which is once the engine has deleted all of it (`Pack::leaves_first`).
+/// An install that was undone takes its component and its files out in one
+/// commit. An application that went with them would leave on the cluster what
+/// it had applied, so it stays, with nothing to apply, for the next install.
+fn serving_is_applied(
+    record: &Snapshot,
+    cluster: &Name,
+    platform: &tenir_record::Platform,
+    packs: &Index,
+) -> bool {
+    let serving: Vec<&str> = packs
+        .packs()
+        .filter(|pack| pack.tree == PackTree::Serving)
+        .map(|pack| pack.name.as_str())
+        .collect();
+    if platform
+        .components
+        .iter()
+        .any(|c| serving.contains(&c.pack.as_str()))
+    {
+        return true;
+    }
+    // A change's entry is named after what it does, the component and its
+    // version. One that ops declined at its first step brought nothing.
+    let about = |entry: &str| {
+        let component = ["install-", "upgrade-", "remove-"]
+            .iter()
+            .find_map(|verb| entry.strip_prefix(verb));
+        component.is_some_and(|rest| {
+            serving
+                .iter()
+                .any(|pack| rest.strip_prefix(pack).is_some_and(|v| v.starts_with('-')))
+        })
+    };
+    record
+        .changelog
+        .iter()
+        .filter(|((of, id), entry)| {
+            of == cluster && about(id.as_str()) && entry.outcome != Some(Outcome::Declined)
+        })
+        .max_by_key(|(_, entry)| entry.opened_at)
+        .is_some_and(|((_, id), entry)| {
+            !(id.as_str().starts_with("remove-") && entry.outcome == Some(Outcome::Done))
+        })
 }
 
 /// The mismatches a change brings: those of `head`, less those that `base`
@@ -363,10 +419,11 @@ fn under_base_charters(head: &Snapshot, base: &Snapshot) -> Snapshot {
 }
 
 /// As `check_change`, except that a change bringing a cluster's tree back
-/// to the revision where the change under way on `base` began is a revert:
+/// to the revision where a change under way on `base` began is a revert:
 /// a release renders only its own versions, so the tree is judged by being
 /// that revision's, byte for byte, as `earlier` reads it. The revision comes
-/// from `base`, never from the change.
+/// from `base`, never from the change. Two changes can be under way, one of
+/// them of what only models need, and either can go back.
 pub fn check_change_reverting(
     base: &Snapshot,
     head: &Snapshot,
@@ -376,17 +433,11 @@ pub fn check_change_reverting(
 ) -> Vec<Mismatch> {
     let mut mismatches = check_change(base, head, packs, marks);
     for (cluster, platform) in &base.platforms {
-        let Some(from) = platform
+        let began: BTreeSet<&str> = platform
             .components
             .iter()
-            .filter_map(|c| c.change.as_ref())
-            .find_map(|change| change.from.clone())
-        else {
-            continue;
-        };
-        let Some(to) = earlier(&from) else {
-            continue;
-        };
+            .filter_map(|c| c.change.as_ref()?.from.as_deref())
+            .collect();
         let prefix = format!("platform/{cluster}/");
         let tree = |snapshot: &Snapshot| -> Vec<(String, Vec<u8>)> {
             snapshot
@@ -396,7 +447,11 @@ pub fn check_change_reverting(
                 .map(|(path, bytes)| (path.clone(), bytes.clone()))
                 .collect()
         };
-        if tree(head) == tree(&to) {
+        let goes_back = began
+            .into_iter()
+            .filter_map(earlier)
+            .any(|to| tree(head) == tree(&to));
+        if goes_back {
             mismatches.retain(|m| !m.path.starts_with(&prefix));
         }
     }
@@ -425,12 +480,14 @@ pub struct StepObject {
     pub name: String,
     /// Its sync wave, as Argo CD's marks write it.
     pub wave: Option<u32>,
+    /// Its pack keeps it when the component goes (`Prune=false`).
+    pub kept: bool,
 }
 
 /// The objects that `step` of `component` renders in `tree`: those of each
 /// file the step's `renders` names, as the renderer writes them under
-/// `system/<component>/`. A file with no object, such as Tenir's Slack
-/// files with Slack off, gives none.
+/// `system/<component>/` or `serving/<component>/`. A file with no object,
+/// such as Tenir's Slack files with Slack off, gives none.
 pub fn step_objects(
     tree: &Generated,
     cluster: &Name,
@@ -443,11 +500,16 @@ pub fn step_objects(
         let Ok(file) = tenir_record::layout::RelPath::new(format!("{component}/{name}")) else {
             continue;
         };
-        let Some(bytes) = tree.files.get(&RecordPath::Generated {
+        let at = |tree| RecordPath::Generated {
             cluster: cluster.clone(),
-            tree: tenir_record::layout::Tree::System,
-            file,
-        }) else {
+            tree,
+            file: file.clone(),
+        };
+        // A component's files are in one tree, the one its pack names.
+        let Some(bytes) = [Tree::System, Tree::Serving]
+            .into_iter()
+            .find_map(|in_tree| tree.files.get(&at(in_tree)))
+        else {
             continue;
         };
         let Ok(documents) = serde_saphyr::from_multiple::<Value>(&String::from_utf8_lossy(bytes))
@@ -464,6 +526,9 @@ pub fn step_objects(
                 wave: document["metadata"]["annotations"][argo::SYNC_WAVE]
                     .as_str()
                     .and_then(|w| w.parse().ok()),
+                kept: document["metadata"]["annotations"][argo::SYNC_OPTIONS]
+                    .as_str()
+                    .is_some_and(|o| o.split(',').any(|o| o.trim() == "Prune=false")),
             });
         }
     }

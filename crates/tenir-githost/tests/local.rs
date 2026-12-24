@@ -562,3 +562,114 @@ async fn a_conflict_bringing_main_in_leaves_the_checkout_as_it_was() {
     host.merge(&later).await.unwrap();
     assert!(host.bring_main_as(&declared, "alice").is_err());
 }
+
+/// A name that Git would quote is itself.
+#[tokio::test]
+async fn a_change_names_every_path_it_touches() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let opened = host
+        .open_change(change("moves", "charter/le café.yaml"))
+        .await
+        .unwrap();
+    let moved = [
+        ("charter/lab.yaml".to_owned(), None),
+        (
+            "charter/other.yaml".to_owned(),
+            Some(b"kind: Charter\n".to_vec()),
+        ),
+    ];
+    host.push_to_change(&opened, moved.into()).await.unwrap();
+    let status = host.change(&opened).await.unwrap();
+    assert_eq!(status.paths, ["charter/le café.yaml", "charter/other.yaml"]);
+    assert_eq!(status.moved_from, ["charter/lab.yaml"]);
+}
+
+/// A file that moved is under its new path, and where it was is beside that:
+/// both folders are touched. A file with nothing in common is another one.
+#[tokio::test]
+async fn a_change_tells_where_the_files_that_moved_were() {
+    let text = |n: usize| "a line of the file\n".repeat(n).into_bytes();
+    let (notes, helper) = ("workloads/a/notes", "workloads/b/helper");
+    for (from, to) in [(notes, helper), (helper, notes)] {
+        let dir = TempDir::new().unwrap();
+        let file = |folder: &str| format!("{folder}/workload.yaml");
+        let record = Files::from([(file(from), Some(text(20)))]);
+        let host = LocalHost::create(
+            dir.path(),
+            &record,
+            "tenir[bot]",
+            identity(),
+            Box::new(|input| {
+                assert_eq!(input.paths.len(), 1, "{:?}", input.paths);
+                Gate::Pending
+            }),
+        )
+        .unwrap();
+        let mut moves = change("moves", &file(to));
+        moves.files = Files::from([(file(from), None), (file(to), Some(text(19)))]);
+        let opened = host.open_change(moves).await.unwrap();
+        let status = host.change(&opened).await.unwrap();
+        assert_eq!(status.paths, [file(to)]);
+        assert_eq!(status.moved_from, [file(from)]);
+        assert_eq!(
+            status.folders().into_iter().collect::<Vec<_>>(),
+            [notes, helper]
+        );
+        // Only the new one makes it a change of a workload's.
+        let under = |path: &str| tenir_record::RecordPath::parse(path).unwrap();
+        assert_eq!(host.open_changes(&under(&file(to))).await.unwrap().len(), 1);
+        assert!(
+            host.open_changes(&under(&file(from)))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+/// Who posted a comment is known once somebody else edited it.
+#[tokio::test]
+async fn an_edited_comment_says_who_posted_it() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let opened = host.open_change(change("notes", "x.yaml")).await.unwrap();
+    host.comment(&opened, "Tenir says this.").await.unwrap();
+    let edits = [
+        ("mallory", Some("tenir[bot]")),
+        ("bob", Some("tenir[bot]")),
+        ("tenir[bot]", None),
+    ];
+    for (editor, posted_by) in edits {
+        host.edit_comment_as(&opened, 0, editor, "Said again.")
+            .unwrap();
+        let comment = host.comments(&opened).await.unwrap().remove(0);
+        assert_eq!(comment.author, editor);
+        assert_eq!(comment.posted_by.as_deref(), posted_by);
+        assert_eq!(comment.is_edited_of("Tenir[bot]"), posted_by.is_some());
+    }
+}
+
+/// A draft is committed only while the branch is at the head that it was
+/// checked on.
+#[tokio::test]
+async fn a_push_on_a_head_that_moved_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let host = host(&dir);
+    let opened = host.open_change(change("notes", "x.yaml")).await.unwrap();
+    let read = host.change(&opened).await.unwrap().head;
+    let files = |text: &str| Files::from([("y.yaml".to_owned(), Some(text.into()))]);
+    host.push_to_change_as(&opened, files("bob"), "bob")
+        .unwrap();
+    let head = host.change(&opened).await.unwrap().head;
+    let refused = host.push_to_change_on(&opened, files("alice"), "alice", &read);
+    let why = refused.unwrap_err().to_string();
+    assert!(
+        why.starts_with("pull request #1 changed while it was being accepted"),
+        "{why}"
+    );
+    assert_eq!(host.change(&opened).await.unwrap().head, head);
+    host.push_to_change_on(&opened, files("alice"), "alice", &head)
+        .unwrap();
+    assert_ne!(host.change(&opened).await.unwrap().head, head);
+}

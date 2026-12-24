@@ -1,7 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! `system/`: each component's pack rendered with its parameters, with the
+//! `system/` and `serving/`: each component's pack rendered with its
+//! parameters into the tree that the pack names, with the
 //! pack's own patches and the local patches applied, and the engine's marks
 //! added.
 
@@ -12,7 +13,7 @@ use minijinja::{AutoEscape, Environment, UndefinedBehavior};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tenir_record::Name;
-use tenir_record::layout::{RecordPath, RelPath, Tree};
+use tenir_record::layout::{RecordPath, RelPath};
 use tenir_record::model::PlacedModel;
 use tenir_record::patch::{LocalPatch, PatchOp};
 use tenir_record::platform::{Component, Parameter, Phase, Platform};
@@ -23,6 +24,7 @@ use super::model_door::models_namespace;
 use super::waiting::Waiting;
 use super::{Generated, Marks, RenderError, patch, yaml};
 use crate::model::{Action, Pack, PlatformCheck, Shape, Step};
+use crate::needs::{KSERVE, MODEL_DOOR};
 use crate::{Index, mirror};
 
 /// The waves of one level of needs: a pack's needs apply before it.
@@ -40,12 +42,15 @@ struct File {
     kept: Option<Vec<u8>>,
 }
 
-/// What the templates take from the charter.
+/// What the templates take from the charter and the rest of the record.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Charted {
     /// The Secrets that hold the crews' webhook addresses, as the charter
-    /// names them: the only Secrets the keeper reads.
+    /// names them. The keeper reads these, the one below, and no other.
     pub webhooks: Vec<String>,
+    /// The Secret with the token for the models whose files ask for a
+    /// sign-in, when the charter names one.
+    pub checkpoints_secret: Option<String>,
     /// Whether the charter puts Tenir in Slack, so that its Slack process
     /// and its agent run.
     pub slack: bool,
@@ -61,6 +66,8 @@ pub(super) struct Charted {
     /// The charter's `registry`, whose Secrets the keeper and its service
     /// accounts name. Without it, the Secrets of `mustReuse.registry`.
     pub registry: Option<tenir_record::charter::Registry>,
+    /// Whether the GitOps engine applies `serving/`.
+    pub serving: bool,
 }
 
 impl Charted {
@@ -121,14 +128,26 @@ pub(super) fn render(
             ));
             continue;
         };
+        let its_patches = || {
+            patches.iter().enumerate().filter_map(|(i, (_, local))| {
+                let target = local.target()?;
+                (target.component == component.name.as_str()).then_some(i)
+            })
+        };
         if let Some(files) = waiting.get(&component.name) {
             generated.files.extend(files.clone());
             // Its patches are in its committed bytes.
-            matched.extend(patches.iter().enumerate().filter_map(|(i, (_, local))| {
-                let target = local.target()?;
-                (target.component == component.name.as_str()).then_some(i)
-            }));
+            matched.extend(its_patches());
             continue;
+        }
+        if pack.leaves_first(component) {
+            // Its patches have no object left to change.
+            matched.extend(its_patches());
+            // It has no file to render, whatever its version is: a release
+            // that pins another ends its removal all the same.
+            if component.version != pack.pin.version() {
+                continue;
+            }
         }
         let mut files = match component_files(
             &env, cluster, component, pack, registry, charted, &on, packs, committed,
@@ -302,7 +321,7 @@ fn component_files(
             let path = match RelPath::new(format!("{}/{name}", component.name)) {
                 Ok(file) => RecordPath::Generated {
                     cluster: cluster.clone(),
-                    tree: Tree::System,
+                    tree: pack.tree.into(),
                     file,
                 },
                 Err(reason) => {
@@ -328,22 +347,19 @@ fn component_files(
                 }
                 continue;
             }
-            let Some(text) = packs.file(pack.name.as_str(), &source) else {
+            let read = if source.starts_with("upstream/") {
+                packs.upstream(pack.name.as_str(), &source).cloned()
+            } else {
+                packs.file(pack.name.as_str(), &source).map(|text| {
+                    let text = env.render_named_str(&source_path, text, context.clone());
+                    yaml::documents(&text.map_err(|e| e.to_string())?)
+                })
+            };
+            let Some(read) = read else {
                 errors.push(RenderError::new(source_path, "is missing"));
                 continue;
             };
-            let text = if source.starts_with("upstream/") {
-                text.to_owned()
-            } else {
-                match env.render_named_str(&source_path, text, context.clone()) {
-                    Ok(text) => text,
-                    Err(e) => {
-                        errors.push(RenderError::new(source_path, e.to_string()));
-                        continue;
-                    }
-                }
-            };
-            let mut objects = match yaml::documents(&text) {
+            let mut objects = match read {
                 Ok(objects) => objects,
                 Err(message) => {
                     errors.push(RenderError::new(source_path, message));
@@ -474,7 +490,7 @@ fn rerun_files(cluster: &Name, component: &Component, pack: &Pack) -> BTreeSet<R
             let file = RelPath::new(format!("{}/{name}", component.name)).ok()?;
             Some(RecordPath::Generated {
                 cluster: cluster.clone(),
-                tree: Tree::System,
+                tree: pack.tree.into(),
                 file,
             })
         })
@@ -539,6 +555,11 @@ pub(crate) fn rendering_version<'c>(component: &'c Component, pack: &Pack) -> &'
 pub(super) struct OnPlatform<'a> {
     /// The packs of the components whose install is done (`installed`).
     installed: Vec<&'a str>,
+    /// Whether the cluster can serve a model ([`serves_models`]).
+    serves_models: bool,
+    /// Whether it can, and has no task and no agent placed, so that nothing
+    /// is rendered for `tenir-apps`.
+    models_alone: bool,
     /// The packs of every component on the platform, installed or not.
     packs: BTreeSet<&'a str>,
     /// While the cluster is empty or its first build is under way: the
@@ -567,7 +588,11 @@ impl<'a> OnPlatform<'a> {
             .flat_map(|pack| pack.defines.iter().cloned())
             .collect();
         Self {
-            installed: installed(platform),
+            installed: installed(platform, packs),
+            serves_models: serves_models(platform, packs),
+            models_alone: serves_models(platform, packs)
+                && platform.workloads.is_empty()
+                && platform.agents.is_empty(),
             packs: on,
             building: platform.build.is_some() || tenir_charter::build::empty(Some(platform)),
             defined,
@@ -601,7 +626,7 @@ impl<'a> OnPlatform<'a> {
 }
 
 /// Where Tenir runs: its component's `namespace`, or its pack's own.
-fn keeper_namespace<'a>(platform: &'a Platform, packs: &'a Index) -> &'a str {
+pub(super) fn keeper_namespace<'a>(platform: &'a Platform, packs: &'a Index) -> &'a str {
     let written = platform
         .components
         .iter()
@@ -640,8 +665,9 @@ fn defined_kind(object: &Map<String, Value>) -> String {
 /// The packs of the platform's components whose install is done, for a
 /// template whose objects need what such a component provides, such as the
 /// keeper's certificate from Agent Substrate. A component that an upgrade or
-/// a removal moves is installed until it leaves the platform.
-fn installed(platform: &Platform) -> Vec<&str> {
+/// a removal moves is installed until it leaves the platform, or until its
+/// removal has taken its files.
+fn installed<'a>(platform: &'a Platform, packs: &Index) -> Vec<&'a str> {
     platform
         .components
         .iter()
@@ -649,9 +675,25 @@ fn installed(platform: &Platform) -> Vec<&str> {
             c.change
                 .as_ref()
                 .is_none_or(|change| change.phase != Phase::Install)
+                && !packs
+                    .get(c.pack.as_str())
+                    .is_some_and(|pack| pack.leaves_first(c))
         })
         .map(|c| c.pack.as_str())
         .collect()
+}
+
+/// Whether the platform can hold a model, so that Argo CD has the models'
+/// project and application and the keeper may read their kinds. Tenir's own
+/// KServe says so once it is installed. A KServe that the cluster had is no
+/// component, so there the door in front of models says it, from its install
+/// on: the check of that install reads what the application brings.
+fn serves_models(platform: &Platform, packs: &Index) -> bool {
+    installed(platform, packs).contains(&KSERVE)
+        || platform
+            .components
+            .iter()
+            .any(|c| c.pack.as_str() == MODEL_DOOR)
 }
 
 /// The release that `other`'s upgrades last rolled pods for: the version it
@@ -879,7 +921,8 @@ impl PinnedImage {
 /// steps up to the one under way. During an upgrade, every install step: the
 /// pack knows only its own version, so every file is at the target. During
 /// a removal, the install steps and the removal's steps up to the one under
-/// way, so that a removal Job still has its account.
+/// way, so that a removal Job still has its account; or that phase's alone,
+/// for a component whose files go first (`Pack::leaves_first`).
 /// The steps whose templates a component renders, numbered for their sync
 /// waves, and the templates an upgrade keeps as committed.
 type StepsAndKept<'p> = (Vec<(u32, &'p Step)>, BTreeSet<String>);
@@ -932,7 +975,11 @@ fn steps<'p>(component: &Component, pack: &'p Pack) -> Result<StepsAndKept<'p>, 
             (all, keep)
         }
         Phase::Remove => {
-            let mut all = install;
+            let mut all = if pack.leaves_first(component) {
+                Vec::new()
+            } else {
+                install
+            };
             all.extend(numbered(&steps[..=end], pack.steps.install.len()));
             (all, BTreeSet::new())
         }
@@ -1082,10 +1129,13 @@ fn context(
         "images": images,
         "params": params,
         "installed": on.installed,
+        "servesModels": on.serves_models,
+        "modelsAlone": on.models_alone,
         "building": on.building,
         "keeperNamespace": on.keeper,
         "models": on.models(),
         "webhooks": charted.webhooks,
+        "checkpointsSecret": charted.checkpoints_secret,
         "slack": charted.slack,
         "console": charted.console.as_ref().map(|c| json!({
             "address": c.address.origin(),
@@ -1111,6 +1161,7 @@ fn context(
             "stopGrace": super::model_door::STOP_GRACE_SECONDS,
         },
         "registry": charted.registry(),
+        "serving": charted.serving,
     }))
 }
 

@@ -35,6 +35,8 @@ decisions/<id>.yaml                               questions, opened by Tenir and
 changelog/<cluster>/<entry>.yaml                  every change Tenir made, with its evidence
 platform/<cluster>/platform.yaml                  what Tenir assembled: components, versions, placed workloads
 platform/<cluster>/system/                        generated: shared components, applied with cluster-wide rights
+platform/<cluster>/serving/                       generated: what models run on, only where a platform serves them
+platform/<cluster>/models/                        generated: each model's own objects, namespaced only
 platform/<cluster>/apps/                          generated: each workload's own objects, namespaced only
 platform/<cluster>/ax/                            generated: AX's objects, which the keeper applies
 platform/<cluster>/patches/                       local patches that ops approved
@@ -145,7 +147,9 @@ Every change has a **class**. The charter's `authority` table gives each class o
 | `allocation` | More than the team's share | `ask` |
 | `team` | A team's first workload on the cluster, which brings its namespace, quota and access | `ask` |
 
-One more class has no row: `workload-new-version`, which covers declaring a workload and changing its image, schedule, finish time or reach. It is always its team's to accept, whatever the charter says. A valid charter names every other class.
+One more class has no row: `workload-new-version`, which covers declaring a workload and changing its image, schedule, finish time or reach. It is always its team's to accept, whatever the charter says. A valid charter names every class of the table.
+
+Two more classes are for models: `model-climb`, for a better way to run a model that serves, inside its team's GPUs, once it is proven, and `model-expose`, for a model that callers outside the cluster may reach. This release serves no model yet, so nothing uses them and `tenir init` does not write them. A charter may name them, and [an earlier release then cannot read it](guides/upgrading.md#a-charter-that-names-anything-for-models). Without them, Tenir asks.
 
 ## Workloads
 
@@ -352,11 +356,13 @@ A **pack** is what Tenir knows about one component, shipped inside a Tenir relea
 
 One Tenir release carries one set of pins, proven together. To move a cluster to newer components, you move it to a newer Tenir release. [The pack reference](reference/packs.md) describes the format.
 
-The **platform** is what Tenir assembled: `platform.yaml`, and the three trees rendered from it and the charter.
+The **platform** is what Tenir assembled: `platform.yaml`, and the trees rendered from it and the charter.
 
 | Tree | What it holds | Who applies it |
 | --- | --- | --- |
 | `system/` | Shared components, namespaces, quotas and access | The GitOps engine, with cluster-wide rights |
+| `serving/` | cert-manager, KServe, the door in front of models and Prometheus, only where a platform serves models | The GitOps engine, with the kinds and the namespaces of those four only |
+| `models/` | Each model and its route through the door, on the same platforms | The GitOps engine, namespaced objects only |
 | `apps/` | Each workload's task template and CronJob, in its team's runs namespace | The GitOps engine, namespaced objects only |
 | `ax/` | Each workload's AX gateway, and its workspace when it names repositories | The keeper, through AX's API |
 

@@ -13,6 +13,7 @@
 //!     classes:                        # the first class matters most
 //!       - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
 //!       - { name: batch, sheddable: true }
+//!     volumeSize: 160Gi               # left out when Tenir fetches no file of it
 //!     versions:
 //!       - id: fa78ff25
 //!         source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
@@ -24,7 +25,7 @@
 //!         mtp: 1                     # left out when it is off
 //!         replicas: 2
 //!         weight: 100                # out of 100 calls, how many it answers
-//!         phase: serving             # proving, serving or leaving
+//!         phase: serving             # fetching, proving, serving or leaving
 //! ```
 //!
 //! One way of running the model is one version. Its `id` is computed from
@@ -65,6 +66,25 @@ pub const GPU_SHARE: u64 = 92;
 /// it.
 pub const BATCH_TOKENS: u64 = 8_192;
 
+/// What the server's processes pass each other, in MiB, in the memory of a
+/// copy. It is what KServe's preset gives them.
+pub const SHARED_MI: u64 = 1_024;
+/// What a copy keeps of its memory for the engine itself when it has a CPU
+/// tier: 8Gi for the images and sounds it prepared, since vLLM keeps up to
+/// 4Gi in its API server and 4Gi in its engine unless told otherwise
+/// (`mm_processor_cache_gb`), and 4Gi for each process: these two, and with
+/// several GPUs a worker for each. With one, its engine does the work itself.
+/// What a process takes is an estimate, and no run has measured it.
+///
+/// Each process also maps the whole tier, which takes 8 bytes for each 4 KiB
+/// of it.
+///
+/// What the server reads of the model's files is no part of it: the kernel
+/// takes that memory back when the tier fills it.
+const ENGINE_MI: u64 = 16 * 1_024;
+const WORKER_MI: u64 = 4 * 1_024;
+const MAPPED: u64 = 512;
+
 /// How many characters the id of a version has.
 pub const ID_LEN: usize = 8;
 
@@ -95,6 +115,22 @@ pub fn team_problem(team: &Name) -> Option<String> {
     })
 }
 
+/// The end of the name of each claim that Tenir makes for a model's files.
+const CHECKPOINTS: &str = "-checkpoints";
+
+/// The claim that holds a model's checkpoints, in the namespace of its
+/// team's models.
+pub fn checkpoints_claim(model: &Name) -> String {
+    format!("{model}{CHECKPOINTS}")
+}
+
+/// The model whose [`checkpoints_claim`] the source names, whether or not
+/// there is such a model: Tenir makes that claim when one comes.
+pub fn claimed_from(source: &ModelSource) -> Option<Name> {
+    let model = Name::new(source.claim()?.strip_suffix(CHECKPOINTS)?).ok()?;
+    name_problems(&model).is_empty().then_some(model)
+}
+
 /// The most versions of one model at once: the one that serves, and one that
 /// is proving or leaving.
 pub const VERSIONS_MAX: usize = 2;
@@ -117,6 +153,14 @@ pub struct PlacedModel {
     /// The classes of its calls and what each is promised, as they were
     /// accepted, in the order of their priority.
     pub classes: Vec<PlacedClass>,
+    /// The size of the volume that Tenir fetches the model's files into, as
+    /// the charter's GPUs gave it when the model came. A volume never gets
+    /// smaller, so it stays whatever becomes of the charter, and a version
+    /// that comes may raise it. Left out when Tenir fetches no file of the
+    /// model: the charter names no `checkpoints.storageClass`, or the files
+    /// are in a volume already. Tenir writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_size: Option<Quantity>,
     /// The versions that run: one, or two while one takes over from the
     /// other.
     pub versions: Vec<ModelVersion>,
@@ -217,6 +261,9 @@ impl KvCache {
 )]
 #[serde(rename_all = "lowercase")]
 pub enum ModelPhase {
+    /// Its files are fetched into the volume of its model. It holds no GPU
+    /// yet, and answers no caller.
+    Fetching,
     /// It runs to be measured, and answers no caller.
     Proving,
     /// It answers the model's callers.
@@ -225,13 +272,36 @@ pub enum ModelPhase {
     Leaving,
 }
 
+impl ModelPhase {
+    /// Whether the version is still to show that it can take over: its files
+    /// are fetched, or it is measured. It answers no caller either way.
+    pub fn on_trial(self) -> bool {
+        match self {
+            ModelPhase::Fetching | ModelPhase::Proving => true,
+            ModelPhase::Serving | ModelPhase::Leaving => false,
+        }
+    }
+
+    /// The word that the file holds.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelPhase::Fetching => "fetching",
+            ModelPhase::Proving => "proving",
+            ModelPhase::Serving => "serving",
+            ModelPhase::Leaving => "leaving",
+        }
+    }
+}
+
 impl PlacedModel {
     /// The entry for `accepted`, the file of `workload`, with the versions
-    /// that run.
+    /// that run and the size of the volume of their files, which
+    /// `Charter::volume_size` gives for a model that comes.
     pub fn of(
         workload: &WorkloadRef,
         accepted: &Workload,
         versions: Vec<ModelVersion>,
+        volume_size: Option<Quantity>,
     ) -> Result<Self, String> {
         let model = accepted
             .model
@@ -246,6 +316,7 @@ impl PlacedModel {
                 .ok_or_else(|| format!("{workload} has no model.name"))?,
             callers: model.callers.clone(),
             classes: classes_of(model),
+            volume_size,
             versions,
         })
     }
@@ -256,9 +327,9 @@ impl PlacedModel {
     /// in their order, which is their priority.
     ///
     /// The source is held when a version that stays has it, and no version
-    /// that is being proven has another: while a new one is proven, the one
-    /// that serves still has the old source. So a file that is put back while
-    /// its change is proven differs until that version is gone.
+    /// that is fetched or proven has another: while a new one is on trial, the
+    /// one that serves still has the old source. So a file that is put back
+    /// while its change is on trial differs until that version is gone.
     ///
     /// An empty answer is not yet "equal". The GPUs that the file allows and
     /// the lengths of its shapes are in no entry: whoever judges a placement
@@ -276,7 +347,7 @@ impl PlacedModel {
             && self
                 .versions
                 .iter()
-                .all(|v| v.phase != ModelPhase::Proving || accepted_source(v));
+                .all(|v| !v.phase.on_trial() || accepted_source(v));
         [
             ("model.source", !held),
             ("model.name", Some(&self.served_name) != model.name.as_ref()),
@@ -286,6 +357,36 @@ impl PlacedModel {
         .into_iter()
         .filter_map(|(field, differs)| differs.then_some(field))
         .collect()
+    }
+
+    /// What is wrong with the size of the volume, as far as the entry alone
+    /// can say.
+    fn volume_size_problem(&self) -> Option<&'static str> {
+        match &self.volume_size {
+            Some(size) if size.millis() == 0 => {
+                Some("must be more than zero: leave it out when there is no volume")
+            }
+            Some(_) if self.versions.iter().all(|v| v.source.is_a_volume()) => Some(
+                "must be left out: the files of every version are in a volume already, and Tenir makes none",
+            ),
+            None if self
+                .versions
+                .iter()
+                .any(|v| v.phase == ModelPhase::Fetching) =>
+            {
+                Some(
+                    "must be there while a version is fetching: its files go into a volume of this size",
+                )
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the files of a version come from elsewhere than a volume, so
+    /// that a charter that starts or stops keeping files in volumes would
+    /// take them from under it.
+    pub fn has_files_to_keep(&self) -> bool {
+        self.versions.iter().any(|v| !v.source.is_a_volume())
     }
 
     /// The model by team and name.
@@ -343,6 +444,9 @@ impl PlacedModel {
             }
             version.validate(errors, &field);
         }
+        if let Some(why) = self.volume_size_problem() {
+            errors.push(format!("{field}.volumeSize"), why);
+        }
         let total: u64 = self.versions.iter().map(|v| u64::from(v.weight)).sum();
         let serves = self.versions.iter().any(|v| v.phase == ModelPhase::Serving);
         if serves && total != 100 {
@@ -357,7 +461,7 @@ impl PlacedModel {
             && self
                 .versions
                 .iter()
-                .any(|v| v.phase != ModelPhase::Proving && v.weight > 0)
+                .any(|v| !v.phase.on_trial() && v.weight > 0)
         {
             errors.push(
                 format!("{field}.versions"),
@@ -416,6 +520,47 @@ impl ModelVersion {
             .collect()
     }
 
+    /// The size of the CPU tier in MiB, when there is one.
+    pub fn cpu_tier_mi(&self) -> Option<u64> {
+        let tier = self.cpu_tier.as_ref()?;
+        Some(u64::try_from(tier.millis().div_ceil(1000 << 20)).unwrap_or(u64::MAX))
+    }
+
+    /// The processes beside the engine that hold a part of the model.
+    fn workers(&self) -> u64 {
+        match self.gpu.count {
+            1 => 0,
+            gpus => gpus.into(),
+        }
+    }
+
+    /// What one copy keeps of its memory beside a CPU tier, in MiB, but for
+    /// what grows with the tier.
+    pub fn engine_mi(&self) -> u64 {
+        SHARED_MI + ENGINE_MI + WORKER_MI * self.workers()
+    }
+
+    /// The largest CPU tier for a copy that has `memory_mi` in all, in MiB
+    /// and in whole Gi, as people write it. The tier's pages count towards the
+    /// container's memory, and the server takes them all when it starts.
+    pub fn cpu_tier_most_mi(&self, memory_mi: u64) -> u64 {
+        let left = u128::from(memory_mi.saturating_sub(self.engine_mi()));
+        // The engine and each worker map it. The API server does not.
+        let most = left * u128::from(MAPPED) / u128::from(MAPPED + 1 + self.workers());
+        u64::try_from(most).unwrap_or(u64::MAX) / 1_024 * 1_024
+    }
+
+    /// The least memory for each GPU, in MiB and in whole Gi, that leaves the
+    /// version's CPU tier its room: the other side of
+    /// [`Self::cpu_tier_most_mi`]. None without a tier.
+    pub fn memory_per_gpu_least_mi(&self) -> Option<u64> {
+        let tier = u128::from(self.cpu_tier_mi()?).next_multiple_of(1_024);
+        let mapped = tier * u128::from(MAPPED + 1 + self.workers());
+        let copy = mapped.div_ceil(MAPPED.into()) + u128::from(self.engine_mi());
+        let each = copy.div_ceil(self.gpu.count.max(1).into());
+        Some(u64::try_from(each.next_multiple_of(1_024)).unwrap_or(u64::MAX))
+    }
+
     fn validate(&self, errors: &mut Errors, field: &str) {
         let id = self.computed_id();
         if self.id != id {
@@ -448,19 +593,29 @@ impl ModelVersion {
             );
         }
         match self.phase {
-            ModelPhase::Proving if self.weight > 0 => errors.push(
+            ModelPhase::Fetching | ModelPhase::Proving if self.weight > 0 => errors.push(
                 format!("{field}.weight"),
-                "must be 0 while the version is proving: it answers no caller yet",
+                format!(
+                    "must be 0 while the version is {}: it answers no caller yet",
+                    self.phase.as_str()
+                ),
             ),
-            ModelPhase::Proving | ModelPhase::Serving if self.replicas == 0 => errors.push(
-                format!("{field}.replicas"),
-                "must be at least 1: only a version that is leaving has none",
-            ),
+            ModelPhase::Fetching | ModelPhase::Proving | ModelPhase::Serving
+                if self.replicas == 0 =>
+            {
+                errors.push(
+                    format!("{field}.replicas"),
+                    "must be at least 1: only a version that is leaving has none",
+                )
+            }
             ModelPhase::Leaving if self.replicas == 0 && self.weight > 0 => errors.push(
                 format!("{field}.weight"),
                 "must be 0 once no copy of the version runs",
             ),
-            _ => {}
+            ModelPhase::Fetching
+            | ModelPhase::Proving
+            | ModelPhase::Serving
+            | ModelPhase::Leaving => {}
         }
     }
 }
@@ -526,10 +681,11 @@ mod tests {
             change(&mut other);
             assert!(ids.insert(other.computed_id()), "{other:?}");
         }
-        let kept: [fn(&mut ModelVersion); 3] = [
+        let kept: [fn(&mut ModelVersion); 4] = [
             |v| v.replicas = 4,
             |v| v.weight = 100,
             |v| v.phase = ModelPhase::Serving,
+            |v| v.phase = ModelPhase::Fetching,
         ];
         for change in kept {
             let mut same = first.clone();
@@ -548,6 +704,61 @@ mod tests {
             .computed_id()
         };
         assert_eq!(with("60Gi"), with("61440Mi"));
+    }
+
+    /// The least memory is the least that the largest tier allows, for one
+    /// GPU and for several.
+    #[test]
+    fn the_least_memory_is_what_the_tier_needs() {
+        let with = |tier: &str, count: u32| {
+            let mut version = version();
+            version.cpu_tier = Some(Quantity::parse(tier).unwrap());
+            version.gpu.count = count;
+            version
+        };
+        for tier in ["1Mi", "1Gi", "60Gi", "61000Mi", "60G", "512Gi", "3Ti"] {
+            for count in [1, 2, 3, 8] {
+                let version = with(tier, count);
+                let least = version.memory_per_gpu_least_mi().unwrap();
+                let holds = |each: u64| {
+                    version.cpu_tier_mi().unwrap()
+                        <= version.cpu_tier_most_mi(each * u64::from(count))
+                };
+                assert!(holds(least), "{tier} on {count}: {least}");
+                assert!(!holds(least - 1_024), "{tier} on {count}: {least}");
+            }
+        }
+        assert_eq!(with("60Gi", 1).memory_per_gpu_least_mi(), Some(78 * 1_024));
+        assert_eq!(version().memory_per_gpu_least_mi(), None);
+        // One that no node could hold is counted, and does not wrap.
+        let absurd = with("9000000Pi", 8).memory_per_gpu_least_mi().unwrap();
+        assert!(absurd > 1 << 40, "{absurd}");
+    }
+
+    /// Only a claim that Tenir would make for a model is one of its own.
+    #[test]
+    fn a_source_names_a_claim_that_tenir_makes() {
+        let from = |source: &str| {
+            claimed_from(&ModelSource::parse(source).unwrap()).map(|m| m.to_string())
+        };
+        let answers = Name::new("answers").unwrap();
+        let own = format!("pvc://{}", checkpoints_claim(&answers));
+        assert_eq!(from(&own).as_deref(), Some("answers"));
+        let folder = format!("{own}/9c925d64d727");
+        assert_eq!(from(&folder).as_deref(), Some("answers"));
+        for other in [
+            "pvc://acme-models/answers-checkpoints",
+            "pvc://checkpoints/qwen",
+            "pvc://answers-checkpoints-2/qwen",
+            // No model has such a name, so Tenir makes no such claim.
+            "pvc://acme.answers-checkpoints/qwen",
+            "pvc://3-checkpoints/qwen",
+            "pvc://a-name-that-is-longer-than-thirty-checkpoints/qwen",
+            "s3://answers-checkpoints/qwen",
+            "hf://acme/answers-checkpoints",
+        ] {
+            assert_eq!(from(other), None, "{other}");
+        }
     }
 
     /// Eight hex digits can look like a number, such as `12345678` or
@@ -569,6 +780,14 @@ mod tests {
     fn the_words_of_a_setting_are_the_ones_the_file_holds() {
         for router in [Router::Blind, Router::CacheAware, Router::Precise] {
             assert_eq!(serde_json::to_value(router).unwrap(), router.as_str());
+        }
+        for phase in [
+            ModelPhase::Fetching,
+            ModelPhase::Proving,
+            ModelPhase::Serving,
+            ModelPhase::Leaving,
+        ] {
+            assert_eq!(serde_json::to_value(phase).unwrap(), phase.as_str());
         }
         assert_eq!(
             serde_json::to_value(KvCache::Fp8).unwrap(),

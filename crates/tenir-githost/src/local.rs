@@ -16,11 +16,11 @@ use tenir_record::values::Timestamp;
 
 use crate::repo::{Identity, Workdir, run};
 use crate::{
-    Brought, ChangeRef, ChangeStatus, Comment, Error, Files, Gate, GitHost, NewChange, Revision,
-    State, is_under,
+    Brought, ChangeRef, ChangeStatus, Changed, Comment, Error, Files, Gate, GitHost, NewChange,
+    Revision, State, is_under,
 };
 
-const MAIN: &str = "main";
+pub const MAIN: &str = "main";
 
 /// What the gate sees of a change.
 pub struct GateInput<'a> {
@@ -105,15 +105,37 @@ pub struct LocalHost {
     unread: Mutex<std::collections::BTreeSet<u64>>,
     /// How many times the comments of each pull request were read.
     comments_read: Mutex<BTreeMap<u64, usize>>,
+    /// What a pull request's status says when the gate fails it, in place of
+    /// the gate's report.
+    title: Option<String>,
 }
 
 /// A pull request as the gate sees it now.
 struct Seen {
     base: Revision,
     head: Revision,
-    paths: Vec<String>,
+    changed: Changed,
     author: String,
     pushers: Vec<String>,
+}
+
+/// What a pull request of `head` into `base` changes.
+pub fn changed(repository: &Path, base: &str, head: &str) -> Result<Changed, Error> {
+    let range = format!("{base}...{head}");
+    let diff = run(repository, &["diff", "--name-status", "-M", "-z", &range])?;
+    let mut changed = Changed::default();
+    let mut parts = diff.split('\0');
+    while let (Some(how), Some(path)) = (parts.next(), parts.next()) {
+        if how.starts_with('R')
+            && let Some(now) = parts.next()
+        {
+            changed.moved_from.push(path.to_owned());
+            changed.paths.push(now.to_owned());
+        } else {
+            changed.paths.push(path.to_owned());
+        }
+    }
+    Ok(changed)
 }
 
 impl LocalHost {
@@ -129,6 +151,9 @@ impl LocalHost {
         let bare = root.join("record.git");
         std::fs::create_dir_all(&bare)?;
         run(&bare, &["init", "-q", "--bare", "--initial-branch", MAIN])?;
+        // A push starts a clean-up in the background, which moves objects while
+        // a clone of the same folder reads them.
+        run(&bare, &["config", "receive.autogc", "false"])?;
         let seed = root.join("seed");
         std::fs::create_dir_all(&seed)?;
         run(&seed, &["init", "-q", "--initial-branch", MAIN])?;
@@ -166,6 +191,7 @@ impl LocalHost {
             refuses: Mutex::new(std::collections::BTreeSet::new()),
             unread: Mutex::new(std::collections::BTreeSet::new()),
             comments_read: Mutex::new(BTreeMap::new()),
+            title: None,
         })
     }
 
@@ -176,6 +202,15 @@ impl LocalHost {
     #[must_use]
     pub fn judging_on_runs(mut self) -> Self {
         self.on_runs = true;
+        self
+    }
+
+    /// The same host, where a status says `title` of every change that the
+    /// gate fails, as GitHub says the title of the check. The gate's report
+    /// is what [`GitHost::gate_report`] reads.
+    #[must_use]
+    pub fn failing_as(mut self, title: &str) -> Self {
+        self.title = Some(title.to_owned());
         self
     }
 
@@ -344,8 +379,36 @@ impl LocalHost {
         files: Files,
         login: &str,
     ) -> Result<(), Error> {
+        self.push(change, files, login, None)
+    }
+
+    /// The same, only while the branch is still at `head`: otherwise it
+    /// commits nothing, and says that the pull request changed.
+    pub fn push_to_change_on(
+        &self,
+        change: &ChangeRef,
+        files: Files,
+        login: &str,
+        head: &Revision,
+    ) -> Result<(), Error> {
+        self.push(change, files, login, Some(head))
+    }
+
+    fn push(
+        &self,
+        change: &ChangeRef,
+        files: Files,
+        login: &str,
+        on: Option<&Revision>,
+    ) -> Result<(), Error> {
         let _held = self.lock.lock().expect("the lock");
         let mut pull = self.load(change.number)?;
+        if let Some(on) = on
+            && self.revision(&pull.branch)? != *on
+        {
+            let at = format!("pull request #{}", change.number);
+            return Err(Error::Host(crate::drafted::head_moved_words(&at)));
+        }
         self.work.fetch()?;
         self.work.checkout(&pull.branch)?;
         // A push that changes nothing is not made: on GitHub it would run
@@ -402,10 +465,7 @@ impl LocalHost {
     pub fn comment_as(&self, change: &ChangeRef, author: &str, body: &str) -> Result<(), Error> {
         let _held = self.lock.lock().expect("the lock");
         let mut pull = self.load(change.number)?;
-        pull.comments.push(Comment {
-            author: author.to_owned(),
-            body: body.to_owned(),
-        });
+        pull.comments.push(Comment::new(author, body));
         self.save(&pull)
     }
 
@@ -429,6 +489,9 @@ impl LocalHost {
                 change.number
             ))
         })?;
+        let posted_by = comment.posted_by.take();
+        let posted_by = posted_by.unwrap_or_else(|| comment.author.clone());
+        comment.posted_by = Some(posted_by).filter(|by| by != editor);
         comment.author = editor.to_owned();
         comment.body = body.to_owned();
         self.save(&pull)
@@ -469,11 +532,7 @@ impl LocalHost {
             (Err(_), Some(head)) if pull.state != State::Open => head.clone(),
             (head, _) => head?,
         };
-        let diff = run(
-            &self.bare,
-            &["diff", "--name-only", &format!("{}...{}", base.0, head.0)],
-        )?;
-        let paths: Vec<String> = diff.lines().map(str::to_owned).collect();
+        let changed = changed(&self.bare, &base.0, &head.0)?;
         let author = if pull.author.is_empty() {
             self.actor.clone()
         } else {
@@ -488,7 +547,7 @@ impl LocalHost {
         Ok(Seen {
             base,
             head,
-            paths,
+            changed,
             author,
             pushers,
         })
@@ -502,7 +561,7 @@ impl LocalHost {
             actor: &seen.author,
             pushers: &seen.pushers,
             approvals: &pull.approvals,
-            paths: &seen.paths,
+            paths: &seen.changed.paths,
         })
     }
 
@@ -516,15 +575,25 @@ impl LocalHost {
         Ok(())
     }
 
-    fn status(&self, pull: &Pull) -> Result<ChangeStatus, Error> {
-        let seen = self.seen(pull)?;
-        let gate = match pull.state {
+    /// What the gate says of a pull request now.
+    fn verdict(&self, pull: &Pull, seen: &Seen) -> Gate {
+        match pull.state {
             State::Open if self.on_runs => match &pull.verdict {
                 Some((judged, gate)) if *judged == seen.head => gate.clone(),
                 _ => Gate::Pending,
             },
-            State::Open => self.judge(pull, &seen),
+            State::Open => self.judge(pull, seen),
             State::Merged | State::Closed => Gate::Pending,
+        }
+    }
+
+    fn status(&self, pull: &Pull) -> Result<ChangeStatus, Error> {
+        let seen = self.seen(pull)?;
+        let gate = match (self.verdict(pull, &seen), &self.title) {
+            (Gate::Failed { .. }, Some(title)) => Gate::Failed {
+                summary: title.clone(),
+            },
+            (gate, _) => gate,
         };
         Ok(ChangeStatus {
             change: ChangeRef {
@@ -538,7 +607,8 @@ impl LocalHost {
             base: pull.base.clone().unwrap_or_default(),
             gate,
             approvals: pull.approvals.clone(),
-            paths: seen.paths,
+            paths: seen.changed.paths,
+            moved_from: seen.changed.moved_from,
             merged_at: pull.merged_at,
         })
     }
@@ -578,7 +648,9 @@ impl GitHost for LocalHost {
         self.work.commit(&change.files, &change.title)?;
         self.work.push_replacing(&pull.branch, head)?;
         pull.title = change.title;
-        pull.body = change.body;
+        if !change.body.is_empty() {
+            pull.body = change.body;
+        }
         pull.approvals.clear();
         pull.pushed_by(&self.actor);
         self.pushed(&mut pull)?;
@@ -612,6 +684,15 @@ impl GitHost for LocalHost {
         let _held = self.lock.lock().expect("the lock");
         let pull = self.load(change.number)?;
         self.status(&pull)
+    }
+
+    async fn gate_report(&self, change: &ChangeStatus) -> Result<Option<String>, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let pull = self.load(change.change.number)?;
+        Ok(match self.verdict(&pull, &self.seen(&pull)?) {
+            Gate::Failed { summary } => Some(summary),
+            Gate::Pending | Gate::Passed => None,
+        })
     }
 
     async fn find_change(&self, branch: &str) -> Result<Option<ChangeStatus>, Error> {
@@ -765,10 +846,7 @@ impl GitHost for LocalHost {
         }
         let _held = self.lock.lock().expect("the lock");
         let mut pull = self.load(change.number)?;
-        pull.comments.push(Comment {
-            author: self.actor.clone(),
-            body: body.to_owned(),
-        });
+        pull.comments.push(Comment::new(&self.actor, body));
         self.save(&pull)
     }
 

@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use super::in_memory::InMemory;
 use super::*;
 
+mod declared;
+
 const GIB: u64 = 1 << 30;
 
 /// A fixture as its hub serves it: every file is listed, and only those
@@ -299,11 +301,11 @@ async fn a_repository_that_is_not_there_may_be_private() {
     let gone = InMemory::new("x/y", "c0").failing(SourceError::NoRepository);
     assert_eq!(
         refused(&gone).await.to_string(),
-        "Hugging Face shows Tenir no model `x/y`: either it does not exist, or it is private and Tenir has no token to see it with; check the name, and if it is private, ask ops to give Tenir a token that can read it, in the Secret that the charter names as `checkpoints.readSecret`"
+        "Hugging Face shows Tenir no model `x/y`: either it does not exist, or it is private and Tenir has no token to see it with; correct `model.source` in this pull request, or, if it is right and the model is private, ask ops to give Tenir a token that can read it, in the Secret that the charter names as `checkpoints.readSecret`"
     );
     assert_eq!(
         refused(&gone.with_credential()).await.to_string(),
-        "Hugging Face shows Tenir no model `x/y`: either it does not exist, or it is private and Tenir's token cannot see it; check the name, and if it is private, ask ops to give Tenir the token of an account that can"
+        "Hugging Face shows Tenir no model `x/y`: either it does not exist, or it is private and Tenir's token cannot see it; correct `model.source` in this pull request, or, if it is right and the model is private, ask ops to give Tenir the token of an account that can"
     );
 }
 
@@ -750,7 +752,7 @@ impl Source for Silent {
     async fn files(&self, _: &str) -> Result<Vec<File>, SourceError> {
         std::future::pending().await
     }
-    async fn read(&self, _: &str, _: &str, _: u64) -> Result<Vec<u8>, SourceError> {
+    async fn read(&self, _: &str, _: &File, _: u64) -> Result<Vec<u8>, SourceError> {
         std::future::pending().await
     }
     async fn range(&self, _: &str, _: &str, _: u64, _: u64) -> Result<Vec<u8>, SourceError> {

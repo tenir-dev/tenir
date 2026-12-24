@@ -10,8 +10,9 @@ use tenir_githost::NewChange;
 use tenir_record::agent::Caller;
 use tenir_record::charter::{Charter, WorkloadType};
 use tenir_record::decision::{Answer, Crew, Decision};
+use tenir_record::model::{NAME_MAX as MODEL_NAME_MAX, name_problems, team_problem};
 use tenir_record::parse::from_yaml;
-use tenir_record::values::{Login, Timestamp, WorkloadRef};
+use tenir_record::values::{Login, ModelSource, Timestamp, WorkloadRef};
 use tenir_record::workload::{Completeness, Workload};
 use tenir_record::{Name, Snapshot};
 
@@ -141,6 +142,155 @@ pub fn agent_declaration(
             Some(text.into_bytes()),
         )]
         .into(),
+    })
+}
+
+/// What `tenir declare --model` declares: where the model is, whose it is,
+/// and what only its team can say of it, as far as they say it there.
+#[derive(Debug, Clone)]
+pub struct DeclaredModel {
+    /// Where the model is, as `hf://owner/model` with a revision or none.
+    pub source: ModelSource,
+    pub team: Name,
+    pub name: Name,
+    pub callers: Vec<Caller>,
+    /// The classes of its calls, as the workload file has them under
+    /// `traffic:`.
+    pub traffic: Option<String>,
+}
+
+/// What a source that Tenir cannot read is told, by the command and on a
+/// pull request alike.
+pub const ONLY_HUGGING_FACE: &str = "a model can come only from Hugging Face today: put it there, private if it has to be, and write it as `hf://owner/model`";
+
+/// Whether Tenir can read what a model at `source` needs.
+pub fn is_readable(source: &ModelSource) -> bool {
+    source.as_str().starts_with("hf://")
+}
+
+/// The workload's name from the model's: the part after the owner, in small
+/// letters, cut between two words where it is too long for a model's name.
+pub fn name_of_model(source: &ModelSource) -> anyhow::Result<Name> {
+    let whole = source.as_str();
+    let path = whole.split_once("://").map_or(whole, |(_, path)| path);
+    let path = path.split(':').next().unwrap_or(path);
+    let last = path.rsplit('/').next().unwrap_or(path);
+    let words: String = last
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let words: Vec<&str> = words.split('-').filter(|w| !w.is_empty()).collect();
+    let mut name = if last.starts_with(|c: char| c.is_ascii_digit()) {
+        "model".to_owned()
+    } else {
+        String::new()
+    };
+    for word in words {
+        let hyphen = usize::from(!name.is_empty());
+        if name.len() + hyphen + word.len() > MODEL_NAME_MAX {
+            if name.is_empty() {
+                name.extend(word.chars().take(MODEL_NAME_MAX));
+            }
+            break;
+        }
+        if hyphen == 1 {
+            name.push('-');
+        }
+        name.push_str(word);
+    }
+    Name::new(name.clone()).map_err(|e| anyhow!("{name:?} from {whole}: {e}; give --name"))
+}
+
+/// Declare a model: what the team points at and what only they can say of
+/// it, and nothing Tenir reads from its files.
+pub fn declare_model(
+    record: &Snapshot,
+    login: &Login,
+    model: &DeclaredModel,
+) -> anyhow::Result<NewChange> {
+    let (team, name) = (&model.team, &model.name);
+    may(
+        charter(record)?,
+        &Crew::Team(team.clone()),
+        login,
+        &format!("declare {team}/{name}"),
+    )?;
+    model_declaration(model)
+}
+
+/// The declaration of a model, as `tenir declare --model --dry-run` shows
+/// it.
+pub fn model_declaration(model: &DeclaredModel) -> anyhow::Result<NewChange> {
+    let DeclaredModel {
+        source, team, name, ..
+    } = model;
+    if !is_readable(source) {
+        bail!("{source}: {ONLY_HUGGING_FACE}");
+    }
+    if let Some(why) = name_problems(name).first() {
+        bail!("the name {name} {why}; give another with --name");
+    }
+    if let Some(why) = team_problem(team) {
+        bail!("the team's name {team} {why}");
+    }
+    let mut text = format!(
+        "# Declared with tenir declare. Tenir reads the model's files and posts the rest of this file in its card.\nkind: Workload\nversion: v1alpha1\ntype: model\nteam: {team}\nmodel:\n  source: {source}\n"
+    );
+    if !model.callers.is_empty() {
+        let listed: Vec<String> = model.callers.iter().map(|c| format!("\"{c}\"")).collect();
+        text.push_str(&format!("serve:\n  callers: [{}]\n", listed.join(", ")));
+    }
+    // The file is read without its classes first, so that what is wrong
+    // after that is wrong in the classes.
+    parsed_workload(&text).map_err(|why| anyhow!("the workload file would not read: {why}"))?;
+    if let Some(traffic) = &model.traffic {
+        text.push_str("traffic:\n");
+        for line in traffic.lines() {
+            if !line.trim().is_empty() {
+                text.push_str("  ");
+                text.push_str(line.trim_end());
+            }
+            text.push('\n');
+        }
+        let read = parsed_workload(&text).map_err(|why| {
+            let whole = traffic
+                .lines()
+                .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+                .is_some_and(|l| l.trim_end() == "traffic:");
+            if whole {
+                anyhow!("the traffic file holds what comes under `traffic:` in the workload file: leave that line out, and start with a class, such as `chat:`")
+            } else {
+                anyhow!("the traffic file would not read: {why}")
+            }
+        })?;
+        if read.model.is_none_or(|m| m.traffic.is_empty()) {
+            bail!("the traffic file has no class of calls: start with one, such as `chat:`");
+        }
+    }
+    Ok(NewChange {
+        branch: format!("declare/{team}/{name}"),
+        title: format!("Declare {team}/{name}"),
+        body: format!(
+            "Declared with `tenir declare --model` from `{source}`. Tenir reads the model's files, without a GPU, and posts its card here with the rest of the workload file, which `tenir accept` commits in your name. What only you can say, it asks for here first."
+        ),
+        files: [(
+            format!("workloads/{team}/{name}/workload.yaml"),
+            Some(text.into_bytes()),
+        )]
+        .into(),
+    })
+}
+
+fn parsed_workload(text: &str) -> Result<Workload, String> {
+    from_yaml(text).map_err(|errors| {
+        let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        lines.join("; ")
     })
 }
 

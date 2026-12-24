@@ -156,6 +156,22 @@ const PROVIDER_LINE: &str = "# imageCredentialProvider: { config: /etc/kubelet/c
 /// database volume replace.
 const VOLUME_LINE: &str = "# databaseVolume: { size: 100Gi, storageClass: standard-rwo }\n";
 
+/// The last class of the charter template that every release knows, and the
+/// two of models after it.
+const LAST_CLASS: &str = "  team: ask\n";
+const MODEL_CLASSES: &str = "  model-climb: alone\n  model-expose: ask\n";
+
+/// The charter template, with the two classes of models where this build
+/// serves them. A release before those classes cannot read a charter that
+/// names them, so a charter gets them only once they do something.
+fn charter_template(models: bool) -> String {
+    if models {
+        CHARTER.replacen(LAST_CLASS, &format!("{LAST_CLASS}{MODEL_CLASSES}"), 1)
+    } else {
+        CHARTER.to_owned()
+    }
+}
+
 /// The files `init` writes, by path, filled in for these arguments, the
 /// charter's snapshot bucket, the nodes' image credential provider and the
 /// database volume.
@@ -293,9 +309,10 @@ pub fn files_with_report(
             )
             .replace("__TENIR_VERSION__", env!("CARGO_PKG_VERSION"))
     };
+    let template = fill(&charter_template(tenir_charter::models::SERVED));
     let charter = match report {
-        Some((text, name)) => from_preflight(&fill(CHARTER), text, name)?,
-        None => fill(CHARTER),
+        Some((text, name)) => from_preflight(&template, text, name)?,
+        None => template,
     };
     Ok(vec![
         (format!("charter/{cluster}.yaml"), charter),
@@ -555,5 +572,33 @@ fn exists(path: &Path) -> anyhow::Result<bool> {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e).with_context(|| format!("looking at {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tenir_record::charter::{Authority, AuthorityClass, Charter};
+
+    use super::*;
+
+    /// 0.9.0 cannot read a charter with a class it does not know.
+    #[test]
+    fn a_charter_names_the_classes_of_models_only_where_models_are_served() {
+        let classes = |models: bool| {
+            let text = charter_template(models)
+                .replace("__CLUSTER__", "lab")
+                .replace("__BOT__", "tenir[bot]")
+                .replace("__OPS__", "avery");
+            let charter: Charter = serde_saphyr::from_str(&text).expect("a charter");
+            [AuthorityClass::ModelClimb, AuthorityClass::ModelExpose]
+                .map(|class| charter.authority.get(&class).copied())
+        };
+        assert_eq!(classes(false), [None, None]);
+        assert_eq!(
+            classes(true),
+            [Some(Authority::Alone), Some(Authority::Ask)]
+        );
+        let written = CHARTER.contains("model-climb");
+        assert!(!written, "the template of every build names neither");
     }
 }

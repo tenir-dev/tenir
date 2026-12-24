@@ -24,11 +24,13 @@ fn copy_images(args: &[&str]) -> Output {
 /// them with `sed`, but those of the packs that only models need.
 fn pinned_in_the_packs() -> BTreeSet<String> {
     let packs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs");
+    let index = tenir_packs::Index::load(&packs).expect("the index");
+    let only_models = tenir_packs::needs::only_for_models(&index);
     let mut found = BTreeSet::new();
     for entry in std::fs::read_dir(&packs).expect("the packs") {
         let entry = entry.expect("an entry");
         let name = entry.file_name();
-        if tenir_packs::index::MODELS.contains(&name.to_str().expect("a name")) {
+        if only_models.contains(&name.to_str().expect("a name")) {
             continue;
         }
         let file = entry.path().join("pack.yaml");
@@ -83,6 +85,27 @@ fn the_list_is_every_image_the_packs_pin_and_tenir_s_own_last() {
             "{from} goes to {to}"
         );
     }
+}
+
+/// This release serves no model yet, so a charter changes nothing in the
+/// list; one that cannot be read is an error, never an empty list.
+#[test]
+fn a_charter_without_models_copies_the_same_images() {
+    let charter = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/records/trees/lab/charter/lab.yaml");
+    let charter = charter.to_str().expect("a path");
+    let to = ["--to", "localhost:5001/acme", "--list"];
+    let without = copy_images(&to);
+    let with = copy_images(&[&to[..], &["--charter", charter]].concat());
+    assert!(
+        with.status.success(),
+        "{}",
+        String::from_utf8_lossy(&with.stderr)
+    );
+    assert_eq!(with.stdout, without.stdout);
+    let missing = copy_images(&[&to[..], &["--charter", "charter/none.yaml"]].concat());
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
 }
 
 #[test]

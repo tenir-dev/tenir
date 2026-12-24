@@ -61,9 +61,20 @@ spec:
   source:
     repoURL: {{ params.recordRepository | tojson }}
     targetRevision: {{ params.revision | tojson }}
+{%- if modelsAlone %}
+    # Without a task or an agent the record has no apps/, and Argo CD cannot
+    # compare an application whose path is missing. So the path is the
+    # cluster's directory, which is always there, and only what is under apps/
+    # counts.
+    path: platform/{{ cluster }}
+    directory:
+      recurse: true
+      include: apps/**
+{%- else %}
     path: platform/{{ cluster }}/apps
     directory:
       recurse: true
+{%- endif %}
   destination:
     server: https://kubernetes.default.svc
     namespace: tenir-runs-default
@@ -71,13 +82,67 @@ spec:
     automated:
       prune: true
       selfHeal: true
+{%- if modelsAlone %}
+      # The last task leaves nothing to apply. Without this, Argo CD refuses
+      # to prune everything, and what it had applied would stay.
+      allowEmpty: true
+{%- endif %}
     syncOptions:
       - ApplyOutOfSyncOnly=true
 ---
-{%- if "kserve" in installed %}
+{%- if serving %}
+{#- What only models need is apart from tenir-system, so that one of them that
+    is unhealthy, or that Argo CD cannot apply, holds up no step of another
+    component. It comes with the first of them, and it has no finalizer: it
+    leaves the record once a removal has ended, when Argo CD has deleted what it
+    applied, but for the custom resource definitions, which it does not track,
+    and what is marked `Prune=false`, as cert-manager's namespace is. Its
+    destination is a namespace that its project admits, since Argo CD refuses
+    an application with any other, though every object names its own. It starts
+    at the record's branch, and the keeper pins it at its next tick, as it does
+    the others: until then it applies what is on the branch, judged or not,
+    within what its project admits. #}
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: tenir-serving
+  namespace: {{ params.namespace }}
+spec:
+  project: tenir-serving
+  source:
+    repoURL: {{ params.recordRepository | tojson }}
+    targetRevision: {{ params.revision | tojson }}
+    # The last removal leaves no serving/, and Argo CD cannot compare an
+    # application whose path is missing. So the path is the cluster's
+    # directory, which is always there, and only what is under serving/ counts.
+    path: platform/{{ cluster }}
+    directory:
+      recurse: true
+      include: serving/**
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: tenir-models
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+      # The last removal leaves nothing to apply. Without this, Argo CD refuses
+      # to prune everything.
+      allowEmpty: true
+{%- if building %}
+    {#- As for tenir-system: a retry would apply what comes after a Job that
+        failed, such as KServe's presets after the wait for its webhook. #}
+    retry:
+      limit: 0
+{%- endif %}
+    syncOptions:
+      - ApplyOutOfSyncOnly=true
+---
+{%- endif %}
+{%- if servesModels %}
 {#- The models' application is apart from tenir-apps, so that a model that is
     slow to start holds up no task. As the project does, it comes and goes with
-    KServe. It has no finalizer, so what it applied stays when it goes. It
+    what serves models. It has no finalizer, so what it applied stays when it goes. It
     starts at the record's branch, and the keeper pins it at its next tick, as
     it does the others: until then it applies what is on the branch, judged or
     not, within what its project admits. #}
@@ -129,7 +194,7 @@ metadata:
 rules:
   - apiGroups: [argoproj.io]
     resources: [applications]
-    resourceNames: [tenir-system, tenir-apps{% if "kserve" in installed %}, tenir-models{% endif %}]
+    resourceNames: [tenir-system, tenir-apps{% if serving %}, tenir-serving{% endif %}{% if servesModels %}, tenir-models{% endif %}]
     verbs: [patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

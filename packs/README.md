@@ -15,7 +15,7 @@ A pack is everything Tenir knows about one component it installs and keeps: the 
 | [`prometheus`](prometheus/) | [Prometheus](https://github.com/prometheus/prometheus), when the cluster has none, for the numbers that models are judged by. |
 | [`tenir`](tenir/) | Tenir itself: the keeper, its namespace, its rights and the engine. |
 
-`cert-manager`, `kserve`, `model-door` and `prometheus` are for models, which no charter can allow yet: nothing installs them.
+`cert-manager`, `kserve`, `model-door` and `prometheus` are for models. This release serves none yet and no charter can allow one, so nothing installs them.
 
 Packs ship inside the `tenir` binary, so a release and its pins are one thing. Files copied from upstream live under each pack's `upstream/` and `proto/` folders with upstream's licence, as [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md) lists.
 

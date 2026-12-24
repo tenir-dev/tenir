@@ -31,7 +31,7 @@ use tenir_record::{ChangeClass, Decision, Id, Name, Snapshot, UndoKind, Version}
 use crate::branch::{self, Branch};
 use crate::checks::waits::{Cure, StepWait};
 use crate::execute::{self, Checker, Transition};
-use crate::plan::{self, Planned};
+use crate::plan::{self, Part, Planned};
 use crate::state::BuildWaits;
 use crate::{Error, Keeper, RecordSource, Status, changelog, now, past, self_update};
 
@@ -64,7 +64,7 @@ pub(crate) struct Passed {
 
 /// An object's reference as the GitOps engine names it, from its
 /// `apiVersion`: the group before the slash, none for the core group.
-fn object_ref(object: &tenir_packs::render::StepObject) -> ObjectRef {
+pub(crate) fn object_ref(object: &tenir_packs::render::StepObject) -> ObjectRef {
     let group = object
         .api_version
         .rsplit_once('/')
@@ -141,7 +141,10 @@ where
             p.components
                 .retain(|c| !BOOTSTRAP.contains(&c.pack.as_str()));
         }
-        let plan = plan::plan(&bare, &self.cluster, &self.packs, &self.inputs_now());
+        // What only models need is never in the build: a build is one change
+        // that ends or goes back whole, and tasks and agents wait for no
+        // models' pack. It comes after it, each pack as a change of its own.
+        let plan = self.part(Part::Platform, &bare);
         let installs: Vec<Planned> = plan
             .components
             .into_iter()

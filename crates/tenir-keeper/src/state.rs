@@ -597,6 +597,9 @@ pub struct OpenWorkload {
     pub drafted: bool,
     /// Why Tenir's draft waits, when it could not read the image.
     pub waits: Option<String>,
+    /// What Tenir says where it has no card of the files as they are: why a
+    /// model cannot be served, or what the pull request waits for.
+    pub said: Option<String>,
     /// The rows of that card, as Tenir posted them.
     pub card: Vec<CardLine>,
     /// Whether it declares an agent, whose draft has no trial run.
@@ -1059,6 +1062,8 @@ pub fn workload_views(
                         "Tenir has not drafted it yet in #{}, and tries again: {why}",
                         o.change
                     )
+                } else if let Some(said) = &o.said {
+                    said.clone()
                 } else if o.drafted && o.agent {
                     format!(
                         "Tenir drafted the agent in #{}, from its image, with no trial run: it waits for its team to accept the draft, and Tenir places it once accepted",
@@ -1074,7 +1079,12 @@ pub fn workload_views(
                 } else {
                     format!("Tenir is drafting it in #{}", o.change)
                 },
-                card: o.card.clone(),
+                // A card from before what is said now is of other files.
+                card: if o.said.is_some() {
+                    Vec::new()
+                } else {
+                    o.card.clone()
+                },
                 change: Some(o.change),
                 decisions: decisions(&o.workload),
             },
@@ -1096,12 +1106,18 @@ pub fn workload_views(
                 .filter(|a| a.trial.is_none())
                 .map(|a| a.workload.clone())
         }))
+        .chain(
+            platform
+                .into_iter()
+                .flat_map(|p| p.models.iter().map(|m| m.workload())),
+        )
         .filter(|w| ours(w) && !views.contains_key(w))
         .collect();
     gone.sort();
     gone.dedup();
     for w in gone {
-        let because = if placed(&w).is_some() {
+        let model = |p: &tenir_record::Platform| p.models.iter().any(|m| m.workload() == w);
+        let because = if placed(&w).is_some() || platform.is_some_and(model) {
             format!("its file is gone from the record: Tenir is taking it off {cluster}")
         } else if agent_on(&w).is_some() {
             format!(
@@ -1259,6 +1275,38 @@ pub fn rename_agent_waits(
         }
     }
     name_agent_waits(views, said);
+}
+
+/// Says on each model's view where it is, in a build that serves models:
+/// what the keeper last found of it, in `said`, as long as the record has it
+/// where it was then, and otherwise what the record alone tells.
+pub(crate) fn name_models(
+    views: &mut [WorkloadView],
+    record: &tenir_record::Snapshot,
+    cluster: &tenir_record::Name,
+    said: &std::collections::BTreeMap<tenir_record::values::WorkloadRef, crate::model::place::Said>,
+) {
+    use tenir_record::workload::Completeness;
+    for view in views {
+        let Ok(w) = tenir_record::values::WorkloadRef::parse(&view.workload) else {
+            continue;
+        };
+        let Some(by_record) = crate::model::place::by_the_record(record, cluster, &w) else {
+            continue;
+        };
+        if let Some(dir) = record.workloads.get(&w) {
+            let complete = dir.workload.completeness(dir.scenarios.len());
+            view.state = if complete == Completeness::Declared {
+                WorkloadState::Proposed
+            } else {
+                WorkloadState::Unmet
+            };
+        }
+        view.because = match said.get(&w) {
+            Some(said) if said.by_record == by_record => said.words.clone(),
+            _ => by_record,
+        };
+    }
 }
 
 /// The platform's components, with the reasons they are there.

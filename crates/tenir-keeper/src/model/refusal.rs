@@ -108,7 +108,7 @@ impl Refusal {
 }
 
 /// `n` with a comma between its thousands.
-fn grouped(n: u64) -> String {
+pub(super) fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut text = String::new();
     for (i, digit) in digits.chars().enumerate() {
@@ -126,7 +126,7 @@ fn gib(tenths: u128) -> String {
 }
 
 /// What is needed, rounded up, so that it never reads as less than it is.
-fn needed(bytes: u64) -> String {
+pub(super) fn needed(bytes: u64) -> String {
     gib((u128::from(bytes) * 10).div_ceil(1 << 30))
 }
 
@@ -185,7 +185,7 @@ impl fmt::Display for Refusal {
                 };
                 write!(
                     f,
-                    "Hugging Face shows Tenir no model {}: either it does not exist, or it is private {cannot}; check the name, and if it is private, ask ops to give Tenir {ask}",
+                    "Hugging Face shows Tenir no model {}: either it does not exist, or it is private {cannot}; correct `model.source` in this pull request, or, if it is right and the model is private, ask ops to give Tenir {ask}",
                     shown(model)
                 )
             }

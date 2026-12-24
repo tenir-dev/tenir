@@ -95,7 +95,7 @@ impl GitOpsEngine for FailsAtAccessPolicy {
                 })
                 .cloned()
                 .collect(),
-            finished: false,
+            ..ObjectsApplied::default()
         })
     }
 }
@@ -339,6 +339,7 @@ fn inputs() -> Inputs {
         registry_endpoints: Vec::new(),
         registry_read: false,
         issuer: Default::default(),
+        for_models: None,
     }
 }
 

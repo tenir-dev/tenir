@@ -29,7 +29,9 @@ pub mod engine_jobs;
 pub mod evidence;
 pub mod execute;
 pub mod expiry;
+pub mod for_models;
 pub mod images;
+pub mod in_turn;
 pub mod issuer;
 mod leftover;
 pub mod look;
@@ -62,9 +64,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::ax_sync::{AxSync, Synced};
 
-use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine};
+use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, ObjectRef};
 use tenir_githost::{ChangeStatus, Gate, GitHost, Revision};
-use tenir_packs::model::{Action, Step};
+use tenir_packs::model::{Action, PackTree, Step};
+use tenir_packs::render::{ArgoCd, render_with, step_objects};
 use tenir_packs::{Index, Pack};
 use tenir_record::changelog::{ChangelogEntry, CheckRecord, CheckResult, Outcome, StepResult};
 use tenir_record::charter::WorkloadType;
@@ -74,7 +77,7 @@ use tenir_record::{Id, Name, RecordError, RecordPath, Snapshot, Version};
 
 use crate::adopt::Found;
 use crate::execute::{Checker, Transition};
-use crate::plan::{Inputs, Planned, PlannedStep};
+use crate::plan::{Inputs, Part, Planned, PlannedStep};
 pub use state::{Report, Shared, Status};
 
 /// Where the keeper reads the record at a revision.
@@ -239,6 +242,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// The GitOps engine's application for `models/`, which only a platform
     /// that can serve a model has.
     pub models: AppRef,
+    /// The GitOps engine's application for `serving/`, which only a platform
+    /// with what models run on has.
+    pub serving_app: AppRef,
     /// How long a step's objects have, from the merge of the step's pull
     /// request, to be applied synced and healthy: past it, the step fails
     /// its checks. A step that waited for ops' approval has all of it once
@@ -388,6 +394,16 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// without it, as in tests that do not look, the planner takes
     /// `inputs.issuer`.
     pub issuers: Option<Arc<dyn issuer::ReadIssuer>>,
+    /// Where the keeper reads what the cluster has of what models run on,
+    /// at each tick that may plan it. Without it the plan holds none of it,
+    /// as in a build that serves no model.
+    pub for_models: Option<Arc<dyn for_models::ReadForModels>>,
+    /// What those reads found.
+    for_models_kept: Mutex<for_models::Kept>,
+    /// When this keeper last had no eyes for the change of a models' pack.
+    models_turn: Mutex<for_models::Turn>,
+    /// No change for models merges in this tick.
+    models_held: std::sync::atomic::AtomicBool,
     /// What the reads of the issuer found: the last issuer read, kept while
     /// a later read fails.
     issuer_kept: Mutex<issuer::Kept>,
@@ -440,6 +456,10 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// What declared agents' trials need of the platform, from this tick's
     /// drafting (`trying`).
     trying: Mutex<trying::Trying>,
+    /// The models that teams declare.
+    pub declared: model::Declared,
+    /// The models that the record accepts, on their way to their callers.
+    pub placing: model::fetching::Placing,
 }
 
 /// A draft that waits for its image to be read.
@@ -484,6 +504,10 @@ impl<H, S> Keeper<H, S> {
                 namespace: "argocd".into(),
                 name: "tenir-models".into(),
             },
+            serving_app: AppRef {
+                namespace: "argocd".into(),
+                name: "tenir-serving".into(),
+            },
             apply_within: APPLY_WITHIN,
             router_within: ROUTER_WITHIN,
             router_since: Mutex::new(BTreeMap::new()),
@@ -519,6 +543,7 @@ impl<H, S> Keeper<H, S> {
                 registry_endpoints: Vec::new(),
                 registry_read: false,
                 issuer: Default::default(),
+                for_models: None,
             },
             ax: None,
             ax_synced: Mutex::new(None),
@@ -543,6 +568,10 @@ impl<H, S> Keeper<H, S> {
             releases: None,
             images: None,
             issuers: None,
+            for_models: None,
+            for_models_kept: Mutex::new(for_models::Kept::default()),
+            models_turn: Mutex::new(for_models::Turn::default()),
+            models_held: std::sync::atomic::AtomicBool::new(false),
             issuer_kept: Mutex::new(issuer::Kept::default()),
             issuer_within: ISSUER_WAIT,
             asked: Mutex::new(BTreeMap::new()),
@@ -559,6 +588,8 @@ impl<H, S> Keeper<H, S> {
             on_main: Mutex::new(BTreeMap::new()),
             declines: Mutex::new(BTreeMap::new()),
             trying: Mutex::new(trying::Trying::default()),
+            declared: model::Declared::default(),
+            placing: model::fetching::Placing::default(),
         }
     }
 }
@@ -634,6 +665,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             app: self.app,
             apps: self.apps,
             models: self.models,
+            serving_app: self.serving_app,
             apply_within: self.apply_within,
             router_within: self.router_within,
             router_since: self.router_since,
@@ -682,6 +714,10 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             releases: self.releases,
             images: self.images,
             issuers: self.issuers,
+            for_models: self.for_models,
+            for_models_kept: self.for_models_kept,
+            models_turn: self.models_turn,
+            models_held: self.models_held,
             issuer_kept: self.issuer_kept,
             issuer_within: self.issuer_within,
             asked: self.asked,
@@ -695,6 +731,8 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             on_main: self.on_main,
             declines: self.declines,
             trying: self.trying,
+            declared: self.declared,
+            placing: self.placing,
             ask_again_for: self.ask_again_for,
             judge_again_after: self.judge_again_after,
             refused: self.refused,
@@ -750,7 +788,47 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
                 .issuer()
                 .unwrap_or_else(|| plan::Issuer::Unread("the keeper has not read it yet".into()));
         }
+        if self.for_models.is_some() {
+            let mut facts = self
+                .for_models_kept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .facts();
+            if let plan::ForModels::Read(seen) | plan::ForModels::Old(seen, _) = &mut facts {
+                seen.unpinned = self.unpinned();
+            }
+            inputs.for_models = Some(facts);
+        }
         inputs
+    }
+
+    /// The same keeper, planning what models run on from what the cluster
+    /// has of it, which it reads at each tick.
+    pub fn with_for_models(mut self, for_models: Arc<dyn for_models::ReadForModels>) -> Self {
+        self.for_models = Some(for_models);
+        self
+    }
+
+    /// Reads again what the cluster has of what models run on, for this
+    /// tick's plan. A read that fails is logged once for each reason.
+    async fn read_for_models(&self) {
+        let Some(for_models) = &self.for_models else {
+            return;
+        };
+        let read = for_models.read().await;
+        let mut kept = self
+            .for_models_kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = kept.failing().map(str::to_owned);
+        kept.take(read);
+        if let Some(why) = kept.failing()
+            && before.as_deref() != Some(why)
+        {
+            eprintln!(
+                "tenir keeper: reading what the cluster has of what models run on failed: {why}; nothing of it is removed until it is read"
+            );
+        }
     }
 
     /// The same keeper, reading the issuer of the cluster's service account
@@ -810,7 +888,9 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             .change
             .branch
             .strip_prefix(&self.branch_prefix)
-            .is_some_and(|entry| entry.starts_with("install-door-"));
+            .is_some_and(|entry| {
+                entry.starts_with("install-door-") || entry.starts_with("install-model-door-")
+            });
         // A wait starts with a read that failed: a keeper that has not read
         // since it started, because the record wants no door, waits for
         // nothing.
@@ -1061,7 +1141,7 @@ where
                 trying.seen_open(status.change.number);
             }
         }
-        for status in open {
+        for status in self.each_by_itself(open, main, charter).await? {
             if charter.bot.matches(&status.author) {
                 continue;
             }
@@ -1073,12 +1153,21 @@ where
             {
                 continue;
             }
+            let record = self.at_head(&status.head).await?;
+            let (head, errors) = &*record;
+            let Some(workload) = model::declared::first_held(&status, head) else {
+                continue;
+            };
             // A card whose draft has no digest was made without reading the
             // image: it is made again.
-            let card = comments
-                .iter()
-                .rev()
-                .find(|c| charter.bot.matches(&c.author) && c.body.contains(draft::DRAFTED));
+            let folder = format!("workloads/{workload}");
+            let file = head.files.get(&format!("{folder}/workload.yaml"));
+            let bot = charter.bot.to_string();
+            let answers = tenir_githost::drafted::Answers {
+                comments: &comments,
+                bot: &bot,
+            };
+            let card = answers.card(&folder, file.map(Vec::as_slice));
             // So is a card made on a main that moved since in what the card
             // reads: what it says may no longer hold, and `tenir accept`
             // waits for the new one.
@@ -1099,19 +1188,6 @@ where
                     }
                 }
             };
-            let Some(workload) = status
-                .paths
-                .iter()
-                .find_map(|p| match RecordPath::parse(p) {
-                    Ok(RecordPath::Workload { team, name }) => {
-                        Some(tenir_record::values::WorkloadRef { team, name })
-                    }
-                    _ => None,
-                })
-            else {
-                continue;
-            };
-            let (head, errors) = self.source.record(&status.head).await?;
             if !errors.is_empty() {
                 continue;
             }
@@ -1135,7 +1211,7 @@ where
             let mut image_changed = false;
             if let Some(before) = carded {
                 if self
-                    .image_changed_since(status.change.number, &before, &head, &workload)
+                    .image_changed_since(status.change.number, &before, head, &workload)
                     .await
                 {
                     again = Some(before);
@@ -1148,7 +1224,7 @@ where
             // card.
             if !image_changed
                 && let Some(before) = &again
-                && !self.unchanged_since(before, &head, &workload).await?
+                && !self.unchanged_since(before, head, &workload).await?
             {
                 continue;
             }
@@ -1259,7 +1335,7 @@ where
                                     found.notes.push(note);
                                 }
                                 self.agent_card(
-                                    main, &head, dir, &workload, &status, charter, found, agent,
+                                    main, head, dir, &workload, &status, charter, found, agent,
                                 )
                                 .await
                             }
@@ -2342,7 +2418,10 @@ where
         step: &str,
         failure: &str,
     ) -> Result<(), Error> {
-        let prefix = format!("platform/{}/system/{}/", self.cluster, component.name);
+        let Some(pack) = self.packs.get(component.pack.as_str()) else {
+            return Ok(());
+        };
+        let prefix = pack.folder(&self.cluster, &component.name);
         let files: Vec<(String, String)> = record
             .files
             .range(prefix.clone()..)
@@ -2914,39 +2993,46 @@ where
             .collect();
         let mut open = Vec::new();
         for status in changes {
-            let Some(workload) = status
-                .paths
-                .iter()
-                .find_map(|p| match RecordPath::parse(p) {
-                    Ok(RecordPath::Workload { team, name }) => {
-                        Some(tenir_record::values::WorkloadRef { team, name })
-                    }
-                    _ => None,
-                })
-            else {
+            if status.folders().is_empty() {
                 continue;
-            };
+            }
             // Tenir's card on the pull request, once it has drafted it.
-            let (card, agent) = match record.charters.get(&self.cluster) {
-                Some(charter) => {
-                    let comments = self.host.comments(&status.change).await.ok();
-                    let card = comments.as_ref().and_then(|comments| {
-                        comments
-                            .iter()
-                            .rev()
-                            .find(|c| {
-                                charter.bot.matches(&c.author) && c.body.contains(draft::DRAFTED)
-                            })
-                            .map(|c| draft::card_lines(&c.body))
-                    });
-                    let agent = comments
-                        .as_ref()
-                        .is_some_and(|c| declare::marked(c, charter, declare::AGENT));
-                    (card, agent)
-                }
-                None => (None, false),
+            let charter = record.charters.get(&self.cluster);
+            let comments = match charter {
+                Some(_) => self.host.comments(&status.change).await.unwrap_or_default(),
+                None => Vec::new(),
             };
-            open.push(state::OpenWorkload {
+            // A model is not drafted from an image, and says so itself, as a
+            // file that does not read does.
+            let (workloads, said) = self.said_of(&status, record, charter, &comments).await;
+            let head = self.at_head(&status.head).await.ok();
+            let file = |folder: &str| {
+                let file = format!("{folder}/workload.yaml");
+                head.as_ref().and_then(|head| head.0.files.get(&file))
+            };
+            let card = charter.and_then(|charter| {
+                let bot = charter.bot.to_string();
+                let answers = tenir_githost::drafted::Answers {
+                    comments: &comments,
+                    bot: &bot,
+                };
+                workloads.iter().find_map(|workload| {
+                    let folder = format!("workloads/{workload}");
+                    let card = answers.card(&folder, file(&folder).map(Vec::as_slice))?;
+                    Some(draft::card_lines(&card.body))
+                })
+            });
+            // The mark is of the pull request, whose file may be of another
+            // type since.
+            let is_agent = |workload: &tenir_record::values::WorkloadRef| {
+                let kind = file(&format!("workloads/{workload}"))
+                    .and_then(|file| tenir_githost::drafted::type_of(file));
+                kind.is_none_or(|kind| kind == WorkloadType::Agent)
+            };
+            let agent = charter
+                .is_some_and(|charter| declare::marked(&comments, charter, declare::AGENT))
+                && workloads.iter().all(is_agent);
+            open.extend(workloads.into_iter().map(|workload| state::OpenWorkload {
                 workload,
                 change: status.change.number,
                 waits: self.unread.lock().ok().and_then(|unread| {
@@ -2956,9 +3042,10 @@ where
                         .map(|u| draft::hold_line(&u.why))
                 }),
                 drafted: card.is_some(),
-                card: card.unwrap_or_default(),
+                said: said.clone(),
+                card: card.clone().unwrap_or_default(),
                 agent,
-            });
+            }));
         }
         let mut runs = match (&self.run_checks, record.platforms.get(&self.cluster)) {
             (Some(checks), Some(platform)) => checks.latest(&platform.workloads).await,
@@ -3010,6 +3097,10 @@ where
         }
         if let Ok(said) = self.agents_said.lock() {
             state::name_agent_waits(&mut workloads, &said);
+        }
+        if self.placing.on.is_some() {
+            let said = self.placing.said();
+            state::name_models(&mut workloads, record, &self.cluster, &said);
         }
         let views = state::Views {
             matters,
@@ -3078,7 +3169,37 @@ where
         }
     }
 
+    /// The platform that the record has, or one with nothing on it.
+    fn platform_of(&self, record: &Snapshot) -> Platform {
+        record
+            .platforms
+            .get(&self.cluster)
+            .cloned()
+            .unwrap_or_else(|| Platform {
+                kind: PlatformKind::Platform,
+                version: Version::V1alpha1,
+                cluster: self.cluster.clone(),
+                release: self_update::this_release(&self.packs),
+                build: None,
+                components: Vec::new(),
+                workloads: Vec::new(),
+                agents: Vec::new(),
+                models: Vec::new(),
+            })
+    }
+
     async fn decide(&self) -> Result<Status, Error> {
+        let mut look = None;
+        let status = Box::pin(self.decide_with(&mut look)).await?;
+        if let Some(look) = look {
+            Box::pin(self.models_wait(look, &status)).await;
+        }
+        Ok(status)
+    }
+
+    /// The tick's one step. `look` is what the models are looked at with
+    /// where it ends before their turn.
+    async fn decide_with(&self, look: &mut Option<in_turn::Look>) -> Result<Status, Error> {
         // What a proof runs against stays as it is while it runs: the keeper
         // only says how it goes.
         if let Some(going_on) = self.proofs.going_on().await {
@@ -3102,10 +3223,15 @@ where
                 errors: errors.iter().map(ToString::to_string).collect(),
             });
         }
-        // The door trusts the issuer the API server names: it is read before
-        // anything is planned, and only where the plan may want a door.
-        if plan::may_want_door(&record, &self.cluster) {
+        // A door trusts the issuer the API server names: it is read before
+        // anything is planned, and only where the plan may want a door. So is
+        // what the cluster has of what models run on.
+        let models = self.for_models.is_some() && plan::may_want_models(&record, &self.cluster);
+        if models || plan::may_want_door(&record, &self.cluster) {
             self.read_issuer().await;
+        }
+        if models {
+            self.read_for_models().await;
         }
         self.observe(&record).await;
         let Some(charter) = record.charters.get(&self.cluster) else {
@@ -3153,15 +3279,19 @@ where
                 *last = Some(synced);
             }
         }
-        let picked =
-            declare::pick_up_from(self.open_now().await?, &self.host, &self.source, charter)
-                .await?;
+        // A model beside other workloads holds them all up: each is answered
+        // once it has a pull request of its own.
+        let alone = self
+            .each_by_itself(self.open_now().await?, &record, charter)
+            .await?;
+        let picked = declare::pick_up_from(alone, &self.host, &self.source, charter).await?;
         if let Ok(mut last) = self.picked_up.lock() {
             last.extend(picked);
         }
         if let Some(trials) = &self.trials {
             self.draft(&record, &head, charter, trials.as_ref()).await?;
         }
+        self.draft_models(&record, &head, charter).await?;
         // Every step of a change rewrites platform.yaml, so Tenir's open
         // changes for the cluster are the ones that touch it.
         let platform_path = RecordPath::Platform {
@@ -3205,7 +3335,12 @@ where
                 kept.push(change);
             }
         }
-        let open = kept;
+        // The change of a models' pack is asked for its answer after
+        // everything else of the platform, and never holds it up.
+        let (for_models, open): (Vec<_>, Vec<_>) = kept
+            .into_iter()
+            .partition(|c| self.of_models(&c.change.branch));
+        *look = self.look(&record, &head, &for_models);
         if let Some(change) = open.first() {
             // A step that restarts the pool's workers merges only while
             // every team's session driver leads. Its pull request stays
@@ -3227,6 +3362,8 @@ where
             // first.
             if self.let_in_behind(change).await? || self.switch_unproven(&record, change).await? {
                 // Closed: this tick goes on as if it were not open.
+            } else if let Some(again) = Box::pin(self.built_again(&record, &head, change)).await? {
+                return Ok(again);
             } else if change.gate == Gate::Passed {
                 let revision = self.host.merge(&change.change).await?;
                 return Ok(Status::Merged {
@@ -3234,7 +3371,15 @@ where
                     revision: revision.0,
                 });
             } else if !self.host.behind(&change.head).await? {
-                return Ok(self.waiting(change.clone()).await);
+                let waits = self.waiting(change.clone()).await;
+                let models = self.models_beside(&record, &head, &open, &for_models, &waits);
+                return Ok(match Box::pin(models).await {
+                    Some(status) => {
+                        *look = None;
+                        status
+                    }
+                    None => waits,
+                });
             } else if let Some(why) = self.door_waits_for_the_issuer(change) {
                 // Its approvals are judged again as any waiting change's.
                 self.waiting(change.clone()).await;
@@ -3247,21 +3392,7 @@ where
                 self.catch_up(Some(change.clone()));
             }
         }
-        let platform = record
-            .platforms
-            .get(&self.cluster)
-            .cloned()
-            .unwrap_or_else(|| Platform {
-                kind: PlatformKind::Platform,
-                version: Version::V1alpha1,
-                cluster: self.cluster.clone(),
-                release: self_update::this_release(&self.packs),
-                build: None,
-                components: Vec::new(),
-                workloads: Vec::new(),
-                agents: Vec::new(),
-                models: Vec::new(),
-            });
+        let platform = self.platform_of(&record);
         // A first build under way is one change: its steps are checked in
         // order, and it ends, done or undone whole, in one pull request.
         if let Some(build) = platform.build.clone() {
@@ -3276,7 +3407,12 @@ where
         // While a decision holds a change back, no pull request of Tenir's
         // is open on the platform: the keeper still checks runs, proves and
         // tells, and changes no platform file.
-        if let Some(component) = platform.components.iter().find(|c| c.change.is_some()) {
+        if let Some(component) = platform
+            .components
+            .iter()
+            .filter(|c| !plan::is_for_models(c.pack.as_str()))
+            .find(|c| c.change.is_some())
+        {
             if !execute::held_back(&record, &self.cluster, component.name.as_str()) {
                 return self
                     .continue_change(&record, &head, &platform, component)
@@ -3306,11 +3442,11 @@ where
         }
         // The settings that the workloads changed come before the changes of
         // components that are built on them.
-        if let Some(status) = self.reconfigure(&record, &platform).await? {
+        if let Some(status) = self.reconfigure(Part::Platform, &record, &platform).await? {
             return self.ways_out(&record, &platform, status).await;
         }
         self.say_recorded_declines(&record).await;
-        let (next, held_by) = self.next_planned(&record);
+        let (next, held_by) = self.next_planned(Part::Platform, &record);
         match next {
             None => {
                 // The record leads to no change of a component now. One that
@@ -3319,7 +3455,15 @@ where
                 if let Some(stale) = self.catching_up()
                     && !self.of_a_component(&stale)
                 {
-                    return Ok(self.waiting(stale).await);
+                    let waits = self.waiting(stale.clone()).await;
+                    let models = self.models_beside(&record, &head, &open, &for_models, &waits);
+                    return Ok(match Box::pin(models).await {
+                        Some(status) => {
+                            *look = None;
+                            status
+                        }
+                        None => waits,
+                    });
                 }
                 let instead = "It leads to no change of a component now.";
                 if let Some(component) = held_by {
@@ -3333,6 +3477,17 @@ where
                     return Ok(status);
                 }
                 self.close_stale(instead).await?;
+                // What only models need moves here. A tick that changed the
+                // record for it ends, as after any change. What waits, for
+                // the gate, for ops or for the cluster, holds nothing else
+                // up: the tick goes on, and says it at its end.
+                // On the heap, since the tick holds enough already.
+                let models = self.models_part(&record, &head, &platform, for_models, &open);
+                let models = Box::pin(models).await;
+                *look = None;
+                if let Some(status) = models.as_ref().filter(|s| for_models::acted(s)) {
+                    return Ok(status.clone());
+                }
                 // A declared agent's draft version is placed for its trial,
                 // or taken off once it is done, before anything is placed.
                 if self.trials.is_some()
@@ -3515,11 +3670,11 @@ where
                 }
                 Ok(placing
                     .or(agent_going)
+                    .or(models)
                     .unwrap_or(Status::Idle { revision: head.0 }))
             }
             Some(planned) => {
-                let copies =
-                    plan::plan(&record, &self.cluster, &self.packs, &self.inputs_now()).copies;
+                let copies = self.part(Part::Platform, &record).copies;
                 let status = self.start(&record, &platform, &planned, &copies).await?;
                 self.ways_out(&record, &platform, status).await
             }
@@ -3542,10 +3697,11 @@ where
     /// whose base main moved is built again on main's head.
     async fn reconfigure(
         &self,
+        part: Part,
         record: &Snapshot,
         platform: &Platform,
     ) -> Result<Option<Status>, Error> {
-        let plan = plan::plan(record, &self.cluster, &self.packs, &self.inputs_now());
+        let plan = self.part(part, record);
         let Some(settings) = plan.settings.first() else {
             return Ok(None);
         };
@@ -3615,7 +3771,7 @@ where
             files,
         };
         match self.closed.branch(&self.host, &branch).await? {
-            Branch::Open(found) if found.gate == Gate::Passed && self.own(record, &found) => {
+            Branch::Open(found) if self.may_merge(record, &found) => {
                 let revision = self.host.merge(&found.change).await?;
                 return Ok(Some(Status::Merged {
                     change: found.change.number,
@@ -3782,12 +3938,20 @@ where
         })
     }
 
-    /// The plan's next change of a component, and when there is none, the
-    /// component that holds one back. A component is built on what it
+    /// The changes of `part` that the plan holds now.
+    fn part(&self, part: Part, record: &Snapshot) -> plan::Plan {
+        plan::part(part, record, &self.cluster, &self.packs, &self.inputs_now())
+    }
+
+    /// The plan's next change of a component of `part`, and when there is
+    /// none, the component that holds one back. A component is built on what it
     /// needs, which the plan puts first: one still to install that waits
     /// for ops holds back what needs it.
-    fn next_planned(&self, record: &Snapshot) -> (Option<Planned>, Option<String>) {
-        let plan = plan::plan(record, &self.cluster, &self.packs, &self.inputs_now());
+    ///
+    /// What only models need waits for the rest of the platform, which is
+    /// what it is built on. The rest never waits for it.
+    fn next_planned(&self, part: Part, record: &Snapshot) -> (Option<Planned>, Option<String>) {
+        let plan = self.part(part, record);
         // A settings change that ops declined, and that the plan still asks,
         // holds every other change of the plan: the components are built on
         // those settings, and a removal waits for the grant it would leave
@@ -3869,17 +4033,18 @@ where
 
     /// Whether `component` is built on `other`: on Argo CD, whose
     /// applications bring every other component's objects to the cluster,
-    /// and on what its pack's pin needs.
+    /// and on what its pack's pin needs. Of what models run on, on what it
+    /// comes after too: a door without KServe serves no model.
     fn needs(&self, component: &Planned, other: &Planned) -> bool {
         let (pack, needed) = (
             component.component.pack.as_str(),
             other.component.pack.as_str(),
         );
         (needed == "argo-cd" && pack != "argo-cd")
-            || self
-                .packs
-                .get(pack)
-                .is_some_and(|p| p.pin.needs.keys().any(|n| n.as_str() == needed))
+            || self.packs.get(pack).is_some_and(|p| {
+                p.pin.needs.keys().any(|n| n.as_str() == needed)
+                    || (plan::is_for_models(pack) && p.after.iter().any(|n| n.as_str() == needed))
+            })
     }
 
     /// What the keeper does while a decision holds the platform back, as
@@ -4119,6 +4284,7 @@ where
             return Ok(open);
         }
         let open = self.host.all_open_changes().await?;
+        self.declared.keep_heads(&open);
         if let Ok(mut read) = self.open_read.lock() {
             *read = Some(open.clone());
         }
@@ -4192,7 +4358,7 @@ where
         // person closed without a merge stays closed.
         match self.closed.branch(&self.host, &change.branch).await? {
             Branch::Open(found) => {
-                if found.gate == Gate::Passed && self.own(record, &found) {
+                if self.may_merge(record, &found) {
                     let revision = self.host.merge(&found.change).await?;
                     return Ok(Status::Merged {
                         change: found.change.number,
@@ -4356,7 +4522,7 @@ where
         let under_way: Vec<&Component> = platform
             .components
             .iter()
-            .filter(|c| c.change.is_some())
+            .filter(|c| c.change.is_some() && !plan::is_for_models(c.pack.as_str()))
             .collect();
         for component in &under_way {
             let change = component.change.as_ref().expect("a change under way");
@@ -4428,7 +4594,7 @@ where
         if !under_way.is_empty() {
             return None;
         }
-        let plan = plan::plan(record, &self.cluster, &self.packs, &self.inputs_now());
+        let plan = self.part(Part::Platform, record);
         if let Some(settings) = plan.settings.first()
             && settings.restarts
         {
@@ -4451,7 +4617,7 @@ where
                 });
             }
         }
-        if let (Some(planned), _) = self.next_planned(record)
+        if let (Some(planned), _) = self.next_planned(Part::Platform, record)
             && self.planned_restarts(&planned)
             && let Some(first) = planned.steps.first()
         {
@@ -5308,14 +5474,14 @@ where
         .await
     }
 
-    /// Opens the first step of `planned`, on `platform`. With `closes`, the
-    /// same pull request closes the change before it, which ended.
-    async fn open_first(
+    /// Opens the first step of `planned`, on `platform`. With `before`, the
+    /// same pull request closes the change before it.
+    pub(crate) async fn open_first(
         &self,
         record: &Snapshot,
         platform: &Platform,
         planned: &Planned,
-        closes: Option<(Id, ChangelogEntry)>,
+        before: Option<Before>,
     ) -> Result<Status, Error> {
         let Some(first) = planned.steps.first() else {
             return Ok(Status::Idle {
@@ -5341,7 +5507,10 @@ where
             paused: false,
             wrapped: BTreeMap::new(),
             switched: false,
-            from: Some(self.host.head().await?.0),
+            from: match before.as_ref().and_then(|b| b.goes_on.as_ref()) {
+                Some(was) => was.from.clone(),
+                None => Some(self.host.head().await?.0),
+            },
             rerun: false,
         };
         let first_action = self.packs.get(component.pack.as_str()).and_then(|pack| {
@@ -5357,17 +5526,18 @@ where
         next.components.push(component);
         let entry = changelog::opened(planned, charter, first, now());
         let title = format!("{}: the {} step", entry.summary, first.id);
-        let mut body = match &closes {
-            Some((_, done)) => format!(
-                "{} is done: every step passed its checks. This pull request records it, and starts the next change.\n\n{}",
-                done.summary,
-                plan_body(planned)
-            ),
-            None => plan_body(planned),
+        let (closes, decision, words) = match before {
+            Some(before) => (Some(before.entry), before.withdraws, before.words),
+            None => (None, None, String::new()),
         };
+        let mut body = format!("{words}{}", plan_body(planned));
         // The issuer the door trusts, when it is not Kubernetes' own or an
         // upgrade changes it.
         if let Some(words) = plan::issuer_words(planned, existing.as_ref()) {
+            body.push_str("\n\n");
+            body.push_str(&words);
+        }
+        if let Some(words) = plan::removal_words(planned) {
             body.push_str("\n\n");
             body.push_str(&words);
         }
@@ -5386,7 +5556,7 @@ where
                 platform: next,
                 entry: (id, entry.clone()),
                 closes,
-                decision: None,
+                decision,
                 branch,
                 title,
                 body,
@@ -5400,8 +5570,8 @@ where
     /// end had merged, so that no pull request only says "done". Nothing
     /// when the end is under way or declined on its own branch, when the
     /// plan has no change to start then, or when the next change would not
-    /// open at its first step: one declined or under way, or a component
-    /// the cluster runs already. Nothing either before an upgrade whose
+    /// open at its first step: one declined or under way, a component the
+    /// cluster runs already, or the one whose change ends here. Nothing either before an upgrade whose
     /// every step undoes by a revert: a failed step takes the cluster's
     /// tree back to the commit the upgrade began from, and that commit
     /// would still have the change before it under way.
@@ -5425,12 +5595,30 @@ where
         after
             .changelog
             .insert((self.cluster.clone(), done.0.clone()), done.1.clone());
-        let (Some(planned), _) = self.next_planned(&after) else {
+        // The rest of the platform has nothing to change where a change for
+        // models ends: no tick reaches it otherwise.
+        let part = if self.of_models(&end) {
+            Part::Models
+        } else {
+            Part::Platform
+        };
+        let (Some(planned), _) = self.next_planned(part, &after) else {
             return Ok(None);
         };
         let Some(first) = planned.steps.first() else {
             return Ok(None);
         };
+        // One component's two changes take two commits: the second begins
+        // from the first one's end, and the gate refuses it before that.
+        let name = planned.component.name.as_str();
+        if record
+            .platforms
+            .get(&self.cluster)
+            .and_then(|p| p.component(name))
+            .is_some_and(|c| c.change.is_some())
+        {
+            return Ok(None);
+        }
         if execute::goes_back_whole(&planned) {
             return Ok(None);
         }
@@ -5451,7 +5639,7 @@ where
         }
         // The end goes alone while the next change waits for its images,
         // and the next tick says which.
-        let copies = plan::plan(&after, &self.cluster, &self.packs, &self.inputs_now()).copies;
+        let copies = self.part(part, &after).copies;
         if self
             .awaiting_images(&after, &planned, &copies)
             .await
@@ -5478,7 +5666,16 @@ where
         ) {
             return Ok(None);
         }
-        self.open_first(record, platform, &planned, Some(done.clone()))
+        let before = Before {
+            entry: done.clone(),
+            withdraws: None,
+            words: format!(
+                "{} is done: every step passed its checks. This pull request records it, and starts the next change.\n\n",
+                done.1.summary
+            ),
+            goes_on: None,
+        };
+        self.open_first(record, platform, &planned, Some(before))
             .await
             .map(Some)
     }
@@ -6182,7 +6379,7 @@ where
                 cluster: self.cluster.clone(),
             }
             .to_string(),
-            format!("{prefix}system/{name}/"),
+            pack.folder(&self.cluster, name),
         ];
         let mut others: Vec<&str> = record
             .files
@@ -6297,6 +6494,57 @@ where
         }
     }
 
+    /// What the GitOps engine says of the application that applies
+    /// `component`, against the commit `head`. The one for `serving/` comes
+    /// with the first component there, so until the engine has made it,
+    /// nothing is applied yet, and the step's time runs.
+    async fn applied_for(&self, component: &Component, head: &Revision) -> Result<Applied, Error> {
+        let serving = self
+            .packs
+            .get(component.pack.as_str())
+            .is_some_and(|pack| pack.tree == PackTree::Serving);
+        let app = if serving {
+            &self.serving_app
+        } else {
+            &self.app
+        };
+        match self.gitops.applied(app, &head.0).await {
+            Err(tenir_cluster::Error::Missing(what)) if serving => Ok(Applied {
+                revision: None,
+                synced: false,
+                healthy: false,
+                message: Some(what),
+            }),
+            applied => applied.map_err(|e| Error::Engine(e.to_string())),
+        }
+    }
+
+    /// The same for a removal of the door in front of models once what it
+    /// brought is gone: its routes are under `models/`, which another
+    /// application applies.
+    async fn removed_for(&self, component: &Component, head: &Revision) -> Result<Applied, Error> {
+        let applied = self.applied_for(component, head).await?;
+        let leaves = component
+            .change
+            .as_ref()
+            .is_some_and(|c| c.phase == Phase::Remove);
+        if !(applied.synced && leaves && component.pack.as_str() == tenir_packs::needs::MODEL_DOOR)
+        {
+            return Ok(applied);
+        }
+        match self.gitops.applied(&self.models, &head.0).await {
+            // Gone with everything it applied, or never there.
+            Err(tenir_cluster::Error::Missing(_)) => Ok(applied),
+            // Only the deletion is waited for: a model that is unhealthy is
+            // none of the door's.
+            Ok(models) => Ok(Applied {
+                healthy: true,
+                ..models
+            }),
+            Err(e) => Err(Error::Engine(e.to_string())),
+        }
+    }
+
     /// The step under way's pull check, where a pod of the step waits to
     /// pull Tenir's image: its record, `Unknown` while a pull Secret answers
     /// the cause and `Failed` for any other. For the Secret, the keeper
@@ -6345,7 +6593,9 @@ where
             return Ok(None);
         };
         let checked = now();
-        if !past(started, self.apply_within, checked) {
+        if !past(started, self.apply_within, checked)
+            || self.models_waited(change.entry.as_str(), checked)
+        {
             return Ok(None);
         }
         let branch = self.try_branch(&change.entry, step, tries);
@@ -6411,6 +6661,109 @@ where
         Ok(said)
     }
 
+    /// Whether `change` is a removal whose files went first, that took too
+    /// long, and that ops leave to the engine: it is waited for, and ops are
+    /// not asked again.
+    fn left_to_the_engine(
+        &self,
+        record: &Snapshot,
+        component: &Component,
+        change: &InChange,
+    ) -> bool {
+        self.packs
+            .get(component.pack.as_str())
+            .is_some_and(|pack| pack.leaves_first(component))
+            && execute::waits_for_the_engine(record, &self.cluster, change)
+    }
+
+    /// Takes back the question about a removal whose files went first, once
+    /// the engine has deleted everything after all: the removal then ends
+    /// by itself.
+    pub(crate) async fn over_meanwhile(
+        &self,
+        record: &Snapshot,
+        head: &Revision,
+        component: &Component,
+    ) -> Result<Option<Status>, Error> {
+        let leaves = self
+            .packs
+            .get(component.pack.as_str())
+            .is_some_and(|pack| pack.leaves_first(component));
+        let over = leaves
+            && self
+                .removed_for(component, head)
+                .await
+                .is_ok_and(|applied| applied.synced);
+        if !over {
+            return Ok(None);
+        }
+        let Some((id, decision)) = execute::holding(record, &self.cluster, &component.name) else {
+            return Ok(None);
+        };
+        let why = format!("the removal of {} is over", component.name);
+        self.withdraw(record, id, decision, why).await
+    }
+
+    /// What is so of the removal of `component`, whose files went first and
+    /// which took too long, in sentences for ops. `why` is what the engine
+    /// says of the application.
+    async fn not_over(
+        &self,
+        record: &Snapshot,
+        head: &Revision,
+        component: &Component,
+        pack: &Pack,
+        why: &str,
+    ) -> Result<String, Error> {
+        // Its own objects are gone, and what is left is another
+        // application's.
+        if self.applied_for(component, head).await?.synced {
+            let found = self
+                .gitops
+                .objects_applied(&self.models, &head.0, &[])
+                .await
+                .map_err(|e| Error::Engine(e.to_string()))?;
+            let failed = found.operation_failed.as_deref();
+            return Ok(execute::routes_left(component, failed, why));
+        }
+        // What it brought: its files as they were before the removal, but
+        // for what the pack keeps.
+        let mut before = record.clone();
+        for c in before
+            .platforms
+            .get_mut(&self.cluster)
+            .into_iter()
+            .flat_map(|p| &mut p.components)
+            .filter(|c| c.name == component.name)
+        {
+            c.change = None;
+        }
+        let tree =
+            render_with(&before, record, &self.cluster, &self.packs, &ArgoCd).unwrap_or_default();
+        let brought: Vec<ObjectRef> = pack
+            .steps
+            .install
+            .iter()
+            .flat_map(|step| step_objects(&tree, &self.cluster, &component.name, step))
+            .filter(|object| !object.kept)
+            .map(|object| build::object_ref(&object))
+            .collect();
+        match self
+            .gitops
+            .objects_applied(&self.serving_app, &head.0, &brought)
+            .await
+        {
+            Ok(found) => Ok(execute::not_over(
+                component,
+                found.left.as_deref().filter(|_| !brought.is_empty()),
+                found.operation_failed.as_deref(),
+                why,
+            )),
+            Err(tenir_cluster::Error::Missing(_)) => Ok(execute::nothing_deletes(component)),
+            Err(e) => Err(Error::Engine(e.to_string())),
+        }
+    }
+
     /// Runs the step under way again once ops answered `retry` to the
     /// failure of its last try. A Job whose manifest stays the same never
     /// runs again, so a first pull request sets `rerun`, which takes the
@@ -6437,13 +6790,9 @@ where
         };
         let id = &change.entry;
         let step = change.step.as_str();
+        let mut taken_back = false;
         if !change.rerun {
-            let failed = entry
-                .steps
-                .iter()
-                .rev()
-                .find(|s| s.id.as_str() == step)
-                .is_some_and(|s| s.result == Some(StepResult::Failed));
+            let failed = execute::last_try_failed(&entry, step);
             let asked = execute::failed_decision_id(id, step, tries);
             let retried = record.decisions.iter().any(|(d, decision)| {
                 d.as_str() == asked
@@ -6452,7 +6801,14 @@ where
                         .as_ref()
                         .is_some_and(|a| a.option.as_str() == "retry")
             });
-            if !(failed && retried) {
+            // It was over when Tenir took the question back, and is not any
+            // more: it has its time again, and then ops are asked.
+            taken_back = !retried
+                && self.left_to_the_engine(record, component, change)
+                && execute::taken_back(record, change, tries)
+                    .is_some_and(|at| past(at, self.apply_within, now()))
+                && !self.applied_for(component, head).await?.synced;
+            if !(failed && (retried || taken_back)) {
                 return Ok(None);
             }
         }
@@ -6532,11 +6888,7 @@ where
         let body = if change.rerun {
             // The Jobs come back only once the engine has deleted them:
             // brought back before, they would stay as they ended.
-            let applied = self
-                .gitops
-                .applied(&self.app, &head.0)
-                .await
-                .map_err(|e| Error::Engine(e.to_string()))?;
+            let applied = self.applied_for(component, head).await?;
             if !applied.synced {
                 return Ok(Some(Status::Applying {
                     revision: head.0.clone(),
@@ -6552,6 +6904,11 @@ where
         } else if pack_step.action == Some(Action::PauseRuns) {
             format!(
                 "Ops answered retry to the failed {step} step, whose undo lifted the pause. This pull request pauses every task's schedule again: the keeper waits for the runs in flight to end, and the upgrade goes on from there. The schedules resume at its end."
+            )
+        } else if taken_back {
+            format!(
+                "Tenir took back its question about the {step} step, since the removal of {} was over. Argo CD does not have it in sync now, so the step has its time again, and then Tenir asks again.",
+                component.name
             )
         } else {
             format!("Ops answered retry to the failed {step} step: its checks run again.")
@@ -6616,7 +6973,7 @@ where
             execute::try_suffix(tries)
         );
         match self.closed.branch(&self.host, &undo).await? {
-            Branch::Open(found) if found.gate == Gate::Passed && self.own(record, &found) => {
+            Branch::Open(found) if self.may_merge(record, &found) => {
                 let revision = self.host.merge(&found.change).await?;
                 return Ok(Status::Merged {
                     change: found.change.number,
@@ -6703,18 +7060,27 @@ where
         {
             return Ok(status);
         }
-        let applied = self
-            .gitops
-            .applied(&self.app, &head.0)
-            .await
-            .map_err(|e| Error::Engine(e.to_string()))?;
+        let applied = self.removed_for(component, head).await?;
+        // A removal whose files went first is over once the engine has
+        // deleted everything: the health of what else its application holds
+        // is none of its own.
+        let leaves = self
+            .packs
+            .get(component.pack.as_str())
+            .is_some_and(|pack| pack.leaves_first(component));
+        let wanted = if leaves {
+            "synced"
+        } else {
+            "synced and healthy"
+        };
+        let mut why_not = String::new();
         let mut checks = Vec::new();
-        if applied.synced && applied.healthy {
+        if applied.synced && (applied.healthy || leaves) {
             checks.push(CheckRecord {
                 name: "applied".into(),
                 result: CheckResult::Passed,
                 at: now(),
-                evidence: format!("the GitOps engine applied {}: synced and healthy", head.0),
+                evidence: format!("the GitOps engine applied {}: {wanted}", head.0),
             });
         } else {
             // Waiting has an end: the time the step's objects have, from
@@ -6744,7 +7110,12 @@ where
                     why: said,
                 });
             }
-            let Some(since) = self.late(record, &change).await? else {
+            let since = if self.left_to_the_engine(record, component, &change) {
+                None
+            } else {
+                self.late(record, &change).await?
+            };
+            let Some(since) = since else {
                 return Ok(Status::Applying {
                     revision: head.0.clone(),
                     why: said,
@@ -6755,11 +7126,12 @@ where
                 result: CheckResult::Failed,
                 at: now(),
                 evidence: format!(
-                    "the GitOps engine did not report {} synced and healthy within {}m of {since}: {why}",
+                    "the GitOps engine did not report {} {wanted} within {}m of {since}: {why}",
                     head.0,
                     self.apply_within.as_secs() / 60
                 ),
             });
+            why_not = why;
         }
         let pack = self.packs.get(component.pack.as_str()).ok_or_else(|| {
             Error::Change(format!("this release carries no {} pack", component.pack))
@@ -6966,6 +7338,18 @@ where
         let prefix = &self.branch_prefix;
         let id: &Id = &change.entry;
         if passed {
+            // Its last try failed, and the engine went on: that it is gone
+            // now is a try of its own.
+            if leaves && execute::last_try_failed(&entry, step.id.as_str()) {
+                entry.steps.push(changelog::started(
+                    &PlannedStep {
+                        id: step.id.to_string(),
+                        class: step.class,
+                        undo: step.undo,
+                    },
+                    at,
+                ));
+            }
             changelog::finish(
                 &mut entry,
                 step.id.as_str(),
@@ -7109,6 +7493,13 @@ where
             &evidence,
             at,
         );
+        if pack.leaves_first(component) {
+            let minutes = self.apply_within.as_secs() / 60;
+            let state = self
+                .not_over(record, head, component, pack, &why_not)
+                .await?;
+            execute::already_leaving(&mut decision, component, &state, minutes);
+        }
         // A paused settings change keeps the schedules paused while ops
         // decide: its decision and its pull request say so.
         let paused = if plan::is_settings(change.entry.as_str()) && change.paused {
@@ -7325,6 +7716,19 @@ where
         )
         .await
     }
+}
+
+/// The change before one that opens, which the same pull request closes.
+pub(crate) struct Before {
+    /// Its changelog entry, closed.
+    pub entry: (Id, ChangelogEntry),
+    /// The decision about it that nobody needs to answer any more.
+    pub withdraws: Option<(Id, tenir_record::Decision)>,
+    /// What the pull request says of it first.
+    pub words: String,
+    /// The change before, where the one that opens goes on from it on the
+    /// same component: the commit that it began from stays.
+    pub goes_on: Option<InChange>,
 }
 
 /// What a step's time to be applied runs from.

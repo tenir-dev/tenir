@@ -207,6 +207,11 @@ impl Judge<'_> {
                     crate::model::proof_without_budget(charter, self.base, self.head, &c.change)
                         .map(|why| self.need(Crew::Ops, charter, &why)),
                 );
+                // Nor does any allow what only the volume's class can.
+                needs.extend(
+                    crate::model::volume_grows(charter, self.base, self.head, &c.change)
+                        .map(|why| self.need(Crew::Ops, charter, &why)),
+                );
                 let alone = match class.authority_class() {
                     Some(ac) => format!("authority.{ac} is alone"),
                     None => "allowed".to_owned(),
@@ -310,17 +315,29 @@ impl Judge<'_> {
             }
             // They hold GPUs by what the charter says, so ops do not take
             // that away under them by mistake.
-            if self.base.charters.len() == 1
-                && let Some(why) = crate::model::broken_by_charter(self.base, self.head, cluster)
-            {
-                return refused(why);
+            let broken = crate::model::broken_by_charter(self.base, self.head, cluster);
+            // Nor does the cluster change the volumes of the models' files.
+            let volumes = crate::model::volumes_broken(self.base, self.head, cluster);
+            // Nor has a copy room for more than its memory.
+            let tiers = crate::model::tiers_broken(self.base, self.head, cluster);
+            let why: Vec<String> = broken.into_iter().chain(volumes).chain(tiers).collect();
+            if !why.is_empty() {
+                return refused(why.join(". "));
             }
+        }
+        if let Change::CharterRemoved { .. } = c.change
+            && let Some(why) = crate::model::charter_needed(self.base, self.head, cluster)
+        {
+            return refused(why);
         }
         let Some(charter) = self.base.charters.get(cluster) else {
             return no_charter(cluster);
         };
         // What ops read, whether one of them approves the change or made it.
-        let kept = crate::model::callers_kept(self.base, self.head, cluster);
+        let mut kept = crate::model::callers_kept(self.base, self.head, cluster);
+        kept.extend(crate::model::moved_by_charter(
+            self.base, self.head, cluster,
+        ));
         let with_kept = |why: String| [&[why], kept.as_slice()].concat().join("; ");
         let why = with_kept("only ops change the charter".to_owned());
         match self.decide(vec![self.need(Crew::Ops, charter, &why)], "") {
@@ -444,6 +461,13 @@ impl Judge<'_> {
             return refused(format!(
                 "an agent's name is at most {AGENT_NAME_MAX} characters, so that its template and actors, named <agent>-<hash> and <agent>--<hash>, stay within the 63 that a Kubernetes name allows ({w} has {})",
                 w.name.as_str().len()
+            ));
+        }
+        // Before what it still needs: files that would not stay there.
+        let source = workload.model.as_ref().map(|m| &m.source);
+        if let Some(why) = source.and_then(crate::model::from_a_volume_of_tenir) {
+            return refused(format!(
+                "model.source {why}. Its team writes the hf:// source that they came from in workloads/{w}/workload.yaml instead, or keeps files of its own in a volume with another name"
             ));
         }
         let missing = workload.missing(dir.scenarios.len());

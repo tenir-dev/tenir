@@ -1,0 +1,10 @@
+# Without a class for a volume of files, a model comes as proving and has no volume.
+base: models-accepted
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }
+errors:
+  - "places growth/answers with a volumeSize, and Tenir fetches none of its files into a volume"

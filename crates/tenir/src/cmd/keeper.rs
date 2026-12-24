@@ -321,6 +321,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
                 .collect(),
             registry_read: args.registry_read.is_some(),
             issuer: Default::default(),
+            for_models: None,
         };
         let checks = PlatformChecks::new(KubeProbe {
             reader: reader.clone(),
@@ -365,6 +366,12 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
                 args.ax_endpoint.clone(),
             )))
             .with_trials(std::sync::Arc::new(trials))
+            .with_checkpoints(std::sync::Arc::new(
+                tenir_keeper::model::reads::ClusterReads {
+                    client: reader.read_only_client(),
+                    namespace: lease.namespace.clone(),
+                },
+            ))
             .with_scenarios(std::sync::Arc::new(scenarios))
             .with_run_checks(std::sync::Arc::new(ClusterRunChecks {
                 reader: reader.clone(),
@@ -389,6 +396,22 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
         keeper.app.namespace = args.argocd_namespace.clone();
         keeper.apps.namespace = args.argocd_namespace.clone();
         keeper.models.namespace = args.argocd_namespace.clone();
+        keeper.serving_app.namespace = args.argocd_namespace.clone();
+        // What models run on is planned only by a build that serves them.
+        if tenir_charter::models::SERVED {
+            keeper.for_models = Some(std::sync::Arc::new(
+                tenir_keeper::for_models::ClusterForModels {
+                    reader: reader.clone(),
+                    asked: tenir_keeper::for_models::asked(&keeper.packs, &args.argocd_namespace),
+                },
+            ));
+            keeper.placing.on = Some(std::sync::Arc::new(
+                tenir_keeper::model::on_cluster::Cluster {
+                    reader: reader.clone(),
+                    writer: writer.clone(),
+                },
+            ));
+        }
         keeper.releases = Some(std::sync::Arc::new(releases(
             args,
             &keeper.inputs.keeper_image,

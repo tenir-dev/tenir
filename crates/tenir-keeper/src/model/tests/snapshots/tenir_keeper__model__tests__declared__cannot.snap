@@ -1,0 +1,167 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared.rs
+expression: all
+---
+## does not fit any GPU
+
+`Qwen/Qwen3.6-27B-FP8` needs about 38.5 GiB of GPU memory or more, an estimate, to serve requests of 100,352 tokens, and the GPUs that it can use on one node give it 22.0 GiB. Choose a smaller or more compressed version of the model, or ask ops for GPUs with more memory or for more of them on one node. Of the GPUs it may have here, `nvidia-l4` holds the most, with 1 on a node.
+
+Tenir looks again by itself once one of these is done.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: `Qwen/Qwen3.6-27B-FP8` needs about 38.5 GiB of GPU memory or more, an estimate, to serve requests of 100,352 tokens, and the GPUs that it can use on one node give it 22.0 GiB. Choose a smaller or more compressed version of the model, or ask ops for GPUs with more memory or for more of them on one node
+
+
+## no such revision
+
+`Qwen/Qwen3.6-27B-FP8` has no revision `v2` on Hugging Face; use a branch, a tag or a full commit from the model's page.
+
+Change the file in this pull request, and Tenir looks again.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: `Qwen/Qwen3.6-27B-FP8` has no revision `v2` on Hugging Face; use a branch, a tag or a full commit from the model's page
+
+
+## no safetensors
+
+`x/y` has its weights in `pytorch_model.bin`, and Tenir serves only weights in safetensors files, which cannot hold code; choose a version of the model that has `.safetensors` files, or convert it to one.
+
+Tenir looks again by itself once one of these is done.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: `x/y` has its weights in `pytorch_model.bin`, and Tenir serves only weights in safetensors files, which cannot hold code; choose a version of the model that has `.safetensors` files, or convert it to one
+
+
+## no such model, or private
+
+Hugging Face shows Tenir no model `x/z`: either it does not exist, or it is private and Tenir has no token to see it with; correct `model.source` in this pull request, or, if it is right and the model is private, ask ops to give Tenir a token that can read it, in the Secret that the charter names as `checkpoints.readSecret`.
+
+Tenir looks again by itself once one of these is done.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: Hugging Face shows Tenir no model `x/z`: either it does not exist, or it is private and Tenir has no token to see it with; correct `model.source` in this pull request, or, if it is right and the model is private, ask ops to give Tenir a token that can read it, in the Secret that the charter names as `checkpoints.readSecret`
+
+
+## gated, and the charter names no Secret
+
+`Qwen/Qwen3.6-27B-FP8` is open only to accounts that were given access, and Tenir has no Hugging Face token; ask for access on the model's page, then ask ops to put a token of that account in a Secret and name it in the charter as `checkpoints.readSecret`.
+
+Tenir looks again by itself once that is done: there is nothing to push here.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: `Qwen/Qwen3.6-27B-FP8` is open only to accounts that were given access, and Tenir has no Hugging Face token; ask for access on the model's page, then ask ops to put a token of that account in a Secret and name it in the charter as `checkpoints.readSecret`
+
+
+## gated, and the Secret is not there
+
+`Qwen/Qwen3.6-27B-FP8` is open only to accounts that were given access, and the Secret `hf-token`, which the charter names for the token of such an account, is not in `tenir-lab`; ask for access on the model's page, and ask ops to make the Secret, with the token under `HF_TOKEN`.
+
+Tenir looks again by itself once that is done: there is nothing to push here.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: `Qwen/Qwen3.6-27B-FP8` is open only to accounts that were given access, and the Secret `hf-token`, which the charter names for the token of such an account, is not in `tenir-lab`; ask for access on the model's page, and ask ops to make the Secret, with the token under `HF_TOKEN`
+
+
+## gated, and the Secret holds no token
+
+`Qwen/Qwen3.6-27B-FP8` is open only to accounts that were given access, and the Secret `hf-token`, which the charter names for the token of such an account, holds no `HF_TOKEN`; ask for access on the model's page, and ask ops to put the token there, under `HF_TOKEN`.
+
+Tenir looks again by itself once that is done: there is nothing to push here.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: `Qwen/Qwen3.6-27B-FP8` is open only to accounts that were given access, and the Secret `hf-token`, which the charter names for the token of such an account, holds no `HF_TOKEN`; ask for access on the model's page, and ask ops to put the token there, under `HF_TOKEN`
+
+
+## gated, and the token's account has no access
+
+`Qwen/Qwen3.6-27B-FP8` is open only to accounts that were given access, and the account of Tenir's Hugging Face token is not one of them; ask for access on the model's page with that account, or ask ops to give Tenir a token of an account that has it.
+
+Tenir looks again by itself once that is done: there is nothing to push here.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: `Qwen/Qwen3.6-27B-FP8` is open only to accounts that were given access, and the account of Tenir's Hugging Face token is not one of them; ask for access on the model's page with that account, or ask ops to give Tenir a token of an account that has it
+
+
+## gated, no place to keep it, and no model placed
+
+The files of `Qwen/Qwen3.6-27B-FP8` ask for a sign-in, and Tenir needs a place in the cluster to keep them: ask ops to name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/lab.yaml`.
+
+Tenir looks again by itself once that is done: there is nothing to push here.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: the files of `Qwen/Qwen3.6-27B-FP8` ask for a sign-in, and Tenir needs a place in the cluster to keep them: ask ops to name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/lab.yaml`
+
+
+## gated, no place to keep it, and a model placed
+
+The files of `Qwen/Qwen3.6-27B-FP8` ask for a sign-in, and Tenir has no place in the cluster to keep them: choose a model whose files are open, or wait until the models on lab that download their own files are retired and taken off. Only then can ops name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/lab.yaml`.
+
+Tenir looks again by itself once one of these is done.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: the files of `Qwen/Qwen3.6-27B-FP8` ask for a sign-in, and Tenir has no place in the cluster to keep them: choose a model whose files are open, or wait until the models on lab that download their own files are retired and taken off. Only then can ops name a storage class that many nodes can mount at once, as `checkpoints.storageClass` in `charter/lab.yaml`
+
+
+## too long a prompt
+
+The longest prompt of 300,000 tokens and its answer of 300 are more than the 262,144 tokens that `Qwen/Qwen3.6-27B-FP8` can read; declare a shorter prompt or answer, or choose a model that reads more.
+
+Change the file in this pull request, and Tenir looks again.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: the longest prompt of 300,000 tokens and its answer of 300 are more than the 262,144 tokens that `Qwen/Qwen3.6-27B-FP8` can read; declare a shorter prompt or answer, or choose a model that reads more
+
+
+## too long a conversation
+
+The longest prompt of 399,000 tokens and its answer of 2,000 are more than the 262,144 tokens that `Qwen/Qwen3.6-27B-FP8` can read; declare a shorter prompt or answer, or choose a model that reads more. It is the last of the 40 turns of `chat`, which carries all that was said before: fewer turns make it shorter too.
+
+Change the file in this pull request, and Tenir looks again.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: the longest prompt of 399,000 tokens and its answer of 2,000 are more than the 262,144 tokens that `Qwen/Qwen3.6-27B-FP8` can read; declare a shorter prompt or answer, or choose a model that reads more
+
+
+## no answer from Hugging Face
+
+Hugging Face gave no answer about `Qwen/Qwen3.6-27B-FP8` that Tenir can use.
+
+Tenir could not read the model on Hugging Face, so it cannot say yet whether it fits. It asks again by itself.
+
+<!-- tenir:model waits -->
+
+status: Tenir has not read it yet in #1: Hugging Face gave no answer about `Qwen/Qwen3.6-27B-FP8` that Tenir can use
+
+
+## no GPU in the charter
+
+The charter of lab describes no GPU, and a model needs one: ask ops to describe the cluster's under `gpus` in `charter/lab.yaml`, and to give support some under `allocations.support.gpus`.
+
+Tenir looks again by itself once that is done: there is nothing to push here.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: the charter of lab describes no GPU, and a model needs one: ask ops to describe the cluster's under `gpus` in `charter/lab.yaml`, and to give support some under `allocations.support.gpus`
+
+
+## no model may run
+
+The charter of lab lets no model run: ask ops to add `{ type: model, sandbox: none }` under `mayRun` in `charter/lab.yaml`.
+
+Tenir looks again by itself once that is done: there is nothing to push here.
+
+<!-- tenir:model cannot -->
+
+status: Tenir cannot serve it as #1 declares it: the charter of lab lets no model run: ask ops to add `{ type: model, sandbox: none }` under `mayRun` in `charter/lab.yaml`

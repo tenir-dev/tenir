@@ -13,7 +13,7 @@ use tenir_packs::render::{ArgoCd, Generated, render};
 use tenir_record::values::ImageRef;
 use tenir_record::{Name, Snapshot};
 
-const ROOT: &str = "platform/lab/system/prometheus/";
+const ROOT: &str = "platform/lab/serving/prometheus/";
 
 /// Three models of two teams.
 const MODELS: &str = r#"models:
@@ -21,6 +21,7 @@ const MODELS: &str = r#"models:
     name: assistant
     servedName: support-assistant
     callers: ["pod:helpdesk/portal"]
+    volumeSize: 192Gi
     classes:
       - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
     versions:
@@ -36,6 +37,7 @@ const MODELS: &str = r#"models:
     name: triage
     servedName: triage
     callers: ["pod:helpdesk/portal"]
+    volumeSize: 192Gi
     classes:
       - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
     versions:
@@ -51,6 +53,7 @@ const MODELS: &str = r#"models:
     name: writer
     servedName: writer
     callers: ["pod:growth-apps/mail"]
+    volumeSize: 192Gi
     classes:
       - { name: mail, slo: { ttft: 5s, tpot: 80ms, goodput: 95% } }
     versions:
@@ -64,6 +67,21 @@ const MODELS: &str = r#"models:
         phase: serving
 "#;
 
+/// The models' charter, which gives a second team a GPU and names no
+/// Prometheus of the cluster's: what the door's models are made from.
+fn charter() -> String {
+    include_str!("../../../fixtures/packs/models/charter/lab.yaml")
+        .replace(
+            "  draft: {",
+            "  growth: { cpu: \"4\", memory: 8Gi, atOnce: 1, gpus: { nvidia-h100-80gb: 1 } }\n  draft: {",
+        )
+        .replace(
+            "mustReuse: { prometheus: http://prometheus.monitoring.svc:9090 }\n",
+            "",
+        )
+        .replace("support: [sam]", "support: [sam], growth: [kim]")
+}
+
 /// The platform with the pack, `components` beside it and `models`.
 fn rendered(components: &str, models: &str) -> Generated {
     let packs = Index::builtin().expect("the packs load");
@@ -74,12 +92,16 @@ fn rendered(components: &str, models: &str) -> Generated {
          \x20 - {{ name: prometheus, pack: prometheus, version: {version}, reason: Models need it. }}\n\
          {components}{models}"
     );
-    let (record, errors) = Snapshot::from_files(BTreeMap::from([(
-        "platform/lab/platform.yaml".to_owned(),
-        platform.into_bytes(),
-    )]));
+    let (record, errors) = Snapshot::from_files(BTreeMap::from([
+        (
+            "platform/lab/platform.yaml".to_owned(),
+            platform.into_bytes(),
+        ),
+        ("charter/lab.yaml".to_owned(), charter().into_bytes()),
+    ]));
     let lab = Name::new("lab").unwrap();
     assert!(record.platforms.contains_key(&lab), "{errors:#?}");
+    assert!(record.charters.contains_key(&lab), "{errors:#?}");
     render(&record, &lab, &packs, &ArgoCd).unwrap_or_else(|e| panic!("{e:#?}"))
 }
 
@@ -758,7 +780,7 @@ fn the_door_is_where_it_looks() {
         std::str::from_utf8(bytes).unwrap()
     };
     let door =
-        serde_saphyr::from_multiple::<Value>(file("platform/lab/system/model-door/door.yaml"))
+        serde_saphyr::from_multiple::<Value>(file("platform/lab/serving/model-door/door.yaml"))
             .unwrap()
             .into_iter()
             .find(|o| o["kind"] == "Deployment")

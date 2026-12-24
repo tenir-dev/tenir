@@ -48,6 +48,27 @@ pub struct Comment {
     /// matches nobody.
     pub author: String,
     pub body: String,
+    /// Who posted it, when somebody else wrote the body as it stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posted_by: Option<String>,
+}
+
+impl Comment {
+    /// A comment that nobody but its author wrote.
+    pub fn new(author: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            author: author.into(),
+            body: body.into(),
+            posted_by: None,
+        }
+    }
+
+    /// Whether `login` posted it and somebody else edited it since.
+    pub fn is_edited_of(&self, login: &str) -> bool {
+        self.posted_by
+            .as_deref()
+            .is_some_and(|by| by.eq_ignore_ascii_case(login))
+    }
 }
 
 /// An open or closed pull request.
@@ -91,12 +112,40 @@ pub struct ChangeStatus {
     pub gate: Gate,
     /// The logins that approved the change's head.
     pub approvals: Vec<String>,
-    /// The paths the change touches.
+    /// The paths the change touches. A file that moved is under its new one.
     pub paths: Vec<String>,
+    /// Where the files that moved were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved_from: Vec<String>,
     /// When it was merged: when its change reached the main branch. Only a
     /// merged change has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged_at: Option<Timestamp>,
+}
+
+/// The files that a pull request changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changed {
+    /// Their paths. A file that moved is under its new one.
+    pub paths: Vec<String>,
+    /// Where the files that moved were.
+    pub moved_from: Vec<String>,
+}
+
+impl Changed {
+    /// The folder of every workload that a pull request touches, the one that
+    /// a file moved out of too.
+    pub fn folders(&self) -> std::collections::BTreeSet<String> {
+        drafted::folders(self.paths.iter().chain(&self.moved_from))
+    }
+}
+
+impl ChangeStatus {
+    /// The folder of every workload that the change touches, as
+    /// [`Changed::folders`].
+    pub fn folders(&self) -> std::collections::BTreeSet<String> {
+        drafted::folders(self.paths.iter().chain(&self.moved_from))
+    }
 }
 
 /// Who brought a commit onto the main branch, as the gate judges a change by:
@@ -142,6 +191,10 @@ pub enum Error {
     NotMergeable { number: u64, why: String },
     #[error("{0}")]
     Host(String),
+    /// A call to GitHub that failed, in words, and whether the same call may
+    /// be answered the next time.
+    #[error("{why}")]
+    GitHub { why: String, again: bool },
     /// A merge of the branch named that stopped on a conflict, and was
     /// aborted.
     #[error("{0} cannot be merged without a conflict")]
@@ -167,7 +220,8 @@ pub trait GitHost {
     /// files on main's head, in place of what the branch had at `head`, and
     /// gives the pull request `change`'s title and body. An approval was of
     /// the head it saw, so none counts for the new one. A branch that is no
-    /// longer at `head` is not replaced.
+    /// longer at `head` is not replaced. An empty body leaves the one that is
+    /// there.
     fn rebuild_change(
         &self,
         on: &ChangeRef,
@@ -224,6 +278,20 @@ pub trait GitHost {
         change: &ChangeRef,
         body: &str,
     ) -> impl Future<Output = Result<(), Error>> + Send;
+    /// All that the gate says of `change`, which it did not pass: which of its
+    /// changes are allowed, which wait and for whom, and which are refused.
+    /// On GitHub [`ChangeStatus::gate`] has the check's title alone. `None`
+    /// when the gate passed it or has not judged it.
+    fn gate_report(
+        &self,
+        change: &ChangeStatus,
+    ) -> impl Future<Output = Result<Option<String>, Error>> + Send {
+        let report = match &change.gate {
+            Gate::Failed { summary } => Some(summary.clone()),
+            Gate::Pending | Gate::Passed => None,
+        };
+        async { Ok(report) }
+    }
     /// Who brought `revision`, a commit of the main branch: the pull
     /// request merged as it, or who pushed it; `None` when the host cannot
     /// say, or cannot say yet: the keeper asks again for a while. A host

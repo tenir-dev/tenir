@@ -7,6 +7,9 @@
 //! - `system/tenir-models-<team>/models.yaml`: the namespace of a team's
 //!   models with its quota, the right of KServe's controller to write there,
 //!   and the account that proves a version.
+//! - `system/tenir-models-<team>/fetch.yaml` and `keeper-fetch.yaml`: what is
+//!   around the Job that fetches the files of the team's models, where the
+//!   charter names a class of volumes for them ([`super::model_fetch`]).
 //! - `models/<team>/<model>/<id>-server.yaml`: the version's model server, a
 //!   KServe `LLMInferenceService` that has no router of KServe's, with the
 //!   Service of its pods and who may reach them.
@@ -14,6 +17,9 @@
 //!   says which pod should answer a request, and what it reads.
 //! - `models/<team>/<model>/checkpoints.yaml`: the volume that holds the
 //!   model's files, where the charter names a class of volumes for them.
+//!
+//! A version whose files are being fetched has no server and no router: only
+//! the volume and what is around its fetch are there, and no GPU is held.
 //!
 //! The door in front of models ([`super::model_door`]) calls these by the
 //! names that its functions give.
@@ -27,7 +33,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tenir_record::charter::{Charter, GpuType};
-use tenir_record::model::{BATCH_TOKENS, GPU_SHARE, ModelVersion, PlacedModel, Router};
+pub use tenir_record::model::checkpoints_claim;
+use tenir_record::model::{
+    BATCH_TOKENS, GPU_SHARE, ModelPhase, ModelVersion, PlacedModel, Router, SHARED_MI,
+};
 use tenir_record::traffic::PlacedClass;
 use tenir_record::values::{ModelSource, Quantity, RegistryPath};
 use tenir_record::{Name, Platform, RecordPath, RelPath, Tree};
@@ -36,10 +45,12 @@ use super::model_door::{
     self, POD_PORT, PROOF_ACCOUNT, ROUTER_HEALTH_PORT, ROUTER_HEALTH_SERVICE, ROUTER_PORT,
     models_namespace, objective_name, pods_service, router_service, version_name,
 };
-use super::{Generated, Marks, RenderError, door, yaml};
+use super::{Generated, Marks, RenderError, door, model_fetch, system, yaml};
 use crate::index::Index;
+use crate::needs::{MODEL_DOOR, PROMETHEUS};
 
-/// The pack that runs models. Without it a model renders nothing here.
+/// The pack that runs models. Its images are what a model's router and the
+/// fetch of its files run, on a KServe that the cluster had too.
 pub const PACK: &str = "kserve";
 
 /// Which of a checkpoint's files are fetched: the weights as safetensors,
@@ -94,25 +105,8 @@ const STARTUP_TRIES: u32 = 360;
 
 /// The label of a node's GPUs, as the device plugin counts them.
 const GPU: &str = "nvidia.com/gpu";
-/// The preset's volume at `/dev/shm`, and what the preset gives it: room for
-/// what the server's processes pass each other.
+/// The preset's volume at `/dev/shm`, which it gives [`SHARED_MI`].
 const SHARED_VOLUME: &str = "dshm";
-const SHARED_MI: u64 = 1_024;
-/// What a copy keeps of its memory for the engine itself when it has a CPU
-/// tier: 8Gi for the images and sounds it prepared, since vLLM keeps up to
-/// 4Gi in its API server and 4Gi in its engine unless told otherwise
-/// (`mm_processor_cache_gb`), and 4Gi for each process: these two, and with
-/// several GPUs a worker for each. With one, its engine does the work itself.
-/// What a process takes is an estimate, and no run has measured it.
-///
-/// Each process also maps the whole tier, which takes 8 bytes for each 4 KiB
-/// of it.
-///
-/// What the server reads of the model's files is no part of it: the kernel
-/// takes that memory back when the tier fills it.
-const ENGINE_MI: u64 = 16 * 1_024;
-const WORKER_MI: u64 = 4 * 1_024;
-const MAPPED: u64 = 512;
 /// The files of `/dev/shm` that hold a CPU tier. The server names a new one at
 /// each start and removes it only when it stops in order.
 const TIER_FILES: &str = "/dev/shm/vllm_offload_*";
@@ -149,18 +143,12 @@ pub fn priorities(classes: &[PlacedClass]) -> Vec<(&Name, i32)> {
         .collect()
 }
 
-/// The claim that holds a model's checkpoints, in the namespace of its
-/// team's models.
-pub fn checkpoints_claim(model: &Name) -> String {
-    format!("{model}-checkpoints")
-}
-
 /// The folder of [`checkpoints_claim`] that a source is fetched into: the
 /// first 12 characters of its commit, or of the SHA-256 of its address when
 /// it has none, as in an object store. None for a source that is a volume,
 /// which nothing fetches.
 pub fn checkpoint_folder(source: &ModelSource) -> Option<String> {
-    if source.as_str().starts_with("pvc://") {
+    if source.is_a_volume() {
         return None;
     }
     Some(match source.revision() {
@@ -280,7 +268,7 @@ fn profile(router: Router) -> Result<String, String> {
 
 /// An amount of memory in whole MiB, rounded down.
 fn mi(quantity: &Quantity) -> u64 {
-    whole(quantity.millis() / 1000 / (1 << 20))
+    quantity.whole_mi()
 }
 
 /// `amount` with the largest of `units` that leaves a whole number, each unit
@@ -299,12 +287,12 @@ fn canonical(mut amount: u64, step: u64, units: &[&str]) -> String {
 }
 
 /// CPU, from thousandths of one.
-fn cpu(milli: u64) -> String {
+pub(super) fn cpu(milli: u64) -> String {
     canonical(milli, 1_000, &["m", "", "k", "M"])
 }
 
 /// Memory, from MiB.
-fn memory(mi: u64) -> String {
+pub(super) fn memory(mi: u64) -> String {
     canonical(mi, 1_024, &["Mi", "Gi", "Ti", "Pi"])
 }
 
@@ -348,7 +336,7 @@ pub(super) fn numbers_namespace<'a>(
 /// Whether the platform has Tenir's own Prometheus.
 fn own_prometheus(platform: &Platform) -> bool {
     let mut components = platform.components.iter();
-    components.any(|c| c.pack.as_str() == "prometheus")
+    components.any(|c| c.pack.as_str() == PROMETHEUS)
 }
 
 /// What every object of the models is made with.
@@ -363,8 +351,7 @@ struct Making<'a> {
 impl Making<'_> {
     /// The class of the volumes that hold checkpoints, when there is one.
     fn storage_class(&self) -> Option<&str> {
-        let class = self.charter.checkpoints.as_ref()?.storage_class.as_ref()?;
-        Some(class.as_str())
+        Some(self.charter.checkpoint_class()?.as_str())
     }
 
     fn read_secret(&self) -> Option<&Name> {
@@ -397,6 +384,10 @@ fn labels(model: &PlacedModel) -> Value {
     })
 }
 
+/// The label that tells the pods of a version's server, which KServe makes,
+/// from the others that it may make for it.
+pub const SERVER_POD_LABEL: (&str, &str) = ("kserve.io/component", "workload");
+
 /// One version of a model, and what its objects share.
 struct Of<'a> {
     model: &'a PlacedModel,
@@ -415,10 +406,11 @@ impl Of<'_> {
 
     /// The labels that KServe gives the version's pods.
     fn pods(&self) -> Value {
+        let (component, workload) = SERVER_POD_LABEL;
         json!({
             "app.kubernetes.io/name": self.name,
             "app.kubernetes.io/part-of": "llminferenceservice",
-            "kserve.io/component": "workload",
+            component: workload,
         })
     }
 
@@ -440,7 +432,7 @@ fn the_door() -> Value {
 }
 
 /// What the restricted Pod Security level asks of a container.
-fn restricted() -> Value {
+pub(super) fn restricted() -> Value {
     json!({
         "allowPrivilegeEscalation": false,
         "readOnlyRootFilesystem": true,
@@ -449,34 +441,28 @@ fn restricted() -> Value {
 }
 
 /// And of a pod. The images name a user that is not root, by its number.
-fn restricted_pod() -> Value {
+pub(super) fn restricted_pod() -> Value {
     json!({ "runAsNonRoot": true, "seccompProfile": { "type": "RuntimeDefault" } })
 }
 
 /// How large a version's CPU tier is, in MiB, once the rest of a copy's memory
-/// is enough for the engine. The tier's pages count towards the container's
-/// memory, and the server takes them all when it starts.
+/// is enough for the engine.
 fn cpu_tier(version: &ModelVersion, memory_mi: u64) -> Result<Option<u64>, String> {
-    let Some(tier) = &version.cpu_tier else {
+    let (Some(tier), Some(size)) = (&version.cpu_tier, version.cpu_tier_mi()) else {
         return Ok(None);
     };
-    let size = whole(tier.millis().div_ceil(1000 << 20));
-    let workers = match u64::from(version.gpu.count) {
-        1 => 0,
-        gpus => gpus,
-    };
-    let kept = SHARED_MI + ENGINE_MI + WORKER_MI * workers;
-    // The engine and each worker map it. The API server does not.
-    let most = memory_mi.saturating_sub(kept) * MAPPED / (MAPPED + 1 + workers);
-    // In whole Gi, as people write it.
-    let most = most / 1_024 * 1_024;
+    let most = version.cpu_tier_most_mi(memory_mi);
     if size <= most {
         return Ok(Some(size));
     }
+    let kept = match most {
+        0 => version.engine_mi(),
+        _ => memory_mi - most,
+    };
     let why = format!(
         "one copy has {} of memory in all, by the charter's memoryPerGpu, and the engine needs {} of it",
         memory(memory_mi),
-        memory(if most == 0 { kept } else { memory_mi - most })
+        memory(kept)
     );
     Err(if most == 0 {
         format!("cpuTier is {tier}, and there is no room for one: {why}")
@@ -829,17 +815,11 @@ fn router(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
     Ok(objects)
 }
 
-/// The volume of a model's checkpoints, for two of the largest that a node's
-/// GPUs hold: the one that serves, and the one that takes over. A claim
-/// never gets smaller, so its size follows the charter's GPUs and not the
-/// versions that run.
-fn checkpoints(model: &PlacedModel, class: &str, charter: &Charter) -> Value {
-    let largest = charter
-        .gpus
-        .values()
-        .map(|gpu| mi(&gpu.memory) * u64::from(gpu.per_node))
-        .max()
-        .unwrap_or_default();
+/// The volume of a model's checkpoints, as large as the model's entry says.
+/// The charter gave that size when the model came, and moves it no more: a
+/// volume never gets smaller, and one file that the cluster refuses would
+/// stop those of every team's models.
+fn checkpoints(model: &PlacedModel, class: &str, size: &Quantity) -> Value {
     json!({
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
@@ -851,9 +831,17 @@ fn checkpoints(model: &PlacedModel, class: &str, charter: &Charter) -> Value {
         "spec": {
             "accessModes": ["ReadWriteMany"],
             "storageClassName": class,
-            "resources": { "requests": { "storage": memory(2 * largest) } },
+            "resources": { "requests": { "storage": memory(mi(size)) } },
         },
     })
+}
+
+/// Which of the platform's components are Tenir's own. A KServe that the
+/// cluster had came with its rights, and needs none from Tenir.
+#[derive(Clone, Copy)]
+struct Own {
+    kserve: bool,
+    prometheus: bool,
 }
 
 /// The namespace of a team's models: what may run there, how much of it, and
@@ -862,7 +850,7 @@ fn team_objects(
     team: &Name,
     gpus: &BTreeMap<Name, u32>,
     charter: &Charter,
-    own_prometheus: bool,
+    own: Own,
 ) -> Vec<Value> {
     let namespace = models_namespace(team);
     let managed =
@@ -903,13 +891,6 @@ fn team_objects(
                 "limits.memory": memory(memory_mi + routers * ROUTER_LIMIT_MI),
             } },
         }),
-        json!({
-            "apiVersion": "rbac.authorization.k8s.io/v1",
-            "kind": "RoleBinding",
-            "metadata": metadata("tenir-kserve-models"),
-            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "tenir-kserve-models" },
-            "subjects": [{ "kind": "ServiceAccount", "name": "llmisvc-controller-manager", "namespace": "kserve" }],
-        }),
         // It proves a version by calling it through the door, and has no
         // right in Kubernetes.
         json!({
@@ -919,7 +900,16 @@ fn team_objects(
             "automountServiceAccountToken": false,
         }),
     ];
-    if own_prometheus {
+    if own.kserve {
+        objects.insert(2, json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": metadata("tenir-kserve-models"),
+            "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "tenir-kserve-models" },
+            "subjects": [{ "kind": "ServiceAccount", "name": "llmisvc-controller-manager", "namespace": "kserve" }],
+        }));
+    }
+    if own.prometheus {
         // It finds the team's pods with it.
         objects.push(json!({
             "apiVersion": "rbac.authorization.k8s.io/v1",
@@ -932,7 +922,8 @@ fn team_objects(
     objects
 }
 
-/// The files of the platform's models. None without the `kserve` component.
+/// The files of the platform's models. None where the platform has neither
+/// `kserve` nor the door in front of models.
 pub(super) fn render(
     cluster: &Name,
     platform: &Platform,
@@ -942,7 +933,13 @@ pub(super) fn render(
     marks: &dyn Marks,
 ) -> Result<Generated, Vec<RenderError>> {
     let mut generated = Generated::default();
-    if platform.models.is_empty() || !platform.components.iter().any(|c| c.pack.as_str() == PACK) {
+    let has = |pack: &str| platform.components.iter().any(|c| c.pack.as_str() == pack);
+    // On a KServe that the cluster had, the door is what Tenir brought.
+    let own = Own {
+        kserve: has(PACK),
+        prometheus: own_prometheus(platform),
+    };
+    if platform.models.is_empty() || !(own.kserve || has(MODEL_DOOR)) {
         return Ok(generated);
     }
     let file = format!("platform/{cluster}/platform.yaml");
@@ -973,7 +970,7 @@ pub(super) fn render(
     };
 
     let mut errors = Vec::new();
-    let mut files: Vec<(Tree, String, Vec<Value>)> = Vec::new();
+    let mut files: Vec<(Tree, u32, String, Vec<Value>)> = Vec::new();
     let mut teams: BTreeSet<&Name> = BTreeSet::new();
     for (i, model) in platform.models.iter().enumerate() {
         teams.insert(&model.team);
@@ -994,13 +991,25 @@ pub(super) fn render(
                 namespace: models_namespace(&model.team),
                 name: version_name(model, version),
             };
+            // One that nothing fetches would wait for good.
+            let fetching = version.phase == ModelPhase::Fetching;
+            if fetching && !charter.fetches(&version.source) {
+                errors.push(RenderError::new(
+                    format!("{at}.phase"),
+                    "is fetching, and nothing fetches its files: either they are in a volume already, or the charter names no checkpoints.storageClass",
+                ));
+            }
             for (part, objects) in [
                 ("server", server(&of, &making)),
                 ("router", router(&of, &making)),
             ] {
                 match objects {
+                    // It runs nothing yet. What could not run is told before
+                    // its files are fetched, and not after.
+                    Ok(_) if fetching => {}
                     Ok(objects) => files.push((
                         Tree::Models,
+                        0,
                         format!("{folder}/{}-{part}.yaml", version.id),
                         objects,
                     )),
@@ -1008,34 +1017,71 @@ pub(super) fn render(
                 }
             }
         }
-        let fetched = model
-            .versions
-            .iter()
-            .any(|version| checkpoint_folder(&version.source).is_some());
-        if let Some(class) = making.storage_class().filter(|_| fetched) {
-            files.push((
+        let fetched = model.versions.iter().any(|v| charter.fetches(&v.source));
+        let class = making.storage_class().filter(|_| fetched);
+        let at = format!("{file}: models[{i}].volumeSize");
+        match (class, &model.volume_size) {
+            (Some(class), Some(size)) => files.push((
                 Tree::Models,
+                0,
                 format!("{folder}/checkpoints.yaml"),
-                vec![checkpoints(model, class, charter)],
-            ));
+                vec![checkpoints(model, class, size)],
+            )),
+            (Some(_), None) => errors.push(RenderError::new(
+                at,
+                "is missing, and the charter keeps the models' files in a volume (checkpoints.storageClass): it says how large the model's is",
+            )),
+            // A version that is still fetched there has its own error.
+            (None, Some(_))
+                if model
+                    .versions
+                    .iter()
+                    .any(|v| v.phase == ModelPhase::Fetching) => {}
+            (None, Some(_)) => errors.push(RenderError::new(
+                at,
+                "is there, and nothing goes into a volume: either the files are in one already, or the charter names no checkpoints.storageClass",
+            )),
+            (None, None) => {}
         }
     }
+    let tenir_image = door::tenir_image(platform, packs);
     for team in teams {
         match charter.allocations.get(team) {
             Some(allocation) if !allocation.gpus.is_empty() => files.push((
                 Tree::System,
+                WAVE,
                 format!("{}/models.yaml", models_namespace(team)),
-                team_objects(team, &allocation.gpus, charter, own_prometheus(platform)),
+                team_objects(team, &allocation.gpus, charter, own),
             )),
             _ => errors.push(RenderError::new(
                 format!("charter/{cluster}.yaml: allocations"),
                 format!("{team} has models and no GPU"),
             )),
         }
+        let around = model_fetch::Around {
+            team,
+            models: platform.models.iter().filter(|m| m.team == *team).collect(),
+            charter,
+            tenir_image: &tenir_image,
+            keeper_namespace: system::keeper_namespace(platform, packs),
+        };
+        if around.is_needed() {
+            // The right after its guard.
+            for (file, wave, objects) in [
+                ("fetch", WAVE, model_fetch::surroundings(&around)),
+                (
+                    "keeper-fetch",
+                    WAVE + 1,
+                    model_fetch::keepers_right(&around),
+                ),
+            ] {
+                let path = format!("{}/{file}.yaml", models_namespace(team));
+                files.push((Tree::System, wave, path, objects));
+            }
+        }
     }
-    for (tree, path, objects) in files {
+    for (tree, wave, path, objects) in files {
         let at = format!("platform/{cluster}/{}/{path}", tree.dir());
-        let wave = if tree == Tree::System { WAVE } else { 0 };
         let objects: Vec<Map<String, Value>> = objects
             .into_iter()
             .filter_map(|object| match object {

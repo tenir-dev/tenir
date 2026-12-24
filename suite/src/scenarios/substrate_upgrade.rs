@@ -186,7 +186,7 @@ pub(super) fn copy_release(
     let registry = registry
         .and_then(|registry| registry.mirror())
         .context("the charter's mirror")?;
-    crate::images::copy_all(&tenir_packs::mirror::release_copies(packs, registry))
+    crate::images::copy_all(&tenir_packs::mirror::release_copies(packs, registry, false))
 }
 
 /// The version of Agent Substrate that `packs` pin, and the digests of the

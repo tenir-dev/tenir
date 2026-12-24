@@ -222,6 +222,10 @@ enum Command {
     /// route; run by the keeper's Job in the team's runs namespace.
     #[command(hide = true)]
     AgentProof(cmd::agent_proof::AgentProof),
+    /// Fetch a model's files into its volume; run by the keeper's Job in the
+    /// namespace of the team's models.
+    #[command(hide = true)]
+    ModelFetch(cmd::model_fetch::ModelFetch),
     /// Restart a Deployment for a reason; run by the Job that follows a
     /// change of the credential provider's policy.
     #[command(hide = true)]
@@ -298,6 +302,7 @@ fn main() -> ExitCode {
         Some(Command::KeyRelay(args)) => cmd::key_relay::run(&args),
         Some(Command::AgentTrial(args)) => cmd::agent_trial::run(&args),
         Some(Command::AgentProof(args)) => cmd::agent_proof::run(&args),
+        Some(Command::ModelFetch(args)) => cmd::model_fetch::run(&args),
         Some(Command::RestartDeployment(args)) => cmd::restart::run(&args),
         Some(Command::EngineJob(args)) => cmd::engine_job::run(&args),
     };
