@@ -9,15 +9,18 @@
 //! being proven, and [`serves`] the model from the outside: its answers, its
 //! refusals, its priorities, the router's choice, Prometheus' view of it, and
 //! the ways around the door. [`argo`] says when Argo CD applied the record,
-//! [`watch`] keeps what a run saw, and [`caller`] is a pod that calls.
+//! [`watch`] keeps what a run saw, [`words`] holds what a team is told of its
+//! model to what it should read, and [`caller`] is a pod that calls.
 
 pub mod argo;
 pub mod caller;
 mod prometheus;
 pub mod watch;
+pub mod words;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
@@ -33,6 +36,16 @@ use super::common::{self, lab};
 use crate::cluster::{Cluster, wait_until};
 
 pub const APPLY: [&str; 5] = ["apply", "--server-side", "--force-conflicts", "-f", "-"];
+
+/// The namespaces and the kinds that only agents and tasks bring.
+const OF_AGENTS: [&str; 5] = [
+    "ate-system",
+    "ax-system",
+    "tenir-workers",
+    "tenir-door",
+    "tenir-install",
+];
+const KINDS_OF_AGENTS: &str = ".ate.dev";
 
 /// The account that no model of the suite names.
 const STRANGER: &str = "stranger";
@@ -223,6 +236,66 @@ impl<'a> Callers<'a> {
     }
 }
 
+/// This checkout's image, loaded into the nodes under the name by which a
+/// platform without the `tenir` component asks for the release's: the door's
+/// key relay then runs this checkout, and no published image is read.
+pub fn load_tenir_image(cluster: &Cluster, packs: &Index, trace: &Trace) -> anyhow::Result<()> {
+    let named = tenir_packs::mirror::tenir_image(packs, tenir_packs::mirror::TENIR_REPOSITORY)
+        .context("the tenir pack pins no release")?;
+    let built = std::env::var("TENIR_SUITE_IMAGE").context("TENIR_SUITE_IMAGE is not set")?;
+    let docker = |args: &[&str]| -> anyhow::Result<()> {
+        let out = Command::new("docker").args(args).output()?;
+        ensure!(
+            out.status.success(),
+            "docker {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        Ok(())
+    };
+    docker(&["pull", "--quiet", &built])?;
+    docker(&["tag", &built, &named])?;
+    let nodes = cluster.kubectl(&["get", "nodes", "-o", "jsonpath={.items[*].metadata.name}"])?;
+    for node in nodes.split_whitespace() {
+        let mut save = Command::new("docker")
+            .args(["save", &named])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let import = Command::new("docker")
+            .args(["exec", "-i", node, "ctr", "--namespace=k8s.io"])
+            .args(["images", "import", "--all-platforms", "-"])
+            .stdin(save.stdout.take().context("docker save's output")?)
+            .output()?;
+        ensure!(
+            save.wait()?.success() && import.status.success(),
+            "loading {named} into {node}: {}",
+            String::from_utf8_lossy(&import.stderr).trim()
+        );
+    }
+    trace.say(format!("the nodes hold this checkout's {built} as {named}"));
+    Ok(())
+}
+
+/// The namespaces and the kinds on the cluster that only agents need.
+pub fn brought_for_agents(cluster: &Cluster) -> anyhow::Result<Vec<String>> {
+    let names = |kind: &str| -> anyhow::Result<Vec<String>> {
+        let out = cluster.kubectl(&["get", kind, "-o", "name"])?;
+        Ok(out
+            .lines()
+            .filter_map(|line| Some(line.rsplit_once('/')?.1.to_owned()))
+            .collect())
+    };
+    Ok(of_agents(&names("namespaces")?, &names("crds")?))
+}
+
+fn of_agents(namespaces: &[String], kinds: &[String]) -> Vec<String> {
+    let namespaces = namespaces
+        .iter()
+        .filter(|n| OF_AGENTS.contains(&n.as_str()) || n.starts_with("tenir-runs-"));
+    let kinds = kinds.iter().filter(|k| k.ends_with(KINDS_OF_AGENTS));
+    namespaces.chain(kinds).cloned().collect()
+}
+
 /// Whether KServe says that each version is Ready, or what it says instead.
 pub fn ready(cluster: &Cluster, served: &Served) -> Result<(), String> {
     for version in &served.versions {
@@ -306,7 +379,7 @@ pub async fn proven(
 }
 
 /// Checks that the door gives this caller no answer, for this reason.
-fn refused(
+pub fn refused(
     trace: &Trace,
     caller: &Caller<'_>,
     address: &str,
@@ -837,6 +910,25 @@ llm_d_epp_request_error_total{fairness_id="a",model_name="m",priority="100",targ
         assert_eq!(
             of("e"),
             Err("the request e is not in the door's log".to_owned())
+        );
+    }
+
+    #[test]
+    fn what_agents_need_is_told_from_what_models_need() {
+        let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert!(
+            of_agents(
+                &names(&["tenir-models", "tenir-models-support", "tenir-system"]),
+                &names(&["llminferenceservices.serving.kserve.io"])
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            of_agents(
+                &names(&["ate-system", "tenir-runs-support"]),
+                &names(&["workerpools.ate.dev"])
+            ),
+            ["ate-system", "tenir-runs-support", "workerpools.ate.dev"]
         );
     }
 }

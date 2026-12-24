@@ -21,6 +21,7 @@ mod first_task;
 mod hold;
 mod killed_driver;
 mod model;
+mod model_first;
 mod model_served;
 mod reach_widened;
 mod rebuild_from_record;
@@ -192,9 +193,10 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         "agent-remove-tenir" => agent_first::remove_tenir::run(cluster).await,
         "agent-upgrade" => agent_first::upgrade::run(cluster).await,
         "agent-called-by-task" => agent_first::called_by_task::run(cluster).await,
-        // Not among ALL: models are off in what Tenir ships, and it runs on a
-        // cluster of its own kind (suite/cluster/models-up.sh).
+        // Not among ALL: models are off in what Tenir ships, and they run on
+        // a cluster of their own kind (suite/cluster/models-up.sh).
         "model-served" => model_served::run(cluster).await,
+        "model-first" => model_first::run(cluster).await,
         // Not among ALL: it needs a person in a Slack channel.
         "slack-live" => slack_live::run(cluster).await,
         // Not among ALL, so that a full run needs no Chrome: a release's
