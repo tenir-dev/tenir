@@ -337,7 +337,8 @@ fn its_application_applies_its_tree_and_no_other_does() {
         sources,
         [
             same("platform/lab/system", ""),
-            same("platform/lab/apps", ""),
+            // No task and no agent is placed, so there is no apps/.
+            same("platform/lab", "apps/**"),
             same("platform/lab", "serving/**"),
             same("platform/lab", "models/**"),
         ]

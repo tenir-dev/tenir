@@ -337,6 +337,13 @@ fn keys(source: &ModelSource) -> &'static [(&'static str, Needed)] {
     }
 }
 
+/// The keys that the Secret of `checkpoints.readSecret` has to hold for a
+/// source that asks for a sign-in.
+pub fn keys_needed(source: &ModelSource) -> Vec<&'static str> {
+    let needed = keys(source).iter().filter(|(_, n)| *n == Needed::Always);
+    needed.map(|(key, _)| *key).collect()
+}
+
 /// What the files around a team's fetches are made with.
 pub(super) struct Around<'a> {
     pub team: &'a Name,

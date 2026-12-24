@@ -1,0 +1,6 @@
+---
+source: crates/tenir-keeper/tests/place_model.rs
+expression: "said.join(\"\\n\")"
+---
+placed on lab: its files are fetched after those of growth/drafts: Tenir fetches one model of a team at a time. Its own fetch did not start: the Secret `hf-token` is not in the namespace `tenir-models-growth`. Ops make it there, with the key `HF_TOKEN`
+placed on lab: its files are not all there: Hugging Face gave no answer. Tenir fetches again after those of growth/drafts: Tenir fetches one model of a team at a time

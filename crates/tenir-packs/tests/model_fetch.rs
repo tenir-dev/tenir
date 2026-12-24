@@ -163,7 +163,7 @@ fn the_door_says_that_a_model_s_files_are_fetched() {
     let first = doors(&rendered(fetching));
     assert!(proving.contains("triage-9667cf89") && proving.contains("triage@9667cf89"));
     assert!(!first.contains("9667cf89"), "{first}");
-    let says = "The model support/triage serves nobody yet: its files are still being fetched, which can take hours, and its first version is proven after that. Its address answers once that version has passed its proof.";
+    let says = "The model support/triage serves nobody yet: its files are still being fetched, which can take hours, and its first version is proven after that. Its address answers once that version has passed its proof. The team support sees in `tenir status` how far the files are, and what stops them if something does.";
     assert!(first.contains(says) && !proving.contains(says));
     assert!(first.contains("model_being_proven"));
     for untrue in ["is still being proven", "was retired. Ask the team support"] {

@@ -1,0 +1,7 @@
+---
+source: crates/tenir-keeper/tests/place_model.rs
+expression: "said.join(\"\\n\")"
+---
+accepted: #1, which places it on lab, was closed without a merge. Tenir goes on once someone opens it again
+accepted: Tenir is placing it on lab in #1, which waits for ops (avery) to approve it
+accepted: Tenir is placing it on lab in #1, which the gate refuses: growth may hold 2 nvidia-h100-80gb and would hold 3
