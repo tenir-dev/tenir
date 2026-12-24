@@ -674,14 +674,30 @@ pub fn not_over(
             "The removal of {what} is not over, and Argo CD does not say what is left of it{why}."
         ),
     };
-    let failed = failed
+    state + &sync_failed("tenir-serving", failed)
+}
+
+/// What Argo CD does after a sync of `app` that failed, when one did.
+fn sync_failed(app: &str, failed: Option<&str>) -> String {
+    failed
         .map(|failed| {
             format!(
-                " Argo CD's sync failed: {failed}. It does not try the same commit again: it tries the next one on main, or this one once ops sync tenir-serving in Argo CD."
+                " Argo CD's sync failed: {failed}. It does not try the same commit again: it tries the next one on main, or this one once ops sync {app} in Argo CD."
             )
         })
-        .unwrap_or_default();
-    format!("{state}{failed}")
+        .unwrap_or_default()
+}
+
+/// The same of the door in front of models, whose own objects are gone while
+/// its routes are not.
+pub fn routes_left(component: &Component, failed: Option<&str>, why: &str) -> String {
+    let why = failed.map_or_else(|| format!(": {why}"), |_| String::new());
+    format!(
+        "The removal of {} {} ends once Argo CD has deleted its routes, and the application tenir-models, which has them, is not in sync{why}.{}",
+        component.name,
+        component.version,
+        sync_failed("tenir-models", failed)
+    )
 }
 
 /// The same where Argo CD has no application for it.
@@ -705,18 +721,18 @@ pub fn already_leaving(decision: &mut Decision, component: &Component, state: &s
         DecisionOption {
             id: Name::new("retry").expect("a name"),
             summary: format!("Ask again if it is not over in {minutes} minutes."),
-            cost: "Until then new tasks and agents, and Tenir's own upgrade, wait.".into(),
+            cost: "Until then nothing else for models changes.".into(),
         },
         DecisionOption {
             id: Name::new(WAIT).expect("a name"),
             summary: "Go on without asking again.".into(),
             cost: format!(
-                "New tasks and agents, and Tenir's own upgrade, wait for as long as something holds the removal, such as a finalizer on an object that is left. Only a new install brings {name} back."
+                "Nothing else for models changes for as long as something holds the removal, such as a finalizer on an object that is left. Only a new install brings {name} back."
             ),
         },
     ];
     decision.fallback = format!(
-        "The platform waits as after {WAIT}, and Tenir takes the question back once the removal is over. Only a new install brings {name} back."
+        "What models run on waits as after {WAIT}, and Tenir takes the question back once the removal is over. Only a new install brings {name} back."
     );
 }
 
@@ -751,7 +767,7 @@ pub fn taken_back(record: &Snapshot, change: &InChange, n: usize) -> Option<Time
 
 /// The version a change moves a component to: an upgrade's target, or the
 /// version it installs or removes.
-fn moving_to(component: &Component, phase: Phase) -> &str {
+pub(crate) fn moving_to(component: &Component, phase: Phase) -> &str {
     match (
         phase,
         component.change.as_ref().and_then(|c| c.target.as_ref()),

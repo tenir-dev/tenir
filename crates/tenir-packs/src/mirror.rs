@@ -13,7 +13,7 @@ use tenir_record::platform::Platform;
 use tenir_record::values::{ImageRef, RegistryPath};
 
 use crate::Index;
-use crate::index::MODELS;
+use crate::needs::{KSERVE, MODEL_DOOR, only_for_models};
 
 /// One image to copy, by digest, into the charter's registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,13 +66,18 @@ pub fn tenir_copy(packs: &Index, registry: &RegistryPath, repository: &str) -> O
 /// that does not yet name a component still renders that component's images
 /// once the build reaches it, and the registry has to hold them already.
 /// Tenir's own image is [`tenir_copy`]. The packs that only models need
-/// ([`MODELS`]) are left out while no charter can allow one: a model server's
-/// image alone is larger than all the others.
-pub fn release_copies(packs: &Index, registry: &RegistryPath) -> Vec<Copy> {
+/// ([`only_for_models`]) are in it when `models` says that the charter allows
+/// one: a model server's image alone is larger than all the others.
+pub fn release_copies(packs: &Index, registry: &RegistryPath, models: bool) -> Vec<Copy> {
+    let left_out = if models {
+        Vec::new()
+    } else {
+        only_for_models(packs)
+    };
     let mut copies = Vec::new();
     for pack in packs
         .packs()
-        .filter(|pack| !MODELS.contains(&pack.name.as_str()))
+        .filter(|pack| !left_out.contains(&pack.name.as_str()))
     {
         for image in pack.images.values() {
             let copy = Copy {
@@ -87,14 +92,31 @@ pub fn release_copies(packs: &Index, registry: &RegistryPath) -> Vec<Copy> {
     copies
 }
 
+/// The images of the `kserve` pack that Tenir renders with a model itself, so
+/// that they run on a KServe of the cluster's too.
+const WITH_A_MODEL: &[&str] = &["router", "storageInitializer"];
+
 /// The copies the platform's components need in `registry`, in order.
 pub fn copies(packs: &Index, platform: &Platform, registry: &RegistryPath) -> Vec<Copy> {
+    let has = |pack: &str| platform.components.iter().any(|c| c.pack.as_str() == pack);
+    let with_models = packs
+        .get(KSERVE)
+        .filter(|_| has(MODEL_DOOR) && !has(KSERVE))
+        .into_iter()
+        .flat_map(|pack| {
+            WITH_A_MODEL
+                .iter()
+                .filter_map(|name| pack.images.get(*name))
+        });
     let mut copies: Vec<Copy> = Vec::new();
-    for component in &platform.components {
-        let Some(pack) = packs.get(component.pack.as_str()) else {
-            continue;
-        };
-        for image in pack.images.values() {
+    for images in platform
+        .components
+        .iter()
+        .filter_map(|component| packs.get(component.pack.as_str()))
+        .map(|pack| pack.images.values().collect::<Vec<_>>())
+        .chain([with_models.collect()])
+    {
+        for image in images {
             let copy = Copy {
                 from: image.to_string(),
                 to: pulled(image, Some(registry)),
@@ -130,7 +152,7 @@ mod tests {
     fn a_release_copies_images_no_current_component_renders() {
         let packs = Index::builtin().expect("the packs");
         let registry = RegistryPath::parse("localhost:5001/tenir").unwrap();
-        let copies = release_copies(&packs, &registry);
+        let copies = release_copies(&packs, &registry, false);
         assert!(
             copies
                 .iter()
@@ -166,9 +188,9 @@ mod tests {
     fn a_release_copies_every_pinned_image_once_and_nothing_else() {
         let packs = Index::builtin().expect("the packs");
         let registry = RegistryPath::parse("localhost:5001/acme").unwrap();
-        let copies = release_copies(&packs, &registry);
+        let copies = release_copies(&packs, &registry, false);
         let pinned: Vec<String> = packs
-            .without(MODELS)
+            .without(&only_for_models(&packs))
             .packs()
             .flat_map(|pack| pack.images.values().map(ToString::to_string))
             .collect();
@@ -192,8 +214,16 @@ mod tests {
         assert_eq!(copies.len(), unique.len(), "nothing else is copied");
         assert!(
             !copies.iter().any(|copy| copy.from.contains("/llm-d-cuda:")),
-            "no charter allows a model yet, so its server is not copied"
+            "a charter that allows no model has no use for its server"
         );
+        let with_models = release_copies(&packs, &registry, true);
+        assert!(copies.iter().all(|copy| with_models.contains(copy)));
+        for name in ["/llm-d-cuda:", "/cert-manager-controller:", "/envoy:"] {
+            assert!(
+                with_models.iter().any(|copy| copy.from.contains(name)),
+                "{name}"
+            );
+        }
         assert!(
             !copies
                 .iter()

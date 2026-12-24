@@ -74,11 +74,13 @@ fn short(image: &str, registry: &str) -> String {
 /// holds them all. `looked` is each image as the tree pulls it, with what
 /// the registry said, in order; `unlooked` are the images after one that
 /// could not be looked for, which nobody asked about. `release` is the
-/// keeper's, whose `tenir copy-images` copies these very images.
+/// keeper's, whose `tenir copy-images` copies these very images, those that
+/// only models need with `charter`, the file that allows models.
 pub fn waiting(
     change: &str,
     registry: &str,
     release: &str,
+    charter: Option<&str>,
     looked: &[(String, Held)],
     unlooked: &[String],
 ) -> Option<Status> {
@@ -124,8 +126,11 @@ pub fn waiting(
             short(image, registry)
         ));
     }
+    let charter = charter
+        .map(|file| format!(" --charter {file}"))
+        .unwrap_or_default();
     said.push(format!(
-        "Copy the release's images with tenir copy-images --to {registry}, from Tenir {release}; {change} starts once the keeper finds them all there"
+        "Copy the release's images with tenir copy-images --to {registry}{charter}, from Tenir {release}; {change} starts once the keeper finds them all there"
     ));
     let mut missing: Vec<String> = missing.into_iter().cloned().collect();
     missing.extend(unknown.iter().map(|(image, _)| (*image).clone()));
@@ -163,10 +168,16 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             stopped = matches!(held, Held::Unknown(_));
             looked.push((copy.to.clone(), held));
         }
+        let always = tenir_packs::mirror::release_copies(&self.packs, registry, false);
+        let charter = copies
+            .iter()
+            .any(|copy| !always.contains(copy))
+            .then(|| format!("charter/{}.yaml", self.cluster));
         waiting(
             &format!("{} {}", planned.component.name, planned.component.version),
             registry.as_str().trim_end_matches('/'),
             &self_update::this_release(&self.packs),
+            charter.as_deref(),
             &looked,
             &unlooked,
         )
@@ -204,7 +215,14 @@ mod tests {
             (image("atenet"), Held::There),
         ];
         assert_eq!(
-            waiting("agent-substrate v1.0.1", REGISTRY, "0.8.0", &looked, &[]),
+            waiting(
+                "agent-substrate v1.0.1",
+                REGISTRY,
+                "0.8.0",
+                None,
+                &looked,
+                &[]
+            ),
             None
         );
     }
@@ -220,6 +238,7 @@ mod tests {
             "agent-substrate v1.0.1",
             REGISTRY,
             "0.8.0",
+            None,
             &looked,
             &[],
         ));
@@ -230,6 +249,28 @@ mod tests {
              atelet:v1.0.1 and installer:v1.0.1. Copy the release's images with tenir \
              copy-images --to ghcr.io/acme/agents, from Tenir 0.8.0; agent-substrate v1.0.1 \
              starts once the keeper finds them all there"
+        );
+    }
+
+    /// Without the charter, the copy would leave out the very images that are
+    /// missing.
+    #[test]
+    fn the_copy_of_what_only_models_need_names_the_charter() {
+        let looked = [(image("cert-manager-controller"), Held::Missing)];
+        let (_, why) = why(waiting(
+            "agent-substrate v1.0.1",
+            REGISTRY,
+            "0.8.0",
+            Some("charter/lab.yaml"),
+            &looked,
+            &[],
+        ));
+        assert!(
+            why.contains(
+                "with tenir copy-images --to ghcr.io/acme/agents --charter charter/lab.yaml, \
+                 from Tenir 0.8.0;"
+            ),
+            "{why}"
         );
     }
 
@@ -246,6 +287,7 @@ mod tests {
             "agent-substrate v1.0.1",
             REGISTRY,
             "0.8.0",
+            None,
             &looked,
             &[image("installer"), image("worker")],
         ));
@@ -275,6 +317,7 @@ mod tests {
             "agent-substrate v1.0.1",
             REGISTRY,
             "0.8.0",
+            None,
             &looked,
             &[image("installer")],
         ));

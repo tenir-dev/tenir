@@ -51,6 +51,12 @@ pub fn packs() -> anyhow::Result<Index> {
     })
 }
 
+/// Whether `charter` allows models, in a build that serves them.
+pub fn serves_models(charter: &tenir_record::charter::Charter) -> bool {
+    use tenir_packs::needs::{KSERVE, Needs};
+    Needs::of(charter.may_run.iter().map(|m| m.kind)).contains(KSERVE)
+}
+
 /// A digest cut to its first twelve hex digits; any other version as it is.
 pub fn short_version(version: &str) -> String {
     match version.strip_prefix("sha256:") {

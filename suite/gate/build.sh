@@ -113,18 +113,19 @@ cluster() {
 images() {
   say "the packs' images and Tenir's own, from $TENIR_BUILD_IMAGES, into $REG"
   bash "$root/suite/cluster/load-images.sh" "$TENIR_BUILD_IMAGES" "$REG" | tee "$W/images.txt" || fail "loading the images"
-  # The quickstart's step 7: every other image the packs pin, copied by crane
-  # under the same digest, since the charter's registry is where the platform
-  # pulls from.
-  local image name
+  # The quickstart's step 7: every other image this platform can run, copied by
+  # crane under the same digest, since the charter's registry is where the
+  # platform pulls from. The list is what `tenir copy-images` would copy; Tenir's
+  # own image is in it by its tag, and is loaded above.
+  local image name pinned
+  pinned=$("$T" copy-images --to "$REG" --list | awk '$1 ~ /@/ {print $1}' | sort -u) || fail "listing the images"
+  [ -n "$pinned" ] || fail "tenir copy-images lists no image"
   while read -r image; do
     name=${image%%@*}
     awk -v n="$name" '$1 == n {found = 1} END {exit !found}' "$W/images.txt" && continue
     crane copy "$image" "$REG/${name##*/}@${image#*@}" > /dev/null 2> "$W/crane.err" || { tail -3 "$W/crane.err"; fail "copying $name"; }
     echo "copied $name"
-    # Not those of the packs that only models need: this platform has none, and a
-    # model server's image is 18 GB for its two architectures.
-  done < <(find "$root/packs" -name pack.yaml ! -path '*/cert-manager/*' ! -path '*/kserve/*' ! -path '*/model-door/*' ! -path '*/prometheus/*' -exec sed -n '/^images:/,/^[^ #]/s/^  [A-Za-z]*: //p' {} \; | sort -u)
+  done <<< "$pinned"
 }
 
 record() {

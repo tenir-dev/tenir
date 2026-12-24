@@ -216,7 +216,7 @@ pub struct Image {
 
 const POD_SECURITY: &str = "pod-security.kubernetes.io/";
 const NODE_ROLE: &str = "node-role.kubernetes.io/";
-const DEFAULT_CLASS: &str = "storageclass.kubernetes.io/is-default-class";
+pub(crate) const DEFAULT_CLASS: &str = "storageclass.kubernetes.io/is-default-class";
 /// The pods whose requests the scheduler still counts: those that have not ended.
 pub const RUNNING_PODS: &str = "status.phase!=Succeeded,status.phase!=Failed";
 
@@ -480,7 +480,7 @@ impl<'a> Collector<'a> {
     }
 }
 
-fn unread(error: &Error) -> String {
+pub(crate) fn unread(error: &Error) -> String {
     match error {
         Error::Kube(kube::Error::Api(status)) => {
             format!("{} {}: {}", status.code, status.reason, status.message)

@@ -137,6 +137,7 @@ fn inputs() -> Inputs {
         registry_endpoints: Vec::new(),
         registry_read: false,
         issuer: Default::default(),
+        for_models: None,
     }
 }
 
@@ -1679,6 +1680,12 @@ fn routes(record: &Snapshot) -> String {
 }
 
 impl tenir_keeper::checks::platform::Probe for Door {
+    async fn for_models(
+        &self,
+        _: &tenir_cluster::for_models::Asked,
+    ) -> Result<tenir_cluster::for_models::Seen, String> {
+        Err("no model is planned here".into())
+    }
     async fn actor_templates(&self, atespace: &str) -> Result<Vec<String>, String> {
         self.actors
             .lock()
@@ -9784,6 +9791,12 @@ mod issuer {
     struct Listed(String);
 
     impl tenir_keeper::checks::platform::Probe for Listed {
+        async fn for_models(
+            &self,
+            _: &tenir_cluster::for_models::Asked,
+        ) -> Result<tenir_cluster::for_models::Seen, String> {
+            Err("no model is planned here".into())
+        }
         async fn workload(
             &self,
             _: tenir_packs::model::WorkloadKind,

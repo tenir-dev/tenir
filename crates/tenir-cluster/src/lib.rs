@@ -8,6 +8,7 @@
 pub mod client;
 pub mod collect;
 pub mod events;
+pub mod for_models;
 pub mod gitops;
 pub mod issuer;
 pub mod jobs;

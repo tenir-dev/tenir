@@ -102,6 +102,7 @@ fn inputs() -> Inputs {
         registry_endpoints: Vec::new(),
         registry_read: false,
         issuer: Default::default(),
+        for_models: None,
     }
 }
 
