@@ -866,8 +866,8 @@ async fn what_ops_must_give_is_on_the_card() {
 /// neither. The charter may name its Prometheus too.
 #[tokio::test]
 async fn ops_are_not_asked_for_an_install_that_is_done() {
-    let own = "mustReuse: { prometheus: http://prometheus.monitoring.svc:9090 }\nauthority:";
-    let own = charter(&[("authority:", own)]);
+    let own = "mustReuse:\n  prometheus: http://prometheus.monitoring.svc:9090";
+    let own = charter(&[("mustReuse:", own)]);
     for (charter, packs, asked) in [
         (CHARTER, &["model-door", "prometheus"][..], false),
         (CHARTER, &["model-door"][..], true),

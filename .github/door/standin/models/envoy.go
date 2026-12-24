@@ -144,13 +144,20 @@ func (f *files) manager() object {
 	return at(f.bootstrap, "static_resources", "listeners", 0, "filter_chains", 0, "filters", 0, "typed_config").(object)
 }
 
-func (f *files) filter(name string) object {
+// asker is the filter by which the door asks a version's router.
+func (f *files) asker() object {
 	for _, filter := range at(f.manager(), "http_filters").([]any) {
-		if filter.(object)["name"] == name {
-			return at(filter, "typed_config").(object)
+		if filter.(object)["name"] == "ask_router" {
+			return filter.(object)
 		}
 	}
-	panic("no filter " + name)
+	panic("no filter asks the router")
+}
+
+// question is what that filter asks, once a request came through to it.
+func (f *files) question() object {
+	return at(f.asker(), "typed_config", "xds_matcher", "matcher_tree", "prefix_match_map", "map", "/", "action",
+		"typed_config", "typed_config", "typed_config").(object)
 }
 
 func (f *files) each(suffix string, change func(object)) {
