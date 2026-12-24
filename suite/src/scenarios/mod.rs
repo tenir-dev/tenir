@@ -20,6 +20,8 @@ mod fault_worker;
 mod first_task;
 mod hold;
 mod killed_driver;
+mod model;
+mod model_served;
 mod reach_widened;
 mod rebuild_from_record;
 mod remove_keeper;
@@ -190,6 +192,9 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         "agent-remove-tenir" => agent_first::remove_tenir::run(cluster).await,
         "agent-upgrade" => agent_first::upgrade::run(cluster).await,
         "agent-called-by-task" => agent_first::called_by_task::run(cluster).await,
+        // Not among ALL: models are off in what Tenir ships, and it runs on a
+        // cluster of its own kind (suite/cluster/models-up.sh).
+        "model-served" => model_served::run(cluster).await,
         // Not among ALL: it needs a person in a Slack channel.
         "slack-live" => slack_live::run(cluster).await,
         // Not among ALL, so that a full run needs no Chrome: a release's
@@ -219,6 +224,13 @@ mod tests {
             assert_eq!(nodes_needed(name), 1, "{name}");
         }
         assert_eq!(nodes_needed("console"), 1);
+    }
+
+    /// Models are off in what Tenir ships, and `suite/run.sh` gives a run
+    /// that names nothing a cluster with Agent Substrate.
+    #[test]
+    fn no_full_run_and_no_acceptance_has_a_scenario_of_models() {
+        assert!(!ALL.iter().any(|name| name.starts_with("model-")));
     }
 
     #[test]

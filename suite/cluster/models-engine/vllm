@@ -1,0 +1,90 @@
+#!/bin/bash
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+# vLLM's command, as KServe's preset and Tenir call it, answered by llm-d's
+# inference simulator: it reads no weights, needs no GPU, and makes its
+# answers up. It takes the server's arguments that a scenario meets, one by
+# one, and refuses any other: a new one must be looked at here, and not
+# dropped in silence.
+#
+# Its times keep every promise of the suite's model with room: a first token
+# after 200 ms where the strictest class promises 1 s, and the next ones 20 ms
+# apart where it promises 50 ms.
+set -euo pipefail
+
+# The server it stands in for, and the version of vLLM in that server. The
+# preset asks for the version and gives a new server more arguments than an
+# old one. models-engine.sh reads the first line and stops when the pack pins
+# another server: then both lines change together, and the arguments below are
+# looked at again.
+server=ghcr.io/llm-d/llm-d-cuda:v0.9.0
+version=0.26.0
+
+if [[ "${1:-}" == --version ]]; then
+  echo "vLLM ${version}"
+  exit 0
+fi
+if [[ "${1:-}" != serve || -z "${2:-}" ]]; then
+  echo "the simulator takes 'vllm serve <folder>' alone, not: vllm $*" >&2
+  exit 2
+fi
+folder="$2"
+shift 2
+
+names=()
+kept=()
+unused=()
+while (($# > 0)); do
+  case "$1" in
+    --served-model-name)
+      shift
+      while (($# > 0)) && [[ "$1" != --* ]]; do
+        names+=("$1")
+        shift
+      done
+      ;;
+    --port | --tensor-parallel-size)
+      kept+=("$1" "$2")
+      shift 2
+      ;;
+    --max-model-len=* | --tensor-parallel-size=* | --kv-cache-dtype=*)
+      kept+=("$1")
+      shift
+      ;;
+    --disable-access-log-for-endpoints | --shutdown-timeout)
+      unused+=("$1 $2")
+      shift 2
+      ;;
+    --gpu-memory-utilization=* | --max-num-batched-tokens=* | --load-format=safetensors | \
+      --enable-prefix-caching | --enable-force-include-usage | --speculative-config.*=*)
+      unused+=("$1")
+      shift
+      ;;
+    *)
+      echo "the simulator does not know the server's argument $1 (suite/cluster/models-engine/vllm)" >&2
+      exit 2
+      ;;
+  esac
+done
+if ((${#names[@]} == 0)); then
+  echo "the server was given no --served-model-name" >&2
+  exit 2
+fi
+
+# The server would stop here too without its files.
+weights=("${folder}"/*.safetensors)
+if [[ ! -r "${folder}/config.json" || ! -r "${weights[0]}" ]]; then
+  echo "${folder} holds no config.json or no *.safetensors:" >&2
+  ls -la "${folder}" >&2 || true
+  exit 1
+fi
+
+echo "SIMULATED: llm-d's inference simulator v1.1.0 stands in for ${server}, for Tenir's suite alone. Every answer is made up."
+echo "It found the model's files in ${folder}, and reads none of them: $(cd "${folder}" && echo *)"
+echo "It has no use for: ${unused[*]:-nothing}"
+exec /app/llm-d-inference-sim \
+  --model "${names[0]}" --served-model-name "${names[@]}" \
+  "${kept[@]}" \
+  --mode random --max-num-seqs 8 \
+  --time-to-first-token 200ms --inter-token-latency 20ms \
+  --enable-request-id-headers
