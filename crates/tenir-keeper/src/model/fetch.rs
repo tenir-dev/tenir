@@ -8,7 +8,8 @@
 //! Each file is written beside the others, in a folder of its own, until its
 //! size and its hash are those that the hub lists. Only then does it get its
 //! name. So a try that is cut leaves whole files, which the next one keeps,
-//! and parts, which it goes on with.
+//! and parts, which it goes on with. Two tries can run at once: the later one
+//! goes on, and the other ends as [`Kind::Overtaken`] once it sees that.
 //!
 //! What it says for the keeper is in [`Progress`] and [`Failed`].
 
@@ -27,6 +28,7 @@ use std::time::{Duration, Instant};
 use tenir_packs::render::model::{FETCHED_FILES, checkpoint_folder};
 use tenir_packs::render::model_fetch::{FETCH_DEADLINE_SECONDS, is_checkpoint_folder};
 use tenir_record::values::ModelSource;
+use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
@@ -37,16 +39,19 @@ use super::source::{File, Source as _, SourceError};
 use crate::draft::shown;
 
 pub use report::{EXIT_NOT_AGAIN, EXIT_STOPPED, EXIT_TRY_AGAIN, Failed, Kind, Progress};
-use volume::{Broke, Folder, Hash, Part};
+use volume::{Broke, Folder, Hash, Part, Standing};
 
 /// How many files come at once.
 const AT_ONCE: usize = 4;
 /// How much of a file is held before it is written.
 const WRITE_BYTES: usize = 1 << 20;
-/// How often the log says how far the fetch is, at most.
+/// How often the log says how far the fetch is, at most, and how often a try
+/// looks whether another one has started since.
 const SAY_EVERY: Duration = Duration::from_secs(10);
 /// A wait that the hub asks for ends this long before the Job's time does, so
-/// that the fetch can still say why it failed.
+/// that the fetch can still say why it failed. A try knows no other start of
+/// the Job than its own, so this holds for the first one. The Job can end
+/// another in the middle of its wait, which then says that it was stopped.
 const LAST_WORDS: Duration = Duration::from_secs(60);
 
 /// What a fetch is told, as the arguments of its Job say it.
@@ -100,6 +105,7 @@ async fn fetch_from(
     }
     let into = folder.clone();
     if on_volume(asked.volume, move || into.is_done()).await? {
+        blocking(move || folder.tidy()).await;
         say(&format!("every file is in {} already", asked.into));
         return Ok(());
     }
@@ -108,16 +114,32 @@ async fn fetch_from(
         .map_err(no_hub)?
         .patient(Patience::long(wait_until)));
     let wanted = wanted(&source, &commit).await?;
-    Fetching {
+    let fetching = Fetching {
         hub: source,
         commit,
-        folder,
+        folder: folder.clone(),
         volume: asked.volume.to_owned(),
         there: AtomicU64::new(0),
         total: wanted.iter().fold(0, |sum, f| sum.saturating_add(f.size)),
+        opening: Mutex::new(()),
+    };
+    let this = folder.clone();
+    let begun = fetching.blocking(move || this.begin()).await;
+    let has_begun = begun.is_ok();
+    let ended = match begun {
+        Ok(()) => fetching.run(wanted, say_every, &say).await,
+        Err(failed) => Err(failed),
+    };
+    // What another try did on the volume can look like a fault of it here.
+    if let Err(failed) = ended {
+        let of = folder.clone();
+        match blocking(move || of.standing()).await {
+            Ok(Standing::Done) => {}
+            Ok(Standing::Overtaken) if has_begun => return Err(overtaken()),
+            _ => return Err(failed),
+        }
     }
-    .run(wanted, say_every, &say)
-    .await?;
+    blocking(move || folder.tidy()).await;
     say(&format!("every file is in {} now", asked.into));
     Ok(())
 }
@@ -237,6 +259,8 @@ struct Fetching {
     /// The bytes that are in the volume.
     there: AtomicU64,
     total: u64,
+    /// Held while a file is opened, so that one copy at a time takes room.
+    opening: Mutex<()>,
 }
 
 impl Fetching {
@@ -246,23 +270,25 @@ impl Fetching {
         say_every: Duration,
         say: &impl Fn(&str),
     ) -> Result<(), Failed> {
-        let folder = self.folder.clone();
-        let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
-        let (missing, there) = self
+        let mut folder = self.folder.clone();
+        let all: Vec<_> = files.iter().map(|f| (f.path.clone(), f.size)).collect();
+        let (folder, missing, there) = self
             .blocking(move || {
-                folder.make()?;
+                folder.go_on()?;
                 let (mut missing, mut there) = (Vec::new(), 0u64);
                 for file in files {
                     if folder.has(&file.path, file.size)? {
                         there = there.saturating_add(file.size);
                     } else {
-                        there = there.saturating_add(folder.has_of(&file.path, file.size)?);
-                        missing.push(file);
+                        let part = folder.has_of(&file.path, file.size)?;
+                        there = there.saturating_add(part);
+                        missing.push((file, part));
                     }
                 }
-                Ok((missing, there))
+                Ok((folder, missing, there))
             })
             .await?;
+        self.folder = folder;
         self.there = AtomicU64::new(there);
         // Said before hours of fetching, not after.
         if volume::room(&self.volume).is_some_and(|room| room < self.to_come()) {
@@ -277,10 +303,10 @@ impl Fetching {
         let mut said = None;
         loop {
             while running.len() < AT_ONCE
-                && let Some(file) = missing.next()
+                && let Some((file, part)) = missing.next()
             {
                 let fetching = Arc::clone(&fetching);
-                running.spawn(async move { fetching.file(&file).await });
+                running.spawn(async move { fetching.file(&file, part).await });
             }
             tokio::select! {
                 biased;
@@ -290,21 +316,26 @@ impl Fetching {
                         say(&progress.line());
                         said = Some(progress);
                     }
+                    let folder = fetching.folder.clone();
+                    match blocking(move || folder.standing()).await {
+                        Ok(Standing::Overtaken) => return Err(overtaken()),
+                        Ok(Standing::Done) => return Ok(()),
+                        // A volume that fails now can be there again in time.
+                        Ok(Standing::Newest) | Err(_) => {}
+                    }
                 }
                 ended = running.join_next() => match ended {
                     None => break,
                     Some(Ok(ended)) => ended?,
                     Some(Err(e)) => return Err(Failed::new(
                         Kind::Tenir,
-                        format!("Tenir's fetch stopped at a fault of its own ({e}); a new try goes on from what is in the volume"),
+                        format!("Tenir's fetch stopped at a fault of its own ({e}): the next fetch goes on from what is in the volume"),
                     )),
                 },
             }
         }
         let folder = fetching.folder.clone();
-        fetching
-            .blocking(move || folder.done(paths.iter().map(String::as_str)))
-            .await
+        fetching.blocking(move || folder.done(&all)).await
     }
 
     fn progress(&self) -> Progress {
@@ -312,6 +343,13 @@ impl Fetching {
             there: self.there.load(Ordering::Relaxed),
             total: self.total,
         }
+    }
+
+    /// What was counted of a file is now other than it was.
+    fn count(&self, was: u64, is: u64) {
+        // It wraps to the right sum also when it is less.
+        self.there
+            .fetch_add(is.wrapping_sub(was), Ordering::Relaxed);
     }
 
     fn to_come(&self) -> u64 {
@@ -338,10 +376,10 @@ impl Fetching {
     }
 
     /// Fetches one file, and once more when what came is not what the hub
-    /// lists.
-    async fn file(&self, file: &File) -> Result<(), Failed> {
-        for _ in 0..2 {
-            if self.try_file(file).await? {
+    /// lists. `part` is what is counted of it.
+    async fn file(&self, file: &File, part: u64) -> Result<(), Failed> {
+        for part in [part, 0] {
+            if self.try_file(file, part).await? {
                 return Ok(());
             }
         }
@@ -357,15 +395,22 @@ impl Fetching {
 
     /// Goes on with a file until it is whole. It is false, and nothing is
     /// left of the file, when what came is not what the hub lists.
-    async fn try_file(&self, file: &File) -> Result<bool, Failed> {
+    async fn try_file(&self, file: &File, counted: u64) -> Result<bool, Failed> {
         let Some(hash) = Hash::of(&file.hash) else {
             let why = SourceError::NoAnswer("a file is listed without its hash".into());
             return Err(self.lost(file, why));
         };
         let (folder, path, size) = (self.folder.clone(), file.path.clone(), file.size);
-        let mut part = self
-            .blocking(move || folder.open(&path, size, hash))
-            .await?;
+        let mut part = {
+            let _one_at_a_time = self.opening.lock().await;
+            let (volume, to_come) = (self.volume.clone(), self.to_come());
+            self.blocking(move || {
+                let spare = volume::room(&volume).map(|room| room.saturating_sub(to_come));
+                folder.open(&path, size, hash, spare)
+            })
+            .await?
+        };
+        self.count(counted, part.len());
         let mut patience = self.hub.patience();
         while part.len() < file.size {
             let from = part.len();
@@ -374,7 +419,7 @@ impl Fetching {
             match ended {
                 Ended::Whole => {}
                 Ended::Other => {
-                    self.there.fetch_sub(part.len(), Ordering::Relaxed);
+                    self.count(part.len(), 0);
                     self.blocking(move || part.discard()).await?;
                     return Ok(false);
                 }
@@ -392,12 +437,13 @@ impl Fetching {
         let (folder, path, len) = (self.folder.clone(), file.path.clone(), part.len());
         let matches = self.blocking(move || part.finish(&folder, &path)).await?;
         if !matches {
-            self.there.fetch_sub(len, Ordering::Relaxed);
+            self.count(len, 0);
         }
         Ok(matches)
     }
 
-    /// Asks once for what is missing of a file, and writes what comes.
+    /// Asks once for what is missing of a file, and writes what comes. Where
+    /// the whole file comes instead, what is there already is passed over.
     async fn go_on(&self, file: &File, mut part: Part) -> Result<(Part, Ended), Failed> {
         let missing = file.size - part.len();
         let opened = self
@@ -405,14 +451,20 @@ impl Fetching {
             .open(&self.commit, &file.path, part.len(), missing)
             .await;
         let mut body = opened.map_err(|why| self.lost(file, why))?;
-        if body.len().is_some_and(|len| len != missing) {
+        if body.len().is_some_and(|len| len != file.size - body.from) {
             return Ok((part, Ended::Other));
         }
+        let mut over = part.len() - body.from;
         let mut came = 0;
         let mut held = Vec::with_capacity(WRITE_BYTES);
         loop {
             let before = held.len();
             let next = body.next(&mut held).await;
+            let passed = over.min((held.len() - before) as u64);
+            if passed > 0 {
+                held.drain(before..before + passed as usize);
+                over -= passed;
+            }
             came += (held.len() - before) as u64;
             if came > missing {
                 return Ok((part, Ended::Other));
@@ -478,6 +530,13 @@ fn no_hub(why: NotUsable) -> Failed {
     Failed::new(kind, why.to_string())
 }
 
+fn overtaken() -> Failed {
+    Failed::new(
+        Kind::Overtaken,
+        "another try of this fetch has started since, so this one ended: the other goes on with the files",
+    )
+}
+
 fn is_full(broke: &Broke) -> bool {
     matches!(
         broke.error.kind(),
@@ -510,7 +569,7 @@ fn failed_on_volume(volume: &Path, broke: &Broke) -> Failed {
         _ => Failed::new(
             Kind::Volume,
             format!(
-                "the volume of the model's files failed at {there} ({}): a new try goes on from what is there, and if it fails again, ask ops to look at the volume",
+                "the volume of the model's files failed at {there} ({}): the next fetch goes on from what is there, and if that fails too, ask ops to look at the volume",
                 broke.error
             ),
         ),
@@ -553,13 +612,13 @@ fn failed_at_source(hub: &Hub, commit: &str, file: &str, why: SourceError) -> Fa
         SourceError::NoAnswer(detail) => Failed::new(
             Kind::NoAnswer,
             format!(
-                "Hugging Face gave no answer about {model} that Tenir can use, though it was asked again for minutes ({detail}): nothing is wrong with what you declared, and a new try goes on from what is in the volume"
+                "Hugging Face gave no answer about {model} that Tenir can use ({detail}): nothing is wrong with what you declared, and the next fetch goes on from what is in the volume"
             ),
         ),
         SourceError::SlowDown(detail) => Failed::new(
             Kind::SlowDown,
             format!(
-                "Hugging Face asks Tenir to slow down, for longer than this fetch can wait ({detail}): nothing is wrong with what you declared, and a new try later goes on from what is in the volume"
+                "Hugging Face asks Tenir to slow down, for longer than this fetch can wait ({detail}): nothing is wrong with what you declared, and a later fetch goes on from what is in the volume"
             ),
         ),
         why => refusal(hub, file, why).into(),

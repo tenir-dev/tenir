@@ -120,7 +120,7 @@ impl Patience {
                 tokio::time::sleep(pause).await;
                 Ok(())
             }
-            None => Err(lost.error),
+            None => Err(lost.why()),
         }
     }
 }
@@ -131,6 +131,21 @@ pub(super) struct Lost {
     error: SourceError,
     /// How long the answer asks Tenir to wait.
     wait: Option<Duration>,
+}
+
+impl Lost {
+    /// It says for how long the answer asks to wait, too.
+    fn why(self) -> SourceError {
+        let Some(wait) = self.wait else {
+            return self.error;
+        };
+        let and = |detail| format!("{detail} and asks to wait {} s", wait.as_secs());
+        match self.error {
+            SourceError::NoAnswer(detail) => SourceError::NoAnswer(and(detail)),
+            SourceError::SlowDown(detail) => SourceError::SlowDown(and(detail)),
+            error => error,
+        }
+    }
 }
 
 impl From<SourceError> for Lost {
@@ -247,28 +262,31 @@ impl Hub {
         self.url(&[], &after)
     }
 
-    /// Sends a request until it gets an answer that can be used, for as long
-    /// as this hub's [`Patience`] lasts.
-    async fn get(
+    /// Sends a request until it gets an answer that `read` can use, for as
+    /// long as this hub's [`Patience`] lasts.
+    async fn get<T>(
         &self,
         url: Url,
         range: Option<(u64, u64)>,
         at_most: u64,
-    ) -> Result<Answer, SourceError> {
+        read: impl Fn(Answer) -> Result<T, SourceError>,
+    ) -> Result<T, SourceError> {
         let mut patience = self.patience;
         loop {
             let answer = match self.ask(url.clone(), range, ANSWER_WITHIN).await {
+                Ok(answer) if range.is_some() && !is_part(&answer) => Err(another_part().into()),
                 Ok(answer) => Answer::of(answer, at_most).await.map_err(Lost::from),
                 Err(lost) => Err(lost),
             };
-            match answer {
-                Ok(answer) => return Ok(answer),
+            match answer.and_then(|answer| read(answer).map_err(Lost::from)) {
+                Ok(read) => return Ok(read),
                 Err(lost) => patience.wait(lost).await?,
             }
         }
     }
 
-    /// The `len` bytes of a file from byte `start`, as they come. The hub is
+    /// The `len` bytes of a file from byte `start`, as they come, or the whole
+    /// file where a host gives no parts: [`Body::from`] says which. The hub is
     /// asked for them as [`Self::get`] asks. What is lost after that is for
     /// the caller to ask for again.
     pub(super) async fn open(
@@ -283,14 +301,17 @@ impl Hub {
         let mut patience = self.patience;
         loop {
             match self.ask(url.clone(), range, FILE_WITHIN).await {
-                Ok(answer) => return Ok(Body(answer)),
+                Ok(answer) => {
+                    let from = if is_part(&answer) { start } else { 0 };
+                    return Ok(Body { answer, from });
+                }
                 Err(lost) => patience.wait(lost).await.map_err(on_a_file)?,
             }
         }
     }
 
     /// Sends one request, and follows it to the answer. All of the answer has
-    /// to come `within`.
+    /// to come `within`. An answer to a `range` can still be the whole file.
     async fn ask(
         &self,
         mut url: Url,
@@ -330,13 +351,15 @@ impl Hub {
                 let wait = asks_to_wait(&answer);
                 return Err(Lost { error, wait });
             }
-            if let Some((start, _)) = range {
+            if let Some((start, _)) = range
+                && status != StatusCode::OK
+            {
                 let from = format!("bytes {start}-");
                 let given = answer.headers().get(CONTENT_RANGE);
-                if status != StatusCode::PARTIAL_CONTENT
+                if !is_part(&answer)
                     || !given.is_some_and(|given| given.as_bytes().starts_with(from.as_bytes()))
                 {
-                    return Err(no_answer("not the part of the file that was asked for").into());
+                    return Err(another_part().into());
                 }
             }
             return Ok(answer);
@@ -360,13 +383,15 @@ impl Hub {
         &self,
         url: Url,
     ) -> Result<(T, Option<String>), SourceError> {
-        let answer = match self.get(url, None, LIST_BYTES_MAX).await {
-            Err(SourceError::TooLarge) => return Err(no_answer("the answer is too long")),
-            answer => answer?,
+        let read = |answer: Answer| {
+            serde_json::from_slice(&answer.body)
+                .map(|value| (value, answer.next))
+                .map_err(|_| no_answer("the answer is not the JSON it should be"))
         };
-        let value = serde_json::from_slice(&answer.body)
-            .map_err(|_| no_answer("the answer is not the JSON it should be"))?;
-        Ok((value, answer.next))
+        match self.get(url, None, LIST_BYTES_MAX, read).await {
+            Err(SourceError::TooLarge) => Err(no_answer("the answer is too long")),
+            answer => answer,
+        }
     }
 }
 
@@ -404,17 +429,21 @@ impl Answer {
 }
 
 /// The content of a file, as it comes.
-pub(super) struct Body(Response);
+pub(super) struct Body {
+    answer: Response,
+    /// The byte of the file that it starts at.
+    pub from: u64,
+}
 
 impl Body {
     /// How many bytes the answer says that it has.
     pub(super) fn len(&self) -> Option<u64> {
-        self.0.content_length()
+        self.answer.content_length()
     }
 
     /// Adds the next bytes to `to`. It is false at the end.
     pub(super) async fn next(&mut self, to: &mut Vec<u8>) -> Result<bool, SourceError> {
-        let chunk = in_time(self.0.chunk()).await?;
+        let chunk = in_time(self.answer.chunk()).await?;
         if let Some(chunk) = &chunk {
             to.extend_from_slice(chunk);
         }
@@ -436,6 +465,15 @@ const LATE: &str = "no answer in time";
 
 fn no_answer(why: impl Into<String>) -> SourceError {
     SourceError::NoAnswer(why.into())
+}
+
+/// Whether an answer is a part of a file, and not the whole one.
+fn is_part(answer: &Response) -> bool {
+    answer.status() == StatusCode::PARTIAL_CONTENT
+}
+
+fn another_part() -> SourceError {
+    no_answer("not the part of the file that was asked for")
 }
 
 /// A request that failed on its way. The error's address is left out: a
@@ -595,8 +633,9 @@ impl Source for Hub {
     }
 
     async fn read(&self, commit: &str, path: &str, at_most: u64) -> Result<Vec<u8>, SourceError> {
-        let answer = self.get(self.file(commit, path), None, at_most).await;
-        Ok(answer.map_err(on_a_file)?.body)
+        self.get(self.file(commit, path), None, at_most, |a| Ok(a.body))
+            .await
+            .map_err(on_a_file)
     }
 
     async fn range(
@@ -606,15 +645,16 @@ impl Source for Hub {
         start: u64,
         len: u64,
     ) -> Result<Vec<u8>, SourceError> {
-        let answer = self
-            .get(self.file(commit, path), Some((start, len)), len)
+        let read = |answer: Answer| {
+            if answer.body.len() as u64 == len {
+                Ok(answer.body)
+            } else {
+                Err(no_answer("less of the file than was asked for"))
+            }
+        };
+        self.get(self.file(commit, path), Some((start, len)), len, read)
             .await
-            .map_err(on_a_file)?;
-        if answer.body.len() as u64 == len {
-            Ok(answer.body)
-        } else {
-            Err(no_answer("less of the file than was asked for"))
-        }
+            .map_err(on_a_file)
     }
 }
 

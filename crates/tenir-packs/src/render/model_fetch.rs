@@ -53,6 +53,10 @@ pub const FETCH_DEADLINE_SECONDS: u64 = 12 * 3_600;
 /// How often a fetch that failed is tried again.
 pub const FETCH_RETRIES: u32 = 3;
 
+/// The exit status of a fetch that fails the same way until someone changes
+/// something. Its Job tries no more after it.
+pub const FETCH_NOT_AGAIN: u8 = 78;
+
 /// What reads a model on Hugging Face, by its key in the Secret of
 /// `checkpoints.readSecret`, which is also its name in the fetch's
 /// environment.
@@ -77,6 +81,9 @@ const USER: u32 = 10_001;
 
 /// How long Kubernetes gives a pod to stop when nothing says otherwise.
 const GRACE_SECONDS: u32 = 30;
+
+/// The name of the one container in the fetch's pod.
+const CONTAINER: &str = "fetch";
 
 /// The name of the volume in the fetch's pod.
 const VOLUME: &str = "checkpoints";
@@ -130,6 +137,15 @@ pub struct Fetch<'a> {
 /// deleted and its pods are gone. The same before the model leaves: one that
 /// is declared again under its name has a volume of the same name.
 ///
+/// Its tries run one after the other: a pod starts once the one before it has
+/// ended, not when it is only told to. A pod that a disruption took away, such
+/// as a node that is drained, does not count as a try. A node that is lost
+/// costs waiting, since nothing says that its pod has ended: no other one
+/// starts until the node is back, or is deleted, or ops mark it as out of
+/// service. No GPU is held meanwhile, and the Job's deadline ends it. A pod
+/// that is deleted by force can still run beside the next one, so the command
+/// does not count on being alone.
+///
 /// It runs `tenir model-fetch --source <source> --into <folder> --keep
 /// <folder>...`, which has to do this, in this order:
 ///
@@ -154,11 +170,13 @@ pub struct Fetch<'a> {
 ///    A file has its name there only once its size and its hash are those that
 ///    the source lists; what a try leaves unfinished is in a folder of its
 ///    own, and the next one goes on with it. It writes
-///    [`super::model::FETCH_DONE`] last, once the files are on the disk.
+///    [`super::model::FETCH_DONE`] last, once the files are on the disk and it
+///    has looked at the size of each once more.
 ///
 /// Its log says how far it is, and its last line and termination message why
 /// it failed. It ends with 0 only when every file is there: a fetch that was
-/// told to stop ends with 143.
+/// told to stop ends with 143. With [`FETCH_NOT_AGAIN`] someone has to change
+/// something first, and the Job fails at once.
 pub fn fetch_job(fetch: &Fetch<'_>) -> Result<Job, String> {
     let Fetch {
         model,
@@ -213,7 +231,7 @@ pub fn fetch_job(fetch: &Fetch<'_>) -> Result<Job, String> {
     pod_security["fsGroup"] = json!(USER);
     pod_security["fsGroupChangePolicy"] = json!("OnRootMismatch");
     let mut container = json!({
-        "name": "fetch",
+        "name": CONTAINER,
         "image": tenir_image,
         "args": arguments(source, &into, &kept(model)),
         "resources": {
@@ -236,6 +254,17 @@ pub fn fetch_job(fetch: &Fetch<'_>) -> Result<Job, String> {
         },
         "spec": {
             "backoffLimit": FETCH_RETRIES,
+            "podReplacementPolicy": "Failed",
+            "podFailurePolicy": { "rules": [
+                {
+                    "action": "FailJob",
+                    "onExitCodes": { "containerName": CONTAINER, "operator": "In", "values": [FETCH_NOT_AGAIN] },
+                },
+                {
+                    "action": "Ignore",
+                    "onPodConditions": [{ "type": "DisruptionTarget", "status": "True" }],
+                },
+            ] },
             "activeDeadlineSeconds": FETCH_DEADLINE_SECONDS,
             "template": {
                 "metadata": { "labels": labels },
@@ -524,6 +553,11 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
             FETCH_JOB_LABEL.1
         )
     };
+    let rules = "object.spec.podFailurePolicy.rules";
+    let (not_again, disrupted) = (
+        format!("{rules}[0].onExitCodes"),
+        format!("{rules}[1].onPodConditions"),
+    );
     let once = |field: &str| format!("(!has(object.spec.{field}) || object.spec.{field} == 1)");
 
     vec![
@@ -615,11 +649,20 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
                 off("object.spec", "suspend"),
                 absent(
                     "object.spec",
-                    &["managedBy", "podFailurePolicy", "successPolicy", "backoffLimitPerIndex"]
+                    &["managedBy", "successPolicy", "backoffLimitPerIndex"]
                 ),
             )),
             format!(
-                "the fetch's Job runs one pod at a time, tries {FETCH_RETRIES} times more at most, and ends within {FETCH_DEADLINE_SECONDS} seconds, with no selector, manager, suspension or failure policy of its own"
+                "the fetch's Job runs one pod at a time, tries {FETCH_RETRIES} times more at most, and ends within {FETCH_DEADLINE_SECONDS} seconds, with no selector, manager, suspension or success policy of its own"
+            ),
+        ),
+        (
+            // In a rule, Kubernetes takes exit codes or conditions, never both.
+            create(format!(
+                "has(object.spec.podReplacementPolicy) && object.spec.podReplacementPolicy == 'Failed' && has(object.spec.podFailurePolicy) && size({rules}) == 2 && {rules}[0].action == 'FailJob' && has({not_again}) && has({not_again}.containerName) && {not_again}.containerName == '{CONTAINER}' && {not_again}.operator == 'In' && {not_again}.values == [{FETCH_NOT_AGAIN}] && {rules}[1].action == 'Ignore' && has({disrupted}) && size({disrupted}) == 1 && {disrupted}[0].type == 'DisruptionTarget' && {disrupted}[0].status == 'True'"
+            )),
+            format!(
+                "the fetch's Job starts a pod once the one before it has ended, fails at once on exit status {FETCH_NOT_AGAIN}, and does not count a pod that a disruption took away"
             ),
         ),
         (

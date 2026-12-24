@@ -33,6 +33,11 @@ enum Deed {
     Says(u16, &'static str),
     /// Another content of the same size.
     Wrong,
+    /// The whole file, whatever part is asked for.
+    Whole,
+    /// One byte too many, without saying how many there are or that it was
+    /// the last.
+    More,
 }
 
 #[derive(Default)]
@@ -176,6 +181,19 @@ impl Stand {
         self.told(&source, &into, &[FOLDER]).await
     }
 
+    /// The files that are not whole.
+    fn parts(&self) -> Vec<PathBuf> {
+        let parts = self.folder().join(".tenir-parts");
+        if !parts.exists() {
+            return Vec::new();
+        }
+        let tries = names(&parts).into_iter().map(|name| parts.join(name));
+        tries
+            .filter(|path| path.is_dir())
+            .flat_map(|path| names(&path).into_iter().map(move |name| path.join(name)))
+            .collect()
+    }
+
     async fn fails(&self) -> Kind {
         let failed = self.fetch().await.unwrap_err();
         assert!(!self.folder().join(FETCH_DONE).exists(), "{failed:?}");
@@ -226,6 +244,7 @@ async fn answer(mut stream: TcpStream, state: Arc<Mutex<State>>) {
         (body, deed)
     };
     let size = body.len();
+    let from = from.filter(|_| !matches!(deed, Some(Deed::Whole)));
     let mut head = match from {
         None => "HTTP/1.1 200 OK\r\n".to_owned(),
         Some(from) => {
@@ -239,8 +258,13 @@ async fn answer(mut stream: TcpStream, state: Arc<Mutex<State>>) {
     let mut sent = body.len();
     let len = body.len();
     let mut stalls = false;
+    let mut says_len = true;
     match deed {
-        None => {}
+        None | Some(Deed::Whole) => {}
+        Some(Deed::More) => {
+            body.push(0);
+            (sent, stalls, says_len) = (len + 1, true, false);
+        }
         Some(Deed::Cut(n)) => sent = n,
         Some(Deed::Stall(n)) => (sent, stalls) = (n, true),
         Some(Deed::Wrong) => body[len / 2] ^= 1,
@@ -250,7 +274,10 @@ async fn answer(mut stream: TcpStream, state: Arc<Mutex<State>>) {
         }
     }
     let len = if head.contains(" No\r\n") { 0 } else { len };
-    let head = format!("{head}content-length: {len}\r\nconnection: close\r\n\r\n");
+    if says_len {
+        head.push_str(&format!("content-length: {len}\r\n"));
+    }
+    head.push_str("connection: close\r\n\r\n");
     let _ = stream.write_all(head.as_bytes()).await;
     let _ = stream.write_all(&body[..sent]).await;
     let _ = stream.flush().await;
@@ -541,10 +568,9 @@ async fn a_try_that_is_stopped_is_gone_on_with() {
     let first = stand.asked();
     assert!(first.contains(&("config.json".into(), 0)), "{first:?}");
     // As a stricter mask of the first try would have left them.
-    let parts = stand.folder().join(".tenir-parts");
-    let [part]: [String; 1] = names(&parts).try_into().unwrap();
+    let [part]: [PathBuf; 1] = stand.parts().try_into().unwrap();
     let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
-    mode(&parts.join(part), 0o600).unwrap();
+    mode(&part, 0o600).unwrap();
     mode(&stand.folder(), 0o700).unwrap();
 
     stand.fetch().await.unwrap();
@@ -556,7 +582,7 @@ async fn a_try_that_is_stopped_is_gone_on_with() {
     assert!((MIB as u64..3 * MIB as u64).contains(from), "{from}");
     let got = fs::read(stand.folder().join(WEIGHTS)).unwrap();
     assert_eq!(got, content(3 * MIB));
-    assert!(!parts.exists());
+    assert!(!stand.folder().join(".tenir-parts").exists());
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode();
     assert_eq!(mode(&stand.folder()) & 0o055, 0o055);
     assert_eq!(mode(&stand.folder().join(WEIGHTS)) & 0o044, 0o044);
@@ -569,10 +595,9 @@ async fn what_is_wrong_in_a_part_is_fetched_again() {
     stand.does(WEIGHTS, [Deed::Cut(2 * MIB)]);
     stand.does(WEIGHTS, (0..20).map(|_| Deed::Cut(0)));
     assert_eq!(stand.fails().await, Kind::NoAnswer);
-    let parts = stand.folder().join(".tenir-parts");
-    let [part]: [String; 1] = names(&parts).try_into().unwrap();
+    let [part]: [PathBuf; 1] = stand.parts().try_into().unwrap();
     // As a crash can leave it: the length is there, and the content is not.
-    fs::write(parts.join(part), vec![0; 3 * MIB]).unwrap();
+    fs::write(part, vec![0; 3 * MIB]).unwrap();
     stand.state.lock().unwrap().deeds.clear();
     stand.asked();
     stand.fetch().await.unwrap();
@@ -608,6 +633,182 @@ async fn a_file_that_does_not_match_is_fetched_once_more() {
         .files
         .insert(WEIGHTS.into(), longer);
     assert_eq!(stand.fails().await, Kind::Mismatch);
+    // And one that does not say its size is read no further than one byte
+    // past it.
+    let stand = Stand::of(2 * MIB).await;
+    stand.does(WEIGHTS, [Deed::More, Deed::More]);
+    let fails = tokio::time::timeout(Duration::from_secs(20), stand.fails());
+    assert_eq!(fails.await.unwrap(), Kind::Mismatch);
+}
+
+/// Some hosts and proxies give the whole file, whatever part is asked for.
+#[tokio::test]
+async fn a_whole_file_that_comes_for_a_part_is_taken() {
+    let stand = Stand::of(3 * MIB).await;
+    stand.does(WEIGHTS, [Deed::Cut(2 * MIB), Deed::Whole]);
+    stand.fetch().await.unwrap();
+    assert_eq!(stand.asked_for(WEIGHTS), [0, 2 * MIB as u64]);
+    let got = fs::read(stand.folder().join(WEIGHTS)).unwrap();
+    assert_eq!(got, content(3 * MIB));
+    let last = Progress::read(&stand.log()).unwrap();
+    assert!(last.there <= last.total, "{last:?}");
+}
+
+/// A pod on a lost node goes on beside the one that takes its place. Here the
+/// first one has opened a file and written nothing, and wakes up when the
+/// second has half of it.
+#[test]
+fn two_tries_never_write_into_one_file() {
+    let volume = tempfile::tempdir().unwrap();
+    let whole = content(3 * MIB);
+    let size = whole.len() as u64;
+    let hash = || Hash::of(&format!("sha256:{}", sha256(&whole))).unwrap();
+    let all = [("w".to_owned(), size)];
+    let begin = || {
+        let mut folder = Folder::new(volume.path(), FOLDER);
+        folder.begin().unwrap();
+        folder.go_on().unwrap();
+        folder
+    };
+    let done = volume.path().join(FOLDER).join(FETCH_DONE);
+
+    let first = begin();
+    let mut of_first = first.open("w", size, hash(), None).unwrap();
+    let second = begin();
+    let mut of_second = second.open("w", size, hash(), None).unwrap();
+    of_second.add(&whole[..MIB]).unwrap();
+    of_first.add(&whole).unwrap();
+    assert!(of_first.finish(&first, "w").is_err());
+    assert!(!second.has("w", size).unwrap());
+    assert!(first.done(&all).is_err());
+    assert!(!done.exists());
+    assert_eq!(first.standing().unwrap(), Standing::Overtaken);
+    assert_eq!(second.standing().unwrap(), Standing::Newest);
+
+    // The third goes on with what the second has, and what the second still
+    // writes is not in it.
+    let third = begin();
+    assert_eq!(third.has_of("w", size).unwrap(), MIB as u64);
+    let mut of_third = third.open("w", size, hash(), None).unwrap();
+    assert_eq!(of_third.len(), MIB as u64);
+    of_second.add(&[0; 9]).unwrap();
+    of_third.add(&whole[MIB..]).unwrap();
+    assert!(of_third.finish(&third, "w").unwrap());
+    third.done(&all).unwrap();
+    assert_eq!(
+        fs::read(volume.path().join(FOLDER).join("w")).unwrap(),
+        whole
+    );
+    // The mark of another try is a good end too.
+    assert_eq!(second.standing().unwrap(), Standing::Done);
+    second.done(&all).unwrap();
+}
+
+/// A part of an earlier try is copied only where there is room for two of it.
+#[test]
+fn what_an_earlier_try_left_takes_no_room_that_is_missing() {
+    let volume = tempfile::tempdir().unwrap();
+    let hash = || Hash::of("git:00").unwrap();
+    let begin = || {
+        let mut folder = Folder::new(volume.path(), FOLDER);
+        folder.begin().unwrap();
+        folder.go_on().unwrap();
+        folder
+    };
+    begin()
+        .open("w", 9, hash(), None)
+        .unwrap()
+        .add(b"12345")
+        .unwrap();
+    assert_eq!(begin().open("w", 9, hash(), Some(5)).unwrap().len(), 5);
+    let last = begin();
+    assert_eq!(last.open("w", 9, hash(), Some(4)).unwrap().len(), 0);
+    assert_eq!(begin().has_of("w", 9).unwrap(), 0);
+}
+
+/// Every file is looked at once more right before the folder says that it is
+/// whole.
+#[test]
+fn a_file_that_changed_is_not_done() {
+    let volume = tempfile::tempdir().unwrap();
+    let mut folder = Folder::new(volume.path(), FOLDER);
+    folder.begin().unwrap();
+    folder.go_on().unwrap();
+    let file = volume.path().join(FOLDER).join("w");
+    let done = volume.path().join(FOLDER).join(FETCH_DONE);
+    let all = [("w".to_owned(), 3)];
+    fs::write(&file, "ab").unwrap();
+    let broke = folder.done(&all).unwrap_err();
+    assert_eq!(
+        failed_on_volume(volume.path(), &broke).why,
+        format!(
+            "the volume of the model's files failed at `{FOLDER}/w` (it is not as it was written): the next fetch goes on from what is there, and if that fails too, ask ops to look at the volume"
+        )
+    );
+    assert!(!done.exists());
+    fs::write(&file, "abc").unwrap();
+    // What is there under the mark's name is no mark.
+    fs::create_dir(&done).unwrap();
+    let broke = folder.done(&all).unwrap_err();
+    assert_eq!(failed_on_volume(volume.path(), &broke).kind, Kind::InTheWay);
+    fs::remove_dir(&done).unwrap();
+    folder.done(&all).unwrap();
+    assert!(done.is_file());
+}
+
+/// Any two tries at once: both end well, or the first one says that there is
+/// another.
+#[tokio::test]
+async fn two_fetches_at_once_leave_whole_files() {
+    let mut met = 0;
+    for round in 0..60 {
+        let whole = content(2 * MIB + round);
+        let stand = Stand::of(whole.len()).await;
+        // Some go on in the middle of a file.
+        if round % 3 > 0 {
+            stand.does(WEIGHTS, [Deed::Cut(round * MIB / 40)]);
+        }
+        let second = async {
+            tokio::time::sleep(Duration::from_micros(100 * round as u64)).await;
+            stand.fetch().await
+        };
+        let (first, second) = tokio::join!(stand.fetch(), second);
+        if round % 3 == 0 && stand.asked_for(WEIGHTS).len() > 1 {
+            met += 1;
+        }
+        assert!(first.is_ok() || second.is_ok(), "{first:?} {second:?}");
+        for failed in [first, second].into_iter().filter_map(Result::err) {
+            assert_eq!(failed.kind, Kind::Overtaken, "{round}: {failed:?}");
+        }
+        assert!(stand.folder().join(FETCH_DONE).is_file(), "{round}");
+        let got = fs::read(stand.folder().join(WEIGHTS)).unwrap();
+        assert!(got == whole, "{round}: {} bytes", got.len());
+        let config = fs::read(stand.folder().join("config.json")).unwrap();
+        assert_eq!(config, b"{}", "{round}");
+    }
+    assert!(met > 0, "no two of them fetched the weights at once");
+}
+
+/// A try that waits for the hub sees that another one has started.
+#[tokio::test]
+async fn a_try_ends_when_another_has_started() {
+    let stand = Stand::of(3 * MIB).await;
+    stand.does(WEIGHTS, [Deed::Stall(MIB)]);
+    let other = async {
+        while stand.parts().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Folder::new(stand.volume.path(), FOLDER).begin().unwrap();
+    };
+    let both = async { tokio::join!(stand.fetch(), other) };
+    let both = tokio::time::timeout(Duration::from_secs(20), both);
+    let failed = both.await.unwrap().0.unwrap_err();
+    assert_eq!(
+        failed.line(),
+        r#"tenir-model-fetch: {"failed":"overtaken","why":"another try of this fetch has started since, so this one ended: the other goes on with the files"}"#
+    );
+    assert_eq!(failed.kind.exit(), EXIT_TRY_AGAIN);
+    assert!(!stand.folder().join(FETCH_DONE).exists());
 }
 
 /// No name of the hub's leads out of the folder, and no link that is there.
@@ -730,6 +931,24 @@ async fn why_the_hub_gives_nothing_is_told_apart() {
     assert_eq!(failed.kind, Kind::NoAnswer);
     assert!(failed.why.contains("(the hub answered 503)"), "{failed:?}");
     assert_eq!(stand.asked_for("list").len(), 20);
+
+    // An answer that is no list is asked for again too.
+    let stand = Stand::of(9).await;
+    stand.does("list", [Deed::Says(200, "x-a: b")]);
+    stand.fetch().await.unwrap();
+    assert_eq!(stand.asked_for("list"), [0, 0]);
+
+    // And one that asks for a longer wait than there is time for is not.
+    let stand = Stand::of(9).await;
+    stand.does("list", [Deed::Says(503, "retry-after: 90000")]);
+    let failed = stand.fetch().await.unwrap_err();
+    assert_eq!(
+        failed.why,
+        format!(
+            "Hugging Face gave no answer about `{NAME}` that Tenir can use (the hub answered 503 and asks to wait 90000 s): nothing is wrong with what you declared, and the next fetch goes on from what is in the volume"
+        )
+    );
+    assert_eq!(stand.asked_for("list"), [0]);
 }
 
 /// The hub says how long to wait, and is asked again no sooner.
@@ -743,6 +962,23 @@ async fn it_waits_as_long_as_the_hub_asks_for() {
         assert!(start.elapsed() >= Duration::from_secs(1), "{header}");
         assert_eq!(stand.asked_for(WEIGHTS), [0, 0]);
     }
+}
+
+/// A wait ends early enough before the Job does to say why the fetch failed.
+#[tokio::test]
+async fn it_waits_no_longer_than_the_job_can_take() {
+    let within = async |header, ms| {
+        let stand = Stand::of(9).await;
+        stand.does(WEIGHTS, [Deed::Says(429, header)]);
+        let ended = tokio::time::timeout(Duration::from_millis(ms), stand.fetch()).await;
+        assert_eq!(stand.asked_for(WEIGHTS), [0]);
+        ended.ok()
+    };
+    assert_eq!(FETCH_DEADLINE_SECONDS, 43_200);
+    // Half a minute less than the Job has, and than the longest wait.
+    let failed = within("retry-after: 43170", 20_000).await.unwrap();
+    assert_eq!(failed.unwrap_err().kind, Kind::SlowDown);
+    assert_eq!(within("retry-after: 43110", 500).await, None);
 }
 
 #[tokio::test]

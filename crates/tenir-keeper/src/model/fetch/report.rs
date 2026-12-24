@@ -7,6 +7,7 @@
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tenir_packs::render::model_fetch::FETCH_NOT_AGAIN;
 
 /// What a line for the keeper starts with. The others are for people.
 pub const RESULT_PREFIX: &str = "tenir-model-fetch: ";
@@ -14,8 +15,8 @@ pub const RESULT_PREFIX: &str = "tenir-model-fetch: ";
 /// The exit status of a fetch that failed for something a new try can mend.
 pub const EXIT_TRY_AGAIN: u8 = 75;
 /// The one of a fetch that fails the same way until someone changes
-/// something.
-pub const EXIT_NOT_AGAIN: u8 = 78;
+/// something. The Job tries no more after it.
+pub const EXIT_NOT_AGAIN: u8 = FETCH_NOT_AGAIN;
 /// The one of a fetch that was told to stop, as SIGTERM leaves it. It is not
 /// 0: the Job would count the files as fetched.
 pub const EXIT_STOPPED: u8 = 143;
@@ -65,7 +66,7 @@ impl Failed {
     pub fn stopped() -> Self {
         Self::new(
             Kind::Stopped,
-            "the fetch was told to stop before every file was there; a new try goes on from what is in the volume",
+            "the fetch was told to stop before every file was there: the next fetch goes on from what is in the volume",
         )
     }
 
@@ -114,6 +115,8 @@ pub enum Kind {
     Volume,
     /// It was told to stop.
     Stopped,
+    /// Another try of the same fetch has started since, and goes on.
+    Overtaken,
     /// A fault in Tenir itself.
     Tenir,
 }
@@ -123,7 +126,12 @@ impl Kind {
     /// is false, someone has to change something first.
     pub fn can_pass(self) -> bool {
         match self {
-            Self::NoAnswer | Self::SlowDown | Self::Volume | Self::Stopped | Self::Tenir => true,
+            Self::NoAnswer
+            | Self::SlowDown
+            | Self::Volume
+            | Self::Stopped
+            | Self::Overtaken
+            | Self::Tenir => true,
             Self::Arguments
             | Self::Source
             | Self::TokenMissing
@@ -188,7 +196,7 @@ mod tests {
         }
         assert_eq!(
             Failed::stopped().line(),
-            r#"tenir-model-fetch: {"failed":"stopped","why":"the fetch was told to stop before every file was there; a new try goes on from what is in the volume"}"#
+            r#"tenir-model-fetch: {"failed":"stopped","why":"the fetch was told to stop before every file was there: the next fetch goes on from what is in the volume"}"#
         );
     }
 
