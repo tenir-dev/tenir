@@ -963,7 +963,7 @@ async fn merge_signed(
 /// open through here. Gives the pull request and its address.
 ///
 /// A branch of that name that is there already is dealt with as
-/// [`crate::person_branch`] says: what is open is answered with
+/// `person_branch` says: what is open is answered with
 /// [`Error::AlreadyOpen`], what a pull request that is over left makes way,
 /// and commits that are nowhere else are never deleted.
 pub async fn open_as_person(

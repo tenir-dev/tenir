@@ -228,7 +228,7 @@ pub fn not_judged(numbers: &[u64], again: bool, why: &str) -> String {
 pub const ASKED_AGAIN: &str = "its run before gave no verdict, so Tenir asked for another at ";
 
 /// `said` for a line beside the one that gives `why` already: "its proof
-/// waits in #12, and <why>" as "its proof waits in #12, which is not judged
+/// waits in #12, and `why`" as "its proof waits in #12, which is not judged
 /// yet".
 pub fn without_why(said: &str, why: &str) -> String {
     said.replace(&format!(", and {why}"), ", which is not judged yet")
