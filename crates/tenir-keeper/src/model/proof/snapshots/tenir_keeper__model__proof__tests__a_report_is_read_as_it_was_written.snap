@@ -1,0 +1,94 @@
+---
+source: crates/tenir-keeper/src/model/proof/tests.rs
+expression: "serde_json::to_string_pretty(&all).unwrap()"
+---
+[
+  {
+    "class": "chat",
+    "sent": 100,
+    "seconds": 1595,
+    "flight": 100,
+    "answered": 100,
+    "kept": 99,
+    "ttft": [
+      205541,
+      207972,
+      239065
+    ],
+    "tpot": [
+      21782,
+      21872,
+      22127
+    ]
+  },
+  {
+    "class": "chat",
+    "sent": 100,
+    "seconds": 798,
+    "flight": 200,
+    "answered": 100,
+    "kept": 95,
+    "ttft": [
+      204621,
+      207495,
+      1204645
+    ],
+    "tpot": [
+      21713,
+      21800,
+      21843
+    ]
+  },
+  {
+    "class": "batch",
+    "sent": 100,
+    "seconds": 2595,
+    "flight": 100,
+    "answered": 100,
+    "ttft": [
+      220658,
+      235856,
+      263918
+    ],
+    "tpot": [
+      21787,
+      21868,
+      22021
+    ]
+  },
+  {
+    "class": "chat",
+    "sent": 162,
+    "seconds": 2595,
+    "flight": 100,
+    "answered": 162,
+    "kept": 162,
+    "ttft": [
+      205058,
+      207812,
+      216311
+    ],
+    "tpot": [
+      21789,
+      21873,
+      21988
+    ]
+  },
+  {
+    "class": "batch",
+    "sent": 100,
+    "seconds": 2595,
+    "flight": 100,
+    "answered": 100,
+    "ttft": [
+      222087,
+      234714,
+      279178
+    ],
+    "tpot": [
+      21753,
+      21855,
+      22096
+    ]
+  }
+]

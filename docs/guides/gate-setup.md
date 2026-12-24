@@ -232,6 +232,47 @@ cd .. && rm -rf record-check
 
 An approval starts no workflow run. When one of Tenir's own pull requests gains an approval, the keeper asks the gate to judge it again, once for each head and set of approvals, through the `tenir` app's right on Actions from step 4. Any other pull request is judged again when it moves, when the default branch moves, and every six hours. To have one judged at once, run the workflow `tenir-verify` from the repository's Actions tab with the pull request's number; without a number, it judges every open pull request. A merge into the default branch also runs it for every open pull request, so a hold that ops merge reaches them all.
 
+## Workflow minutes, and a gate that says nothing
+
+On a private record, every job of the gate on GitHub's runners spends the owner's workflow minutes. A job takes about half a minute, and GitHub counts it as a whole one. This is what one onboarding and one agent took on 19 December 2026, counted from the runs of the record they used:
+
+| What was done | Jobs | Minutes of the jobs that ended |
+| --- | --- | --- |
+| Onboarding, from the empty record to the sample task kept | 16 | 14 |
+| A first agent, from the charter's change to the agent kept | 38 | 34 |
+| The same day: a task that calls the agent, and the agent's second version | 26 | 24 |
+| **All of it** | **80** | **72** |
+
+Eight of the jobs were cancelled, by a newer run on the same pull request, and are not in the minutes: GitHub may count what they ran before that. Each pull request costs two or three jobs: one when it opens, one more when an approval has it judged again, and one after its merge, which judges the commit on the default branch and every pull request still open. A push to a pull request adds one. The schedule adds up to four jobs a day whether anything changes or not, so up to about 120 a month. GitHub's [billing page](https://docs.github.com/en/billing/concepts/product-billing/github-actions) says how many minutes a plan includes; a public record spends none.
+
+When the minutes run out, or anything else keeps the gate from judging, `tenir status` says so under its first line, in GitHub's own words where it gave some:
+
+```text
+#197 is not judged yet: the gate's run never started. GitHub says: "The job was not started because … your spending limit needs to be increased". That is to be put right on GitHub, not in Tenir. Tenir asks for another run by itself, next at 21:40 UTC.
+```
+
+The console, Slack and `tenir onboard` say the same. Each of these leaves something else to do:
+
+| What `tenir status` says of the gate's run | What to do | What the keeper does by itself |
+| --- | --- | --- |
+| It never started | Put right what GitHub names, such as the spending limit | Asks for one run for every open pull request after 5, 10 and 20 minutes, then every 30. A run that never starts spends no minutes. |
+| It broke off at a step, or ran out of time | Read its log, at the address given | Asks again after 10 and 30 minutes, then after 1, 2, 4 and every 6 hours, in one run where several are due at once |
+| It was cancelled, or ended with no verdict | Nothing | The same |
+| GitHub started no run | Nothing | Asks for one at once, then as for a run that never started |
+| It skipped its job, since the variable `TENIR_VERIFY_CLIENT_ID` is not set | Set it, as in [step 2](#2-the-tenir-verify-app-the-gates-check) | The same as for a run that never started |
+| It waits for an approval of the environment `tenir-verify` | Approve it on GitHub, at the address given | Waits for you |
+| It is still queued, said after 5 minutes | On runners of your own, check that one is up | Waits: the run is on its way |
+| The workflow is switched off | Run the command it names, `gh workflow enable tenir-verify.yml --repo <owner>/<record>` | Asks for a run once it is on again |
+| The workflow is not on `main` | Put the file back | Asks for a run once it is there |
+
+To have every open pull request judged at once, for instance after raising the limit, do not wait for the keeper:
+
+```bash
+gh workflow run tenir-verify.yml --repo "$REPO"
+```
+
+GitHub does not say which pull requests a run started by hand is for, so `tenir status` says what it said until that run gives its verdicts.
+
 ## Keeping the gate's workflow current
 
 The workflow is ops' file, and Tenir never changes it. It judges each pull request with the newest Tenir release among the one it names and the ones the record's platform files name, so it follows Tenir's own upgrades without an edit. When a release changes the workflow itself, ops replace their copy through a pull request: [Upgrading](upgrading.md#the-gates-workflow) says how.

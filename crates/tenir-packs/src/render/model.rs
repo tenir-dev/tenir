@@ -11,6 +11,8 @@
 //! - `system/tenir-models-<team>/fetch.yaml` and `keeper-fetch.yaml`: what is
 //!   around the Job that fetches the files of the team's models, where the
 //!   charter names a class of volumes for them ([`super::model_fetch`]).
+//! - `system/tenir-models-<team>/proof.yaml` and `keeper-proof.yaml`: what is
+//!   around the Jobs that prove a version ([`super::model_proof`]).
 //! - `models/<team>/<model>/<id>-server.yaml`: the version's model server, a
 //!   KServe `LLMInferenceService` that has no router of KServe's, with the
 //!   Service of its pods and who may reach them.
@@ -47,6 +49,7 @@ use super::model_door::{
     self, POD_PORT, PROOF_ACCOUNT, ROUTER_HEALTH_PORT, ROUTER_HEALTH_SERVICE, ROUTER_PORT,
     models_namespace, objective_name, pods_service, router_service, version_name,
 };
+use super::model_proof::{self, PROOF_CPU_M, PROOF_MEMORY_MI};
 use super::{Generated, Marks, RenderError, door, model_fetch, system, yaml};
 use crate::index::Index;
 use crate::needs::{MODEL_DOOR, PROMETHEUS};
@@ -63,7 +66,7 @@ pub const FETCHED_FILES: &[&str] = &["*.safetensors", "*.json", "*.txt", "*.jinj
 pub const FETCH_DONE: &str = ".tenir-complete";
 
 /// What the Job that fetches a checkpoint into a volume may ask for and
-/// use. The quota of a team's models holds one.
+/// use. The quota of a team's models holds one, beside one that proves a version.
 pub const FETCH_CPU_M: u64 = 1_000;
 pub const FETCH_MEMORY_MI: u64 = 4_096;
 
@@ -436,7 +439,7 @@ impl Of<'_> {
 }
 
 /// The pods of the door, as a policy's peer.
-fn the_door() -> Value {
+pub(super) fn the_door() -> Value {
     json!({
         "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": model_door::NAMESPACE } },
         "podSelector": { "matchLabels": { "app.kubernetes.io/name": model_door::SERVICE } },
@@ -882,36 +885,42 @@ fn team_objects(
             .sum()
     };
     let routers = ROUTERS_PER_GPU * count;
-    let memory_mi = share(|gpu| mi(&gpu.memory_per_gpu)) + FETCH_MEMORY_MI;
-    let cpu_m = share(|gpu| milli(&gpu.cpu_per_gpu)) + FETCH_CPU_M;
+    let memory_mi = share(|gpu| mi(&gpu.memory_per_gpu)) + FETCH_MEMORY_MI + PROOF_MEMORY_MI;
+    let cpu_m = share(|gpu| milli(&gpu.cpu_per_gpu)) + FETCH_CPU_M + PROOF_CPU_M;
+    // It proves a version by calling it through the door, and has no right in
+    // Kubernetes.
+    let mut proof = json!({
+        "apiVersion": "v1",
+        "kind": "ServiceAccount",
+        "metadata": metadata(PROOF_ACCOUNT),
+        "automountServiceAccountToken": false,
+    });
+    let registry = charter.registry();
+    if let Some(secret) = registry.as_ref().and_then(|r| r.pull_secret()) {
+        proof["imagePullSecrets"] = json!([{ "name": secret }]);
+    }
     let mut objects = vec![
         json!({
             "apiVersion": "v1",
             "kind": "Namespace",
             "metadata": { "name": namespace, "labels": labels },
         }),
-        // The team's GPUs with what the charter gives with each, the routers
-        // and one Job that fetches a checkpoint.
+        // The team's GPUs with what the charter gives with each, the routers,
+        // one Job that fetches a checkpoint and one that proves a version:
+        // a proof that waited for a fetch would hold its GPUs meanwhile.
         json!({
             "apiVersion": "v1",
             "kind": "ResourceQuota",
             "metadata": metadata("tenir-models"),
             "spec": { "hard": {
-                "pods": number(count + routers + 1),
+                "pods": number(count + routers + 2),
                 format!("requests.{GPU}"): number(count),
                 "requests.cpu": cpu(cpu_m + routers * ROUTER_CPU_M),
                 "requests.memory": memory(memory_mi + routers * ROUTER_MEMORY_MI),
                 "limits.memory": memory(memory_mi + routers * ROUTER_LIMIT_MI),
             } },
         }),
-        // It proves a version by calling it through the door, and has no
-        // right in Kubernetes.
-        json!({
-            "apiVersion": "v1",
-            "kind": "ServiceAccount",
-            "metadata": metadata(PROOF_ACCOUNT),
-            "automountServiceAccountToken": false,
-        }),
+        proof,
         // The keeper says why a server did not come up, which only the end of
         // its log tells.
         json!({
@@ -1072,7 +1081,8 @@ pub(super) fn render(
             (None, None) => {}
         }
     }
-    let tenir_image = door::tenir_image(platform, packs);
+    let proof_images = model_proof::images(platform, charter, packs)
+        .map_err(|why| one(format!("{file}: models"), why))?;
     for team in teams {
         match charter.allocations.get(team) {
             Some(allocation) if !allocation.gpus.is_empty() => files.push((
@@ -1096,22 +1106,27 @@ pub(super) fn render(
             team,
             models: platform.models.iter().filter(|m| m.team == *team).collect(),
             charter,
-            tenir_image: &tenir_image,
+            tenir_image: &proof_images.tenir,
             keeper_namespace: system::keeper_namespace(platform, packs),
         };
+        let mut around_jobs = Vec::new();
+        // The guard on a proof leaves a fetch to the guard on fetches, so that
+        // one is there first. The rights come after both.
         if around.is_needed() {
-            // The right after its guard.
-            for (file, wave, objects) in [
-                ("fetch", WAVE, model_fetch::surroundings(&around)),
-                (
-                    "keeper-fetch",
-                    WAVE + 1,
-                    model_fetch::keepers_right(&around),
-                ),
-            ] {
-                let path = format!("{}/{file}.yaml", models_namespace(team));
-                files.push((Tree::System, wave, path, objects));
-            }
+            around_jobs.push(("fetch", WAVE, model_fetch::surroundings(&around)));
+            let right = model_fetch::keepers_right(&around);
+            around_jobs.push(("keeper-fetch", WAVE + 2, right));
+        }
+        let around = model_proof::Around {
+            fetches: &around,
+            images: &proof_images,
+        };
+        around_jobs.push(("proof", WAVE + 1, model_proof::surroundings(&around)));
+        let right = model_proof::keepers_right(&around);
+        around_jobs.push(("keeper-proof", WAVE + 2, right));
+        for (file, wave, objects) in around_jobs {
+            let path = format!("{}/{file}.yaml", models_namespace(team));
+            files.push((Tree::System, wave, path, objects));
         }
     }
     for (tree, wave, path, objects) in files {

@@ -5,8 +5,10 @@
 //! install, the keeper as the suite runs it, and the record it leaves.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use serde_json::Value;
@@ -116,7 +118,7 @@ pub fn inputs() -> anyhow::Result<Inputs> {
 /// that the suite applies. The suite runs the keeper itself, so the
 /// keeper's Deployment and the credential placeholders stay out. Argo CD's
 /// own Secrets stay: its server refuses to start without `argocd-secret`.
-fn install_objects(image: &str) -> anyhow::Result<Vec<Value>> {
+fn install_objects(image: &str, charter: Option<&Path>) -> anyhow::Result<Vec<Value>> {
     let tenir = std::env::var("TENIR_SUITE_TENIR").context("TENIR_SUITE_TENIR is not set")?;
     let out = Command::new(&tenir)
         .args([
@@ -127,6 +129,11 @@ fn install_objects(image: &str) -> anyhow::Result<Vec<Value>> {
             IN_CLUSTER_URL,
         ])
         .args(["--gitops", "none", "--image", image])
+        .args(
+            charter
+                .into_iter()
+                .flat_map(|at| [OsStr::new("--charter"), at.as_os_str()]),
+        )
         .output()
         .context("tenir install")?;
     ensure!(
@@ -156,7 +163,7 @@ const APPLY: [&str; 5] = ["apply", "--server-side", "--force-conflicts", "-f", "
 /// `tenir install` makes them, without the rest of Tenir: for a scenario
 /// that reads as the keeper before anything else installs Tenir.
 pub fn install_keeper_account(cluster: &Cluster, image: &str) -> anyhow::Result<()> {
-    let objects = install_objects(image)?;
+    let objects = install_objects(image, None)?;
     let account: Vec<&Value> = objects.iter().filter(|o| keeper_account(o)).collect();
     ensure!(
         account.len() == 4,
@@ -197,14 +204,20 @@ pub enum ArgoImages {
 /// `tenir install` for a cluster without a GitOps engine, applied twice as
 /// it says, without what [`install_objects`] leaves out.
 pub fn install_tenir(cluster: &Cluster, image: &str, argo: ArgoImages) -> anyhow::Result<()> {
-    install_tenir_alone(cluster, image, argo)?;
+    install_tenir_alone(cluster, image, argo, None)?;
     put_snapshot_keys(cluster)
 }
 
 /// [`install_tenir`] without the keys of the store that Agent Substrate
-/// keeps its snapshots in: for a cluster that has neither.
-pub fn install_tenir_alone(cluster: &Cluster, image: &str, argo: ArgoImages) -> anyhow::Result<()> {
-    let mut objects = install_objects(image)?;
+/// keeps its snapshots in: for a cluster that has neither. `charter` is the
+/// file that `tenir install` is given as the record's.
+pub fn install_tenir_alone(
+    cluster: &Cluster,
+    image: &str,
+    argo: ArgoImages,
+    charter: Option<&Path>,
+) -> anyhow::Result<()> {
+    let mut objects = install_objects(image, charter)?;
     if argo == ArgoImages::Running {
         let running: Value = serde_json::from_str(&cluster.kubectl(&[
             "-n",
@@ -385,9 +398,7 @@ fn charters_renamed(mut files: Files, here: &str, there: &str) -> Files {
 ///
 /// Argo CD would lay both down again from the last record while they go, so
 /// its automated sync is off until the next install applies it anew. The
-/// workers go before their namespace: deleted with its pods in it, the
-/// namespace was only gone at Kubernetes' next look at every namespace, which
-/// comes each five minutes.
+/// workers go before their namespace ([`delete_namespaces`] says why).
 pub fn take_the_task_side_away(cluster: &Cluster) -> anyhow::Result<()> {
     let argo = [
         "-n",
@@ -432,7 +443,7 @@ pub fn take_the_task_side_away(cluster: &Cluster) -> anyhow::Result<()> {
     ];
     // A sync that was under way may still have made one again.
     for _ in 0..3 {
-        cluster.kubectl(&[&["delete"], &both[..], &["--timeout=10m"]].concat())?;
+        delete_namespaces(cluster, &["ax-system", "tenir-workers"])?;
         if cluster
             .kubectl(&[&["get"], &both[..], &["-o", "name"]].concat())?
             .trim()
@@ -443,6 +454,38 @@ pub fn take_the_task_side_away(cluster: &Cluster) -> anyhow::Result<()> {
         }
     }
     bail!("Argo CD lays down again the AX or the worker pool that the scenario before left")
+}
+
+/// Deletes `namespaces` and waits, ten minutes at most, until they are gone.
+///
+/// Kubernetes looks at a namespace that goes once, and again only after half
+/// the time its pods may take to stop: minutes, for a worker. The worker pool
+/// comes back within seconds of its deletion now and then, so its namespace
+/// goes with new pods in it: they stopped in ten seconds, and the namespace
+/// stayed two to five minutes more. A change of the namespace makes Kubernetes
+/// look at once, so each look here is a change of its annotation.
+pub fn delete_namespaces(cluster: &Cluster, namespaces: &[&str]) -> anyhow::Result<()> {
+    let began = Instant::now();
+    let delete = ["delete", "namespace", "--ignore-not-found", "--wait=false"];
+    cluster.kubectl(&[&delete[..], namespaces].concat())?;
+    loop {
+        let get = ["get", "namespace", "--ignore-not-found", "-o", "name"];
+        let left = cluster.kubectl(&[&get[..], namespaces].concat())?;
+        if left.trim().is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            began.elapsed() < Duration::from_secs(600),
+            "still there ten minutes after their deletion: {}",
+            left.split_whitespace().collect::<Vec<_>>().join(", ")
+        );
+        for namespace in left.split_whitespace() {
+            let looked = format!("suite.tenir.dev/looked={}", began.elapsed().as_millis());
+            // It may go between the two.
+            let _ = cluster.kubectl(&["annotate", "--overwrite", namespace, &looked]);
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
 }
 
 /// A fresh record from the build fixture, the pack images the plan needs in

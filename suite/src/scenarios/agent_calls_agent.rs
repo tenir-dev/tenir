@@ -1,17 +1,18 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! An agent calls an agent through the door, a step of agent-first on the
-//! platform it builds. notes-8080, which serves the notes sample once
-//! alice's fix is let in, calls notes: agent-first's image of the sample is
-//! built with `CALL_PATH`, whose path `/call/<team>/<agent>/<path>?session=
+//! An agent calls an agent through the door. notes is placed as agent-first
+//! places it, caller-a and caller-b each keep a note in a session of it, and
+//! notes-8080, the notes sample again, is placed beside it and let in.
+//! notes-8080 calls notes: the suite's image of the sample is built with
+//! `CALL_PATH`, whose path `/call/<team>/<agent>/<path>?session=
 //! <name>` asks another agent through the door, at
 //! `https://agents.tenir-door.svc`, sending `Authorization` with a
 //! placeholder that the egress gateway replaces with a token for the calling
 //! session, and answers `{"status","body"}` with the other's answer.
 //!
-//! 1. stranger ends its session of notes (204 or 404): notes holds at most
-//!    three sessions, and caller-a's, caller-b's and stranger's are there.
+//! 1. caller-b ends its session of notes (204): notes runs two at once, and
+//!    caller-a's stays.
 //! 2. alice lists `growth/notes-8080` among notes' callers, and Tenir places
 //!    notes again alone; then she names `growth/notes` in notes-8080's
 //!    `reach.agents`, and Tenir places notes-8080 again alone. Its file, as
@@ -31,15 +32,19 @@
 //!    in the driver's words for a caller the agent does not list, within
 //!    `CHANGE_HOLDS_WITHIN`.
 //! 5. Whatever came of the steps, the platform is put back as they found
-//!    it, for agent-sessions next: notes-8080 ends its session of notes and
+//!    it, for agent-sessions, which runs next on it: notes-8080 ends its session of notes and
 //!    notes drops it, when that is still to do, alice takes notes from
 //!    notes-8080's reach, which Tenir places again alone, and caller-a ends
 //!    its own session of notes-8080, last. Each part is tried whatever came
 //!    of the one before.
+//! 6. Growth's change of notes' `expireAfter` from the fixture's hour to
+//!    2 minutes, which agent-sessions needs, is placed again. Until then no
+//!    session here can expire, however long the steps take.
 //!
 //! Waits: each placement, 900 s at most for the keeper to go idle (in
 //! practice a minute or two); each change to hold at the door,
-//! `CHANGE_HOLDS_WITHIN`, trying every 5 s. It adds about eight minutes.
+//! `CHANGE_HOLDS_WITHIN`, trying every 5 s. The calls take about
+//! five minutes.
 
 use std::time::{Duration, Instant};
 
@@ -50,14 +55,15 @@ use tenir_record::agent::egress::EgressRule;
 use tenir_record::values::WorkloadRef;
 
 use super::{
-    AGENT, Answer, CHANGE_HOLDS_WITHIN, Caller, Calls, ELSEWHERE, ONE_STATUS, RUNS, TEAM, Trace,
-    common, lab, notes_of, place_again,
+    AGENT, Answer, CALLERS, CHANGE_HOLDS_WITHIN, Caller, Calls, ELSEWHERE, ONE_STATUS, RUNS, TEAM,
+    Trace, common, ended, lab, notes_of, place_again, place_notes, serve_elsewhere, short_expiry,
 };
 use crate::cluster::Cluster;
+use crate::scenarios::substrate_upgrade::take_substrate_away;
 use crate::substrate::Api;
 
 /// The prefix of the notes sample's path that calls another agent, which
-/// agent-first's image of it is built with.
+/// the suite's image of it is built with.
 pub(super) const CALL_PATH: &str = "/call/";
 
 /// The session that notes-8080's session opens on notes.
@@ -69,6 +75,49 @@ const CALLING: &str = "calls-notes";
 
 /// The note notes-8080 writes in notes.
 const NOTE: &str = "kept by notes for notes-8080";
+
+pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
+    let trace = Trace::start(cluster, "agent-calls-agent")?;
+    let outcome = scenario(cluster, &trace).await;
+    ended(cluster, &trace, outcome)
+}
+
+async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
+    take_substrate_away(cluster).await?;
+    let placed = place_notes(cluster, trace, Ok).await?;
+    let caller = |pod| Caller {
+        cluster,
+        namespace: CALLERS,
+        pod,
+    };
+    let (a, b) = (caller("caller-a"), caller("caller-b"));
+    // The calls go on being numbered after those place_notes made.
+    let mut calls = Calls {
+        trace,
+        n: placed.calls,
+    };
+    let keeper = &placed.keeper;
+    serve_elsewhere(cluster, trace, keeper, &placed.staged).await?;
+    for caller in [&a, &b] {
+        let (wrote, _) = calls.make(
+            &format!("{} writes a note", caller.pod),
+            caller,
+            "POST",
+            &format!("/{TEAM}/{AGENT}/notes"),
+            Some(&format!("a note of {}", caller.pod)),
+            true,
+        )?;
+        ensure!(
+            wrote.status == 201,
+            "{}'s note: {} {}",
+            caller.pod,
+            wrote.status,
+            wrote.body
+        );
+    }
+    through_the_door(cluster, trace, keeper, (&a, &b), &mut calls).await?;
+    short_expiry(cluster, trace, keeper).await
+}
 
 /// The other agent's answer that notes-8080's call path passes on: its
 /// status and body, when the answer is the call path's own.
@@ -134,21 +183,21 @@ fn held_file(cluster: &Cluster, trace: &Trace, when: &str) -> anyhow::Result<Age
     AgentFile::read(&text).map_err(|e| anyhow::anyhow!("notes-8080's file {when}: {e:?}"))
 }
 
-/// The step, then the platform put back as the step found it, whatever
+/// The calls, then the platform put back as they found it, whatever
 /// came of the step: notes lists notes-8080 no more and holds no session
 /// for it, and notes-8080 names no agent.
-pub(super) async fn run<G, C>(
+async fn through_the_door<G, C>(
     cluster: &Cluster,
     trace: &Trace,
     keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
-    (a, stranger): (&Caller<'_>, &Caller<'_>),
+    (a, b): (&Caller<'_>, &Caller<'_>),
     calls: &mut Calls<'_>,
 ) -> anyhow::Result<()>
 where
     G: tenir_cluster::gitops::GitOpsEngine + Sync,
     C: tenir_keeper::execute::Checker + Sync,
 {
-    let outcome = steps(cluster, trace, keeper, (a, stranger), calls).await;
+    let outcome = steps(cluster, trace, keeper, (a, b), calls).await;
     let restored = restore(cluster, trace, keeper, a, calls).await;
     if let Err(e) = &restored {
         trace.say(format!(
@@ -318,7 +367,7 @@ async fn steps<G, C>(
     cluster: &Cluster,
     trace: &Trace,
     keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
-    (a, stranger): (&Caller<'_>, &Caller<'_>),
+    (a, b): (&Caller<'_>, &Caller<'_>),
     calls: &mut Calls<'_>,
 ) -> anyhow::Result<()>
 where
@@ -341,18 +390,18 @@ where
         "not run: notes-8080 is placed and serves nobody yet"
     );
 
-    // 1. Room under notes' sessions.max.
+    // 1. Room for notes-8080's session of notes.
     let (ended, _) = calls.make(
-        "stranger ends its session of notes, for room under sessions.max",
-        stranger,
+        "caller-b ends its session of notes, for room",
+        b,
         "DELETE",
         &format!("/{TEAM}/{AGENT}/_tenir/session"),
         None,
         true,
     )?;
     ensure!(
-        matches!(ended.status, 204 | 404),
-        "stranger's end of its session of notes: {} {}",
+        ended.status == 204,
+        "caller-b's end of its session of notes: {} {}",
         ended.status,
         ended.body
     );
@@ -364,12 +413,12 @@ where
             .cloned()
             .context("notes' file")?,
     )?;
-    let listed = "- pod:agent-callers/stranger";
+    let listed = "- pod:agent-callers/caller-b";
     let indent: String = notes_text
         .lines()
         .find(|l| l.trim_start() == listed)
         .map(|l| l[..l.len() - l.trim_start().len()].to_owned())
-        .context("notes' file does not list stranger on a line of its own")?;
+        .context("notes' file does not list caller-b on a line of its own")?;
     let lists_caller = format!("\n{indent}- {caller}");
     place_again(
         cluster,

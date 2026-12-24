@@ -355,18 +355,22 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
             number
         }
         None => {
-            leftover(&github, inputs.record, &branch, &found).await?;
+            let image = image(inputs.registry);
+            let change = tenir_api::actions::declare(&record, &login, &image, &team, &name)?;
+            // The push below is long: a branch that is in the way is met
+            // before it.
+            host.make_way(login.as_str(), &change)
+                .await
+                .with_context(|| format!("declaring {workload}"))?;
             let architectures =
                 super::cluster::architectures(inputs.kubeconfig, inputs.context).await?;
             let architecture = architecture(inputs.context, &architectures)?;
-            let image = image(inputs.registry);
             say(&format!(
                 "making the sample agent echo as {image} for linux/{architecture}, the cluster's nodes, and pushing it"
             ));
             push(inputs, &image, architecture).await?;
-            let change = tenir_api::actions::declare(&record, &login, &image, &team, &name)?;
             let opened = host
-                .open(&change)
+                .open(login.as_str(), &change)
                 .await
                 .with_context(|| format!("declaring {workload}"))?;
             say(&format!(
@@ -380,7 +384,7 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
     tenir_api::actions::accept(&record, &login, &workload)?;
     let charter = tenir_api::actions::charter(&record)?;
     let bot = charter.bot.to_string();
-    card(&github, inputs.record, number, &bot, say).await?;
+    card(&github.patiently(say), inputs.record, number, &bot, say).await?;
     let authors: Vec<String> = charter
         .people
         .teams
@@ -425,53 +429,10 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
     }
 }
 
-/// Deletes the declaration's branch when it is left from pull requests that
-/// all merged or closed, and still at the head of one of them, so that the
-/// declaration opens anew. A branch of that name that no such pull request
-/// came from, or that moved since, holds work that is not onboarding's to
-/// delete.
-async fn leftover(
-    github: &GitHub,
-    record: &str,
-    branch: &str,
-    pulls: &[serde_json::Value],
-) -> anyhow::Result<()> {
-    let at = format!("/repos/{record}/git/ref/heads/{branch}");
-    let found = github.call(Method::GET, &at, None).await?;
-    match found.status {
-        404 => return Ok(()),
-        200 => {}
-        status => anyhow::bail!("GET {at}: GitHub answered {status}: {}", found.message()),
-    }
-    if pulls.is_empty() {
-        anyhow::bail!(
-            "{record} has a branch {branch} already, from no pull request: rename or delete it, then run tenir onboard again"
-        );
-    }
-    let head = found.body["object"]["sha"].as_str().unwrap_or_default();
-    if !pulls
-        .iter()
-        .any(|p| p["head"]["sha"].as_str() == Some(head))
-    {
-        anyhow::bail!(
-            "{record} has a branch {branch} already, which holds commits that no pull request has: rename or delete it, then run tenir onboard again"
-        );
-    }
-    github
-        .expect(
-            Method::DELETE,
-            &format!("/repos/{record}/git/refs/heads/{branch}"),
-            None,
-            &[204],
-        )
-        .await?;
-    Ok(())
-}
-
 /// Waits for Tenir's card on the declaration, the latest comment of the
 /// charter's bot that holds a draft, as `tenir accept` reads it.
 async fn card(
-    github: &GitHub,
+    github: &GitHub<'_>,
     record: &str,
     number: u64,
     bot: &str,

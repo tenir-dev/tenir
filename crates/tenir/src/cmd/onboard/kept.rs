@@ -21,7 +21,7 @@ use super::sample::NAME;
 /// it, and the keeper runs its scenario as often as its pass rule says.
 pub const KEPT_LIMIT: Duration = Duration::from_secs(60 * 60);
 
-pub async fn kept(ctx: &Ctx, env: &Env<'_>, named: &mut Named) -> anyhow::Result<Outcome> {
+pub async fn kept(ctx: &Ctx<'_>, env: &Env<'_>, named: &mut Named) -> anyhow::Result<Outcome> {
     let started = Instant::now();
     let cluster = Name::new(ctx.record.cluster.as_str())
         .map_err(|e| anyhow::anyhow!("the cluster {}: {e}", ctx.record.cluster))?;

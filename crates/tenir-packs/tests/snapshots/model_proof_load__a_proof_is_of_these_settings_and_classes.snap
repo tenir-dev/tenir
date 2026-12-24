@@ -1,0 +1,5 @@
+---
+source: crates/tenir-packs/tests/model_proof_load.rs
+expression: first
+---
+sha256:6e50a608b893a803316aba5c0e0003b872a8a9965b0642ce5b7ce2e73a9fa725

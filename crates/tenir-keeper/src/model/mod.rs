@@ -19,7 +19,8 @@
 //! [`fetch`]. [`on_cluster`] is what both see of the cluster. While its server
 //! is not ready, `server` says what that waits for, in the words of
 //! `last_words` once it ended, and `stopped` takes one down that does not
-//! come up and asks its team.
+//! come up and asks its team. [`proof`] is what says
+//! whether a version keeps the model's promises.
 
 pub mod blanks;
 mod cache;
@@ -37,6 +38,7 @@ mod known;
 mod last_words;
 pub mod on_cluster;
 pub mod place;
+pub mod proof;
 mod reading;
 pub mod reads;
 pub mod refusal;

@@ -14,10 +14,11 @@ use serde::{Deserialize, Serialize};
 use tenir_record::RecordPath;
 use tenir_record::values::Timestamp;
 
+use crate::gate_run::GateRun;
 use crate::repo::{Identity, Workdir, run};
 use crate::{
-    Brought, ChangeRef, ChangeStatus, Changed, Comment, Error, Files, Gate, GitHost, NewChange,
-    Revision, State, is_under,
+    AlreadyOpen, Brought, ChangeRef, ChangeStatus, Changed, Comment, Error, Files, Gate, GitHost,
+    NewChange, Revision, State, is_under,
 };
 
 pub const MAIN: &str = "main";
@@ -94,6 +95,9 @@ pub struct LocalHost {
     lock: Mutex<()>,
     /// Whether the gate judges only when it runs, as GitHub's does.
     on_runs: bool,
+    /// Why the gate judges nothing now, as when the account that pays for
+    /// its runs is at its limit.
+    stands_still: Mutex<Option<GateRun>>,
     /// What the host says of who brought a commit, in place of what it
     /// knows.
     said: Mutex<BTreeMap<String, Option<Brought>>>,
@@ -187,6 +191,7 @@ impl LocalHost {
             gate,
             lock: Mutex::new(()),
             on_runs: false,
+            stands_still: Mutex::new(None),
             said: Mutex::new(BTreeMap::new()),
             refuses: Mutex::new(std::collections::BTreeSet::new()),
             unread: Mutex::new(std::collections::BTreeSet::new()),
@@ -203,6 +208,13 @@ impl LocalHost {
     pub fn judging_on_runs(mut self) -> Self {
         self.on_runs = true;
         self
+    }
+
+    /// From now on no run of the gate judges anything, for the reason given,
+    /// or its runs judge again. What it has not judged meanwhile stays so
+    /// until it runs again.
+    pub fn gate_stands_still(&self, why: Option<GateRun>) {
+        *self.stands_still.lock().expect("the gate") = why;
     }
 
     /// The same host, where a status says `title` of every change that the
@@ -337,9 +349,71 @@ impl LocalHost {
         Ok(())
     }
 
-    /// Opens a pull request as `author`, as a person does on GitHub.
+    /// Opens a pull request as `author`, as a person does on GitHub: what an
+    /// earlier request left on the branch is dealt with as there.
     pub fn open_change_as(&self, change: NewChange, author: &str) -> Result<ChangeRef, Error> {
         let _held = self.lock.lock().expect("the lock");
+        self.make_way(&change)?;
+        self.open_new(change, author)
+    }
+
+    /// Makes way for a person's request on its branch: an open pull request
+    /// answers it, a branch that a pull request which is over left behind
+    /// goes, and one that holds other commits stays.
+    fn make_way(&self, change: &NewChange) -> Result<(), Error> {
+        let mut over = BTreeMap::new();
+        for number in self.numbers()? {
+            let pull = self.load(number)?;
+            if pull.branch != change.branch {
+                continue;
+            }
+            if pull.state != State::Open {
+                over.extend(pull.head.map(|head| (head, number)));
+                continue;
+            }
+            let head = self.revision(&pull.branch)?;
+            let mut files = Files::new();
+            for path in change.files.keys() {
+                let at = format!("{}:{path}", head.0);
+                let there = run(&self.bare, &["cat-file", "-e", &at]).is_ok();
+                let text = there
+                    .then(|| run(&self.bare, &["show", &at]))
+                    .transpose()?
+                    .map(String::into_bytes);
+                files.insert(path.clone(), text);
+            }
+            return Err(Error::AlreadyOpen(Box::new(AlreadyOpen {
+                number,
+                url: None,
+                title: pull.title,
+                author: pull.author,
+                head,
+                files,
+            })));
+        }
+        let Ok(tip) = self.revision(&change.branch) else {
+            return Ok(());
+        };
+        let beyond = run(
+            &self.bare,
+            &["rev-list", "--count", &tip.0, &format!("^{MAIN}")],
+        )?;
+        if let Some(number) = over.get(&tip) {
+            // As GitHub does, the pull request keeps its commits.
+            let kept = format!("refs/pull/{number}/head");
+            run(&self.bare, &["update-ref", &kept, &tip.0])?;
+        }
+        if over.contains_key(&tip) || beyond.trim() == "0" {
+            return self.work.delete_remote(&change.branch);
+        }
+        Err(Error::HoldsWork {
+            branch: change.branch.clone(),
+            url: None,
+        })
+    }
+
+    /// Opens a pull request from a branch that is not there yet.
+    fn open_new(&self, change: NewChange, author: &str) -> Result<ChangeRef, Error> {
         self.work.fetch()?;
         self.work.branch_from(&change.branch, MAIN)?;
         self.work.commit(&change.files, &change.title)?;
@@ -568,7 +642,8 @@ impl LocalHost {
     /// A run of the gate on an open pull request, when the gate judges only
     /// when it runs: its verdict is kept with the head it judged.
     fn run(&self, pull: &mut Pull) -> Result<(), Error> {
-        if self.on_runs && pull.state == State::Open {
+        let judges = self.stands_still.lock().expect("the gate").is_none();
+        if self.on_runs && judges && pull.state == State::Open {
             let seen = self.seen(pull)?;
             pull.verdict = Some((seen.head.clone(), self.judge(pull, &seen)));
         }
@@ -621,8 +696,8 @@ impl GitHost for LocalHost {
     }
 
     async fn open_change(&self, change: NewChange) -> Result<ChangeRef, Error> {
-        let actor = self.actor.clone();
-        self.open_change_as(change, &actor)
+        let _held = self.lock.lock().expect("the lock");
+        self.open_new(change, &self.actor)
     }
 
     async fn push_to_change(&self, change: &ChangeRef, files: Files) -> Result<(), Error> {
@@ -892,6 +967,19 @@ impl GitHost for LocalHost {
         pull.gate_runs.push(self.revision(&pull.branch)?);
         self.run(&mut pull)?;
         self.save(&pull)
+    }
+
+    /// Why its gate stands still, of a pull request it has not judged, or was
+    /// asked to judge again.
+    async fn gate_run(&self, change: &ChangeStatus) -> Result<Option<GateRun>, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let waits = change.gate == Gate::Pending
+            || self
+                .load(change.change.number)?
+                .gate_runs
+                .contains(&change.head);
+        let why = self.stands_still.lock().expect("the gate").clone();
+        Ok(why.filter(|_| waits))
     }
 }
 

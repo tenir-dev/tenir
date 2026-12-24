@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tenir_cluster::for_models::{Seen, Served, There};
 use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, Target};
+use tenir_githost::gate_run::GateRun;
 use tenir_githost::local::{GateFn, LocalHost};
 use tenir_githost::repo::{Identity, Workdir};
 use tenir_githost::{ChangeStatus, Files, Gate, GitHost, State};
@@ -939,6 +940,40 @@ async fn a_placement_that_waits_says_for_whom() {
     );
     said.push(world.says().await);
     insta::assert_snapshot!(said.join("\n"));
+}
+
+/// Where no verdict is coming, the status says why, of the model's own pull
+/// request and of another change that the model waits for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_whose_gate_never_ran_says_so() {
+    let whole = ready(&record(true, |charter| charter));
+    let mut platform = whole.platforms[&lab()].clone();
+    platform.components.retain(|c| c.pack.as_str() != "ax");
+    let packs = Index::builtin().unwrap();
+    let files = platform_files(&whole, &lab(), &packs, &platform).unwrap();
+    for (record, waits) in [
+        (smallest(), "accepted: Tenir is placing it on lab in #1"),
+        (
+            with(&whole, &files),
+            "accepted: Tenir places it on lab after #1",
+        ),
+    ] {
+        let world = World::of(&record);
+        world.hold("platform/lab/", Gate::Pending);
+        let host = &world.keeper.host;
+        host.gate_stands_still(Some(GateRun::NoRun));
+        world.says().await;
+        let says = world.says().await;
+        let why = format!("{waits}, and GitHub started no run of the gate for it");
+        assert!(says.starts_with(&why), "{says}");
+        assert_eq!(says.matches("GitHub started").count(), 1, "{says}");
+        assert!(!says.contains("has not passed yet"), "{says}");
+
+        host.gate_stands_still(None);
+        let says = world.says().await;
+        assert!(says.starts_with(waits), "{says}");
+        assert!(!says.contains("GitHub started"), "{says}");
+    }
 }
 
 /// Without a class in the charter no Job fetches: the model is placed as

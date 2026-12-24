@@ -47,7 +47,12 @@ impl Hands for LocalHands {
                 .map_err(|e| e.to_string())
         })
     }
-    fn open<'a>(&'a self, token: &'a str, change: &'a NewChange) -> Done<'a, (u64, String)> {
+    fn open<'a>(
+        &'a self,
+        token: &'a str,
+        _: &'a str,
+        change: &'a NewChange,
+    ) -> Done<'a, (u64, String)> {
         Box::pin(async move {
             let opened = self
                 .host

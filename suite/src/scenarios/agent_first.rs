@@ -51,30 +51,9 @@
 //!   stranger an answer, each within `CHANGE_HOLDS_WITHIN` of that,
 //!   their times from the merge kept, and caller-a still reads its note.
 //!   The reach is not changed here: the sample calls no host;
-//! - alice declares a second agent, the sample built to listen on 8080
-//!   whatever `PORT` says: Tenir places its draft version for the trial,
-//!   alone now that growth has an agent, at the charter's draft allocation,
-//!   runs it once, and does not propose it: the declaration says why, the
-//!   wakeup probe on port 80 that got no answer. Then the draft
-//!   version comes off, and nothing of it is left: no entry, no file, no
-//!   Job, no session and no template;
-//! - alice declares the notes sample again, as notes-twin: Tenir tries it
-//!   the same way, and its card says the start the trial's Job measured, as
-//!   the Job's own line has it; once the card is posted nothing of the
-//!   trial is left, and nothing waited for ops; alice then closes it;
-//! - alice merges her declaration of notes-8080 by hand, with a file she
-//!   writes naming the image its refused trial ran: Tenir places it to be
-//!   tried before it serves, tries it, and its trial refuses it, its
-//!   session never came up; it stays placed and serves nobody, the keeper
-//!   says why in its status and once on the declaration, and caller-a is
-//!   refused throughout. alice's change to the notes image, merged, is
-//!   placed over it, tried, and let in by Tenir alone, and caller-a's call
-//!   is answered. notes-8080 stays placed and serving, beside notes;
-//! - notes-8080 calls notes through the door, once each lists or names the
-//!   other, and is refused once notes drops it (`agent_calls_agent.rs`);
 //! - growth's change of notes' `expireAfter` from the fixture's hour to
-//!   2 minutes is placed again the same way, for agent-sessions, which runs
-//!   next on this platform. Until then no session of agent-first's can
+//!   2 minutes is placed again the same way, for agent-remove-tenir, which
+//!   runs next on this platform. Until then no session of agent-first's can
 //!   expire, however long its steps take;
 //! - last, alice gives notes a scenario, with the pass rule 3 of 3, in a
 //!   change of her own after everything else, so that no step before runs
@@ -82,12 +61,15 @@
 //!   account through its candidate route, each run a fresh session whose
 //!   first note the sample numbers 1, merges the proof alone, and says notes
 //!   kept; the proof's actors, read from Agent Substrate while it runs, are
-//!   new, each its own, and none a caller's. notes-8080, which runs the
-//!   notes image too, gets a scenario that asks a fresh session's first note
-//!   to be numbered 2, and is said unmet with the run that failed. notes'
+//!   new, each its own, and none a caller's. notes'
 //!   scenario keeps a note, suspends the session through the door's
 //!   suspend call, and reads the note back, so its proof shows a suspend
 //!   and a measured resume.
+//!
+//! What a second agent beside notes shows is in scenarios of their own, each
+//! on a platform it builds as this one does ([`place_notes`]), so that they
+//! can run side by side: `agent-tried-once`, `agent-refused` and
+//! `agent-calls-agent`. The steps they share with this one are here.
 //!
 //! It also keeps what the findings register waits to see on a cluster: the
 //! template as Substrate holds it beside the one the driver sent, the
@@ -146,13 +128,17 @@ use super::common::{self, lab};
 #[path = "agent_called_by_task.rs"]
 pub(super) mod called_by_task;
 #[path = "agent_calls_agent.rs"]
-mod calling;
+pub(super) mod calling;
 #[path = "agent_fault_worker.rs"]
 pub(super) mod fault_worker;
+#[path = "agent_refused.rs"]
+pub(super) mod refused;
 #[path = "agent_remove_tenir.rs"]
 pub(super) mod remove_tenir;
 #[path = "agent_sessions.rs"]
 pub(super) mod sessions;
+#[path = "agent_tried_once.rs"]
+pub(super) mod tried_once;
 #[path = "agent_upgrade.rs"]
 pub(super) mod upgrade;
 #[path = "agent_version.rs"]
@@ -192,8 +178,14 @@ const ALPINE: &str =
     "alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf";
 
 pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
-    let trace = Trace::start(cluster)?;
+    let trace = Trace::start(cluster, "agent-first")?;
     let outcome = scenario(cluster, &trace).await;
+    ended(cluster, &trace, outcome)
+}
+
+/// Ends a scenario that builds a platform with an agent: keeps what the
+/// cluster shows and checks the trace for secrets, whatever came of it.
+fn ended(cluster: &Cluster, trace: &Trace, outcome: anyhow::Result<()>) -> anyhow::Result<()> {
     if let Err(e) = &outcome {
         trace.say(format!("FAILED: {e:#}"));
     }
@@ -203,7 +195,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     clean
 }
 
-/// What the scenario saw, under `<work>/agent-first`.
+/// What a scenario saw, under `<work>/<the scenario>`.
 struct Trace {
     dir: PathBuf,
     record: Mutex<Option<(PathBuf, TempDir)>>,
@@ -211,15 +203,16 @@ struct Trace {
 }
 
 impl Trace {
-    fn start(cluster: &Cluster) -> anyhow::Result<Self> {
-        Self::at(cluster.work.join("agent-first"))
+    fn start(cluster: &Cluster, name: &str) -> anyhow::Result<Self> {
+        Self::at(cluster.work.join(name))
     }
 
-    /// A trace kept under `agent-first/<name>`, so that the suite's
-    /// artifact `agent-first` holds it too: for a scenario that runs on the
-    /// platform agent-first leaves.
+    /// The trace of a scenario that runs on the platform another left, kept
+    /// inside the other's, whose artifact then holds it too.
     fn under(cluster: &Cluster, name: &str) -> anyhow::Result<Self> {
-        Self::at(cluster.work.join("agent-first").join(name))
+        let first = crate::acceptance::goes_on_from(name)
+            .with_context(|| format!("{name} goes on from no scenario"))?;
+        Self::at(cluster.work.join(first).join(name))
     }
 
     fn at(dir: PathBuf) -> anyhow::Result<Self> {
@@ -1119,14 +1112,13 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     let Placed {
         keeper,
         bare,
-        local,
-        notes,
         client,
         tenir,
         staged,
         user,
         idle,
         calls: made,
+        ..
     } = place_notes(cluster, trace, Ok).await?;
     let notes_ref =
         tenir_record::values::WorkloadRef::parse("growth/notes").map_err(|e| anyhow::anyhow!(e))?;
@@ -1591,81 +1583,20 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         }
     };
     judged("the guard step", keeper_guard(cluster, trace, &keeper));
-    // An image that cannot hold the promise is not proposed, and nothing of
-    // its trial is left.
-    let elsewhere = refused_early(cluster, trace, &keeper, &local, &notes).await;
-    let elsewhere = match elsewhere {
-        Ok(staged) => Some(staged),
-        Err(e) => {
-            judged("the refusal of notes-8080", Err(e));
-            None
-        }
-    };
-    // An image that holds it: the card says what its trial's Job measured,
-    // and nothing of the trial is left once the card is posted.
-    judged(
-        "the trial of notes-twin",
-        tried_once(cluster, trace, &keeper, &local, &notes).await,
-    );
-    // notes-8080 accepted by a merge by hand: placed, tried, refused and
-    // never serving, until alice's fix is placed over it, tried and served.
-    judged(
-        "notes-8080 accepted by hand, refused before it serves, then fixed",
-        match &elsewhere {
-            Some(elsewhere) => {
-                accepted_by_hand(
-                    cluster,
-                    trace,
-                    &keeper,
-                    &local,
-                    (elsewhere, &staged),
-                    &a,
-                    &mut calls,
-                )
-                .await
-            }
-            None => Err(anyhow::anyhow!(
-                "not run: notes-8080's refusal before its card failed, so its staged image is not known"
-            )),
-        },
-    );
-    // notes-8080, serving the notes sample, calls notes through the door.
-    judged(
-        "notes-8080 calls notes through the door",
-        calling::run(cluster, trace, &keeper, (&a, &stranger), &mut calls).await,
-    );
-    // agent-sessions, which runs next on this platform, needs a short
+    // agent-remove-tenir, which runs next on this platform, needs a short
     // expiry; agent-first's own sessions kept the fixture's long one.
     judged(
         "notes' short expiry",
         short_expiry(cluster, trace, &keeper).await,
     );
     // alice gives notes a scenario: Tenir proves it, each run in a fresh
-    // session through the candidate route, and it is kept. Then she gives
-    // notes-8080, which runs the notes image too, one that a fresh session
-    // cannot pass: it is unmet.
+    // session through the candidate route, and it is kept.
     judged(
         "notes proven and kept",
         proven(cluster, trace, &keeper, AGENT, NOTES_PROOF, true).await,
     );
-    if elsewhere.is_some() {
-        judged(
-            "notes-8080 proven and unmet",
-            proven(
-                cluster,
-                trace,
-                &keeper,
-                "notes-8080",
-                NOTES_8080_PROOF,
-                false,
-            )
-            .await,
-        );
-    }
     ensure!(failed.is_empty(), "{}", failed.join("; "));
-    // agent-version, later on this platform, goes on with this record and
-    // the keeper's settings for trials.
-    version::keep(cluster, trace, &tenir, &in_cluster_registry()?)
+    Ok(())
 }
 
 /// Whether the keeper's status is that `agent`'s trial before it serves
@@ -2112,6 +2043,80 @@ where
         keeper.agents_said().get(agent)
     );
     Ok(opened)
+}
+
+/// alice declares notes-8080 with a file she writes, which names the notes
+/// image `good`, and merges it: Tenir places it beside notes, tries it and
+/// lets its callers in.
+async fn serve_elsewhere<G, C>(
+    cluster: &Cluster,
+    trace: &Trace,
+    keeper: &tenir_keeper::Keeper<tenir_githost::local::LocalHost, tenir_keeper::GitDir, G, C>,
+    good: &str,
+) -> anyhow::Result<()>
+where
+    G: tenir_cluster::gitops::GitOpsEngine + Sync,
+    C: tenir_keeper::execute::Checker + Sync,
+{
+    use tenir_githost::GitHost;
+    let agent = tenir_record::values::WorkloadRef::parse(&format!("{TEAM}/{ELSEWHERE}"))
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let file = by_hand(keeper.host.repository(), good)?;
+    trace.write("declare/notes-8080-by-hand.yaml", &file);
+    let change = keeper.host.open_change_as(
+        tenir_githost::NewChange {
+            branch: "growth/notes-8080".into(),
+            title: "Declare growth/notes-8080".into(),
+            body: "Growth runs the notes sample a second time, as notes-8080.".into(),
+            files: tenir_githost::Files::from([(
+                format!("workloads/{TEAM}/{ELSEWHERE}/workload.yaml"),
+                Some(file.into_bytes()),
+            )]),
+        },
+        "alice",
+    )?;
+    let gate = keeper.host.change(&change).await?.gate;
+    ensure!(
+        gate == tenir_githost::Gate::Passed,
+        "the gate on alice's notes-8080: {gate:?}"
+    );
+    keeper.host.merge(&change).await?;
+    crate::record::publish(keeper.host.repository(), cluster)?;
+    let mut opened = until_tried(cluster, keeper, &agent).await?;
+    let (more, _) = crate::keeper::drive_until(
+        keeper,
+        cluster,
+        "avery",
+        ONE_STATUS * 3,
+        Some(ONE_STATUS),
+        &|_| false,
+        true,
+    )
+    .await?;
+    opened.extend(more);
+    for title in &opened {
+        trace.say(format!("the keeper opened: {title}"));
+    }
+    let let_in = tenir_keeper::serving_trial::let_in_title(&agent, &lab());
+    ensure!(
+        opened.contains(&let_in),
+        "the keeper did not let notes-8080's callers in: it opened {opened:?}, and says {:?}",
+        keeper.agents_said().get(&agent)
+    );
+    let served = common::head_record(keeper.host.repository())?
+        .platforms
+        .get(&lab())
+        .and_then(|p| p.agents.iter().find(|a| a.workload == agent).cloned())
+        .context("notes-8080 is not placed")?;
+    ensure!(
+        !served.trying && served.image.to_string() == good,
+        "notes-8080 once let in: {served:?}"
+    );
+    // A second agent takes a worker more, which is ops' to approve; its
+    // placement and its callers are Tenir's alone.
+    crate::keeper::waited_for_ops(&|t| t == "Change tenir-workers's settings on lab")?;
+    trace.say("notes-8080 runs the notes image beside notes, tried and let in by Tenir");
+    Ok(())
 }
 
 /// alice merges her declaration of notes-8080 by hand, with a file she
@@ -3377,8 +3382,7 @@ where
 }
 
 /// The scenario alice gives notes, once everything else of agent-first is
-/// done: so that no step before it runs a proof, and agent-sessions, which
-/// runs next, finds notes kept. Its first request in a fresh session is the
+/// done: so that no step before it runs a proof. Its first request in a fresh session is the
 /// session's first note, which the sample numbers 1: a session reused from
 /// another run, or a caller's, would answer a higher number. Then the
 /// session is suspended through the door's suspend call, and the note is
@@ -3688,11 +3692,28 @@ async fn actors_now(cluster: &Cluster, api: &Api) -> anyhow::Result<Vec<String>>
         .collect())
 }
 
-/// The expiry agent-sessions runs with, which it needs short: it shows a
-/// session deleted once it has had no request for `expireAfter`.
+/// The expiry of the fixture's declaration.
+const LONG_EXPIRY: &str = "expireAfter: 1h";
+
+/// The expiry that agent-sessions, agent-fault-worker, agent-remove-tenir
+/// and agent-version find notes with. They need it short: agent-sessions
+/// shows a session deleted once it has had no request for `expireAfter`, and
+/// each of them waits until the sessions before it are gone.
 const SHORT_EXPIRY: &str = "expireAfter: 2m";
 
-/// Places notes again with [`SHORT_EXPIRY`] for agent-sessions. The
+/// The fixture's declaration with [`SHORT_EXPIRY`] from the start, for a
+/// scenario with no session of its own to lose.
+fn expires_soon(declared: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+    let text = String::from_utf8(declared)?;
+    ensure!(
+        text.contains(LONG_EXPIRY),
+        "the fixture's declaration does not say {LONG_EXPIRY:?}"
+    );
+    Ok(text.replacen(LONG_EXPIRY, SHORT_EXPIRY, 1).into_bytes())
+}
+
+/// Places notes again with [`SHORT_EXPIRY`] for the scenario that goes on
+/// from this platform. The
 /// fixture's expiry, an hour, is more than twice the sum of the time limits
 /// of agent-first's steps between two requests of caller-a's session (the
 /// keeper's 900 s after the callers' change, the two passes and the door's
@@ -3700,7 +3721,7 @@ const SHORT_EXPIRY: &str = "expireAfter: 2m";
 /// so no session of agent-first's expires during it however slow the
 /// runner, and its check that caller-a still reads its note after the
 /// placement fails only if the placement lost the session. Its sessions may
-/// expire once this is placed; agent-sessions ends or waits out those it
+/// expire once this is placed; the next scenario ends or waits out those it
 /// finds.
 async fn short_expiry<G, C>(
     cluster: &Cluster,
@@ -3715,11 +3736,11 @@ where
         cluster,
         trace,
         keeper,
-        ("expireAfter: 1h", SHORT_EXPIRY),
+        (LONG_EXPIRY, SHORT_EXPIRY),
         "growth/notes-short-expiry",
         "notes: keep an idle session 2 minutes",
-        "Growth keeps an idle session of notes 2 minutes, for agent-sessions.",
-        "alice's change of notes' expiry for agent-sessions",
+        "Growth keeps an idle session of notes 2 minutes.",
+        "alice's change of notes' expiry",
     )
     .await?;
     let head = common::head_record(keeper.host.repository())?;
@@ -3739,7 +3760,7 @@ where
         "notes is placed with expireAfter {placed:?} s, not 120"
     );
     trace.say(format!(
-        "notes placed again with {SHORT_EXPIRY} for agent-sessions; the keeper went idle {idle:.0} s after the merge (the runner's clock)"
+        "notes placed again with {SHORT_EXPIRY}; the keeper went idle {idle:.0} s after the merge (the runner's clock)"
     ));
     Ok(())
 }

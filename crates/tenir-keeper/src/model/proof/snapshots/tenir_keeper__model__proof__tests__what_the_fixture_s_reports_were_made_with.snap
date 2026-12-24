@@ -1,0 +1,660 @@
+---
+source: crates/tenir-keeper/src/model/proof/tests.rs
+expression: "serde_json::to_string_pretty(&all).unwrap()"
+---
+{
+  "batch-1": {
+    "api": {
+      "headers": {
+        "tenir-class": "batch"
+      },
+      "return_token_ids": true,
+      "streaming": true,
+      "type": "completion"
+    },
+    "data": {
+      "shared_prefix": {
+        "num_groups": 1,
+        "num_prompts_per_group": 100,
+        "output_len": 500,
+        "question_len": {
+          "max": 29998,
+          "mean": 16998.0,
+          "min": 3998,
+          "type": "uniform"
+        },
+        "seed": 3266734012,
+        "system_prompt_len": 2
+      },
+      "type": "shared_prefix"
+    },
+    "load": {
+      "base_seed": 3266734012,
+      "interval": 0,
+      "num_workers": 1,
+      "request_retries": 0,
+      "request_timeout": 52,
+      "stage_teardown_grace_seconds": 52,
+      "stages": [
+        {
+          "duration": 2595,
+          "rate": 0.03853564547206166
+        }
+      ],
+      "type": "constant",
+      "worker_max_concurrency": 100,
+      "worker_max_tcp_connections": 100
+    },
+    "report": {
+      "goodput": {
+        "constraints": {}
+      },
+      "prometheus": null,
+      "request_lifecycle": {
+        "max_error_messages": 1,
+        "per_adapter": false,
+        "per_request": true,
+        "per_request_fields": {
+          "computed_metrics": false,
+          "info": false,
+          "request": false,
+          "response": false,
+          "response_chunks": false
+        },
+        "per_stage": true,
+        "percentiles": [
+          50,
+          90,
+          99
+        ],
+        "summary": false,
+        "use_server_output_tokens": true
+      },
+      "session_lifecycle": {
+        "per_session": false,
+        "per_stage": false,
+        "summary": false
+      }
+    },
+    "server": {
+      "api_key": "the-token",
+      "base_url": "https://door.tenir-models.svc/growth/answers@5e4673b0",
+      "ignore_eos": true,
+      "model_name": "answers",
+      "type": "vllm",
+      "wait_for": "none"
+    },
+    "storage": {
+      "local_storage": {
+        "path": "/proof/reports"
+      }
+    },
+    "tokenizer": {
+      "pretrained_model_name_or_path": "/tokenizer",
+      "trust_remote_code": false
+    }
+  },
+  "chat-1": {
+    "api": {
+      "headers": {
+        "tenir-class": "chat"
+      },
+      "return_token_ids": true,
+      "streaming": true,
+      "type": "completion"
+    },
+    "data": {
+      "shared_prefix": {
+        "num_groups": 1,
+        "num_prompts_per_group": 100,
+        "output_len": 300,
+        "question_len": {
+          "max": 500,
+          "mean": 500.0,
+          "min": 500,
+          "type": "fixed"
+        },
+        "seed": 95172137,
+        "system_prompt_len": 1500
+      },
+      "type": "shared_prefix"
+    },
+    "load": {
+      "base_seed": 95172137,
+      "interval": 0,
+      "num_workers": 1,
+      "request_retries": 0,
+      "request_timeout": 32,
+      "stage_teardown_grace_seconds": 32,
+      "stages": [
+        {
+          "duration": 1595,
+          "rate": 0.06269592476489029
+        }
+      ],
+      "type": "constant",
+      "worker_max_concurrency": 100,
+      "worker_max_tcp_connections": 100
+    },
+    "report": {
+      "goodput": {
+        "constraints": {
+          "tpot": 0.05,
+          "ttft": 1.0
+        }
+      },
+      "prometheus": null,
+      "request_lifecycle": {
+        "max_error_messages": 1,
+        "per_adapter": false,
+        "per_request": true,
+        "per_request_fields": {
+          "computed_metrics": false,
+          "info": false,
+          "request": false,
+          "response": false,
+          "response_chunks": false
+        },
+        "per_stage": true,
+        "percentiles": [
+          50,
+          90,
+          99
+        ],
+        "summary": false,
+        "use_server_output_tokens": true
+      },
+      "session_lifecycle": {
+        "per_session": false,
+        "per_stage": false,
+        "summary": false
+      }
+    },
+    "server": {
+      "api_key": "the-token",
+      "base_url": "https://door.tenir-models.svc/growth/answers@5e4673b0",
+      "ignore_eos": true,
+      "model_name": "answers",
+      "type": "vllm",
+      "wait_for": "none"
+    },
+    "storage": {
+      "local_storage": {
+        "path": "/proof/reports"
+      }
+    },
+    "tokenizer": {
+      "pretrained_model_name_or_path": "/tokenizer",
+      "trust_remote_code": false
+    }
+  },
+  "chat-2": {
+    "api": {
+      "headers": {
+        "tenir-class": "chat"
+      },
+      "return_token_ids": true,
+      "streaming": true,
+      "type": "completion"
+    },
+    "data": {
+      "shared_prefix": {
+        "num_groups": 1,
+        "num_prompts_per_group": 100,
+        "output_len": 300,
+        "question_len": {
+          "max": 500,
+          "mean": 500.0,
+          "min": 500,
+          "type": "fixed"
+        },
+        "seed": 772061674,
+        "system_prompt_len": 1500
+      },
+      "type": "shared_prefix"
+    },
+    "load": {
+      "base_seed": 772061674,
+      "interval": 0,
+      "num_workers": 1,
+      "request_retries": 0,
+      "request_timeout": 32,
+      "stage_teardown_grace_seconds": 32,
+      "stages": [
+        {
+          "duration": 798,
+          "rate": 0.12531328320802004
+        }
+      ],
+      "type": "constant",
+      "worker_max_concurrency": 100,
+      "worker_max_tcp_connections": 100
+    },
+    "report": {
+      "goodput": {
+        "constraints": {
+          "tpot": 0.05,
+          "ttft": 1.0
+        }
+      },
+      "prometheus": null,
+      "request_lifecycle": {
+        "max_error_messages": 1,
+        "per_adapter": false,
+        "per_request": true,
+        "per_request_fields": {
+          "computed_metrics": false,
+          "info": false,
+          "request": false,
+          "response": false,
+          "response_chunks": false
+        },
+        "per_stage": true,
+        "percentiles": [
+          50,
+          90,
+          99
+        ],
+        "summary": false,
+        "use_server_output_tokens": true
+      },
+      "session_lifecycle": {
+        "per_session": false,
+        "per_stage": false,
+        "summary": false
+      }
+    },
+    "server": {
+      "api_key": "the-token",
+      "base_url": "https://door.tenir-models.svc/growth/answers@5e4673b0",
+      "ignore_eos": true,
+      "model_name": "answers",
+      "type": "vllm",
+      "wait_for": "none"
+    },
+    "storage": {
+      "local_storage": {
+        "path": "/proof/reports"
+      }
+    },
+    "tokenizer": {
+      "pretrained_model_name_or_path": "/tokenizer",
+      "trust_remote_code": false
+    }
+  },
+  "chat-4": {
+    "api": {
+      "headers": {
+        "tenir-class": "chat"
+      },
+      "return_token_ids": true,
+      "streaming": true,
+      "type": "completion"
+    },
+    "data": {
+      "shared_prefix": {
+        "num_groups": 1,
+        "num_prompts_per_group": 100,
+        "output_len": 300,
+        "question_len": {
+          "max": 500,
+          "mean": 500.0,
+          "min": 500,
+          "type": "fixed"
+        },
+        "seed": 1398786382,
+        "system_prompt_len": 1500
+      },
+      "type": "shared_prefix"
+    },
+    "load": {
+      "base_seed": 1398786382,
+      "interval": 0,
+      "num_workers": 1,
+      "request_retries": 0,
+      "request_timeout": 32,
+      "stage_teardown_grace_seconds": 32,
+      "stages": [
+        {
+          "duration": 200,
+          "rate": 0.5
+        }
+      ],
+      "type": "constant",
+      "worker_max_concurrency": 100,
+      "worker_max_tcp_connections": 100
+    },
+    "report": {
+      "goodput": {
+        "constraints": {
+          "tpot": 0.05,
+          "ttft": 1.0
+        }
+      },
+      "prometheus": null,
+      "request_lifecycle": {
+        "max_error_messages": 1,
+        "per_adapter": false,
+        "per_request": true,
+        "per_request_fields": {
+          "computed_metrics": false,
+          "info": false,
+          "request": false,
+          "response": false,
+          "response_chunks": false
+        },
+        "per_stage": true,
+        "percentiles": [
+          50,
+          90,
+          99
+        ],
+        "summary": false,
+        "use_server_output_tokens": true
+      },
+      "session_lifecycle": {
+        "per_session": false,
+        "per_stage": false,
+        "summary": false
+      }
+    },
+    "server": {
+      "api_key": "the-token",
+      "base_url": "https://door.tenir-models.svc/growth/answers@5e4673b0",
+      "ignore_eos": true,
+      "model_name": "answers",
+      "type": "vllm",
+      "wait_for": "none"
+    },
+    "storage": {
+      "local_storage": {
+        "path": "/proof/reports"
+      }
+    },
+    "tokenizer": {
+      "pretrained_model_name_or_path": "/tokenizer",
+      "trust_remote_code": false
+    }
+  },
+  "talk": {
+    "api": {
+      "headers": {
+        "tenir-class": "talk"
+      },
+      "return_token_ids": true,
+      "streaming": true,
+      "type": "completion"
+    },
+    "data": {
+      "shared_prefix": {
+        "enable_multi_turn_chat": true,
+        "max_model_len": 131272,
+        "num_groups": 1,
+        "num_prompts_per_group": 10,
+        "output_len": 100,
+        "question_len": {
+          "max": 200,
+          "mean": 200.0,
+          "min": 200,
+          "type": "fixed"
+        },
+        "seed": 518163199,
+        "system_prompt_len": 400
+      },
+      "type": "shared_prefix"
+    },
+    "load": {
+      "base_seed": 518163199,
+      "interval": 0,
+      "num_workers": 1,
+      "request_retries": 0,
+      "request_timeout": 13,
+      "stage_teardown_grace_seconds": 13,
+      "stages": [
+        {
+          "duration": 80,
+          "rate": 1.25
+        }
+      ],
+      "type": "constant",
+      "worker_max_concurrency": 100,
+      "worker_max_tcp_connections": 100
+    },
+    "report": {
+      "goodput": {
+        "constraints": {
+          "tpot": 0.02,
+          "ttft": 1.0
+        }
+      },
+      "prometheus": null,
+      "request_lifecycle": {
+        "max_error_messages": 1,
+        "per_adapter": false,
+        "per_request": true,
+        "per_request_fields": {
+          "computed_metrics": false,
+          "info": false,
+          "request": false,
+          "response": false,
+          "response_chunks": false
+        },
+        "per_stage": true,
+        "percentiles": [
+          50,
+          90,
+          99
+        ],
+        "summary": false,
+        "use_server_output_tokens": true
+      },
+      "session_lifecycle": {
+        "per_session": false,
+        "per_stage": false,
+        "summary": false
+      }
+    },
+    "server": {
+      "api_key": "the-token",
+      "base_url": "https://door.tenir-models.svc/growth/answers@5e4673b0",
+      "ignore_eos": true,
+      "model_name": "answers",
+      "type": "vllm",
+      "wait_for": "none"
+    },
+    "storage": {
+      "local_storage": {
+        "path": "/proof/reports"
+      }
+    },
+    "tokenizer": {
+      "pretrained_model_name_or_path": "/tokenizer",
+      "trust_remote_code": false
+    }
+  },
+  "together-batch": {
+    "api": {
+      "headers": {
+        "tenir-class": "batch"
+      },
+      "return_token_ids": true,
+      "streaming": true,
+      "type": "completion"
+    },
+    "data": {
+      "shared_prefix": {
+        "num_groups": 1,
+        "num_prompts_per_group": 100,
+        "output_len": 500,
+        "question_len": {
+          "max": 29998,
+          "mean": 16998.0,
+          "min": 3998,
+          "type": "uniform"
+        },
+        "seed": 2282637650,
+        "system_prompt_len": 2
+      },
+      "type": "shared_prefix"
+    },
+    "load": {
+      "base_seed": 2282637650,
+      "interval": 0,
+      "num_workers": 1,
+      "request_retries": 0,
+      "request_timeout": 52,
+      "stage_teardown_grace_seconds": 52,
+      "stages": [
+        {
+          "duration": 2595,
+          "rate": 0.03853564547206166
+        }
+      ],
+      "type": "constant",
+      "worker_max_concurrency": 100,
+      "worker_max_tcp_connections": 100
+    },
+    "report": {
+      "goodput": {
+        "constraints": {}
+      },
+      "prometheus": null,
+      "request_lifecycle": {
+        "max_error_messages": 1,
+        "per_adapter": false,
+        "per_request": true,
+        "per_request_fields": {
+          "computed_metrics": false,
+          "info": false,
+          "request": false,
+          "response": false,
+          "response_chunks": false
+        },
+        "per_stage": true,
+        "percentiles": [
+          50,
+          90,
+          99
+        ],
+        "summary": false,
+        "use_server_output_tokens": true
+      },
+      "session_lifecycle": {
+        "per_session": false,
+        "per_stage": false,
+        "summary": false
+      }
+    },
+    "server": {
+      "api_key": "the-token",
+      "base_url": "https://door.tenir-models.svc/growth/answers@5e4673b0",
+      "ignore_eos": true,
+      "model_name": "answers",
+      "type": "vllm",
+      "wait_for": "none"
+    },
+    "storage": {
+      "local_storage": {
+        "path": "/proof/reports"
+      }
+    },
+    "tokenizer": {
+      "pretrained_model_name_or_path": "/tokenizer",
+      "trust_remote_code": false
+    }
+  },
+  "together-chat": {
+    "api": {
+      "headers": {
+        "tenir-class": "chat"
+      },
+      "return_token_ids": true,
+      "streaming": true,
+      "type": "completion"
+    },
+    "data": {
+      "shared_prefix": {
+        "num_groups": 1,
+        "num_prompts_per_group": 162,
+        "output_len": 300,
+        "question_len": {
+          "max": 500,
+          "mean": 500.0,
+          "min": 500,
+          "type": "fixed"
+        },
+        "seed": 2842046754,
+        "system_prompt_len": 1500
+      },
+      "type": "shared_prefix"
+    },
+    "load": {
+      "base_seed": 2842046754,
+      "interval": 0,
+      "num_workers": 1,
+      "request_retries": 0,
+      "request_timeout": 32,
+      "stage_teardown_grace_seconds": 32,
+      "stages": [
+        {
+          "duration": 2595,
+          "rate": 0.06242774566473988
+        }
+      ],
+      "type": "constant",
+      "worker_max_concurrency": 162,
+      "worker_max_tcp_connections": 162
+    },
+    "report": {
+      "goodput": {
+        "constraints": {
+          "tpot": 0.05,
+          "ttft": 1.0
+        }
+      },
+      "prometheus": null,
+      "request_lifecycle": {
+        "max_error_messages": 1,
+        "per_adapter": false,
+        "per_request": true,
+        "per_request_fields": {
+          "computed_metrics": false,
+          "info": false,
+          "request": false,
+          "response": false,
+          "response_chunks": false
+        },
+        "per_stage": true,
+        "percentiles": [
+          50,
+          90,
+          99
+        ],
+        "summary": false,
+        "use_server_output_tokens": true
+      },
+      "session_lifecycle": {
+        "per_session": false,
+        "per_stage": false,
+        "summary": false
+      }
+    },
+    "server": {
+      "api_key": "the-token",
+      "base_url": "https://door.tenir-models.svc/growth/answers@5e4673b0",
+      "ignore_eos": true,
+      "model_name": "answers",
+      "type": "vllm",
+      "wait_for": "none"
+    },
+    "storage": {
+      "local_storage": {
+        "path": "/proof/reports"
+      }
+    },
+    "tokenizer": {
+      "pretrained_model_name_or_path": "/tokenizer",
+      "trust_remote_code": false
+    }
+  }
+}

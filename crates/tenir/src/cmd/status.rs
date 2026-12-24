@@ -13,6 +13,7 @@ use std::process::ExitCode;
 use anyhow::{Context, anyhow};
 use serde_json::Value;
 use tenir_chat::open::Open;
+use tenir_chat::words::{self, THE_VERDICT};
 use tenir_keeper::decisions::Item;
 use tenir_keeper::runs::RunSummary;
 use tenir_keeper::state::{BuildWaits, ComponentView, WorkloadState, WorkloadView};
@@ -135,7 +136,14 @@ fn open<'a>(
     for item in decisions {
         match item {
             Item::Choice { .. } => choices += 1,
-            Item::Change { change, .. } => approvals.push(*change),
+            // Until the gate has judged it, nobody's approval is known to lack.
+            Item::Change {
+                change, waits_for, ..
+            } => {
+                if waits_for != THE_VERDICT {
+                    approvals.push(*change);
+                }
+            }
         }
     }
     Open::new(
@@ -242,6 +250,46 @@ fn short(revision: &str) -> String {
     revision[..revision.len().min(7)].to_owned()
 }
 
+/// The pull requests that no verdict of the gate is coming for, with why.
+/// After a tick that read nothing, what the report says of them is old, and
+/// is left out.
+fn unjudged(report: &Value) -> Vec<(u64, bool, String)> {
+    if matches!(
+        report["last"]["status"].as_str(),
+        Some("starting" | "standby" | "failed")
+    ) {
+        return Vec::new();
+    }
+    let changes: Vec<tenir_keeper::state::ChangeLine> =
+        serde_json::from_value(report["changes"].clone()).unwrap_or_default();
+    changes
+        .into_iter()
+        .filter_map(|c| {
+            let again = c.gate != "pending";
+            c.gate_run.map(|why| (c.number, again, why))
+        })
+        .collect()
+}
+
+/// One line for each reason: the pull requests that wait on the same thing
+/// are named together.
+fn unjudged_lines(unjudged: &[(u64, bool, String)]) -> Vec<String> {
+    let mut lines: Vec<(bool, &str, Vec<u64>)> = Vec::new();
+    for (number, again, why) in unjudged {
+        match lines.iter_mut().find(|(a, w, _)| a == again && w == why) {
+            Some((_, _, numbers)) => numbers.push(*number),
+            None => lines.push((*again, why, vec![*number])),
+        }
+    }
+    lines
+        .into_iter()
+        .map(|(again, why, mut numbers)| {
+            numbers.sort_unstable();
+            words::not_judged(&numbers, again, why)
+        })
+        .collect()
+}
+
 /// Rows in columns as wide as their widest cell, with two spaces between.
 fn table(out: &mut String, rows: &[Vec<String>]) {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
@@ -302,6 +350,14 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
             short(status["revision"].as_str().unwrap_or(""))
         );
     }
+    // Why a pull request is not judged has a line of its own.
+    let unjudged = unjudged(report);
+    let brief = |said: &str| {
+        unjudged.iter().fold(said.to_owned(), |said, (_, _, why)| {
+            words::without_why(&said, why)
+        })
+    };
+    said = brief(&said);
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -318,6 +374,9 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
     }
     if let Some(open) = open {
         let _ = writeln!(out, "{open}.");
+    }
+    for line in unjudged_lines(&unjudged) {
+        let _ = writeln!(out, "{line}");
     }
     if let Some(missing) = report["registryUnread"].as_str() {
         let _ = writeln!(
@@ -367,10 +426,10 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
                     waits_for,
                     ..
                 } => {
-                    let _ = writeln!(
-                        out,
-                        "  #{change} {title}\n    waits for {waits_for}\n    Approve #{change} on GitHub."
-                    );
+                    let _ = writeln!(out, "  #{change} {title}\n    waits for {waits_for}");
+                    if waits_for != THE_VERDICT {
+                        let _ = writeln!(out, "    Approve #{change} on GitHub.");
+                    }
                 }
                 Item::Choice {
                     id,
@@ -378,9 +437,16 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
                     question,
                     options: choices,
                     fallback,
+                    answered_in,
                     ..
                 } => {
                     let _ = writeln!(out, "  {id} for {owner}: {question}");
+                    for number in answered_in {
+                        let _ = writeln!(
+                            out,
+                            "    An answer waits in #{number}. It counts once #{number} is merged; to give another, close #{number} first."
+                        );
+                    }
                     options(&mut out, id, choices);
                     let _ = writeln!(out, "    Until it is answered: {fallback}");
                 }
@@ -415,7 +481,7 @@ pub fn platform(report: &Value) -> anyhow::Result<String> {
                     .as_str()
                     .unwrap_or_default()
                     .to_owned(),
-                w.because.clone(),
+                brief(&w.because),
             ]);
         }
         table(&mut out, &rows);
@@ -600,6 +666,59 @@ mod tests {
                 "lab: Tenir 0.6.2, applying aba5d6d: ax-server: the same words; 3 ticks"
             )
         );
+    }
+
+    /// What GitHub says of a gate that never ran stands under the first line
+    /// once, for all it holds up, and no line says that they wait for it.
+    #[test]
+    fn a_gate_that_never_ran_is_told_once_for_all_that_waits() {
+        let why = "the gate's run never started. GitHub says: \"The spending limit is reached\". That is to be put right on GitHub, not in Tenir. Tenir asks for another run by itself, next at 21:20 UTC";
+        let mut report = report(None);
+        report["last"] = json!({
+            "status": "proving", "workload": "growth/echo",
+            "why": format!("its scenarios ran at 1a2b3c, and its proof waits in #197, and {why}"),
+        });
+        report["workloads"] = json!([{
+            "workload": "growth/echo", "state": "unmet",
+            "because": format!("its scenarios ran at 1a2b3c, and its proof waits in #197, and {why}"),
+        }]);
+        report["decisions"] = json!([{
+            "form": "change", "change": 199, "title": "Place growth/x on lab",
+            "waits_for": THE_VERDICT, "kind": "",
+        }]);
+        let change = |number: u64, gate: &str, run: Option<&str>| {
+            let mut change = json!({ "number": number, "title": "t", "author": "a", "gate": gate });
+            if let Some(run) = run {
+                change["gateRun"] = json!(run);
+            }
+            change
+        };
+        report["changes"] = json!([
+            change(197, "pending", Some(why)),
+            change(198, "pending", Some(why)),
+            change(199, "pending", None),
+            change(200, "waits for approval from ops (avery)", Some(why)),
+        ]);
+        let out = platform(&report).unwrap();
+        let lines: Vec<&str> = out.lines().take(3).collect();
+        assert_eq!(
+            lines,
+            [
+                "lab: Tenir 0.6.2, proving growth/echo: its scenarios ran at 1a2b3c, and its proof waits in #197, which is not judged yet; 3 ticks, the last at 2026-11-30T10:30:00Z",
+                &format!("#197 and #198 are not judged yet: {why}."),
+                &format!("#200 is approved, and not judged again yet: {why}."),
+            ],
+            "{out}"
+        );
+        assert_eq!(out.matches("spending limit").count(), 2, "{out}");
+        assert!(
+            out.contains("  #199 Place growth/x on lab\n    waits for the gate's verdict\n"),
+            "{out}"
+        );
+        assert!(!out.contains("Approve #199"), "{out}");
+        // A tick that read nothing knows nothing new of them.
+        report["last"] = json!({ "status": "failed", "error": "no route to host" });
+        assert!(!platform(&report).unwrap().contains("#198"));
     }
 
     /// A workload kept with no run of its own names its proof among its
