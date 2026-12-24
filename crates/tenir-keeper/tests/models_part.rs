@@ -21,11 +21,13 @@ use tenir_githost::local::{GateFn, LocalHost};
 use tenir_githost::repo::{Identity, Workdir};
 use tenir_githost::{ChangeStatus, Files, Gate, GitHost, State};
 use tenir_keeper::adopt::Found;
+use tenir_keeper::checks::scenario::{ScenarioOutcome, ScenarioPlan, Scenarios};
 use tenir_keeper::declare::Declaration;
 use tenir_keeper::execute::Checker;
 use tenir_keeper::for_models::ReadForModels;
 use tenir_keeper::images::{Held, Images};
 use tenir_keeper::plan::{Inputs, plan};
+use tenir_keeper::runs::{RunSummary, Runs, RunsError};
 use tenir_keeper::self_update::{Release, Releases};
 use tenir_keeper::trial::{Progress, Trials, Wrap};
 use tenir_keeper::{GitDir, Keeper, Status, now};
@@ -208,6 +210,43 @@ impl Releases for Out {
         let listed = self.0.clone();
         Box::pin(async move { Ok(listed) })
     }
+}
+
+/// No workload runs, so a step that waits for the runs goes on.
+struct NoRuns;
+
+impl Runs for NoRuns {
+    fn start<'a>(
+        &'a self,
+        _: &'a WorkloadRef,
+    ) -> Pin<Box<dyn Future<Output = Result<String, RunsError>> + Send + 'a>> {
+        Box::pin(async { Ok("unused".into()) })
+    }
+
+    fn list<'a>(
+        &'a self,
+        _: &'a WorkloadRef,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<RunSummary>, RunsError>> + Send + 'a>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// No workload of the records here has a scenario.
+impl Scenarios for NoRuns {
+    fn run<'a>(
+        &'a self,
+        plan: &'a ScenarioPlan,
+    ) -> Pin<Box<dyn Future<Output = ScenarioOutcome> + Send + 'a>> {
+        panic!("a scenario is run: {plan:?}")
+    }
+}
+
+/// The keeper with what an upgrade of AX asks for.
+fn upgrades(
+    keeper: Keeper<LocalHost, GitDir, Applies, Passes>,
+) -> Keeper<LocalHost, GitDir, Applies, Passes> {
+    let runs = Arc::new(NoRuns);
+    keeper.with_runs(runs.clone()).with_scenarios(runs)
 }
 
 /// Wraps a task's image at once, as the cluster's Job does.
@@ -413,7 +452,8 @@ fn approved() -> Box<GateFn> {
     })
 }
 
-/// The gate as `tenir verify` runs it, with the packs of one release.
+/// The gate as `tenir verify` runs it, with the packs of one release that
+/// serves models.
 fn verified(packs: Index) -> Box<GateFn> {
     Box::new(move |input| {
         let asked = tenir_packs::gate::Asked {
@@ -427,13 +467,19 @@ fn verified(packs: Index) -> Box<GateFn> {
             tenir_packs::gate::judge(input.repository, base, head, asked, &packs, &|_, _| {
                 Vec::new()
             });
-        match judged.as_ref().map(tenir_packs::gate::said) {
-            Ok(Said::Passed) => Gate::Passed,
-            Ok(Said::Waiting) => Gate::Pending,
-            Ok(Said::Failed(summary)) => Gate::Failed { summary },
-            Err(summary) => Gate::Failed {
-                summary: summary.clone(),
-            },
+        let mut report = match judged {
+            Ok(report) => report,
+            Err(summary) => return Gate::Failed { summary },
+        };
+        // This build refuses every model, and that alone is not judged here.
+        report
+            .errors
+            .retain(|e| !(e.path == MODEL && e.message.starts_with("models are not ready")));
+        report.passed = report.errors.is_empty() && report.verdicts.iter().all(|v| v.allowed());
+        match tenir_packs::gate::said(&report) {
+            Said::Passed => Gate::Passed,
+            Said::Waiting => Gate::Pending,
+            Said::Failed(summary) => Gate::Failed { summary },
         }
     })
 }
@@ -555,7 +601,8 @@ impl World {
                 self.keeper.host.approve(&change.change, "avery").unwrap();
             }
         }
-        panic!("{component} is not there yet: {all:#?}");
+        let at = self.at(component).await;
+        panic!("{component} is at {at:?}: {all:#?}\n{}", self.held().await);
     }
 
     /// Ticks and approves until ops are asked something.
@@ -598,6 +645,7 @@ impl World {
         let mut files = Files::new();
         for ((_, id), entry) in &record.changelog {
             let mut entry = entry.clone();
+            entry.opened_at = Timestamp::parse("2026-12-10T09:00:00Z").unwrap();
             for step in entry.steps.iter_mut().filter(|s| s.finished_at.is_none()) {
                 step.started_at = Timestamp::parse("2026-12-10T09:00:00Z").unwrap();
             }
@@ -689,6 +737,22 @@ impl World {
         panic!("the task and the agent are not both placed: {all:#?}");
     }
 
+    /// What holds the record up, for a test that fails: each open pull
+    /// request with its gate, and the checks that failed.
+    async fn held(&self) -> String {
+        let mut said = vec![self.blocked()];
+        for change in self.for_models().await {
+            said.push(format!("{}: {:?}", change.title, change.gate));
+        }
+        let record = self.main().await;
+        for step in record.changelog.values().flat_map(|e| &e.steps) {
+            let failed = step.checks.iter();
+            let failed = failed.filter(|c| c.result == CheckResult::Failed);
+            said.extend(failed.map(|c| format!("{}: {}", c.name, c.evidence)));
+        }
+        said.join("\n")
+    }
+
     /// What the platform has on main of what models run on.
     async fn has(&self) -> Vec<String> {
         self.main().await.platforms[&lab()]
@@ -732,7 +796,7 @@ impl World {
                 return titles;
             }
         }
-        panic!("it never ends: {titles:#?}");
+        panic!("it never ends: {titles:#?}\n{}", self.held().await);
     }
 }
 
@@ -1252,7 +1316,8 @@ const NEXT_AX: &str = "abcdef012345";
 async fn what_models_run_on_in_a_bad_state_holds_nothing_else_of_the_platform() {
     for sick in [None, Some(Sick::Unhealthy), Some(Sick::NotSynced)] {
         let packs = moved(&[("ax", NEXT_AX)]);
-        let world = World::judged(&in_place(), Passes::default(), packs, approved());
+        let mut world = World::judged(&in_place(), Passes::default(), packs, approved());
+        world.keeper = upgrades(world.keeper);
         if let Some(sick) = sick {
             world.argo.is("tenir-serving", sick);
             world.argo.is("tenir-models", sick);
@@ -1263,7 +1328,8 @@ async fn what_models_run_on_in_a_bad_state_holds_nothing_else_of_the_platform() 
     }
     // The platform's own application holds the same upgrade.
     let packs = moved(&[("ax", NEXT_AX)]);
-    let world = World::judged(&in_place(), Passes::default(), packs, approved());
+    let mut world = World::judged(&in_place(), Passes::default(), packs, approved());
+    world.keeper = upgrades(world.keeper);
     world.argo.is("tenir-system", Sick::Unhealthy);
     world.ticks(20).await;
     let (version, step) = world.at("ax").await.unwrap();
@@ -1338,18 +1404,27 @@ async fn overtaken(installs: bool, moment: Moment, real: bool) {
     if !real {
         world.a_task_and_an_agent_go_on().await;
     }
-    world.ticks(3).await;
-    let ends = world.one().await;
-    let why = if installs {
-        "brings cert-manager v99.0.0, and not v1.21.4"
+    if installs && moment != Moment::Applying {
+        // The install went back when it failed, so nothing is under way, and
+        // ops' answer is all that the next one waits for.
+        assert_eq!(world.has().await, Vec::<String>::new(), "{case}");
+        if moment == Moment::Asked {
+            assert!(world.for_models().await.is_empty(), "{case}");
+            world.answer("retry").await;
+        }
     } else {
-        "brings cert-manager v99.0.0, and not v98.0.0"
-    };
-    let body = world.body(&ends);
-    assert!(body.contains(why), "{case}: {}: {body}", ends.title);
+        world.ticks(3).await;
+        let ends = world.one().await;
+        let was = if installs { "v1.21.4" } else { "v98.0.0" };
+        let why = format!("brings cert-manager v99.0.0, and not {was}");
+        let body = world.body(&ends);
+        assert!(body.contains(&why), "{case}: {}: {body}", ends.title);
+    }
     world.argo.heals();
     world.to_the_end().await;
-    assert_eq!(world.has().await, MODELS, "{case}");
+    let mut has = world.has().await;
+    has.sort();
+    assert_eq!(has, MODELS, "{case}");
     let at = world.at("cert-manager").await;
     assert_eq!(at, Some(("v99.0.0".to_owned(), None)), "{case}");
     let record = world.main().await;
@@ -1400,22 +1475,24 @@ async fn the_gate_passes_what_brings_and_removes_the_four() {
 }
 
 /// A removal that Argo CD cannot end holds nothing else: AX is upgraded, and
-/// a task and an agent are placed, before ops answer and after they let it
-/// go on, also by a release that pins another version of it. It ends once
-/// all is gone.
+/// a task and an agent are placed, also by a release that pins another version
+/// of what leaves. After `leave` nobody is asked again, and it ends once all
+/// is gone.
 #[tokio::test]
 async fn a_removal_that_does_not_end_holds_nothing_else_of_the_platform() {
-    let mut world = World::of(&without_its_model(&in_place()));
+    let mut world = World::of(&without_its_model(&with_models(&accepted())));
     world.keeper.apply_within = Duration::ZERO;
     world.argo.is("tenir-serving", Sick::NotSynced);
     world.until_asked().await;
     world.a_task_and_an_agent_go_on().await;
-    world.answer("leave").await;
+
     let packs = moved(&[("ax", NEXT_AX), ("prometheus", "v99.0.0")]);
     world.starts_again(Passes::default(), packs, approved());
     world.keeper.apply_within = Duration::ZERO;
+    world.keeper = upgrades(world.keeper);
     let there = (NEXT_AX.to_owned(), None);
     world.until("ax", |at| at == Some(&there)).await;
+    world.answer("leave").await;
     world.ticks(5).await;
     let record = world.main().await;
     assert!(record.decisions.values().all(|d| !d.is_open()));

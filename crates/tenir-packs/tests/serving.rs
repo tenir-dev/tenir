@@ -512,10 +512,12 @@ fn a_removal_s_step_takes_the_files_and_leaves_the_application() {
     }
     // What Tenir's other files hold for one of the four goes in the same
     // commit: the models' application with KServe, the door's routes with the
-    // door.
-    let removing = |component: &str| {
+    // door. The models' application stays while the door is there, whose
+    // routes it applies, so the door goes before KServe.
+    let removing = |component: &str, others: &[&'static str]| {
         let change = removal(component);
-        let components = FOUR.map(|c| (c, if c == component { change.as_str() } else { "" }));
+        let mut components: Vec<(&str, &str)> = others.iter().map(|c| (*c, "")).collect();
+        components.push((component, &change));
         rendered(files(&components, ""))
     };
     assert!(
@@ -524,7 +526,12 @@ fn a_removal_s_step_takes_the_files_and_leaves_the_application() {
             .contains(&"tenir-models".to_owned())
     );
     assert!(
-        !applications(&removing("kserve"))
+        !applications(&removing("kserve", &["cert-manager"]))
+            .0
+            .contains(&"tenir-models".to_owned())
+    );
+    assert!(
+        applications(&removing("model-door", &["cert-manager"]))
             .0
             .contains(&"tenir-models".to_owned())
     );
@@ -533,7 +540,10 @@ fn a_removal_s_step_takes_the_files_and_leaves_the_application() {
         [] as [Value; 0]
     );
     assert_eq!(
-        under(&removing("model-door"), "platform/lab/models/door/"),
+        under(
+            &removing("model-door", &["cert-manager", "kserve"]),
+            "platform/lab/models/door/"
+        ),
         [] as [Value; 0]
     );
 }
