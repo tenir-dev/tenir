@@ -87,7 +87,7 @@ Without an answer of the model, a caller reads one sentence with the next step, 
 | 403 | `caller_not_allowed` | the model does not name the caller. The sentence gives the name the door saw |
 | 404 | `model_not_found` | no model has that address: the name is wrong, or the record holds the model no more |
 | 404 | `model_being_proven` | the model's first version is still being proven, or its files are still being fetched, which can take hours. The sentence says which |
-| 404 | `model_retired` | the model's last version is ending its answers |
+| 404 | `model_retired` | the model's last version is ending its answers, or its team retired it: for 30 days after, the sentence says on which day, and which team to ask |
 | 404 | `unknown_path` | the model is there, and does not answer on that path |
 | 400, 403 | `request_refused` | the door or the model's router cannot take a request of this form. The sentence says why |
 | 429 | `model_full` | the model has no room for the request. It refuses batch work first |
@@ -97,7 +97,7 @@ Without an answer of the model, a caller reads one sentence with the next step, 
 
 An error of the model's own server passes as it is, and a streamed answer that breaks is cut, not rewritten. The door logs one line for each request, with the model, the class, the caller, the status, the pod and the times, and never a prompt, an answer or a path.
 
-The routes and clusters are the ConfigMap `door-routes`, which the record holds under `models/door/` and Tenir renders from `models` in `platform.yaml`. Every pod takes a new version of it without a restart. The rest is the pack's own, and a change of it rolls the pods. A pod that stops finishes the answers in flight for at most ten minutes.
+The routes and clusters are the ConfigMap `door-routes`, which the record holds under `models/door/` and Tenir renders from `models` and `retiredModels` in `platform.yaml`. When Tenir takes a retired model off, it leaves a note under `retiredModels` with the model's callers and the day, so that they still reach the door and read `model_retired` there. A note older than 30 days goes with Tenir's next change of a model, one whose model is placed again goes with that change, and all of them go with the door. Every pod takes a new version of it without a restart. The rest is the pack's own, and a change of it rolls the pods. A pod that stops finishes the answers in flight for at most ten minutes.
 
 ### The numbers a model is judged by
 

@@ -19,7 +19,8 @@ pub const NOT_READY: &str =
     "models are not ready in this build of Tenir: leave it out of this change";
 
 /// One error for each file of `head` that asks for a model, a workload that
-/// is one and a platform that places one, unless models are [`SERVED`].
+/// is one and a platform that places one or notes a retired one, unless models
+/// are [`SERVED`].
 pub fn refusals(head: &Snapshot) -> Vec<RecordError> {
     if SERVED {
         return Vec::new();
@@ -38,16 +39,20 @@ pub fn refusals(head: &Snapshot) -> Vec<RecordError> {
             };
             (path, "type")
         });
-    let platforms = head
-        .platforms
-        .iter()
-        .filter(|(_, platform)| !platform.models.is_empty())
-        .map(|(cluster, _)| {
+    let platforms = head.platforms.iter().flat_map(|(cluster, platform)| {
+        [
+            ("models", platform.models.is_empty()),
+            ("retiredModels", platform.retired_models.is_empty()),
+        ]
+        .into_iter()
+        .filter(|(_, none)| !none)
+        .map(|(field, _)| {
             let path = RecordPath::Platform {
                 cluster: cluster.clone(),
             };
-            (path, "models")
-        });
+            (path, field)
+        })
+    });
     workloads
         .chain(platforms)
         .map(|(path, field)| RecordError {

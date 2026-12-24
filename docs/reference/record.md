@@ -895,6 +895,7 @@ One of: string.
 | `kind` | `PlatformKind` | yes |  |
 | `models` | list of `PlacedModel` | no | The models on the platform, each with the versions that run. |
 | `release` | string | yes | The Tenir release whose packs the platform follows. |
+| `retiredModels` | list of `RetiredModel` | no | The models that left the platform in the last 30 days, so that their callers read at the door that they are gone, instead of nothing. Tenir writes a note as it takes a model off, and drops it by itself. |
 | `version` | `Version` | yes |  |
 | `workloads` | list of `Placed` | no | The workloads whose objects are on the platform, each as it was last accepted: a change to a workload file reaches the cluster only when Tenir materialises it here. |
 
@@ -1164,6 +1165,17 @@ One of: `Platform`.
 A Kubernetes quantity such as 4, 500m or 8Gi.
 
 One of: string or number.
+
+### `RetiredModel`
+
+What is left of a model that Tenir took off the platform: enough for the door to tell its callers so. It holds nothing on the cluster, and nobody can call a model by it.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `callers` | list of `Caller` | yes | Who could call it when it left. |
+| `name` | `Name` | yes | The model's name in the team's folder, as it was. |
+| `retired` | `Date` | yes | The day Tenir made the change that took it off, in UTC. Once that is more than 30 days ago, the note goes with Tenir's next change of a model. |
+| `team` | `Name` | yes | The team that owned the model. |
 
 ### `Router`
 

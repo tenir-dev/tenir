@@ -3185,6 +3185,7 @@ where
                 workloads: Vec::new(),
                 agents: Vec::new(),
                 models: Vec::new(),
+                retired_models: Vec::new(),
             })
     }
 
@@ -7428,7 +7429,13 @@ where
                     .await;
             }
             match change.phase {
-                Phase::Remove => next.components.retain(|c| c.name != component.name),
+                Phase::Remove => {
+                    next.components.retain(|c| c.name != component.name);
+                    // Nobody is left to tell the callers of a retired model.
+                    if component.pack.as_str() == tenir_packs::needs::MODEL_DOOR {
+                        next.retired_models.clear();
+                    }
+                }
                 Phase::Upgrade => {
                     if let Some(target) = &change.target {
                         slot.version = target.clone();

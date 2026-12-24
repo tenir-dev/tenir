@@ -185,6 +185,13 @@ impl Judge<'_> {
             Subject::PlatformNote { .. } if self.tenirs() => {
                 allowed("Tenir's own notes in platform.yaml")
             }
+            Subject::PlatformNote { .. }
+                if matches!(c.change, Change::RetiredModelNoted { .. }) =>
+            {
+                refused(
+                    "Tenir writes the note of a retired model, by which its former callers read that it is gone, and drops it by itself. Nobody can call a model by it: a caller is added under serve.callers of a model's own file",
+                )
+            }
             Subject::Platform { .. } | Subject::PlatformNote { .. } | Subject::Build { .. }
                 if !self.tenirs() =>
             {

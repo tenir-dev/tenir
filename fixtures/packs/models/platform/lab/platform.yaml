@@ -61,3 +61,8 @@ models:
         replicas: 1
         weight: 0
         phase: proving
+retiredModels:
+  - team: support
+    name: drafts
+    callers: [support/triage, "pod:drafts-apps/writer"]
+    retired: 2026-12-20

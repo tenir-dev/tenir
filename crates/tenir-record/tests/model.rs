@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use tenir_record::charter::WorkloadType;
 use tenir_record::model::{ModelPhase, PlacedModel};
 use tenir_record::platform::Platform;
-use tenir_record::values::{ModelSource, WorkloadRef};
+use tenir_record::values::{Date, ModelSource, WorkloadRef};
 use tenir_record::{Completeness, Scenario, Snapshot, Workload, from_yaml};
 
 fn text(name: &str) -> String {
@@ -270,4 +270,61 @@ fn a_model_s_folder_and_its_task_are_held_to_its_team() {
     let long = errors(&"a".repeat(31), "support/quality");
     assert_eq!(long.len(), 1, "{long:#?}");
     assert!(long[0].contains("is 31 characters"), "{long:#?}");
+}
+
+/// A model that goes leaves a note, for 30 days and as long as no change of a
+/// model comes, and one that comes back takes its note with it.
+#[test]
+fn a_model_that_goes_leaves_a_note() {
+    let day = |text: &str| Date::parse(text).unwrap();
+    let path = common::fixtures_dir().join("platforms/valid/models.yaml");
+    let before: Platform = from_yaml(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert!(before.retired_models.is_empty());
+    let model = before.models[0].clone();
+    let mut off = before.clone();
+    off.models.retain(|m| m.workload() != model.workload());
+    off.note_retired(&before, &day("2026-12-24"), &[]);
+    let written = serde_saphyr::to_string(&off.retired_models).unwrap();
+    let callers = serde_json::to_value(&model.callers).unwrap();
+    assert_eq!(
+        serde_saphyr::from_str::<serde_json::Value>(&written).unwrap(),
+        serde_json::json!([{
+            "team": model.team, "name": model.name, "callers": callers, "retired": "2026-12-24",
+        }])
+    );
+    let notes = off.retired_models.clone();
+
+    // Another change of a model, 30 days after and one more.
+    for (today, stays) in [
+        ("2026-12-24", true),
+        ("2027-01-23", true),
+        ("2027-01-24", false),
+    ] {
+        let mut next = off.clone();
+        next.note_retired(&off, &day(today), &[]);
+        assert_eq!(next.retired_models == notes, stays, "{today}");
+        assert_eq!(next.retired_models.is_empty(), !stays, "{today}");
+    }
+
+    // The change that is open since the day before stays as it is.
+    let mut later = before.clone();
+    later.models.clone_from(&off.models);
+    later.note_retired(&before, &day("2026-12-25"), &notes);
+    assert_eq!(later, off);
+    let mut open = off.clone();
+    open.note_retired(&off, &day("2027-01-24"), &notes);
+    assert_eq!(open, off);
+    // Not with other callers than the model has by now.
+    let mut other = notes.clone();
+    other[0].callers.clear();
+    let mut changed = later.clone();
+    changed.note_retired(&before, &day("2026-12-25"), &other);
+    assert_eq!(changed.retired_models[0].callers, model.callers);
+    assert_eq!(changed.retired_models[0].retired, day("2026-12-25"));
+
+    // The same name is placed again.
+    let mut again = off.clone();
+    again.models.push(model);
+    again.note_retired(&off, &day("2026-12-25"), &[]);
+    assert!(again.retired_models.is_empty());
 }

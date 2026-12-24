@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use crate::Version;
 use crate::agent::{KeptDir, UrlPath};
 use crate::charter::WorkloadType;
-use crate::model::PlacedModel;
+use crate::model::{PlacedModel, RetiredModel};
 use crate::name::{Id, Name};
 use crate::parse::{Errors, FieldError, Validate};
 use crate::values::{Date, Duration, ImageRef, Quantity, Timestamp, WorkloadRef};
@@ -77,6 +77,11 @@ pub struct Platform {
     /// The models on the platform, each with the versions that run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<PlacedModel>,
+    /// The models that left the platform in the last 30 days, so that their
+    /// callers read at the door that they are gone, instead of nothing. Tenir
+    /// writes a note as it takes a model off, and drops it by itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_models: Vec<RetiredModel>,
 }
 
 /// An agent as it was placed: everything of its accepted file that renders.
@@ -867,6 +872,36 @@ impl Platform {
     pub fn component(&self, name: &str) -> Option<&Component> {
         self.components.iter().find(|c| c.name.as_str() == name)
     }
+
+    /// Notes each model of `before` that this platform has no more as retired
+    /// on `today`, and drops the notes that are over and those of the models
+    /// that came back.
+    ///
+    /// `written` are the notes of this same change as it stands in its pull
+    /// request, if it is open. They keep their day, and one that was not over
+    /// then stays: a change that waits for an approval does not become another
+    /// one at midnight.
+    pub fn note_retired(&mut self, before: &Platform, today: &Date, written: &[RetiredModel]) {
+        let gone = before.models.iter().map(|m| RetiredModel {
+            team: m.team.clone(),
+            name: m.name.clone(),
+            callers: m.callers.clone(),
+            retired: written
+                .iter()
+                .find(|w| w.workload() == m.workload() && w.callers == m.callers)
+                .map_or_else(|| today.clone(), |w| w.retired.clone()),
+        });
+        let mut notes: Vec<RetiredModel> = before
+            .retired_models
+            .iter()
+            .filter(|r| !r.is_over(today) || written.contains(r))
+            .cloned()
+            .chain(gone)
+            .filter(|r| self.models.iter().all(|m| m.workload() != r.workload()))
+            .collect();
+        notes.sort_by_key(RetiredModel::workload);
+        self.retired_models = notes;
+    }
 }
 
 impl Validate for Platform {
@@ -1096,6 +1131,28 @@ impl Validate for Platform {
                 );
             }
             m.validate(&mut errors, &field);
+        }
+        for (i, r) in self.retired_models.iter().enumerate() {
+            let workload = r.workload();
+            let field = format!("retiredModels[{i}]");
+            if self.models.iter().any(|m| m.workload() == workload) {
+                errors.push(
+                    format!("{field}.name"),
+                    format!(
+                        "{workload} is placed under models too: its note goes when it comes back"
+                    ),
+                );
+            }
+            if self.retired_models[..i]
+                .iter()
+                .any(|o| o.workload() == workload)
+            {
+                errors.push(
+                    format!("{field}.name"),
+                    format!("{workload} appears more than once"),
+                );
+            }
+            r.validate(&mut errors, &field);
         }
         errors.into_vec()
     }

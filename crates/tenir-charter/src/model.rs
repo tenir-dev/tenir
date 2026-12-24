@@ -47,13 +47,17 @@
 //! from a volume that another model's fetch clears.
 //!
 //! **A model leaves the platform** once the record no longer accepts it, and
-//! not before.
+//! not before. The note that stays of it names the callers it had and no
+//! other, so nobody reaches the door by it who did not before, and it never
+//! changes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use tenir_record::agent::Caller;
 use tenir_record::charter::{Authority, AuthorityClass, Charter, WorkloadType};
-use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, Router, claimed_from};
+use tenir_record::model::{
+    ModelGpu, ModelPhase, ModelVersion, PlacedModel, RetiredModel, Router, claimed_from,
+};
 use tenir_record::scenario::Check;
 use tenir_record::snapshot::{RecordError, Snapshot, WorkloadDir};
 use tenir_record::values::{ModelSource, Quantity, WorkloadRef};
@@ -872,6 +876,18 @@ pub(crate) fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
             }));
         }
     }
+    for (cluster, platform) in &head.platforms {
+        let before = base.platforms.get(cluster);
+        let was = before.map_or(&[][..], |p| p.retired_models.as_slice());
+        for (i, note) in platform.retired_models.iter().enumerate() {
+            let left = find(placed_models(base, cluster), &note.workload());
+            errors.extend(note_fault(note, was, left).map(|message| RecordError {
+                path: format!("platform/{cluster}/platform.yaml"),
+                field: format!("retiredModels[{i}]"),
+                message,
+            }));
+        }
+    }
     for (cluster, before) in &base.platforms {
         let after = head.platforms.get(cluster);
         for (i, was) in before.models.iter().enumerate() {
@@ -890,6 +906,32 @@ pub(crate) fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
         }
     }
     errors
+}
+
+/// What is wrong with the note of a retired model: `was` are the notes of the
+/// base, and `left` is the entry that the model had there.
+fn note_fault(
+    note: &RetiredModel,
+    was: &[RetiredModel],
+    left: Option<&PlacedModel>,
+) -> Option<String> {
+    let w = note.workload();
+    if let Some(was) = was.iter().find(|r| r.workload() == w) {
+        return (was != note).then(|| {
+            format!(
+                "changes the note of {w}, which was retired: it stays as Tenir wrote it until Tenir drops it"
+            )
+        });
+    }
+    match left {
+        None => Some(format!(
+            "notes {w} as retired, and no such model was on the platform: Tenir writes the note as it takes a model off"
+        )),
+        Some(left) if left.callers != note.callers => Some(format!(
+            "notes {w} as retired with other callers than it had: the note is for those who could call it, and lets nobody else reach the door"
+        )),
+        Some(_) => None,
+    }
 }
 
 /// The version whose move from `proving` to `serving` is the whole change

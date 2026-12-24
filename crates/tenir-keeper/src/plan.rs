@@ -1929,6 +1929,7 @@ fn empty_platform(cluster: &Name, packs: &Index) -> tenir_record::Platform {
         workloads: Vec::new(),
         agents: Vec::new(),
         models: Vec::new(),
+        retired_models: Vec::new(),
     }
 }
 

@@ -1,0 +1,10 @@
+# A model that was retired: its callers read at the door that it is gone.
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.9.0
+retiredModels:
+  - team: support
+    name: support-assistant
+    callers: [growth/triage, "pod:support-apps/assistant"]
+    retired: 2026-12-24
