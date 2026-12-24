@@ -69,21 +69,31 @@ pub fn draft_lacking(
 ) -> anyhow::Result<tenir_githost::Files> {
     use tenir_githost::drafted;
     let mut lacking = tenir_githost::Files::new();
-    let Some(draft) = drafted::latest(comments, bot).and_then(|c| drafted::Draft::read(&c.body))
+    accepts_a_model(repository, comments, bot, head, path)?;
+    let (now, _) = Snapshot::from_git(repository, &head.0)?;
+    let answers = drafted::Answers { comments, bot };
+    let folder = drafted::folder_of(path).unwrap_or(path);
+    let file = now.files.get(path).map(Vec::as_slice);
+    if let Some(why) = answers.of_another("the pull request", folder, file) {
+        bail!(why);
+    }
+    let Some(draft) = answers
+        .card(folder, file)
+        .and_then(|c| drafted::Draft::read(&c.body))
     else {
         return Ok(lacking);
     };
+    let at_head = |file: &str| now.files.get(file).map(Vec::as_slice);
     let dir = path.rsplit_once('/').map_or(path, |(dir, _)| dir);
     if !drafted::within(&draft, dir) {
         bail!("Tenir's card holds files outside {dir}/: nothing is committed");
     }
-    let (now, _) = Snapshot::from_git(repository, &head.0)?;
     let then = drafted::is_revision(&draft.on.0)
         .then(|| Snapshot::from_git(repository, &draft.on.0).ok())
         .flatten()
         .map(|(snapshot, _)| snapshot);
     for (file, bytes) in draft.files {
-        let has = now.files.get(&file).map(Vec::as_slice);
+        let has = at_head(&file);
         let had = then
             .as_ref()
             .map(|then| then.files.get(&file).map(Vec::as_slice));
@@ -99,6 +109,70 @@ pub fn draft_lacking(
         }
     }
     Ok(lacking)
+}
+
+/// Tenir's newest answer, when the workload of `path` is a model that may be
+/// accepted on it. `None` for a task and an agent, and an error that says why
+/// for a model that may not be.
+fn accepts_a_model(
+    repository: &std::path::Path,
+    comments: &[tenir_githost::Comment],
+    bot: &str,
+    head: &tenir_githost::Revision,
+    path: &str,
+) -> anyhow::Result<Option<String>> {
+    use tenir_githost::{drafted, local};
+    let at = "the pull request";
+    let answers = drafted::Answers { comments, bot };
+    let changed = local::changed(repository, local::MAIN, &head.0)?;
+    let (now, _) = Snapshot::from_git(repository, &head.0)?;
+    let (main, _) = Snapshot::from_git(repository, local::MAIN)?;
+    let touched = drafted::touched(changed.folders(), &now.files, &main.files);
+    if let Some(why) = drafted::together_words(at, &touched, answers) {
+        bail!(why);
+    }
+    let folder = drafted::folder_of(path).unwrap_or(path);
+    if !drafted::models(&touched, answers).contains(&folder) {
+        return Ok(None);
+    }
+    let newest = answers.newest(folder, touched.get(folder).and_then(drafted::File::now));
+    let own = |record: Snapshot| -> drafted::Folder {
+        let files = record.files.into_iter();
+        files
+            .filter(|(path, _)| drafted::folder_of(path) == Some(folder))
+            .collect()
+    };
+    let on = newest
+        .said()
+        .and_then(drafted::Draft::read)
+        .filter(|draft| drafted::is_revision(&draft.on.0))
+        .and_then(|draft| Snapshot::from_git(repository, &draft.on.0).ok())
+        .map(|(record, _)| own(record));
+    match drafted::model_waits(at, folder, newest, &own(now), on.as_ref()) {
+        Some(why) => bail!(why),
+        None => Ok(newest.said().map(str::to_owned)),
+    }
+}
+
+/// Reads Tenir's newest answer again right before a merge on the local host:
+/// a model is merged only on the one that it was accepted on. `before` are
+/// the comments that it was accepted on, `now` the pull request's as it is
+/// merged, and `head` its head then.
+pub fn still_accepted(
+    repository: &std::path::Path,
+    before: &[tenir_githost::Comment],
+    now: &[tenir_githost::Comment],
+    bot: &str,
+    head: &tenir_githost::Revision,
+    path: &str,
+) -> anyhow::Result<()> {
+    let on = accepts_a_model(repository, before, bot, head, path)?;
+    if on.is_some() && accepts_a_model(repository, now, bot, head, path)? != on {
+        bail!(tenir_githost::drafted::answered_again_words(
+            "the pull request"
+        ));
+    }
+    Ok(())
 }
 
 /// The record repository on GitHub, and the person's own token.

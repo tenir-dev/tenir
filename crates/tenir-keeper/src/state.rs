@@ -597,6 +597,9 @@ pub struct OpenWorkload {
     pub drafted: bool,
     /// Why Tenir's draft waits, when it could not read the image.
     pub waits: Option<String>,
+    /// What Tenir says where it has no card of the files as they are: why a
+    /// model cannot be served, or what the pull request waits for.
+    pub said: Option<String>,
     /// The rows of that card, as Tenir posted them.
     pub card: Vec<CardLine>,
     /// Whether it declares an agent, whose draft has no trial run.
@@ -1059,6 +1062,8 @@ pub fn workload_views(
                         "Tenir has not drafted it yet in #{}, and tries again: {why}",
                         o.change
                     )
+                } else if let Some(said) = &o.said {
+                    said.clone()
                 } else if o.drafted && o.agent {
                     format!(
                         "Tenir drafted the agent in #{}, from its image, with no trial run: it waits for its team to accept the draft, and Tenir places it once accepted",
@@ -1074,7 +1079,12 @@ pub fn workload_views(
                 } else {
                     format!("Tenir is drafting it in #{}", o.change)
                 },
-                card: o.card.clone(),
+                // A card from before what is said now is of other files.
+                card: if o.said.is_some() {
+                    Vec::new()
+                } else {
+                    o.card.clone()
+                },
                 change: Some(o.change),
                 decisions: decisions(&o.workload),
             },

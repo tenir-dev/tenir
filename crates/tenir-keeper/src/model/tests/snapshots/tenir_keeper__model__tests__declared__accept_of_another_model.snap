@@ -1,0 +1,5 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared.rs
+expression: why
+---
+the model on the pull request is not the one that Tenir's card is of: workloads/support/support-assistant/workload.yaml changed after the card. Wait for Tenir's answer to the files as they are now, read it, then accept again

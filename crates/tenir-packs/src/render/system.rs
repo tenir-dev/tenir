@@ -45,8 +45,11 @@ struct File {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Charted {
     /// The Secrets that hold the crews' webhook addresses, as the charter
-    /// names them: the only Secrets the keeper reads.
+    /// names them. The keeper reads these, the one below, and no other.
     pub webhooks: Vec<String>,
+    /// The Secret with the token for the models whose files ask for a
+    /// sign-in, when the charter names one.
+    pub checkpoints_secret: Option<String>,
     /// Whether the charter puts Tenir in Slack, so that its Slack process
     /// and its agent run.
     pub slack: bool,
@@ -1105,6 +1108,7 @@ fn context(
         "keeperNamespace": on.keeper,
         "models": on.models(),
         "webhooks": charted.webhooks,
+        "checkpointsSecret": charted.checkpoints_secret,
         "slack": charted.slack,
         "console": charted.console.as_ref().map(|c| json!({
             "address": c.address.origin(),

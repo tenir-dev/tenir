@@ -1,0 +1,20 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared/answers.rs
+expression: all
+---
+## one call
+
+Longest call:    3,072 tokens for chat: 2,300 of prompt and 250 of answer, rounded up; a longer one is refused
+
+## as long as a power of two
+
+Longest call:    1,024 tokens for chat: 1,000 of prompt and 24 of answer; a longer one is refused
+
+## a conversation
+
+Longest call:    5,120 tokens for chat: the last of 8 turns, with one prompt and 8 answers, rounded up; a longer one is refused
+                 later turns may be longer and refused: add sharedPrefix to count them
+
+## a conversation with a shared start
+
+Longest call:    7,168 tokens for chat: the last of 8 turns, with every prompt and answer before it, rounded up; a longer one is refused
