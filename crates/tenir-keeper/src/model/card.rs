@@ -11,11 +11,11 @@
 use std::fmt::Write as _;
 
 use tenir_githost::drafted::{MODEL, UNTYPED};
-use tenir_packs::index::MODELS;
+use tenir_packs::needs::as_if_models_were_served;
 use tenir_packs::render::model_door::AUDIENCE as DOOR;
 use tenir_record::Name;
 use tenir_record::agent::Caller;
-use tenir_record::charter::{Authority, AuthorityClass, Charter};
+use tenir_record::charter::{Authority, AuthorityClass, Charter, WorkloadType};
 use tenir_record::platform::Platform;
 use tenir_record::traffic::{Promise, Traffic};
 use tenir_record::values::WorkloadRef;
@@ -819,7 +819,8 @@ impl Card<'_> {
             self.platform
                 .is_some_and(|p| p.components.iter().any(|c| c.pack.as_str() == pack))
         };
-        if !MODELS.iter().all(|pack| there(pack)) {
+        let packs = as_if_models_were_served(WorkloadType::Model);
+        if !packs.iter().all(|pack| there(pack)) {
             match self.charter.authority(AuthorityClass::PlatformInstall) {
                 Authority::Alone => {}
                 Authority::Ask => lines.push(

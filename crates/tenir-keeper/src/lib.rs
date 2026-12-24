@@ -5459,8 +5459,8 @@ where
             paused: false,
             wrapped: BTreeMap::new(),
             switched: false,
-            from: match &before {
-                Some(before) => before.from.clone(),
+            from: match before.as_ref().and_then(|b| b.goes_on.as_ref()) {
+                Some(was) => was.from.clone(),
                 None => Some(self.host.head().await?.0),
             },
             rerun: false,
@@ -5614,6 +5614,7 @@ where
                 "{} is done: every step passed its checks. This pull request records it, and starts the next change.\n\n",
                 done.1.summary
             ),
+            goes_on: None,
         };
         self.open_first(record, platform, &planned, Some(before))
             .await
@@ -7666,9 +7667,9 @@ pub(crate) struct Before {
     pub withdraws: Option<(Id, tenir_record::Decision)>,
     /// What the pull request says of it first.
     pub words: String,
-    /// The commit that one began from. It goes on in the same place of the
-    /// platform file, and that commit stays.
-    pub from: Option<String>,
+    /// The change before, where the one that opens goes on from it on the
+    /// same component: the commit that it began from stays.
+    pub goes_on: Option<InChange>,
 }
 
 /// What a step's time to be applied runs from.

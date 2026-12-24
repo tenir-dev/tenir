@@ -460,7 +460,7 @@ where
             ),
             entry: (id.clone(), entry),
             withdraws,
-            from: change.from.clone(),
+            goes_on: Some(change.clone()),
         };
         self.open_first(record, &next, planned, Some(before))
             .await
