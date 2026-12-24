@@ -132,7 +132,7 @@ const WORDS: [(State, &str, &[&str]); 13] = [
     ),
     (
         State::Stopped,
-        "placed on lab: its server is stopped*, and holds no GPU*",
+        "placed on lab: its server is stopped*",
         &[
             "placed on lab: it misses what it promises. What went wrong: *",
             "placed on lab: it is not proven. What went wrong: *",
@@ -432,6 +432,10 @@ mod tests {
         assert!(is_of(State::Fetching, false, far) && !is_of(State::Fetching, false, near));
         assert!(is_of(State::Fetching, true, near));
         assert!(!is_of(State::Fetching, true, WHOLE_WAY[20]));
+        for stopped in ["", ", as growth decided"] {
+            let line = format!("placed on lab: its server is stopped{stopped}, and holds no GPU");
+            assert!(is_of(State::Stopped, false, &line), "{line}");
+        }
     }
 
     #[test]

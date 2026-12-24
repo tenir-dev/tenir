@@ -30,9 +30,12 @@ pub(super) fn address(charter: &Charter, platform: &Platform) -> Option<String> 
     named.map(|at| at.as_str().to_owned()).or_else(own)
 }
 
-/// The numbers of one stage: what each is called, how its value is said, and
-/// the query of it over `seconds` until the stage ended.
-fn queries(of: &str, seconds: i64) -> [(&'static str, fn(f64) -> String, String); 4] {
+/// A number of the server's: what it is called, how its value is said, and the
+/// query of it.
+type Number = (&'static str, fn(f64) -> String, String);
+
+/// The numbers of one stage, over `seconds` until it ended.
+fn queries(of: &str, seconds: i64) -> [Number; 4] {
     // Counters are read at both ends: `increase` makes a guess between them.
     let grew = |metric: &str| format!("(sum({metric}{of}) - sum({metric}{of} offset {seconds}s))");
     let most = |metric: &str| format!("max(max_over_time({metric}{of}[{seconds}s]))");

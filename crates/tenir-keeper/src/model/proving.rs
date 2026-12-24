@@ -1156,6 +1156,7 @@ where
     /// What the status says of a model whose server is stopped after its proof,
     /// with the change that starts it again to prove it once more, where its
     /// owner wants that.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn stopped_after_a_proof(
         &self,
         on: &dyn OnCluster,
