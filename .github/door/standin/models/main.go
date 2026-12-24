@@ -166,7 +166,8 @@ func (w *world) atTheDoor(what string, c call, code int, kind string, words ...s
 }
 
 func (w *world) unheard(what string, before int64) {
-	// A stream that came with the reply may arrive after it.
+	// The door holds its reply until a stream that opened is answered, so the
+	// count is there by now. The pause is for a stream that fails.
 	time.Sleep(50 * time.Millisecond)
 	opened := w.streamsToRouters() - before
 	check(opened == 0, "%s: no router hears of it: %d streams", what, opened)
@@ -877,11 +878,21 @@ func (w *world) variants() []variant {
 			change: func(f *files) { f.asker()["typed_config"] = f.question() },
 			holds: func(name string) {
 				settle()
-				before := w.streamsToRouters()
-				refused(name+", a call is refused all the same", w.send(call{path: chatPath, token: w.pod("elsewhere", "batch-job")}), 403, "caller_not_allowed")
-				time.Sleep(50 * time.Millisecond)
-				opened := w.streamsToRouters() - before
-				check(opened == 1, "%s, and a router hears of it: %d streams", name, opened)
+				for _, one := range []struct {
+					what string
+					call call
+					code int
+					kind string
+				}{
+					{"an account that the model does not name", call{path: chatPath, token: w.pod("elsewhere", "batch-job")}, 403, "caller_not_allowed"},
+					{"no token", call{path: chatPath}, 401, "invalid_token"},
+					{"an upgrade to another protocol", call{path: chatPath, token: caller, headers: map[string]string{"connection": "upgrade", "upgrade": "websocket"}}, 403, "request_refused"},
+				} {
+					before := w.streamsToRouters()
+					refused(name+", "+one.what+" is refused all the same", w.send(one.call), one.code, one.kind)
+					opened := w.streamsToRouters() - before
+					check(opened == 1, "%s, and a router hears of %s: %d streams", name, one.what, opened)
+				}
 			},
 		},
 		{

@@ -556,10 +556,12 @@ fn question() -> Value {
 /// door could load a model's router and spoil its numbers with calls that are
 /// refused.
 ///
-/// The filter is made when its match on the request's path succeeds. Every path
-/// matches, and a reply to a request that did not come this far has no request
-/// headers to match on. The answers to the requests that did, the door's own
-/// among them, pass through the filter as they would without this.
+/// The filter is made when its match on the request's path succeeds. Each route
+/// that asks a router begins with `/`, so each of its requests matches; one that
+/// did not would get any ready pod, and no word of it. A reply to a request that
+/// did not come this far has no request headers to match on. The answers to the
+/// requests that did, the door's own among them, pass through the filter as they
+/// would without this.
 fn once_a_request_came_through(name: &str, filter: Value) -> Value {
     json!({
         "@type": format!("{TYPE_URL}/envoy.extensions.common.matching.v3.ExtensionWithMatcher"),
