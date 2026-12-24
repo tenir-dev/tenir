@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tempfile::TempDir;
-use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, Target};
+use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, ObjectRef, ObjectsApplied, Target};
 use tenir_githost::local::{GateFn, LocalHost};
 use tenir_githost::repo::{Identity, Workdir};
 use tenir_githost::{Brought, ChangeRef, Files, Gate, GitHost, NewChange, Revision};
@@ -69,6 +69,8 @@ struct Argo {
     pins: Arc<Mutex<Vec<(String, String)>>>,
     /// Whether the cluster has the applications at all.
     missing: bool,
+    /// The one commit whose sync has ended. It has compared every other.
+    ended: Option<String>,
 }
 
 impl Argo {
@@ -103,6 +105,19 @@ impl GitOpsEngine for Argo {
             synced: false,
             healthy: false,
             message: Some("a stand-in".into()),
+        })
+    }
+
+    async fn objects_applied(
+        &self,
+        _app: &AppRef,
+        revision: &str,
+        _objects: &[ObjectRef],
+    ) -> Result<ObjectsApplied, tenir_cluster::Error> {
+        Ok(ObjectsApplied {
+            succeeded: self.ended.as_deref() == Some(revision),
+            left: Some(Vec::new()),
+            ..ObjectsApplied::default()
         })
     }
 
@@ -333,6 +348,91 @@ async fn the_models_application_is_pinned_where_there_is_one() {
         setup.argo.pins(),
         [("tenir-models".to_owned(), setup.first.clone())]
     );
+}
+
+/// The application for what models run on is pinned as the others are, before
+/// the models', which need it. One that Argo CD has not made yet holds up
+/// none of them: it comes with the commit that is pinned.
+#[tokio::test]
+async fn the_application_of_what_models_run_on_is_pinned_and_not_waited_for() {
+    let after = |has_it: bool| async move {
+        let setup = over("lab", |first| {
+            let argo = Argo::pinned_to(first);
+            let mut at = argo.at.lock().unwrap();
+            for app in at.values_mut() {
+                *app = "main".into();
+            }
+            if has_it {
+                at.insert("tenir-serving".into(), "main".into());
+            }
+            at.insert("tenir-models".into(), "main".into());
+            drop(at);
+            argo
+        });
+        let status = setup.keeper.tick().await;
+        assert!(!matches!(status, Status::Failed { .. }), "{status:?}");
+        let pins = setup.argo.pins();
+        assert!(pins.iter().all(|(_, at)| *at == setup.first), "{pins:?}");
+        pins.into_iter().map(|(app, _)| app).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        after(true).await,
+        [
+            "tenir-system",
+            "tenir-apps",
+            "tenir-serving",
+            "tenir-models"
+        ]
+    );
+    assert_eq!(
+        after(false).await,
+        ["tenir-system", "tenir-apps", "tenir-models"]
+    );
+}
+
+/// One that is gone by another hand while the platform has one of the four:
+/// the log says so, and the others are pinned as ever.
+#[tokio::test]
+async fn the_log_says_that_the_application_of_what_models_run_on_is_gone() {
+    let said = |has_one: bool, ended: bool| async move {
+        let mut files = tree(&fixtures().join("records/trees/lab"));
+        if has_one {
+            let platform = files.get_mut("platform/lab/platform.yaml").unwrap();
+            let text = String::from_utf8(platform.clone().unwrap()).unwrap();
+            let text = text.replacen(
+                "\ncomponents:\n",
+                "\ncomponents:\n  - { name: prometheus, pack: prometheus, version: v3.17.0, reason: Models need it. }\n",
+                1,
+            );
+            *platform = Some(text.into_bytes());
+        }
+        let argo = |first: &str| {
+            let mut argo = Argo::pinned_to(first);
+            argo.ended = ended.then(|| first.to_owned());
+            argo.at
+                .lock()
+                .unwrap()
+                .insert("tenir-models".into(), "main".into());
+            argo
+        };
+        let setup = of_files(&files, argo, Box::new(|_| Gate::Passed));
+        let status = setup.keeper.tick().await;
+        assert!(!matches!(status, Status::Failed { .. }), "{status:?}");
+        assert!(
+            setup
+                .argo
+                .pins()
+                .contains(&("tenir-models".to_owned(), setup.first.clone()))
+        );
+        let said = setup.keeper.said();
+        said.iter().any(|line| {
+            line.starts_with("application argocd/tenir-serving is not on the cluster, though")
+        })
+    };
+    assert!(said(true, true).await);
+    // Argo CD has compared the commit, and its sync still brings it.
+    assert!(!said(true, false).await);
+    assert!(!said(false, true).await);
 }
 
 /// Once the record holds a model, an application that is gone is an error,

@@ -95,7 +95,7 @@ fn files(
         return None;
     }
     let header = system::generated_by(component.pack.as_str(), &component.version);
-    let dir = format!("platform/{cluster}/system/{}/", component.name);
+    let dir = pack.folder(cluster, &component.name);
     let files: BTreeMap<RecordPath, Vec<u8>> = committed
         .files
         .iter()

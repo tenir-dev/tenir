@@ -365,6 +365,12 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
                 args.ax_endpoint.clone(),
             )))
             .with_trials(std::sync::Arc::new(trials))
+            .with_checkpoints(std::sync::Arc::new(
+                tenir_keeper::model::reads::ClusterReads {
+                    client: reader.read_only_client(),
+                    namespace: lease.namespace.clone(),
+                },
+            ))
             .with_scenarios(std::sync::Arc::new(scenarios))
             .with_run_checks(std::sync::Arc::new(ClusterRunChecks {
                 reader: reader.clone(),
@@ -389,6 +395,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
         keeper.app.namespace = args.argocd_namespace.clone();
         keeper.apps.namespace = args.argocd_namespace.clone();
         keeper.models.namespace = args.argocd_namespace.clone();
+        keeper.serving_app.namespace = args.argocd_namespace.clone();
         keeper.releases = Some(std::sync::Arc::new(releases(
             args,
             &keeper.inputs.keeper_image,

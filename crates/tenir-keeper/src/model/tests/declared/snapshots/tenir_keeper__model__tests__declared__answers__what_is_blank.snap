@@ -1,0 +1,29 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared/answers.rs
+expression: all
+---
+Still blank in `workloads/support/support-assistant/workload.yaml`:
+
+- `serve.callers`: who may call it
+- `traffic.chat.shape.prompt`: tokens in the prompt
+- `traffic.chat.shape.output`: tokens in the answer
+- `traffic.chat.slo.ttft`: the longest wait for the first token
+- `traffic.chat.slo.tpot`: the longest wait for each token after it
+- `traffic.chat.slo.goodput`: how many of the calls get both
+
+Fill in what is blank in this pull request, and Tenir goes on.
+
+<!-- tenir:model blank -->
+
+status: Tenir waits in #1 for its team to fill in `serve.callers`, who may call it, and 5 more
+
+
+Still blank in `workloads/support/support-assistant/workload.yaml`:
+
+- `traffic.chat.slo.tpot`: the longest wait for each token after it
+
+Fill in what is blank in this pull request, and Tenir goes on.
+
+<!-- tenir:model blank -->
+
+status: Tenir waits in #1 for its team to fill in `traffic.chat.slo.tpot`, the longest wait for each token after it

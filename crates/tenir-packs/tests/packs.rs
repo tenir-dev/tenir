@@ -2376,10 +2376,11 @@ fn the_verdict_takes_a_new_ax_commit_for_a_platform_upgrade_that_a_restore_undoe
     assert_eq!(classified[0].undo, Some(UndoKind::Restore));
 }
 
-/// The keeper reads the crews' webhook Secrets the charter names, and no
-/// other: its Role names them, and holds no Secret at all without them.
+/// The keeper reads the Secrets the charter names for the crews' webhooks and
+/// for the models' files, and no other: its Role names them, and holds no
+/// Secret at all without them.
 #[test]
-fn the_keeper_reads_only_the_webhook_secrets_the_charter_names() {
+fn the_keeper_reads_only_the_secrets_the_charter_names() {
     let packs = Index::builtin().expect("the packs in packs/ load");
     let tenir = packs.get("tenir").expect("the tenir pack");
     let charter = std::fs::read(
@@ -2433,7 +2434,14 @@ fn the_keeper_reads_only_the_webhook_secrets_the_charter_names() {
     assert_eq!(rules[0]["verbs"], serde_json::json!(["get"]));
     let without = String::from_utf8(charter).unwrap();
     let without = without[..without.find("notify:").unwrap()].to_owned();
-    assert!(secrets(&role(without.into_bytes())).is_empty());
+    assert!(secrets(&role(without.clone().into_bytes())).is_empty());
+
+    // The Secret for the models that ask for a sign-in, and that one alone.
+    let models = format!("{without}checkpoints: {{ readSecret: hf-token }}\n");
+    let rules = secrets(&role(models.into_bytes()));
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0]["resourceNames"], serde_json::json!(["hf-token"]));
+    assert_eq!(rules[0]["verbs"], serde_json::json!(["get"]));
 }
 
 /// Tenir's Slack process and its agent run only when the charter puts

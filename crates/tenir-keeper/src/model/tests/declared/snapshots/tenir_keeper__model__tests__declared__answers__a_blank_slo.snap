@@ -1,0 +1,36 @@
+---
+source: crates/tenir-keeper/src/model/tests/declared/answers.rs
+expression: all
+---
+Still blank in `workloads/support/support-assistant/workload.yaml`:
+
+- `traffic.batch.slo`: take it out, since `sheddable: true` stands in its place
+
+Take it out in this pull request, and Tenir goes on.
+
+<!-- tenir:model blank -->
+
+status: Tenir waits in #1 for its team to take out `traffic.batch.slo`, since `sheddable: true` stands in its place
+
+
+Still blank in `workloads/support/support-assistant/workload.yaml`:
+
+- `traffic.batch.slo`: take it out, since `sheddable: true` stands in its place
+
+Take it out in this pull request, and Tenir goes on.
+
+<!-- tenir:model blank -->
+
+status: Tenir waits in #1 for its team to take out `traffic.batch.slo`, since `sheddable: true` stands in its place
+
+
+Still blank in `workloads/support/support-assistant/workload.yaml`:
+
+- `traffic.batch.slo`: take it out, since `sheddable: true` stands in its place
+- `traffic.chat.slo.goodput`: how many of the calls get both
+
+Fill in what is blank in this pull request, and Tenir goes on.
+
+<!-- tenir:model blank -->
+
+status: Tenir waits in #1 for its team to take out `traffic.batch.slo`, since `sheddable: true` stands in its place, and 1 more

@@ -276,15 +276,31 @@ pub fn objects_from_status(
                 .map(|(_, why)| (wanted.clone(), why.clone()))
         })
         .collect();
-    let finished = at_revision
-        && operation["phase"].as_str() == Some("Succeeded")
-        && status["health"]["status"].as_str() == Some("Healthy");
+    let succeeded = at_revision && operation["phase"].as_str() == Some("Succeeded");
+    let finished = succeeded && status["health"]["status"].as_str() == Some("Healthy");
+    let to_delete: Vec<ObjectRef> = status["resources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["requiresPruning"] == true)
+        .map(named)
+        .collect();
+    // A comparison that failed has its revision too, and lists nothing to
+    // delete where the cluster could not be read, or everything where the
+    // record could not.
+    let known = compared && status["sync"]["status"].as_str() != Some("Unknown");
+    let left = known.then(|| {
+        let left = |wanted: &&ObjectRef| to_delete.iter().any(|o| wanted.is(o));
+        objects.iter().filter(left).cloned().collect()
+    });
     ObjectsApplied {
         unsynced,
         failed,
         operation_failed,
         applied_now,
+        succeeded,
         finished,
+        left,
     }
 }
 
@@ -364,6 +380,46 @@ mod tests {
                 "one or more objects failed to apply, reason: resource :Namespace is not permitted in project tenir-apps"
             )
         );
+    }
+
+    /// What is left of a removal is told for the objects asked about alone,
+    /// once Argo CD has compared the revision, and no message names it: Argo
+    /// CD marks an object that a pack keeps on purpose in the same way.
+    #[test]
+    fn what_is_still_to_be_deleted_is_told_of_what_is_asked_about() {
+        let gone = |kind: &str, name: &str| {
+            json!({ "kind": kind, "name": name, "namespace": "kserve",
+                "status": "OutOfSync", "requiresPruning": true })
+        };
+        let app = json!({ "status": {
+            "sync": { "status": "OutOfSync", "revision": REVISION },
+            "health": { "status": "Healthy" },
+            "resources": [
+                gone("Service", "webhook"),
+                gone("Secret", "kept"),
+                { "kind": "Service", "name": "other", "namespace": "kserve", "status": "OutOfSync" },
+            ],
+            "operationState": { "phase": "Succeeded",
+                "syncResult": { "revision": REVISION } },
+        }});
+        let asked = [
+            object("", "Service", "kserve", "webhook"),
+            object("", "Service", "kserve", "other"),
+            object("", "Service", "kserve", "deleted"),
+        ];
+        let read = objects_from_status(&app, REVISION, &asked);
+        assert_eq!(
+            read.left,
+            Some(vec![object("", "Service", "kserve", "webhook")])
+        );
+        assert!(read.succeeded);
+        assert_eq!(from_status(&app, REVISION).message, None);
+        let other = objects_from_status(&app, "main", &asked);
+        assert_eq!((other.left, other.succeeded), (None, false));
+        // Argo CD could not compare it.
+        let mut app = app;
+        app["status"]["sync"]["status"] = json!("Unknown");
+        assert_eq!(objects_from_status(&app, REVISION, &asked).left, None);
     }
 
     fn object(group: &str, kind: &str, namespace: &str, name: &str) -> ObjectRef {
