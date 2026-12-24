@@ -12,7 +12,7 @@ How a release of Tenir is made, and what it carries. Releases are made by the re
 
 ## Making a release
 
-You need write access to `tenir-dev/tenir` and [`gh`](https://cli.github.com), signed in. The examples release 0.9.1 from a branch named `release-0.9.1`; put your version and branch in their place. Set aside an afternoon. Nearly all of it is waiting: about 20 minutes for the candidate, a little over an hour for its acceptance on GitHub, and the checks that need keys beside it.
+You need write access to `tenir-dev/tenir` and [`gh`](https://cli.github.com), signed in. The examples release 0.9.1 from a branch named `release-0.9.1`; put your version and branch in their place. Set aside an afternoon. Nearly all of it is waiting: about 20 minutes for the candidate, about as long for its acceptance on GitHub, and the checks that need keys beside it.
 
 Three words come back on this page. The *candidate* is the release as it would be published, built before its tag and shown to nobody. Its *acceptance* tries every check Tenir has on it. The *table* is what the acceptance leaves you to read.
 
@@ -52,7 +52,7 @@ gh run list --repo tenir-dev/tenir --workflow suite.yml --limit 1
 
 Start it from the commit the candidate was built from. Any other is refused in the first minutes.
 
-It takes about an hour. The groups of checks run side by side, each on a machine of its own. In its first minutes, each kind of machine says how large it is; if one is too small for its work, an error on the run's page says so and names what it leaves out. Nothing needs you until the end. Then the table stands on the run's page, under the jobs, and in its artifact `acceptance-table`.
+It takes 20 to 25 minutes. The groups of checks run side by side, each on a machine of its own. In its first minutes, each kind of machine says how large it is; if one is too small for its work, an error on the run's page says so and names what it leaves out. Nothing needs you until the end. Then the table stands on the run's page, under the jobs, and in its artifact `acceptance-table`.
 
 GitHub's machines do not hold the keys of the live contract test and the onboarding test. The table lists those checks as not run, so this run alone never accepts a release. Someone who holds the keys runs them on their own machine, from the candidate's commit, with the number of the run you just started:
 
@@ -115,14 +115,14 @@ If the workflow failed before the release was published, never move the tag. Tha
 
 To move the acceptance to another kind of machine, change `runner` at the top of that file. A group can name a runner of its own. A private repository's `ubuntu-latest` has 2 CPUs where a public one's has 4, so when a repository turns private this line has to name a runner with 4 CPUs and 16 GB.
 
-What it uses, measured on the code after 0.9.0 on 22 and 23 December 2026:
+What it uses, measured on the code after 0.9.0 between 22 and 24 December 2026:
 
 | | Machines | Machine-minutes | From start to end |
 | --- | --- | --- | --- |
 | The candidate | 14, one of them a Mac for 17 minutes | 82 | 20 to 30 min |
-| Its acceptance | 14, the groups' with 4 CPUs and 16 GB | 267 | 58 min |
+| Its acceptance | 21, the groups' with 4 CPUs and 16 GB | 283 | 21 min |
 
-The longest group is `agents`, with 53 minutes. The others are over after 36. No group used more than 6 GB of memory, or more than two CPUs on average. The 4 CPUs are for what the platform's pods ask for: one pod of Agent Substrate asks for just over 2 CPUs by itself, so no node of a 2-CPU machine takes it.
+The longest groups are `agent-calls-agent` and `agent-version`, with 20 minutes each. GitHub runs 20 jobs at once for the whole organisation, and the acceptance's 18 groups take nearly all of them: when other runs hold machines, some groups wait for one, and the run takes longer. No group used more than 6 GB of memory, or more than two CPUs on average. The 4 CPUs are for what the platform's pods ask for: one pod of Agent Substrate asks for just over 2 CPUs by itself, so no node of a 2-CPU machine takes it.
 
 A group stops at the first failure that leaves nothing to learn from the checks after it: when the platform cannot be built, the table gives the reason once, and the checks that needed the platform are not run. Runs of candidates wait for each other, all in one line.
 
@@ -134,7 +134,7 @@ gh workflow run suite.yml --repo tenir-dev/tenir --ref release-0.9.1 -f candidat
 
 ### On one machine
 
-`suite/acceptance.sh v0.9.1` runs every group, one after another, on a machine with Docker, and prints the same table. With no `--candidate` it tries a published release, from a checkout of its tag. `--only <group>` runs one group. The nodes' kernel must count memory pressure (PSI): GitHub's Linux runner does, Rancher Desktop's VM does not, and there `conflict-allocation` and `engine-eval` are not run. The script's opening comment says what else it needs.
+`suite/acceptance.sh v0.9.1` runs every group, one after another, on a machine with Docker, and prints the same table. With no `--candidate` it tries a published release, from a checkout of its tag. `--only <group>` runs one group. The nodes' kernel must count memory pressure (PSI): GitHub's Linux runner does, Rancher Desktop's VM does not, and there `conflict-allocation` and `engine-allocation` are not run. The script's opening comment says what else it needs.
 
 ### What the keys part needs
 

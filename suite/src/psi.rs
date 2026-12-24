@@ -17,8 +17,8 @@ use anyhow::{Context, bail};
 use crate::cluster::Cluster;
 
 /// The scenarios that need a run killed for memory to be known as such:
-/// `conflict-allocation`, and `engine-eval`, which replays it.
-pub const NEEDED_BY: &[&str] = &["conflict-allocation", "engine-eval"];
+/// `conflict-allocation`, and `engine-allocation`, which replays it.
+pub const NEEDED_BY: &[&str] = &["conflict-allocation", "engine-allocation"];
 
 pub fn needed_by(scenario: &str) -> bool {
     NEEDED_BY.contains(&scenario)
@@ -131,7 +131,7 @@ mod tests {
         for name in NEEDED_BY {
             assert!(ALL.contains(name), "{name} is no scenario of a full run");
         }
-        assert!(needed_by("conflict-allocation") && needed_by("engine-eval"));
-        assert!(!needed_by("hold"));
+        assert!(needed_by("conflict-allocation") && needed_by("engine-allocation"));
+        assert!(!needed_by("hold") && !needed_by("engine-eval"));
     }
 }
