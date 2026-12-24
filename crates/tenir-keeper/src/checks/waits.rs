@@ -28,7 +28,7 @@ use super::platform::{PullCause, PullWait, scrubbed};
 use super::probe::{ended, waiting_to_pull};
 
 /// What a namespace holds, as far as a wait can be told from it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Seen {
     pub pods: Vec<Pod>,
     pub claims: Vec<PersistentVolumeClaim>,
@@ -200,12 +200,12 @@ pub fn quote(raw: &str) -> Option<String> {
     Some(format!("{start} … {end}"))
 }
 
-fn at(time: &Time) -> Option<jiff::Timestamp> {
+pub(crate) fn at(time: &Time) -> Option<jiff::Timestamp> {
     time.0.to_string().parse().ok()
 }
 
 /// When an event was last seen.
-fn last_seen(event: &Event) -> Option<jiff::Timestamp> {
+pub(crate) fn last_seen(event: &Event) -> Option<jiff::Timestamp> {
     [
         event.last_timestamp.as_ref().and_then(at),
         event
@@ -224,14 +224,14 @@ fn last_seen(event: &Event) -> Option<jiff::Timestamp> {
     .or_else(|| event.metadata.creation_timestamp.as_ref().and_then(at))
 }
 
-fn within(then: Option<jiff::Timestamp>, limit: Duration, now: jiff::Timestamp) -> bool {
+pub(crate) fn within(then: Option<jiff::Timestamp>, limit: Duration, now: jiff::Timestamp) -> bool {
     then.is_some_and(|t| now.duration_since(t).as_secs() <= limit.as_secs() as i64)
 }
 
 impl Seen {
     /// The latest event about this very object, not about an earlier one of
     /// its name, among those `takes` takes.
-    fn latest(
+    pub(crate) fn latest(
         &self,
         kind: &str,
         meta: &ObjectMeta,
@@ -248,6 +248,27 @@ impl Seen {
             .filter(|e| takes(e))
             .max_by_key(|e| last_seen(e))
     }
+
+    /// Whether the cluster's own autoscaler says that it adds a node for
+    /// `pod`.
+    pub(crate) fn node_comes(&self, pod: &Pod, now: jiff::Timestamp) -> bool {
+        self.latest("Pod", &pod.metadata, |e| {
+            matches!(
+                e.reason.as_deref(),
+                Some("TriggeredScaleUp" | "Nominated" | "NotTriggerScaleUp")
+            )
+        })
+        .is_some_and(|e| {
+            e.reason.as_deref() != Some("NotTriggerScaleUp")
+                && within(last_seen(e), NODE_COMES_WITHIN, now)
+        })
+    }
+}
+
+/// Whether a pod that got no node at `since` may still get one: a cluster that
+/// adds nodes has not had the time to say so. Without a time it is new.
+pub(crate) fn may_get_a_node(since: Option<jiff::Timestamp>, now: jiff::Timestamp) -> bool {
+    since.is_none() || within(since, NODE_WITHIN, now)
 }
 
 fn name(meta: &ObjectMeta) -> String {
@@ -499,19 +520,8 @@ fn rooms(namespace: &str, seen: &Seen, now: jiff::Timestamp) -> Option<Waiting> 
     let Some(said) = quote(message) else {
         return Some(unsaid(namespace, short, what));
     };
-    // The cluster's own autoscaler says when it adds a node for the pod.
-    let comes = seen
-        .latest("Pod", &pod.metadata, |e| {
-            matches!(
-                e.reason.as_deref(),
-                Some("TriggeredScaleUp" | "Nominated" | "NotTriggerScaleUp")
-            )
-        })
-        .is_some_and(|e| {
-            e.reason.as_deref() != Some("NotTriggerScaleUp")
-                && within(last_seen(e), NODE_COMES_WITHIN, now)
-        });
-    let new = since.is_none() || within(*since, NODE_WITHIN, now);
+    let comes = seen.node_comes(pod, now);
+    let new = may_get_a_node(*since, now);
     Some(Waiting {
         namespace: namespace.to_owned(),
         cause: Cause::Room,

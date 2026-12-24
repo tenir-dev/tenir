@@ -45,7 +45,7 @@ const HEADERS_MAX: usize = 8;
 pub const WORKING_BYTES: u64 = 4 << 30;
 
 /// The longest request is rounded up to a multiple of this many tokens.
-const LENGTH_STEP: u64 = 1024;
+pub(super) const LENGTH_STEP: u64 = 1024;
 
 /// What a checkpoint's files say about it.
 ///

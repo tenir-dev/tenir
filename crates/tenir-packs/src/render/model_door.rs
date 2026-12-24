@@ -305,7 +305,7 @@ pub fn config(models: &[PlacedModel], issuer: &str) -> Config {
                 callers.insert(namespace.to_string());
             }
         }
-        if model.versions.iter().any(proving) {
+        if model.versions.iter().any(|v| proving(model, v)) {
             callers.insert(models_namespace(&model.team));
         }
     }
@@ -415,23 +415,14 @@ pub fn models_namespace(team: &Name) -> String {
 }
 
 /// Whether the version is being proven, and so has the proof's path alone.
-fn proving(version: &ModelVersion) -> bool {
-    version.phase == ModelPhase::Proving
+fn proving(model: &PlacedModel, version: &ModelVersion) -> bool {
+    version.phase == ModelPhase::Proving && model.runs(version)
 }
 
 /// Whether the version's files are being fetched. The door says so of a model
 /// that has no other, and has no path of its own for the version.
 fn fetching(version: &ModelVersion) -> bool {
     version.phase == ModelPhase::Fetching
-}
-
-/// Whether the version has pods that may be called. One whose files are
-/// being fetched has none.
-fn runs(version: &ModelVersion) -> bool {
-    match version.phase {
-        ModelPhase::Fetching => false,
-        ModelPhase::Proving | ModelPhase::Serving | ModelPhase::Leaving => true,
-    }
 }
 
 /// What a version's objects are called: `<model>-<id>`.
@@ -1016,7 +1007,7 @@ fn account(namespace: &str, account: &str) -> Value {
 fn model_routes(model: &PlacedModel) -> Vec<Value> {
     let (team, name) = (&model.team, &model.name);
     let mut routes = Vec::new();
-    for version in model.versions.iter().filter(|v| proving(v)) {
+    for version in model.versions.iter().filter(|v| proving(model, v)) {
         routes.extend(answers(&Answers {
             model,
             at: format!("{team}/{name}@{}", version.id),
@@ -1036,7 +1027,7 @@ fn model_routes(model: &PlacedModel) -> Vec<Value> {
         .map(|v| (v, v.weight))
         .collect();
     if serving.is_empty() {
-        let (code, sentence) = if model.versions.iter().any(proving) {
+        let (code, sentence) = if model.versions.iter().any(|v| proving(model, v)) {
             (
                 "model_being_proven",
                 format!(
@@ -1049,6 +1040,15 @@ fn model_routes(model: &PlacedModel) -> Vec<Value> {
                 "model_being_proven",
                 format!(
                     "The model {at} serves nobody yet: its files are still being fetched, which can take hours, and its first version is proven after that. Its address answers once that version has passed its proof. The team {team} sees in `tenir status` how far the files are, and what stops them if something does."
+                ),
+            )
+        } else if model.stopped {
+            // Nor is it now, and the callers cannot see why. They read the same
+            // while the team is asked and once it left the server stopped.
+            (
+                "model_being_proven",
+                format!(
+                    "The model {at} serves nobody yet: its server did not come up, and it is stopped. Its address answers once a version of it has passed its proof. The team {team} sees in `tenir status` what went wrong and how it goes on."
                 ),
             )
         } else {
@@ -1256,7 +1256,7 @@ fn router_host(model: &PlacedModel, version: &ModelVersion) -> String {
 fn clusters(models: &[&PlacedModel], version: &str) -> Value {
     let mut resources = vec![door::marked_cluster(version)];
     for model in models {
-        for version in model.versions.iter().filter(|v| runs(v)) {
+        for version in model.versions.iter().filter(|v| model.runs(v)) {
             resources.push(pods_cluster(model, version));
             resources.push(router_cluster(model, version));
         }

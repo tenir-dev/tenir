@@ -1151,6 +1151,7 @@ A model on the platform: what its accepted file says of its callers and of what 
 | `classes` | list of `PlacedClass` | yes | The classes of its calls and what each is promised, as they were accepted, in the order of their priority. |
 | `name` | `Name` | yes | The model's name in the team's folder. |
 | `servedName` | `Name` | yes | The name that callers send as `model`, as it was accepted. |
+| `stopped` | boolean | no | Whether the server that was being started is taken down again: it did not come up, and its team is asked what to do, in a decision about this version. The version holds no GPU meanwhile, and its files stay in their volume. Left out while the server may run. Only a model that answers no caller can be stopped. Tenir writes it. |
 | `team` | `Name` | yes | The team that owns the model. |
 | `versions` | list of `ModelVersion` | yes | The versions that run: one, or two while one takes over from the other. |
 | `volumeSize` | `Quantity` | no | The size of the volume that Tenir fetches the model's files into, as the charter's GPUs gave it when the model came. A volume never gets smaller, so it stays whatever becomes of the charter, and a version that comes may raise it. Left out when Tenir fetches no file of the model: the charter names no `checkpoints.storageClass`, or the files are in a volume already. Tenir writes it. |

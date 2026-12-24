@@ -161,6 +161,13 @@ pub struct PlacedModel {
     /// are in a volume already. Tenir writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_size: Option<Quantity>,
+    /// Whether the server that was being started is taken down again: it did
+    /// not come up, and its team is asked what to do, in a decision about this
+    /// version. The version holds no GPU meanwhile, and its files stay in
+    /// their volume. Left out while the server may run. Only a model that
+    /// answers no caller can be stopped. Tenir writes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
     /// The versions that run: one, or two while one takes over from the
     /// other.
     pub versions: Vec<ModelVersion>,
@@ -317,6 +324,7 @@ impl PlacedModel {
             callers: model.callers.clone(),
             classes: classes_of(model),
             volume_size,
+            stopped: false,
             versions,
         })
     }
@@ -389,6 +397,15 @@ impl PlacedModel {
         self.versions.iter().any(|v| !v.source.is_a_volume())
     }
 
+    /// Whether `version`, one of this model's, has a server and a router: its
+    /// files are fetched, and the model is not stopped.
+    pub fn runs(&self, version: &ModelVersion) -> bool {
+        match version.phase {
+            ModelPhase::Fetching => false,
+            ModelPhase::Proving | ModelPhase::Serving | ModelPhase::Leaving => !self.stopped,
+        }
+    }
+
     /// The model by team and name.
     pub fn workload(&self) -> WorkloadRef {
         WorkloadRef {
@@ -446,6 +463,12 @@ impl PlacedModel {
         }
         if let Some(why) = self.volume_size_problem() {
             errors.push(format!("{field}.volumeSize"), why);
+        }
+        if self.stopped && self.versions.iter().any(|v| v.phase != ModelPhase::Proving) {
+            errors.push(
+                format!("{field}.stopped"),
+                "only a model whose every version is proving can be stopped: one that is fetching has no server yet, and one that serves answers its callers",
+            );
         }
         let total: u64 = self.versions.iter().map(|v| u64::from(v.weight)).sum();
         let serves = self.versions.iter().any(|v| v.phase == ModelPhase::Serving);
@@ -773,6 +796,51 @@ mod tests {
             let text = serde_saphyr::to_string(&written).unwrap();
             let value: serde_json::Value = serde_saphyr::from_str(&text).unwrap();
             assert_eq!(value["id"], id, "{text}");
+        }
+    }
+
+    /// Only a model that answers no caller, and whose files are there, can be
+    /// stopped. Nothing of it runs then.
+    #[test]
+    fn only_a_model_on_trial_can_be_stopped() {
+        let model = |phase: ModelPhase, weight: u32, stopped: bool| {
+            let mut version = ModelVersion {
+                phase,
+                weight,
+                ..version()
+            };
+            version.id = version.computed_id();
+            let class = serde_json::json!({ "name": "chat", "sheddable": true });
+            PlacedModel {
+                team: Name::new("support").unwrap(),
+                name: Name::new("answers").unwrap(),
+                served_name: Name::new("answers").unwrap(),
+                callers: Vec::new(),
+                classes: vec![serde_json::from_value(class).unwrap()],
+                volume_size: None,
+                stopped,
+                versions: vec![version],
+            }
+        };
+        let refused = |model: &PlacedModel| {
+            let mut errors = Errors::default();
+            model.validate(&mut errors, "models[0]");
+            let of = |e: &crate::parse::FieldError| e.field.ends_with(".stopped");
+            errors.into_vec().iter().any(of)
+        };
+        for (phase, weight) in [
+            (ModelPhase::Fetching, 0),
+            (ModelPhase::Proving, 0),
+            (ModelPhase::Serving, 100),
+        ] {
+            let (on, off) = (model(phase, weight, false), model(phase, weight, true));
+            assert!(!refused(&on), "{phase:?}");
+            assert_eq!(refused(&off), phase != ModelPhase::Proving, "{phase:?}");
+            assert_eq!(on.runs(&on.versions[0]), phase != ModelPhase::Fetching);
+            assert!(!off.runs(&off.versions[0]), "{phase:?}");
+            // An entry that runs says nothing of it, as before.
+            let text = serde_saphyr::to_string(&on).unwrap();
+            assert!(!text.contains("stopped"), "{text}");
         }
     }
 
