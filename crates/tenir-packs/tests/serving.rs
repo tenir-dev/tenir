@@ -363,17 +363,26 @@ fn every_application_is_admitted_by_its_project() {
     shapes.push(("an install undone".into(), rendered(undone)));
     // The records that the other tests have.
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    let mut without_a_tree = Vec::new();
     for folder in ["records/trees", "packs"] {
         for found in std::fs::read_dir(fixtures.join(folder)).unwrap() {
             let root = found.unwrap().path();
             let (record, _) = Snapshot::from_dir(&root).unwrap();
             for cluster in record.platforms.keys() {
-                if let Ok(tree) = render(&record, cluster, &packs(), &ArgoCd) {
-                    shapes.push((format!("{} of {}", cluster, root.display()), tree));
+                let shape = format!("{cluster} of {}", root.display());
+                match render(&record, cluster, &packs(), &ArgoCd) {
+                    Ok(tree) => shapes.push((shape, tree)),
+                    Err(_) => {
+                        let name = root.file_name().unwrap().to_string_lossy();
+                        without_a_tree.push(format!("{folder}/{name}"));
+                    }
                 }
             }
         }
     }
+    // These hold a mistake on purpose, for the tests of what the gate says.
+    without_a_tree.sort();
+    assert_eq!(without_a_tree, ["TO LEARN"]);
     let mut looked_at: BTreeMap<String, usize> = BTreeMap::new();
     for (shape, tree) in &shapes {
         let objects = under(tree, "platform/");

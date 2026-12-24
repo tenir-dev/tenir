@@ -477,6 +477,8 @@ pub struct StepObject {
     pub name: String,
     /// Its sync wave, as Argo CD's marks write it.
     pub wave: Option<u32>,
+    /// Its pack keeps it when the component goes (`Prune=false`).
+    pub kept: bool,
 }
 
 /// The objects that `step` of `component` renders in `tree`: those of each
@@ -521,6 +523,9 @@ pub fn step_objects(
                 wave: document["metadata"]["annotations"][argo::SYNC_WAVE]
                     .as_str()
                     .and_then(|w| w.parse().ok()),
+                kept: document["metadata"]["annotations"][argo::SYNC_OPTIONS]
+                    .as_str()
+                    .is_some_and(|o| o.split(',').any(|o| o.trim() == "Prune=false")),
             });
         }
     }

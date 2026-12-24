@@ -43,7 +43,7 @@ The keeper installs none of `cert-manager`, `kserve` and `prometheus` over what 
 
 When it cannot read what is there, it installs nothing and says so.
 
-The step that removes one of the four takes its files out of the record, and Argo CD then deletes what they brought. The removal ends once Argo CD has deleted all of it but the kinds and the namespace `cert-manager`, which stay, and only then does the application go, if it was the last. A removal that has begun goes on: when it takes longer than 30 minutes, the decision for ops names what is still there, and only a new install brings the component back. An install that is undone takes its files out in the same way, but nothing waits for Argo CD: when it was the only one of the four, the application stays, with nothing to apply, until a later removal has ended.
+The step that removes one of the four takes its files out of the record, and Argo CD then deletes what they brought. The removal ends once Argo CD has deleted all of it but the kinds and the namespace `cert-manager`, which stay, and only then does the application go, if it was the last. A removal that has begun goes on, whatever the health of the others, and only a new install brings the component back. New tasks and agents, and Tenir's own upgrade, wait until it has ended. When it takes longer than 30 minutes, Tenir asks ops: `retry` asks again after another 30 minutes, and `wait` lets it go on without being asked again. The question names what is left of the component, or says what is wrong: `tenir-serving` is missing, is not in sync, or its sync failed. Tenir takes the question back once the removal is over. An install that is undone takes its files out in the same way, but nothing waits for Argo CD: when it was the only one of the four, the application stays, with nothing to apply, until a later removal has ended.
 
 The kinds of `cert-manager` and `kserve` stay, since Argo CD tracks no custom resource definition and so never deletes one. Other users' certificates and issuers stay, and so does the namespace `cert-manager`, which holds the keys of every `ClusterIssuer`; nothing renews them any more. The namespace `kserve` goes with everything in it, and so does `tenir-prometheus`, with its 15 days of numbers. Every `LLMInferenceService` on the cluster goes before KServe does: one that is left keeps a finalizer that only KServe's controller takes off. To install a pack again after its removal, or after an install that was undone, ops first delete the objects of its kinds, then the kinds.
 
@@ -913,12 +913,12 @@ For each step of a component's change, the keeper:
 
 1. **Opens a pull request** with the step's files, the component's change in `platform.yaml`, and the changelog entry.
 2. **Waits for the gate.** `tenir verify` judges the step by its class and undo kind, against the charter. The keeper merges the pull request once the gate's check passes: at once when the charter lets Tenir act alone, or after the crew it names approves. A step whose undo is `none` always waits for ops.
-3. **Waits for the GitOps engine** to report the merged revision synced and healthy. If it has not within 30 minutes of the merge, the `applied` check fails. The time runs from the merge however long the step waited for an approval, and from the step's start only when the Git host knows of no merge of its pull request.
+3. **Waits for the GitOps engine** to report the merged revision synced and healthy, or synced alone for the removal of a component in `serving/`. If it has not within 30 minutes of the merge, the `applied` check fails. The time runs from the merge however long the step waited for an approval, and from the step's start only when the Git host knows of no merge of its pull request.
 4. **Carries out the step's action**, if it has one. An action that is not done yet keeps the step waiting.
 5. **Runs the step's checks.** Each is passed, failed or unknown. While any is unknown and none has failed, the keeper waits and looks again on the next tick.
 6. **Records the evidence** of every check in the changelog entry, and opens the next step, or the pull request that ends the change.
 
-When a check fails, the keeper records the failure, opens a decision for ops with two options, retry the step or leave the component as it is, and undoes the step by its undo kind:
+When a check fails, the keeper records the failure, opens a decision for ops with two options, retry the step or leave the component as it is ([a removal in `serving/`](#the-packs-tenir-ships) has other words), and undoes the step by its undo kind:
 
 | Undo | Phase | What happens |
 | --- | --- | --- |

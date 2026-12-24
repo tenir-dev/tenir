@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tempfile::TempDir;
-use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, Target};
+use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, ObjectRef, ObjectsApplied, Target};
 use tenir_githost::local::{GateFn, LocalHost};
 use tenir_githost::repo::{Identity, Workdir};
 use tenir_githost::{Brought, ChangeRef, Files, Gate, GitHost, NewChange, Revision};
@@ -69,6 +69,8 @@ struct Argo {
     pins: Arc<Mutex<Vec<(String, String)>>>,
     /// Whether the cluster has the applications at all.
     missing: bool,
+    /// The one commit whose sync has ended. It has compared every other.
+    ended: Option<String>,
 }
 
 impl Argo {
@@ -103,6 +105,19 @@ impl GitOpsEngine for Argo {
             synced: false,
             healthy: false,
             message: Some("a stand-in".into()),
+        })
+    }
+
+    async fn objects_applied(
+        &self,
+        _app: &AppRef,
+        revision: &str,
+        _objects: &[ObjectRef],
+    ) -> Result<ObjectsApplied, tenir_cluster::Error> {
+        Ok(ObjectsApplied {
+            succeeded: self.ended.as_deref() == Some(revision),
+            left: Some(Vec::new()),
+            ..ObjectsApplied::default()
         })
     }
 
@@ -379,7 +394,7 @@ async fn the_application_of_what_models_run_on_is_pinned_and_not_waited_for() {
 /// the log says so, and the others are pinned as ever.
 #[tokio::test]
 async fn the_log_says_that_the_application_of_what_models_run_on_is_gone() {
-    let said = |has_one: bool, applied: bool| async move {
+    let said = |has_one: bool, ended: bool| async move {
         let mut files = tree(&fixtures().join("records/trees/lab"));
         if has_one {
             let platform = files.get_mut("platform/lab/platform.yaml").unwrap();
@@ -392,7 +407,8 @@ async fn the_log_says_that_the_application_of_what_models_run_on_is_gone() {
             *platform = Some(text.into_bytes());
         }
         let argo = |first: &str| {
-            let argo = Argo::pinned_to(if applied { first } else { "main" });
+            let mut argo = Argo::pinned_to(first);
+            argo.ended = ended.then(|| first.to_owned());
             argo.at
                 .lock()
                 .unwrap()
@@ -414,7 +430,7 @@ async fn the_log_says_that_the_application_of_what_models_run_on_is_gone() {
         })
     };
     assert!(said(true, true).await);
-    // Argo CD makes it from the commit that is pinned now.
+    // Argo CD has compared the commit, and its sync still brings it.
     assert!(!said(true, false).await);
     assert!(!said(false, true).await);
 }
