@@ -232,6 +232,10 @@ enum Command {
     /// namespace of the team's models.
     #[command(hide = true)]
     ModelFetch(cmd::model_fetch::ModelFetch),
+    /// Measure a version of a model through the models' door; run by the
+    /// keeper's Job in the namespace of the team's models.
+    #[command(hide = true)]
+    ModelProof(cmd::model_proof::ModelProof),
     /// Restart a Deployment for a reason; run by the Job that follows a
     /// change of the credential provider's policy.
     #[command(hide = true)]
@@ -311,6 +315,7 @@ fn main() -> ExitCode {
         Some(Command::AgentTrial(args)) => cmd::agent_trial::run(&args),
         Some(Command::AgentProof(args)) => cmd::agent_proof::run(&args),
         Some(Command::ModelFetch(args)) => cmd::model_fetch::run(&args),
+        Some(Command::ModelProof(args)) => cmd::model_proof::run(&args),
         Some(Command::RestartDeployment(args)) => cmd::restart::run(&args),
         Some(Command::EngineJob(args)) => cmd::engine_job::run(&args),
     };

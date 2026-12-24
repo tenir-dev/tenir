@@ -194,7 +194,9 @@ fn the_files_of_a_model() {
         [
             "platform/lab/system/tenir-models-support/fetch.yaml",
             "platform/lab/system/tenir-models-support/keeper-fetch.yaml",
+            "platform/lab/system/tenir-models-support/keeper-proof.yaml",
             "platform/lab/system/tenir-models-support/models.yaml",
+            "platform/lab/system/tenir-models-support/proof.yaml",
             "platform/lab/models/support/support-assistant/5e4673b0-router.yaml",
             "platform/lab/models/support/support-assistant/5e4673b0-server.yaml",
             "platform/lab/models/support/support-assistant/checkpoints.yaml",
@@ -421,15 +423,16 @@ fn a_server_is_never_without_its_gpu() {
 fn the_quota_is_the_charter_s_share() {
     let tree = rendered(|_, _| {});
     let hard = object(&tree, "ResourceQuota", "tenir-models")["spec"]["hard"].clone();
-    // 6 GPUs with 20 CPUs and 200Gi each, 4 with 7.5 CPUs and 50Gi.
+    // 6 GPUs with 20 CPUs and 200Gi each, 4 with 7.5 CPUs and 50Gi, 20
+    // routers, a fetch and a proof.
     assert_eq!(
         hard,
         json!({
-            "pods": "31",
+            "pods": "32",
             "requests.nvidia.com/gpu": "10",
-            "requests.cpu": (150 + 20 / 2 + 1).to_string(),
-            "requests.memory": format!("{}Gi", 1_400 + 20 + 4),
-            "limits.memory": format!("{}Gi", 1_400 + 20 * 4 + 4),
+            "requests.cpu": format!("{}m", (150 + 20 / 2 + 1) * 1_000 + 1_100),
+            "requests.memory": format!("{}Mi", (1_400 + 20 + 4 + 8) * 1_024 + 256),
+            "limits.memory": format!("{}Mi", (1_400 + 20 * 4 + 4 + 8) * 1_024 + 256),
         })
     );
     // Another version changes nothing of it.

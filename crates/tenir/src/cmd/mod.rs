@@ -23,6 +23,7 @@ pub mod key_relay;
 pub mod known;
 pub mod login;
 pub mod model_fetch;
+pub mod model_proof;
 pub mod old_flags;
 pub mod on;
 pub mod onboard;

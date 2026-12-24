@@ -73,49 +73,46 @@ impl<'a> Caller<'a> {
         name: &str,
         authority: &str,
     ) -> anyhow::Result<Self> {
-        let pod = json!({ "apiVersion": "v1", "kind": "List", "items": [
-            {
-                "apiVersion": "v1",
-                "kind": "ConfigMap",
-                "metadata": { "name": DOOR_CA, "namespace": namespace },
-                "data": { "ca.crt": authority },
-            },
-            {
-                "apiVersion": "v1",
-                "kind": "Pod",
-                "metadata": { "name": name, "namespace": namespace, "labels": { "app": "caller" } },
-                "spec": {
-                    "serviceAccountName": runs_as,
-                    "automountServiceAccountToken": false,
-                    "terminationGracePeriodSeconds": 1,
-                    "securityContext": {
-                        "runAsNonRoot": true, "runAsUser": 10001, "runAsGroup": 10001,
-                        "seccompProfile": { "type": "RuntimeDefault" },
-                    },
-                    "containers": [{
-                        "name": "caller",
-                        "image": CURL,
-                        "command": ["sleep", "86400"],
-                        "resources": {
-                            "requests": { "cpu": "10m", "memory": "16Mi" },
-                            "limits": { "memory": "64Mi" },
-                        },
-                        "securityContext": {
-                            "allowPrivilegeEscalation": false,
-                            "capabilities": { "drop": ["ALL"] },
-                        },
-                        "volumeMounts": [{ "name": "door", "mountPath": "/run/door", "readOnly": true }],
-                    }],
-                    "volumes": [{ "name": "door", "projected": { "sources": [
-                        { "serviceAccountToken": {
-                            "audience": model_door::AUDIENCE, "expirationSeconds": 3600, "path": "token",
-                        } },
-                        { "configMap": { "name": DOOR_CA } },
-                    ] } }],
-                },
-            },
-        ] });
-        cluster.kubectl_with(&APPLY, Some(pod.to_string().as_bytes()))?;
+        let authority = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": DOOR_CA, "namespace": namespace },
+            "data": { "ca.crt": authority },
+        });
+        let mut pod = pod_with_curl(namespace, runs_as, name);
+        let spec = &mut pod["spec"];
+        spec["containers"][0]["volumeMounts"] =
+            json!([{ "name": "door", "mountPath": "/run/door", "readOnly": true }]);
+        spec["volumes"] = json!([{ "name": "door", "projected": { "sources": [
+            { "serviceAccountToken": {
+                "audience": model_door::AUDIENCE, "expirationSeconds": 3600, "path": "token",
+            } },
+            { "configMap": { "name": DOOR_CA } },
+        ] } }]);
+        Self::run(cluster, trace, namespace, name, &[authority, pod])
+    }
+
+    /// A pod of this name with nothing but curl, to try addresses from
+    /// ([`Caller::reach`]).
+    pub fn with_curl_alone(
+        cluster: &'a Cluster,
+        trace: &'a Trace,
+        namespace: &str,
+        name: &str,
+    ) -> anyhow::Result<Self> {
+        let pod = pod_with_curl(namespace, "default", name);
+        Self::run(cluster, trace, namespace, name, &[pod])
+    }
+
+    fn run(
+        cluster: &'a Cluster,
+        trace: &'a Trace,
+        namespace: &str,
+        name: &str,
+        objects: &[Value],
+    ) -> anyhow::Result<Self> {
+        let list = json!({ "apiVersion": "v1", "kind": "List", "items": objects });
+        cluster.kubectl_with(&APPLY, Some(list.to_string().as_bytes()))?;
         cluster.kubectl(&[
             "-n",
             namespace,
@@ -246,6 +243,38 @@ impl<'a> Caller<'a> {
             .with_context(|| format!("not curl's exit code: {out:?}"))?;
         Ok((code, words.next().unwrap_or("-").to_owned()))
     }
+}
+
+/// A pod that waits, with curl in it, as the restricted level of Kubernetes
+/// admits it.
+fn pod_with_curl(namespace: &str, runs_as: &str, name: &str) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "name": name, "namespace": namespace, "labels": { "app": "caller" } },
+        "spec": {
+            "serviceAccountName": runs_as,
+            "automountServiceAccountToken": false,
+            "terminationGracePeriodSeconds": 1,
+            "securityContext": {
+                "runAsNonRoot": true, "runAsUser": 10001, "runAsGroup": 10001,
+                "seccompProfile": { "type": "RuntimeDefault" },
+            },
+            "containers": [{
+                "name": "caller",
+                "image": CURL,
+                "command": ["sleep", "86400"],
+                "resources": {
+                    "requests": { "cpu": "10m", "memory": "16Mi" },
+                    "limits": { "memory": "64Mi" },
+                },
+                "securityContext": {
+                    "allowPrivilegeEscalation": false,
+                    "capabilities": { "drop": ["ALL"] },
+                },
+            }],
+        },
+    })
 }
 
 /// An answer that came piece by piece, in words, and the ids of every request

@@ -10,6 +10,7 @@ pub mod door;
 pub mod model;
 pub mod model_door;
 pub mod model_fetch;
+pub mod model_proof;
 mod patch;
 mod rebuild;
 pub mod session_driver;

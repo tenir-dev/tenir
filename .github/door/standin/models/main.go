@@ -425,6 +425,13 @@ func (w *world) asRendered(e *envoy, f *files) {
 
 	// Models and paths that are not there.
 	w.atTheDoor("a model nobody knows", call{path: "/support/nothing/v1/chat/completions", token: caller}, 404, "model_not_found", "the name is wrong, or the model was retired")
+	writer := w.pod("drafts-apps", "writer")
+	for _, path := range []string{"/support/drafts/v1/chat/completions", "/support/drafts/v1/models?x=y", "/support/drafts", "/support/drafts@5e4673b0/v1/chat/completions"} {
+		w.atTheDoor("a model that was retired, "+path, call{path: path, token: writer}, 404, "model_retired", "support/drafts was retired on 2026-12-20", "ask the team support")
+	}
+	w.atTheDoor("a retired model, without a token", call{path: "/support/drafts/v1/chat/completions"}, 401, "invalid_token")
+	w.atTheDoor("another model whose name begins as a retired one's", call{path: "/support/drafts-2/v1/chat/completions", token: writer}, 404, "model_not_found")
+	w.atTheDoor("a caller of a retired model, at one that serves", call{path: chatPath, token: writer}, 403, "caller_not_allowed")
 	w.atTheDoor("a model still being proven", call{path: "/support/triage/v1/chat/completions", token: caller}, 404, "model_being_proven", "still being proven")
 	for _, path := range []string{"/v1/embeddings", "/metrics", "/tokenize", "/v1/chat/completions/x", "/v1/load_lora_adapter", "", "/v1/../metrics"} {
 		w.atTheDoor("another path of the server, "+path, call{path: assistant + path, token: caller}, 404, "unknown_path", "/v1/chat/completions")

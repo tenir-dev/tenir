@@ -1,0 +1,116 @@
+{
+  "benchmark_time_seconds": 198.78410112499841,
+  "load_summary": {
+    "count": 100,
+    "schedule_delay": {
+      "mean": 0.0013488617190159857,
+      "min": -0.0009771885816007853,
+      "max": 0.0033152500400319695,
+      "median": 0.001502817904110998,
+      "p90": 0.0023816141387214885,
+      "p99": 0.0030236401790170947
+    },
+    "send_duration": 198.7820773339772,
+    "requested_rate": 0.5,
+    "achieved_rate": 0.49803282734422977
+  },
+  "successes": {
+    "count": 0,
+    "latency": {
+      "request_latency": null,
+      "normalized_time_per_output_token": null,
+      "time_per_output_token": null,
+      "time_to_first_token": null,
+      "time_to_first_output_token": null,
+      "inter_token_latency": null
+    },
+    "throughput": {
+      "input_tokens_per_sec": 0.0,
+      "output_tokens_per_sec": 0.0,
+      "total_tokens_per_sec": 0.0,
+      "requests_per_sec": 0.0,
+      "images_per_sec": 0.0,
+      "videos_per_sec": 0.0,
+      "audios_per_sec": 0.0
+    },
+    "request_size_bytes": null,
+    "image": {
+      "count": null,
+      "pixels": null,
+      "bytes": null,
+      "aspect_ratio": null
+    },
+    "video": {
+      "count": null,
+      "frames": null,
+      "pixels": null,
+      "bytes": null,
+      "aspect_ratio": null,
+      "seconds": null
+    },
+    "audio": {
+      "count": null,
+      "seconds": null,
+      "bytes": null
+    },
+    "prompt_tokens": {
+      "total": 0.0,
+      "cached": 0.0,
+      "uncached": 0.0
+    },
+    "output_len": null,
+    "output_tokens": {
+      "total": 0.0
+    },
+    "token_count_mismatches": 0,
+    "tool_token_count_mismatches": 0,
+    "requests_with_token_ids": 0,
+    "client_fallback_requests": {
+      "prompt": 0,
+      "output": 0
+    },
+    "goodput_metrics": {
+      "goodput_percentage": 0.0,
+      "submitted_attainment_percentage": 0.0,
+      "request_goodput": 0.0,
+      "token_goodput": 0.0,
+      "output_token_goodput": 0.0,
+      "good_requests": 0,
+      "good_output_tokens": 0,
+      "total_requests": 0,
+      "submitted_requests": 100
+    }
+  },
+  "failures": {
+    "count": 100,
+    "request_latency": {
+      "mean": 0.0022963846096536143,
+      "min": 0.0016281249991152436,
+      "max": 0.00918466699658893,
+      "median": 0.002015687496168539,
+      "p90": 0.002620945809758268,
+      "p99": 0.006896859152475384
+    },
+    "prompt_tokens": {
+      "total": 0.0,
+      "cached": 0.0,
+      "uncached": 0.0,
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0,
+      "median": 0.0,
+      "p90": 0.0,
+      "p99": 0.0
+    },
+    "by_label": {
+      "Connection Error": {
+        "count": 100,
+        "messages": [
+          {
+            "message": "Cannot connect to host localhost:9099 ssl:default [Multiple exceptions: [Errno 61] Connect call failed ('::1', 9099, 0, 0), [Errno 61] Connect call failed ('127.0.0.1', 9099)]"
+          }
+        ]
+      }
+    }
+  }
+}

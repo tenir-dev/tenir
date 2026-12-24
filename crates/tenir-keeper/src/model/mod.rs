@@ -16,7 +16,8 @@
 //!
 //! Once it is accepted, [`place`] puts it on the platform and [`fetching`]
 //! runs the Job that brings its files into a volume, by the command
-//! [`fetch`]. [`on_cluster`] is what both see of the cluster.
+//! [`fetch`]. [`on_cluster`] is what both see of the cluster. [`proof`] is
+//! what says whether a version keeps the model's promises.
 
 pub mod blanks;
 mod cache;
@@ -33,6 +34,7 @@ pub mod inspect;
 mod known;
 pub mod on_cluster;
 pub mod place;
+pub mod proof;
 mod reading;
 pub mod reads;
 pub mod refusal;
