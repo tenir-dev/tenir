@@ -285,7 +285,11 @@ pub fn objects_from_status(
         .filter(|r| r["requiresPruning"] == true)
         .map(named)
         .collect();
-    let left = compared.then(|| {
+    // A comparison that failed has its revision too, and lists nothing to
+    // delete where the cluster could not be read, or everything where the
+    // record could not.
+    let known = compared && status["sync"]["status"].as_str() != Some("Unknown");
+    let left = known.then(|| {
         let left = |wanted: &&ObjectRef| to_delete.iter().any(|o| wanted.is(o));
         objects.iter().filter(left).cloned().collect()
     });
@@ -412,6 +416,10 @@ mod tests {
         assert_eq!(from_status(&app, REVISION).message, None);
         let other = objects_from_status(&app, "main", &asked);
         assert_eq!((other.left, other.succeeded), (None, false));
+        // Argo CD could not compare it.
+        let mut app = app;
+        app["status"]["sync"]["status"] = json!("Unknown");
+        assert_eq!(objects_from_status(&app, REVISION, &asked).left, None);
     }
 
     fn object(group: &str, kind: &str, namespace: &str, name: &str) -> ObjectRef {

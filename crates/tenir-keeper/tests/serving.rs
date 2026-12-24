@@ -266,6 +266,7 @@ fn stuck_in(entry: &str, component: &str, answer: Option<&str>) -> Files {
         let version = version_of(component);
         let answer = match answer {
             "open" => String::new(),
+            "taken back" => format!("withdrawn: {{ at: {began}, why: It is over. }}\n"),
             answer => format!("answer: {{ option: {answer}, by: ops-1, at: {began} }}\n"),
         };
         files.insert(
@@ -329,7 +330,7 @@ async fn a_removal_that_takes_long_is_never_said_to_be_kept() {
             .map(|o| (o.id.as_str(), o.summary.as_str(), o.cost.as_str()))
             .collect();
         let wait = format!(
-            "New tasks and agents, and Tenir's own upgrade, wait for as long as something holds the removal. That is most often a finalizer on an object that is left. Only a new install brings {component} back."
+            "New tasks and agents, and Tenir's own upgrade, wait for as long as something holds the removal, such as a finalizer on an object that is left. Only a new install brings {component} back."
         );
         assert_eq!(
             options,
@@ -438,7 +439,7 @@ async fn the_question_says_what_is_so_of_a_removal_that_takes_long() {
                 ..behind("tenir-serving")
             },
             format!(
-                "Nothing of {what} is left that Argo CD deletes, but the removal ends only once the application tenir-serving is in sync: {why}. Argo CD's sync failed: one object was not applied. It does not try the same commit again: it tries the next one on main, or this one once ops sync tenir-serving in Argo CD."
+                "Nothing of {what} is left that Argo CD deletes, but the removal ends only once the application tenir-serving is in sync. Argo CD's sync failed: one object was not applied. It does not try the same commit again: it tries the next one on main, or this one once ops sync tenir-serving in Argo CD."
             ),
         ),
         (
@@ -545,6 +546,14 @@ async fn a_question_about_a_removal_that_is_over_is_taken_back() {
         .collect();
     let status = tick(&files, behind("tenir-serving")).await;
     assert!(matches!(&status, Status::Applying { .. }), "{status:?}");
+    // Where it does not end after all, it is tried again, and so ops are
+    // asked again.
+    let long_ago = stuck("cert-manager", Some("taken back"));
+    let status = tick(&long_ago, behind("tenir-serving")).await;
+    assert!(
+        matches!(&status, Status::Opened { title, .. } if title.ends_with("try 2")),
+        "{status:?}"
+    );
     let (_, record) = seen(&files, behind("none")).await;
     let tries = vec![Some(StepResult::Failed), Some(StepResult::Passed)];
     assert_eq!(

@@ -6594,7 +6594,12 @@ where
                         .as_ref()
                         .is_some_and(|a| a.option.as_str() == "retry")
             });
-            if !(failed && retried) {
+            // It was over when Tenir took the question back, and is not any
+            // more: it has its time again, and then ops are asked.
+            let over_no_more = self.left_to_the_engine(record, component, change)
+                && execute::taken_back(record, change, tries)
+                    .is_some_and(|at| past(at, self.apply_within, now()));
+            if !(failed && (retried || over_no_more)) {
                 return Ok(None);
             }
         }
