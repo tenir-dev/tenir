@@ -188,16 +188,21 @@ impl Declared {
             .comments = Some((status.head.clone(), now));
     }
 
-    /// Counts one more answer in place of one that somebody edited, `None` when
-    /// there were enough on this head.
-    fn once_more(&self, status: &ChangeStatus) -> Option<()> {
-        let mut memory = self.memory();
-        let edited = &mut memory.entry(status.change.number).or_default().edited;
-        let so_far = edited
-            .as_ref()
+    /// How many times `status` was answered on its head in place of an answer
+    /// that somebody edited.
+    fn answered_again(&self, status: &ChangeStatus) -> u32 {
+        self.memory()
+            .get(&status.change.number)
+            .and_then(|m| m.edited.as_ref())
             .filter(|(on, _)| *on == status.head)
-            .map_or(0, |(_, n)| *n);
-        (so_far < HOLD_COMMENTS_MAX).then(|| *edited = Some((status.head.clone(), so_far + 1)))
+            .map_or(0, |(_, n)| *n)
+    }
+
+    fn answers_again(&self, status: &ChangeStatus, now: u32) {
+        self.memory()
+            .entry(status.change.number)
+            .or_default()
+            .edited = Some((status.head.clone(), now));
     }
 
     /// What the status says of the pull request `number` at `head`, once
@@ -742,7 +747,8 @@ where
         }
         let number = status.change.number;
         let edited = newest == Newest::Edited;
-        if edited && self.declared.once_more(status).is_none() {
+        let again = self.declared.answered_again(status);
+        if edited && again >= HOLD_COMMENTS_MAX {
             self.say_once(format!(
                 "#{number}: what Tenir said was edited again and again, and it says it no more on this head"
             ));
@@ -761,6 +767,9 @@ where
             }
         }
         self.host.comment(&status.change, &body).await?;
+        if edited {
+            self.declared.answers_again(status, again + 1);
+        }
         match counts {
             Counts::Yes => self.declared.comments(status, commented + 1),
             Counts::Anew => self.declared.comments(status, 0),

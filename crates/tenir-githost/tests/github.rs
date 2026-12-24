@@ -1330,7 +1330,7 @@ async fn accept_takes_no_card_of_another_workload() {
         let said = accept(&server, &notes(Some(424242))).await.unwrap_err();
         assert_eq!(
             said.to_string(),
-            "Tenir's card on pull request #7 is of another workload, not of `growth/notes` with the folder and the type that it has now: wait for the card of this one, read it, then accept again"
+            "Tenir's card on pull request #7 is of another workload, not of `growth/notes` with the folder and the type that it has now, and nothing is accepted on it. Tenir posts a card for one workload of a pull request: wait for the one of this, read it, then accept again, or give this one a pull request of its own"
         );
     }
 }

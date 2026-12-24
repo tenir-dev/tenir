@@ -1538,6 +1538,7 @@ async fn prepare(
                 .await
                 .map_err(host)?;
             if now["head"]["sha"].as_str().is_some_and(|sha| sha != head) {
+                done.main = true;
                 updated = Some(now);
                 break;
             }
@@ -1551,7 +1552,6 @@ async fn prepare(
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        done.main = true;
         let me: Value = client.get("/user", None::<&()>).await.map_err(host)?;
         let login = me["login"]
             .as_str()
@@ -1678,10 +1678,11 @@ async fn prepare(
         // GitHub moves the pull request a moment after its branch.
         for _ in 0..30 {
             let now = head_of(client, base, number).await;
-            if now.is_ok_and(|now| now != head) {
+            if now.is_ok_and(|now| now == head) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            } else {
                 break;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
         }
         head.clone_from(committed);
     }

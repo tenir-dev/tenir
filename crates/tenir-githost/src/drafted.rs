@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use tenir_record::charter::WorkloadType;
+use tenir_record::workload::{Completeness, Workload};
 
 use crate::{Comment, Revision};
 
@@ -387,6 +388,13 @@ pub fn type_of(file: &[u8]) -> Option<WorkloadType> {
     serde_json::from_value(named?.into()).ok()
 }
 
+/// Whether a workload's file lacks nothing that Tenir would draft.
+fn is_whole(file: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(file);
+    let read = tenir_record::parse::from_yaml::<Workload>(&text);
+    read.is_ok_and(|workload| workload.completeness(0) != Completeness::Declared)
+}
+
 /// Whether a workload's file says that it is a model.
 pub fn is_model(file: &[u8]) -> bool {
     type_of(file) == Some(WorkloadType::Model)
@@ -461,18 +469,28 @@ impl<'a> Answers<'a> {
     }
 
     /// Why nothing is accepted for the workload of `folder`, whose file is
-    /// `file` now, when it has no card and another one has: that card says
-    /// nothing of it. `at` names the pull request.
+    /// `file` now, when it has no card and Tenir's latest is of another one:
+    /// that card says nothing of it. `at` names the pull request. A task that
+    /// was an agent, or the other way round, and that its author completed
+    /// since, gets no card any more, and is accepted as it is.
     pub fn of_another(self, at: &str, folder: &str, file: Option<&[u8]>) -> Option<String> {
-        let bot = |c: &&Comment| c.author.eq_ignore_ascii_case(self.bot);
-        let mut cards = self.comments.iter().filter(bot);
-        let has_one = cards.any(|c| is_card(&c.body));
-        (has_one && self.card(folder, file).is_none()).then(|| {
-            format!(
-                "Tenir's card on {at} is of another workload, not of {} with the folder and the type that it has now: wait for the card of this one, read it, then accept again",
-                named(folder)
-            )
-        })
+        let latest = self
+            .comments
+            .iter()
+            .rev()
+            .find(|c| c.author.eq_ignore_ascii_case(self.bot) && is_card(&c.body))?;
+        if self.card(folder, file).is_some() {
+            return None;
+        }
+        let here = Draft::read(&latest.body)
+            .is_some_and(|draft| folders(draft.files.keys()).contains(folder));
+        if here && file.is_some_and(is_whole) {
+            return None;
+        }
+        Some(format!(
+            "Tenir's card on {at} is of another workload, not of {} with the folder and the type that it has now, and nothing is accepted on it. Tenir posts a card for one workload of a pull request: wait for the one of this, read it, then accept again, or give this one a pull request of its own",
+            named(folder)
+        ))
     }
 
     /// Tenir's newest answer to the workload of `folder`, whose file is `file`
@@ -913,8 +931,26 @@ mod tests {
         };
         assert!(of_another(&[other.clone(), said.clone()]));
         assert!(of_another(&[model]));
-        assert!(!of_another(&[own, other]));
+        assert!(!of_another(&[own, other.clone()]));
         assert!(!of_another(&[theirs, said]));
+
+        // One of another type before, that its author completed: Tenir makes no
+        // card of it any more. The card of another folder says nothing of it.
+        let whole = format!(
+            "kind: Workload\nversion: v1alpha1\ntype: task\nteam: growth\nimage: ghcr.io/acme/notes@sha256:{}\nrun: {{ finishWithin: 10m }}\nallocation: {{ cpu: 1, memory: 2Gi, atOnce: 1 }}\n",
+            "a".repeat(64)
+        );
+        let agent = card_of(NOTES, "type: agent\n");
+        let is_stopped = |comments: &[Comment], file: &str| {
+            let why = answers(comments).of_another("#7", NOTES, Some(file.as_bytes()));
+            why.is_some()
+        };
+        assert!(!is_stopped(std::slice::from_ref(&agent), &whole));
+        assert!(is_stopped(
+            std::slice::from_ref(&agent),
+            &whole.replace("run: { finishWithin: 10m }\n", "")
+        ));
+        assert!(is_stopped(&[agent, other], &whole));
     }
 
     #[test]
