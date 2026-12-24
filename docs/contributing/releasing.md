@@ -134,7 +134,7 @@ gh workflow run suite.yml --repo tenir-dev/tenir --ref release-0.9.1 -f candidat
 
 ### On one machine
 
-`suite/acceptance.sh v0.9.1` runs every group, one after another, on a machine with Docker, and prints the same table. With no `--candidate` it tries a published release, from a checkout of its tag. `--only <group>` runs one group. The nodes' kernel must count memory pressure (PSI): GitHub's Linux runner does, Rancher Desktop's VM does not, and there `conflict-allocation` and `engine-eval` are not run. The script's opening comment says what else it needs.
+`suite/acceptance.sh v0.9.1` runs every group, one after another, on a machine with Docker, and prints the same table. With no `--candidate` it tries a published release, from a checkout of its tag. `--only <group>` runs one group. The nodes' kernel must count memory pressure (PSI): GitHub's Linux runner does, Rancher Desktop's VM does not, and there `conflict-allocation` and `engine-allocation` are not run. The script's opening comment says what else it needs.
 
 ### What the keys part needs
 

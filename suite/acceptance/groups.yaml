@@ -24,9 +24,10 @@ memoryGiB: 14
 # offers 4 CPUs and a platform with its workers asks for about 6.
 #
 # The groups run side by side, so the longest of them is how long the
-# acceptance takes. `agent-version` is that one, with one check: a new check
-# goes to a group that stays shorter, or to one of its own. An organisation on
-# GitHub's free plan runs 20 jobs at once.
+# acceptance takes. Those are `agent-version` and `engine-allocation`, with one
+# check each: a new check goes to a group that stays shorter, or to one of its
+# own. GitHub runs 20 jobs at once for an organisation on its free plan, and a
+# group beyond them waits for one to end.
 groups:
   - name: build
     nodes: 2
@@ -78,12 +79,20 @@ groups:
       - killed-driver
       - live-tests
 
-  - name: upgrades
+  # Apart: after the other, Argo CD took five minutes to look at the cluster
+  # again.
+  - name: substrate-upgrade
     nodes: 2
-    minutes: 60
+    minutes: 45
     longest: 40
     checks:
       - substrate-upgrade
+
+  - name: upgrade
+    nodes: 2
+    minutes: 45
+    longest: 40
+    checks:
       - upgrade
 
   # It makes a second cluster beside the first.

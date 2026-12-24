@@ -2112,6 +2112,9 @@ where
         !served.trying && served.image.to_string() == good,
         "notes-8080 once let in: {served:?}"
     );
+    // A second agent takes a worker more, which is ops' to approve; its
+    // placement and its callers are Tenir's alone.
+    crate::keeper::waited_for_ops(&|t| t == "Change tenir-workers's settings on lab")?;
     trace.say("notes-8080 runs the notes image beside notes, tried and let in by Tenir");
     Ok(())
 }
