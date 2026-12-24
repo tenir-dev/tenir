@@ -20,6 +20,7 @@ pub mod install;
 pub mod keeper;
 pub mod key_relay;
 pub mod login;
+pub mod model_fetch;
 pub mod on;
 pub mod onboard;
 pub mod person;

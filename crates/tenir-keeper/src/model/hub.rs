@@ -8,7 +8,8 @@
 //! host and to no other.
 
 use std::fmt;
-use std::time::Duration;
+use std::future::Future;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{
     ACCEPT_ENCODING, AUTHORIZATION, CONTENT_RANGE, HeaderValue, LINK, LOCATION, RANGE,
@@ -16,7 +17,7 @@ use reqwest::header::{
 use reqwest::{Response, StatusCode, Url};
 use serde::Deserialize;
 
-use super::source::{FILES_MAX, File, Source, SourceError};
+use super::source::{FILES_MAX, File, Source, SourceError, is_whole};
 use crate::draft::shown;
 
 const HUB: &str = "https://huggingface.co";
@@ -28,6 +29,9 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 const TRIES: u32 = 3;
 /// The wait before the second try. It doubles for the third.
 const PAUSE: Duration = Duration::from_secs(1);
+/// How long the body of a whole file may take. What bounds it is that no part
+/// of it may take longer than [`ANSWER_WITHIN`].
+const FILE_WITHIN: Duration = Duration::from_secs(24 * 3_600);
 const REDIRECTS_MAX: usize = 5;
 
 /// The most of an answer about a revision, or of one page of a list.
@@ -51,6 +55,105 @@ pub enum NotUsable {
     Client(String),
 }
 
+/// How a hub that gives no usable answer is asked again.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Patience {
+    /// How often a request is sent, in all.
+    tries: u32,
+    /// The wait before the next try. It doubles each time, up to `longest`.
+    pause: Duration,
+    longest: Duration,
+    /// When the hub says how long to wait, Tenir waits that long until this
+    /// time, and such a try is not counted. With none, it never does.
+    until: Option<Instant>,
+}
+
+impl Patience {
+    /// While a person waits for the answer.
+    const SHORT: Self = Self {
+        tries: TRIES,
+        pause: PAUSE,
+        longest: Duration::MAX,
+        until: None,
+    };
+
+    /// While nobody waits: about a quarter of an hour, and as long as the hub
+    /// asks for until `until`.
+    pub(super) fn long(until: Instant) -> Self {
+        Self {
+            tries: 20,
+            pause: PAUSE,
+            longest: Duration::from_secs(60),
+            until: Some(until),
+        }
+    }
+
+    /// How long to wait before the request that ended with `lost` is sent
+    /// again. None when it is not worth it.
+    fn after(&mut self, lost: &Lost) -> Option<Duration> {
+        if !matches!(
+            lost.error,
+            SourceError::NoAnswer(_) | SourceError::SlowDown(_)
+        ) {
+            return None;
+        }
+        if let (Some(until), Some(wait)) = (self.until, lost.wait)
+            && wait > self.pause
+        {
+            let then = Instant::now().checked_add(wait);
+            return then.is_some_and(|then| then <= until).then_some(wait);
+        }
+        self.tries = self.tries.saturating_sub(1);
+        if self.tries == 0 {
+            return None;
+        }
+        let pause = self.pause;
+        self.pause = pause.saturating_mul(2).min(self.longest);
+        Some(pause)
+    }
+
+    /// Waits before the next try, or gives back why there is none.
+    pub(super) async fn wait(&mut self, lost: impl Into<Lost>) -> Result<(), SourceError> {
+        let lost = lost.into();
+        match self.after(&lost) {
+            Some(pause) => {
+                tokio::time::sleep(pause).await;
+                Ok(())
+            }
+            None => Err(lost.why()),
+        }
+    }
+}
+
+/// A request that got no usable answer.
+#[derive(Debug)]
+pub(super) struct Lost {
+    error: SourceError,
+    /// How long the answer asks Tenir to wait.
+    wait: Option<Duration>,
+}
+
+impl Lost {
+    /// It says for how long the answer asks to wait, too.
+    fn why(self) -> SourceError {
+        let Some(wait) = self.wait else {
+            return self.error;
+        };
+        let and = |detail| format!("{detail} and asks to wait {} s", wait.as_secs());
+        match self.error {
+            SourceError::NoAnswer(detail) => SourceError::NoAnswer(and(detail)),
+            SourceError::SlowDown(detail) => SourceError::SlowDown(and(detail)),
+            error => error,
+        }
+    }
+}
+
+impl From<SourceError> for Lost {
+    fn from(error: SourceError) -> Self {
+        Self { error, wait: None }
+    }
+}
+
 /// One repository on the hub.
 #[derive(Clone)]
 pub struct Hub {
@@ -60,7 +163,7 @@ pub struct Hub {
     model: String,
     name: String,
     token: Option<HeaderValue>,
-    pause: Duration,
+    patience: Patience,
 }
 
 /// It shows that there is a token, and never the token.
@@ -117,15 +220,26 @@ impl Hub {
             model: model.into(),
             name: name.into(),
             token,
-            pause: PAUSE,
+            patience: Patience::SHORT,
         })
+    }
+
+    /// The same repository, asked again as `patience` says.
+    pub(super) fn patient(mut self, patience: Patience) -> Self {
+        self.patience = patience;
+        self
+    }
+
+    pub(super) fn patience(&self) -> Patience {
+        self.patience
     }
 
     /// A stand-in for the hub, asked again without a wait.
     #[cfg(test)]
-    fn at(mut self, hub: &str) -> Self {
+    pub(super) fn at(mut self, hub: &str) -> Self {
         self.hub = Url::parse(hub).unwrap();
-        self.pause = Duration::ZERO;
+        self.patience.pause = Duration::ZERO;
+        self.patience.longest = Duration::ZERO;
         self
     }
 
@@ -148,37 +262,69 @@ impl Hub {
         self.url(&[], &after)
     }
 
-    /// Sends a request until it gets an answer that can be used, at most
-    /// [`TRIES`] times.
-    async fn get(
+    /// Sends a request until it gets an answer that `read` can use, for as
+    /// long as this hub's [`Patience`] lasts.
+    async fn get<T>(
         &self,
         url: Url,
         range: Option<(u64, u64)>,
         at_most: u64,
-    ) -> Result<Answer, SourceError> {
-        let mut pause = self.pause;
-        for _ in 1..TRIES {
-            match self.once(url.clone(), range, at_most).await {
-                Err(SourceError::NoAnswer(_)) => tokio::time::sleep(pause).await,
-                answered => return answered,
+        read: impl Fn(Answer) -> Result<T, SourceError>,
+    ) -> Result<T, SourceError> {
+        let mut patience = self.patience;
+        loop {
+            let answer = match self.ask(url.clone(), range, ANSWER_WITHIN).await {
+                Ok(answer) if range.is_some() && !is_part(&answer) => Err(another_part().into()),
+                Ok(answer) => Answer::of(answer, at_most).await.map_err(Lost::from),
+                Err(lost) => Err(lost),
+            };
+            match answer.and_then(|answer| read(answer).map_err(Lost::from)) {
+                Ok(read) => return Ok(read),
+                Err(lost) => patience.wait(lost).await?,
             }
-            pause *= 2;
         }
-        self.once(url, range, at_most).await
     }
 
-    async fn once(
+    /// The `len` bytes of a file from byte `start`, as they come, or the whole
+    /// file where a host gives no parts: [`Body::from`] says which. The hub is
+    /// asked for them as [`Self::get`] asks. What is lost after that is for
+    /// the caller to ask for again.
+    pub(super) async fn open(
+        &self,
+        commit: &str,
+        path: &str,
+        start: u64,
+        len: u64,
+    ) -> Result<Body, SourceError> {
+        let url = self.file(commit, path);
+        let range = (start > 0).then_some((start, len));
+        let mut patience = self.patience;
+        loop {
+            match self.ask(url.clone(), range, FILE_WITHIN).await {
+                Ok(answer) => {
+                    let from = if is_part(&answer) { start } else { 0 };
+                    return Ok(Body { answer, from });
+                }
+                Err(lost) => patience.wait(lost).await.map_err(on_a_file)?,
+            }
+        }
+    }
+
+    /// Sends one request, and follows it to the answer. All of the answer has
+    /// to come `within`. An answer to a `range` can still be the whole file.
+    async fn ask(
         &self,
         mut url: Url,
         range: Option<(u64, u64)>,
-        at_most: u64,
-    ) -> Result<Answer, SourceError> {
+        within: Duration,
+    ) -> Result<Response, Lost> {
         for _ in 0..=REDIRECTS_MAX {
             let on_hub = url.origin() == self.hub.origin();
             // An answer that is compressed would not have the range asked for.
             let mut ask = self
                 .client
                 .get(url.clone())
+                .timeout(within)
                 .header(ACCEPT_ENCODING, "identity");
             if let (true, Some(token)) = (on_hub, &self.token) {
                 ask = ask.header(AUTHORIZATION, token.clone());
@@ -187,7 +333,7 @@ impl Hub {
                 let last = start.saturating_add(len).saturating_sub(1);
                 ask = ask.header(RANGE, format!("bytes={start}-{last}"));
             }
-            let answer = ask.send().await.map_err(lost)?;
+            let answer = in_time(ask.send()).await?;
             let status = answer.status();
             if status.is_redirection() {
                 url = self.redirected(&url, answer.headers().get(LOCATION))?;
@@ -197,24 +343,28 @@ impl Hub {
                 // Another host's refusal says nothing of the repository: a
                 // link the hub signed can have expired, and the next try
                 // gets a new one.
-                return Err(if on_hub {
+                let error = if on_hub {
                     refused(&answer)
                 } else {
-                    no_answer(format!("the files' host answered {}", status.as_u16()))
-                });
+                    no_use("the files' host", status)
+                };
+                let wait = asks_to_wait(&answer);
+                return Err(Lost { error, wait });
             }
-            if let Some((start, _)) = range {
+            if let Some((start, _)) = range
+                && status != StatusCode::OK
+            {
                 let from = format!("bytes {start}-");
                 let given = answer.headers().get(CONTENT_RANGE);
-                if status != StatusCode::PARTIAL_CONTENT
+                if !is_part(&answer)
                     || !given.is_some_and(|given| given.as_bytes().starts_with(from.as_bytes()))
                 {
-                    return Err(no_answer("not the part of the file that was asked for"));
+                    return Err(another_part().into());
                 }
             }
-            return Answer::of(answer, at_most).await;
+            return Ok(answer);
         }
-        Err(no_answer("too many redirects"))
+        Err(no_answer("too many redirects").into())
     }
 
     /// Where an answer from `from` sends Tenir on to.
@@ -233,13 +383,15 @@ impl Hub {
         &self,
         url: Url,
     ) -> Result<(T, Option<String>), SourceError> {
-        let answer = match self.get(url, None, LIST_BYTES_MAX).await {
-            Err(SourceError::TooLarge) => return Err(no_answer("the answer is too long")),
-            answer => answer?,
+        let read = |answer: Answer| {
+            serde_json::from_slice(&answer.body)
+                .map(|value| (value, answer.next))
+                .map_err(|_| no_answer("the answer is not the JSON it should be"))
         };
-        let value = serde_json::from_slice(&answer.body)
-            .map_err(|_| no_answer("the answer is not the JSON it should be"))?;
-        Ok((value, answer.next))
+        match self.get(url, None, LIST_BYTES_MAX, read).await {
+            Err(SourceError::TooLarge) => Err(no_answer("the answer is too long")),
+            answer => answer,
+        }
     }
 }
 
@@ -276,18 +428,88 @@ impl Answer {
     }
 }
 
+/// The content of a file, as it comes.
+pub(super) struct Body {
+    answer: Response,
+    /// The byte of the file that it starts at.
+    pub from: u64,
+}
+
+impl Body {
+    /// How many bytes the answer says that it has.
+    pub(super) fn len(&self) -> Option<u64> {
+        self.answer.content_length()
+    }
+
+    /// Adds the next bytes to `to`. It is false at the end.
+    pub(super) async fn next(&mut self, to: &mut Vec<u8>) -> Result<bool, SourceError> {
+        let chunk = in_time(self.answer.chunk()).await?;
+        if let Some(chunk) = &chunk {
+            to.extend_from_slice(chunk);
+        }
+        Ok(chunk.is_some())
+    }
+}
+
+/// What the network gives within [`ANSWER_WITHIN`].
+async fn in_time<T>(
+    asked: impl Future<Output = Result<T, reqwest::Error>>,
+) -> Result<T, SourceError> {
+    match tokio::time::timeout(ANSWER_WITHIN, asked).await {
+        Ok(answer) => answer.map_err(lost),
+        Err(_) => Err(no_answer(LATE)),
+    }
+}
+
+const LATE: &str = "no answer in time";
+
 fn no_answer(why: impl Into<String>) -> SourceError {
     SourceError::NoAnswer(why.into())
+}
+
+/// Whether an answer is a part of a file, and not the whole one.
+fn is_part(answer: &Response) -> bool {
+    answer.status() == StatusCode::PARTIAL_CONTENT
+}
+
+fn another_part() -> SourceError {
+    no_answer("not the part of the file that was asked for")
 }
 
 /// A request that failed on its way. The error's address is left out: a
 /// link to a file is signed, and whoever has it can read the file.
 fn lost(e: reqwest::Error) -> SourceError {
     no_answer(if e.is_timeout() {
-        "no answer in time".to_owned()
+        LATE.to_owned()
     } else {
         e.without_url().to_string()
     })
+}
+
+/// An answer that says nothing of the file or the repository.
+fn no_use(who: &str, status: StatusCode) -> SourceError {
+    let said = format!("{who} answered {}", status.as_u16());
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        SourceError::SlowDown(said)
+    } else {
+        SourceError::NoAnswer(said)
+    }
+}
+
+/// How long an answer asks to wait: in `Retry-After`, or as the hub says it
+/// when it was asked too often, such as `RateLimit: "resolvers";r=0;t=127`.
+fn asks_to_wait(answer: &Response) -> Option<Duration> {
+    let header = |name: &str| answer.headers().get(name)?.to_str().ok();
+    let seconds = |text: &str| text.trim().parse::<u32>().ok();
+    let limit = || {
+        let limit = (answer.status() == StatusCode::TOO_MANY_REQUESTS)
+            .then(|| header("ratelimit"))
+            .flatten()?;
+        let resets = limit.split([';', ',']).map(str::trim);
+        resets.filter_map(|p| seconds(p.strip_prefix("t=")?)).max()
+    };
+    let wait = header("retry-after").and_then(seconds).or_else(limit)?;
+    Some(Duration::from_secs(wait.into()))
 }
 
 /// What the hub's refusal means. It names the reason in a header. For a
@@ -310,7 +532,7 @@ fn refused(answer: &Response) -> SourceError {
             SourceError::CredentialRefused
         }
         (401 | 403 | 404, _) => SourceError::NoRepository,
-        (status, _) => no_answer(format!("the hub answered {status}")),
+        _ => no_use("the hub", answer.status()),
     }
 }
 
@@ -410,9 +632,26 @@ impl Source for Hub {
         Err(SourceError::TooManyFiles)
     }
 
-    async fn read(&self, commit: &str, path: &str, at_most: u64) -> Result<Vec<u8>, SourceError> {
-        let answer = self.get(self.file(commit, path), None, at_most).await;
-        Ok(answer.map_err(on_a_file)?.body)
+    async fn read(&self, commit: &str, file: &File, at_most: u64) -> Result<Vec<u8>, SourceError> {
+        if file.size > at_most {
+            return Err(SourceError::TooLarge);
+        }
+        let other = || no_answer("another content than the hub lists for the file");
+        let read = |answer: Answer| {
+            if is_whole(file, &answer.body) {
+                Ok(answer.body)
+            } else {
+                Err(other())
+            }
+        };
+        match self
+            .get(self.file(commit, &file.path), None, at_most, read)
+            .await
+        {
+            // It is listed as smaller.
+            Err(SourceError::TooLarge) => Err(other()),
+            answer => answer.map_err(on_a_file),
+        }
     }
 
     async fn range(
@@ -422,20 +661,22 @@ impl Source for Hub {
         start: u64,
         len: u64,
     ) -> Result<Vec<u8>, SourceError> {
-        let answer = self
-            .get(self.file(commit, path), Some((start, len)), len)
+        let read = |answer: Answer| {
+            if answer.body.len() as u64 == len {
+                Ok(answer.body)
+            } else {
+                Err(no_answer("less of the file than was asked for"))
+            }
+        };
+        self.get(self.file(commit, path), Some((start, len)), len, read)
             .await
-            .map_err(on_a_file)?;
-        if answer.body.len() as u64 == len {
-            Ok(answer.body)
-        } else {
-            Err(no_answer("less of the file than was asked for"))
-        }
+            .map_err(on_a_file)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::source::hex;
     use super::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use wiremock::matchers::{header, method, path, query_param};
@@ -463,6 +704,18 @@ mod tests {
         got.iter()
             .map(|r| r.headers.contains_key("authorization"))
             .collect()
+    }
+
+    /// `config.json` as the hub lists it with this content.
+    fn config(content: &[u8]) -> File {
+        let mut blob = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+        blob.update(format!("blob {}\0", content.len()).as_bytes());
+        blob.update(content);
+        File {
+            path: "config.json".into(),
+            size: content.len() as u64,
+            hash: format!("git:{}", hex(blob.finish().as_ref())),
+        }
     }
 
     fn resolve(file: &str) -> String {
@@ -613,7 +866,7 @@ mod tests {
         )
         .await;
         let source = at(&server, Some(TOKEN));
-        let e = source.read(COMMIT, "config.json", 9).await.unwrap_err();
+        let e = source.read(COMMIT, &config(b"{}"), 9).await.unwrap_err();
         assert!(matches!(e, SourceError::NoAnswer(_)), "{e:?}");
         let said = format!("{e} {e:?} {source:?}");
         assert!(!said.contains(TOKEN) && !said.contains("signed"), "{said}");
@@ -666,7 +919,7 @@ mod tests {
         let server = MockServer::start().await;
         serves(&server, &resolve("config.json"), ResponseTemplate::new(403)).await;
         let read = at(&server, Some(TOKEN))
-            .read(COMMIT, "config.json", 9)
+            .read(COMMIT, &config(b"{}"), 9)
             .await;
         assert_eq!(read, Err(SourceError::Gated));
     }
@@ -686,7 +939,7 @@ mod tests {
         )
         .await;
         let hub = at(&server, None);
-        assert_eq!(hub.read(COMMIT, "config.json", 9).await.unwrap(), b"{}");
+        assert_eq!(hub.read(COMMIT, &config(b"{}"), 9).await.unwrap(), b"{}");
         assert_eq!(tokens(&server).await.len(), 3);
 
         let busy = MockServer::start().await;
@@ -695,8 +948,45 @@ mod tests {
             .mount(&busy)
             .await;
         let e = at(&busy, None).commit("main").await.unwrap_err();
-        assert_eq!(e, no_answer("the hub answered 429"));
+        assert_eq!(e, SourceError::SlowDown("the hub answered 429".into()));
         assert_eq!(tokens(&busy).await.len(), TRIES as usize);
+    }
+
+    /// Such as a page of a proxy, with status 200.
+    #[tokio::test]
+    async fn another_content_than_the_hub_lists_is_asked_for_again() {
+        let listed = config(b"{}");
+        for wrong in ["<html>busy</html>", "[]", ""] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(wrong))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            serves(
+                &server,
+                &resolve("config.json"),
+                ResponseTemplate::new(200).set_body_string("{}"),
+            )
+            .await;
+            let hub = at(&server, None);
+            assert_eq!(
+                hub.read(COMMIT, &listed, 99).await.unwrap(),
+                b"{}",
+                "{wrong}"
+            );
+            assert_eq!(tokens(&server).await.len(), 2, "{wrong}");
+        }
+        let server = MockServer::start().await;
+        serves(
+            &server,
+            &resolve("config.json"),
+            ResponseTemplate::new(200).set_body_string("[]"),
+        )
+        .await;
+        let read = at(&server, None).read(COMMIT, &listed, 99).await;
+        assert!(matches!(read, Err(SourceError::NoAnswer(_))), "{read:?}");
+        assert_eq!(tokens(&server).await.len(), TRIES as usize);
     }
 
     #[tokio::test]
@@ -709,11 +999,12 @@ mod tests {
         )
         .await;
         let hub = at(&server, None);
+        let listed = config(b"ten bytes.");
         assert_eq!(
-            hub.read(COMMIT, "config.json", 9).await,
+            hub.read(COMMIT, &listed, 9).await,
             Err(SourceError::TooLarge)
         );
-        assert_eq!(hub.read(COMMIT, "config.json", 10).await.unwrap().len(), 10);
+        assert_eq!(hub.read(COMMIT, &listed, 10).await.unwrap().len(), 10);
         // The whole file is no answer to a request for a part of it.
         let e = hub.range(COMMIT, "config.json", 0, 10).await.unwrap_err();
         assert_eq!(e, no_answer("not the part of the file that was asked for"));
@@ -737,9 +1028,11 @@ mod tests {
             sent
         });
         let hub = Hub::new(NAME, None).unwrap().at(&address);
-        let read = hub.read(COMMIT, "config.json", 100);
+        let listed = config(b"{}");
+        let read = hub.read(COMMIT, &listed, 100);
         let read = tokio::time::timeout(std::time::Duration::from_secs(20), read);
-        assert_eq!(read.await.unwrap(), Err(SourceError::TooLarge));
+        let other = no_answer("another content than the hub lists for the file");
+        assert_eq!(read.await.unwrap(), Err(other));
         // Tenir hung up.
         assert!(endless.await.unwrap() > 0);
     }
