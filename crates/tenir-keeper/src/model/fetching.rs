@@ -8,7 +8,7 @@
 //! keeper that starts again goes on where the last one was. One thing is not
 //! on the cluster: a pod that someone deleted by force may still run on a
 //! node that does not answer, and only this keeper's memory has its node
-//! ([`Placing::still_on`]).
+//! (`Placing::still_on`).
 //!
 //! The contract of the Job is on `tenir_packs::render::model_fetch::fetch_job`.
 //! Of it, this keeps:
