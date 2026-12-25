@@ -81,8 +81,8 @@ const ENFORCING: [(&str, &str, &str); 6] = [
     (
         "azure-npm",
         "Azure Network Policy Manager",
-        "Microsoft, AKS network policies: one of its \"network policy engines for enforcing \
-         network policies\"",
+        "Microsoft, Azure Kubernetes Service, network policies: one of its \"network policy \
+         engines for enforcing network policies\"",
     ),
 ];
 /// kind's own plugin, and the day of the first of its images that enforces
