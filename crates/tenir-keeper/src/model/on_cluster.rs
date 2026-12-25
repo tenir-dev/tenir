@@ -1,29 +1,33 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! What the keeper sees of models on the cluster, and the one thing that it
-//! starts there: the Job that fetches a model's files
-//! (`tenir_packs::render::model_fetch`).
+//! What the keeper sees of models on the cluster, and what it starts there: the
+//! Job that fetches a model's files (`tenir_packs::render::model_fetch`), and
+//! the Jobs that prove a version (`tenir_packs::render::model_proof`).
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 use k8s_openapi::api::batch::v1::Job;
-use k8s_openapi::api::core::v1::{Event, Node, PersistentVolumeClaim, Pod};
+use k8s_openapi::api::core::v1::{ConfigMap, Event, Node, PersistentVolumeClaim, Pod};
 use kube::api::{ApiResource, GroupVersionKind, ListParams, LogParams};
 use serde_json::Value;
 use tenir_cluster::{Reader, Writer};
 use tenir_packs::render::model::SERVER_POD_LABEL;
 use tenir_packs::render::model_door::{self, models_namespace, router_of};
 use tenir_packs::render::model_fetch::FETCH_JOB_LABEL;
+use tenir_packs::render::model_proof::PROOF_JOB_LABEL;
 use tenir_record::Name;
+use tenir_record::values::Timestamp;
 
 use super::server::{ended, is_ready, unplaced};
 use crate::checks::waits::Seen;
 
 pub type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
-/// The fetches in the namespace of a team's models.
+/// The fetches in the namespace of a team's models, or the proofs there.
 #[derive(Debug, Clone, Default)]
 pub struct Fetches {
     pub jobs: Vec<Job>,
@@ -74,17 +78,54 @@ impl Shown {
 pub trait OnCluster: Send + Sync {
     /// The fetches of `team`'s models.
     fn fetches<'a>(&'a self, team: &'a Name) -> Answer<'a, Fetches>;
-    /// The last lines of the log of a fetch's pod.
+    /// The last lines of the log of a fetch's pod, or of a proof's.
     fn log<'a>(&'a self, team: &'a Name, pod: &'a str) -> Answer<'a, String>;
-    /// Creates a fetch's Job.
+    /// Creates a fetch's Job, or a proof's.
     fn start<'a>(&'a self, team: &'a Name, job: &'a Job) -> Answer<'a, ()>;
-    /// Deletes a fetch's Job with its pods.
+    /// Deletes such a Job with its pods.
     fn delete<'a>(&'a self, team: &'a Name, job: &'a str) -> Answer<'a, ()>;
     /// Whether a node answers: nothing for one that is no longer there.
     fn node_answers<'a>(&'a self, node: &'a str) -> Answer<'a, Option<bool>>;
     /// The server of the version that is called `name` there, which has to
     /// have `copies`.
     fn server<'a>(&'a self, team: &'a Name, name: &'a str, copies: u32) -> Answer<'a, Server>;
+    /// The proofs of `team`'s models.
+    fn proofs<'a>(&'a self, _team: &'a Name) -> Answer<'a, Fetches> {
+        Box::pin(async { Ok(Fetches::default()) })
+    }
+    /// The pods of the server of the version that is called `name` there, and
+    /// of its router.
+    fn pods_of<'a>(&'a self, _team: &'a Name, _name: &'a str) -> Answer<'a, Vec<Pod>> {
+        Box::pin(async { Err("nobody can see them".to_owned()) })
+    }
+    /// What [`Self::keep`] wrote down last of the proofs of `team`'s models.
+    fn kept<'a>(&'a self, _team: &'a Name) -> Answer<'a, BTreeMap<String, String>> {
+        Box::pin(async { Ok(BTreeMap::new()) })
+    }
+    /// Writes down what the keeper read of the proofs of `team`'s models, where
+    /// it outlives their Jobs and pods.
+    fn keep<'a>(
+        &'a self,
+        _team: &'a Name,
+        _proofs: &'a BTreeMap<String, String>,
+    ) -> Answer<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    /// The certificate of the authority that signs the door's, in PEM. Nothing
+    /// while it is not there.
+    fn door_ca(&self) -> Answer<'_, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// What the Prometheus at `address` answers to `query` for the time `at`.
+    /// Nothing when it has no such number.
+    fn number<'a>(
+        &'a self,
+        _address: &'a str,
+        _query: &'a str,
+        _at: Timestamp,
+    ) -> Answer<'a, Option<f64>> {
+        Box::pin(async { Err("nobody can ask it".to_owned()) })
+    }
 }
 
 /// The API server. The keeper reads with its own account, and writes only
@@ -94,8 +135,23 @@ pub struct Cluster {
     pub writer: Writer,
 }
 
+/// The key of the door's certificate in its ConfigMap.
+const CA_KEY: &str = "ca.crt";
+
+/// Where the keeper runs, and may write ConfigMaps.
+const OWN_NAMESPACE: &str = "tenir-system";
+
+/// The ConfigMap there with what it read of a team's proofs.
+fn proofs_of(team: &Name) -> String {
+    format!("tenir-model-proofs-{team}")
+}
+
+/// How long Prometheus may take for one number.
+const NUMBER_WITHIN: Duration = Duration::from_secs(5);
+
 /// How much of a fetch's log is read: it says how far it is every ten
-/// seconds, and why it failed at the end.
+/// seconds, and why it failed at the end. The result of a proof is the last
+/// line of its log.
 const LINES: i64 = 20;
 
 /// How much of the log of a server that ended is read. The reason comes before
@@ -117,11 +173,18 @@ pub(super) fn label<'a>(pod: &'a Pod, key: &str) -> Option<&'a str> {
     labels.get(key).map(String::as_str)
 }
 
-impl OnCluster for Cluster {
-    fn fetches<'a>(&'a self, team: &'a Name) -> Answer<'a, Fetches> {
+/// The pods of the version called `name` and of its router.
+fn of_version(name: &str) -> ListParams {
+    let router = router_of(name);
+    ListParams::default().labels(&format!("{POD_NAME_LABEL} in ({name},{router})"))
+}
+
+impl Cluster {
+    /// The Jobs with this label in the namespace of a team's models.
+    fn jobs<'a>(&'a self, team: &'a Name, label: (&'a str, &'a str)) -> Answer<'a, Fetches> {
         Box::pin(async move {
             let namespace = models_namespace(team);
-            let (key, value) = FETCH_JOB_LABEL;
+            let (key, value) = label;
             let of_fetches = ListParams::default().labels(&format!("{key}={value}"));
             let jobs = self.reader.list_in::<Job>(&namespace, &of_fetches).await;
             let jobs = jobs.map_err(|e| e.to_string())?.items;
@@ -143,6 +206,89 @@ impl OnCluster for Cluster {
                 there.events = events.map(|l| l.items).unwrap_or_default();
             }
             Ok(Fetches { jobs, there })
+        })
+    }
+}
+
+/// The number in Prometheus' answer to a query that adds up to one series.
+fn number_in(answer: &Value) -> Result<Option<f64>, String> {
+    if answer["status"] != "success" {
+        let why = answer["error"].as_str().unwrap_or("it says no reason");
+        return Err(format!("it did not take the question: {why}"));
+    }
+    let number = answer["data"]["result"][0]["value"][1].as_str();
+    let number = number.and_then(|n| n.parse::<f64>().ok());
+    // Nothing divided by nothing is no number.
+    Ok(number.filter(|n| n.is_finite()))
+}
+
+impl OnCluster for Cluster {
+    fn fetches<'a>(&'a self, team: &'a Name) -> Answer<'a, Fetches> {
+        self.jobs(team, FETCH_JOB_LABEL)
+    }
+
+    fn proofs<'a>(&'a self, team: &'a Name) -> Answer<'a, Fetches> {
+        self.jobs(team, PROOF_JOB_LABEL)
+    }
+
+    fn pods_of<'a>(&'a self, team: &'a Name, name: &'a str) -> Answer<'a, Vec<Pod>> {
+        Box::pin(async move {
+            let namespace = models_namespace(team);
+            let of = of_version(name);
+            let pods = self.reader.list_in::<Pod>(&namespace, &of);
+            Ok(pods.await.map_err(|e| e.to_string())?.items)
+        })
+    }
+
+    fn kept<'a>(&'a self, team: &'a Name) -> Answer<'a, BTreeMap<String, String>> {
+        Box::pin(async move {
+            let name = proofs_of(team);
+            let found = self.reader.get_in::<ConfigMap>(OWN_NAMESPACE, &name).await;
+            let data = found.map_err(|e| e.to_string())?.and_then(|c| c.data);
+            Ok(data.unwrap_or_default())
+        })
+    }
+
+    fn keep<'a>(&'a self, team: &'a Name, proofs: &'a BTreeMap<String, String>) -> Answer<'a, ()> {
+        Box::pin(async move {
+            let name = proofs_of(team);
+            let written = self.writer.write_config_map(OWN_NAMESPACE, &name, proofs);
+            written.await.map_err(|e| e.to_string())
+        })
+    }
+
+    fn door_ca(&self) -> Answer<'_, Option<String>> {
+        Box::pin(async move {
+            let (namespace, name) = (model_door::NAMESPACE, model_door::CA_CONFIG_MAP);
+            let found = self.reader.get_in::<ConfigMap>(namespace, name).await;
+            let data = found.map_err(|e| e.to_string())?.and_then(|c| c.data);
+            Ok(data.and_then(|mut data| data.remove(CA_KEY)))
+        })
+    }
+
+    fn number<'a>(
+        &'a self,
+        address: &'a str,
+        query: &'a str,
+        at: Timestamp,
+    ) -> Answer<'a, Option<f64>> {
+        Box::pin(async move {
+            tenir_cluster::tls();
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(NUMBER_WITHIN)
+                .build()
+                .map_err(|e| e.without_url().to_string())?;
+            let at = at.to_string();
+            let url = reqwest::Url::parse_with_params(
+                &format!("{address}/api/v1/query"),
+                [("query", query), ("time", &at)],
+            );
+            let answer = client.get(url.map_err(|e| e.to_string())?).send().await;
+            let answer = answer.map_err(|e| e.without_url().to_string())?;
+            let answer = answer.json::<Value>().await;
+            number_in(&answer.map_err(|e| e.without_url().to_string())?)
         })
     }
 
@@ -206,8 +352,7 @@ impl OnCluster for Cluster {
                 conditions.unwrap_or_default()
             });
             let router = router_of(name);
-            let both = format!("{POD_NAME_LABEL} in ({name},{router})");
-            let both = ListParams::default().labels(&both);
+            let both = of_version(name);
             let pods = match self.reader.list_in::<Pod>(&namespace, &both).await {
                 Ok(pods) => pods.items,
                 Err(why) if why.refused() => return Ok(Server::Refused(why.to_string())),
@@ -281,5 +426,25 @@ impl OnCluster for Cluster {
             }
             Ok(Server::Starting(Box::new(shown)))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// The answers are as Prometheus v3.17.0 writes them (web/api/v1/api.go).
+    #[test]
+    fn a_number_is_read_from_prometheus() {
+        let vector = |result: Value| json!({ "status": "success", "data": { "resultType": "vector", "result": result } });
+        let one = |n: &str| vector(json!([{ "metric": {}, "value": [1_798_100_000.5, n] }]));
+        assert_eq!(number_in(&one("0.41")), Ok(Some(0.41)));
+        assert_eq!(number_in(&one("NaN")), Ok(None));
+        assert_eq!(number_in(&vector(json!([]))), Ok(None));
+        let refused = json!({ "status": "error", "errorType": "bad_data", "error": "parse error" });
+        let why = "it did not take the question: parse error";
+        assert_eq!(number_in(&refused), Err(why.to_owned()));
     }
 }

@@ -1,0 +1,13 @@
+---
+source: crates/tenir-keeper/tests/prove_model.rs
+expression: "steady(&said.join(\"\\n\\n\"))"
+---
+placed on lab: it misses what it promises. What went wrong: chat: 91% within its times at its lowest load, 99% promised. Tenir takes its server down and asks its team in #1
+
+retry: Start its server and prove it again, with the same promise. It takes 1 `nvidia-h100-80gb` again for as long as that takes, and most likely ends the same way.
+
+leave: Leave its server stopped. Nobody can call the model. Its file stays accepted, and what was fetched of it stays.
+
+placed on lab: its server is stopped, and holds no GPU, though 1 `nvidia-h100-80gb` still counts in the share of growth, so that it can come back. answers misses what it promises, so nobody may call it: chat: 91% within its times at its lowest load, 99% promised. That was at 3.7 a minute, reckoned as 1 in flight at most: 100 sent, 100 answered, 91 within its times (91%); first token after 205.5, 207.9 and 239 ms, each next after 21.7, 21.8 and 22.1 ms, at p50, p90 and p99; 99% promised. growth chooses how it goes on. It changes the promise of a class or the shape of its calls in `workloads/growth/answers/workload.yaml`, or it asks ops for a larger GPU than `nvidia-h100-80gb`, and names that one in `allocation.gpus` instead. Either way Tenir proves the model again by itself. Or it removes `workloads/growth/answers/`, and Tenir takes the model off. Or growth answers with `tenir decide proof-growth-answers-6e814d75-1 retry`, which tries it again as it is, or `tenir decide proof-growth-answers-6e814d75-1 leave`
+
+it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and Tenir keeps it. By its proof, growth/answers@6e814d75 keeps what growth/answers promises to the class chat, alone at its lowest load

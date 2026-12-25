@@ -18,7 +18,7 @@ workloads:
 openedAt: "2026-11-21T06:00:00Z"
 steps:
 - id: chat
-  summary: "chat: keeps its promise up to 3.7 a minute, 1 in flight at most"
+  summary: "chat: keeps its promise up to 3.7 a minute, reckoned as 1 in flight at most"
   startedAt: "2026-11-21T06:00:00Z"
   finishedAt: "2026-11-21T06:40:53Z"
   result: passed
@@ -26,11 +26,11 @@ steps:
   - name: stage 1
     result: passed
     at: "2026-11-21T06:40:53Z"
-    evidence: "3.7 a minute, 1 in flight at most: 100 sent, 100 answered, 99 within its times (99%); first token after 205.5, 207.9 and 239 ms, each next after 21.7, 21.8 and 22.1 ms, at p50, p90 and p99; 99% promised"
+    evidence: "3.7 a minute, reckoned as 1 in flight at most: 100 sent, 100 answered, 99 within its times (99%); first token after 205.5, 207.9 and 239 ms, each next after 21.7, 21.8 and 22.1 ms, at p50, p90 and p99; 99% promised"
   - name: stage 2
     result: passed
     at: "2026-11-21T06:40:53Z"
-    evidence: "7.5 a minute, 2 in flight at most: 100 sent, 100 answered, 95 within its times (95%); first token after 204.6, 207.4 and 1204.6 ms, each next after 21.7, 21.8 and 21.8 ms, at p50, p90 and p99; 99% promised: more than it bears"
+    evidence: "7.5 a minute, reckoned as 2 in flight at most: 100 sent, 100 answered, 95 within its times (95%); first token after 204.6, 207.4 and 1204.6 ms, each next after 21.7, 21.8 and 21.8 ms, at p50, p90 and p99; 99% promised: more than it bears"
   - name: raw-reports
     result: passed
     at: "2026-11-21T06:40:53Z"
@@ -48,7 +48,7 @@ steps:
   - name: stage 1
     result: passed
     at: "2026-11-21T07:25:08Z"
-    evidence: "2.3 a minute, 1 in flight at most: 100 sent, 100 answered; first token after 220.6, 235.8 and 263.9 ms, each next after 21.7, 21.8 and 22 ms, at p50, p90 and p99"
+    evidence: "2.3 a minute, reckoned as 1 in flight at most: 100 sent, 100 answered; first token after 220.6, 235.8 and 263.9 ms, each next after 21.7, 21.8 and 22 ms, at p50, p90 and p99"
   - name: raw-reports
     result: passed
     at: "2026-11-21T07:25:08Z"
@@ -66,11 +66,11 @@ steps:
   - name: chat
     result: passed
     at: "2026-11-21T08:09:23Z"
-    evidence: "3.7 a minute, 1 in flight at most: 162 sent, 162 answered, 162 within its times (100%); first token after 205, 207.8 and 216.3 ms, each next after 21.7, 21.8 and 21.9 ms, at p50, p90 and p99; 99% promised"
+    evidence: "3.7 a minute, reckoned as 1 in flight at most: 162 sent, 162 answered, 162 within its times (100%); first token after 205, 207.8 and 216.3 ms, each next after 21.7, 21.8 and 21.9 ms, at p50, p90 and p99; 99% promised"
   - name: batch
     result: passed
     at: "2026-11-21T08:09:23Z"
-    evidence: "2.3 a minute, 1 in flight at most: 100 sent, 100 answered; first token after 222, 234.7 and 279.1 ms, each next after 21.7, 21.8 and 22 ms, at p50, p90 and p99"
+    evidence: "2.3 a minute, reckoned as 1 in flight at most: 100 sent, 100 answered; first token after 222, 234.7 and 279.1 ms, each next after 21.7, 21.8 and 22 ms, at p50, p90 and p99"
   - name: raw-reports
     result: passed
     at: "2026-11-21T08:09:23Z"

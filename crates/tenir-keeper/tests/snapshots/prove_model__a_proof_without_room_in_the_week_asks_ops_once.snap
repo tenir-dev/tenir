@@ -1,0 +1,13 @@
+---
+source: crates/tenir-keeper/tests/prove_model.rs
+expression: "steady(&said.join(\"\\n\\n\"))"
+---
+placed on lab: its server is ready, and Tenir asks ops for the GPU time to prove it in #1
+
+placed on lab: its server is ready, and nobody may call it before it is proven. Its proof has waited for GPU time since <time>: the charter gives growth 1 GPU-hour a week for proofs, those of the last seven days took 0, and the next part of this one takes about 1.1. Ops let it go on with `tenir decide proof-hours-growth-answers-6e814d75-1 spend`. That part alone takes more than what a week has, so it has room only once ops raise `allocations.growth.proofs.gpuHoursPerWeek`
+
+The proof of answers has no room in the week's GPU time of growth: the charter gives growth 1 GPU-hour a week for proofs, those of the last seven days took 0, and the next part of this one takes about 1.1. May it run beyond that?
+
+spend: Prove it now, beyond the week's limit. About 1.1 GPU-hours, for all that is left of this proof.
+
+wait: Wait until the week has room. Nobody can call the model until then, and its server holds 1 `nvidia-h100-80gb` meanwhile. That part alone takes more than what a week has, so it has room only once ops raise `allocations.growth.proofs.gpuHoursPerWeek`.

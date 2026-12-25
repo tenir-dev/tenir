@@ -1,0 +1,7 @@
+---
+source: crates/tenir-keeper/tests/prove_model.rs
+expression: "steady(&said.join(\"\\n\\n\"))"
+---
+no longer accepted: Tenir takes it off lab once it knows what its proof took. The cluster does not say so now, and Tenir asks again by itself
+
+no longer accepted: Tenir takes it off lab once its proof has stopped

@@ -187,7 +187,7 @@ const ONE: u64 = 1_000_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Plan {
-    /// What is proven ([`proven`]).
+    /// What is proven ([`proven`]), and what runs it ([`Self::run_by`]).
     pub of: String,
     /// Which proof of the version it is, as in the name of its entry in the
     /// changelog.
@@ -279,30 +279,62 @@ struct Talk {
     turn: u64,
 }
 
+/// Why a proof cannot send the calls of a class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsendable {
+    /// One sentence for a person.
+    pub why: String,
+    /// What makes it one that a proof can send, as in `give it an slo`.
+    pub change: String,
+}
+
+impl From<Unsendable> for String {
+    fn from(unsendable: Unsendable) -> Self {
+        unsendable.why
+    }
+}
+
+impl std::fmt::Display for Unsendable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.why, self.change)
+    }
+}
+
 impl Sending {
-    fn new(name: &Name, shape: &Shape, slo: &Slo) -> Result<Self, String> {
+    fn new(name: &Name, shape: &Shape, slo: &Slo) -> Result<Self, Unsendable> {
         let answer = longest_answer(shape.output, slo);
         let most = STAGE_SECONDS_MOST * MICROS;
         if answer > most {
-            return Err(format!(
-                "an answer of the class {name} takes up to {} and keeps its promise, and a proof sends no class whose answers take more than an hour",
-                hours(answer / MICROS)
-            ));
+            return Err(Unsendable {
+                why: format!(
+                    "an answer of the class {name} takes up to {} and keeps its promise, and a proof sends no class whose answers take more than an hour",
+                    hours(answer / MICROS)
+                ),
+                change: format!("give {name} a shorter `output` or a shorter `tpot`"),
+            });
         }
         let talk = match &shape.conversation {
             None => None,
             Some(Conversation { turns, gap }) => {
                 let turns = u64::from(*turns);
                 if answer.saturating_mul(turns) > most {
-                    return Err(format!(
-                        "a conversation of the class {name} takes up to {} without a pause and keeps its promise, and a proof sends no conversation that takes more than an hour",
-                        hours(answer.saturating_mul(turns) / MICROS)
-                    ));
+                    return Err(Unsendable {
+                        why: format!(
+                            "a conversation of the class {name} takes up to {} without a pause and keeps its promise, and a proof sends no conversation that takes more than an hour",
+                            hours(answer.saturating_mul(turns) / MICROS)
+                        ),
+                        change: format!(
+                            "give {name} fewer `turns`, a shorter `output` or a shorter `tpot`"
+                        ),
+                    });
                 }
                 if turns > REQUESTS_MOST {
-                    return Err(format!(
-                        "a conversation of the class {name} has {turns} turns, and a proof sends none of more than {REQUESTS_MOST}"
-                    ));
+                    return Err(Unsendable {
+                        why: format!(
+                            "a conversation of the class {name} has {turns} turns, and a proof sends none of more than {REQUESTS_MOST}"
+                        ),
+                        change: format!("give {name} fewer `turns`"),
+                    });
                 }
                 let turn = answer.saturating_add(gap.seconds().saturating_mul(MICROS));
                 // A whole conversation fits into a stage, with shorter pauses
@@ -338,18 +370,24 @@ impl Sending {
 
     /// Whether one request, or one whole conversation, fits into the memory of
     /// a process that has `memory` bytes for them.
-    fn fits(&self, name: &Name, memory: u64) -> Result<(), String> {
+    fn fits(&self, name: &Name, memory: u64) -> Result<(), Unsendable> {
         let turns = self.talk.as_ref().map_or(1, |talk| talk.turns);
         let needed = self.memory.saturating_mul(turns);
         if needed <= memory {
             return Ok(());
         }
-        let what = self.talk.as_ref().map_or("request", |_| "conversation");
-        Err(format!(
-            "one {what} of the class {name} takes {} MB of the load generator's memory, and it has {} MB for the class",
-            needed.div_ceil(1_000_000),
-            memory / 1_000_000
-        ))
+        let (what, less) = match self.talk {
+            None => ("request", "a shorter `prompt` or `output`"),
+            Some(_) => ("conversation", "fewer `turns` or a shorter `prompt`"),
+        };
+        Err(Unsendable {
+            why: format!(
+                "one {what} of the class {name} takes {} MB of the load generator's memory, and it has {} MB for the class",
+                needed.div_ceil(1_000_000),
+                memory / 1_000_000
+            ),
+            change: format!("give {name} {less}"),
+        })
     }
 
     /// The most in flight that one process is asked for, in millionths.
@@ -455,14 +493,15 @@ fn placed(model: &PlacedModel, traffic: &Traffic) -> Result<Vec<(Name, TrafficCl
 
 /// The promise by which a class is sent: its own, or for one without any, the
 /// loosest of each time that another class of the model has.
-fn paced(class: &TrafficClass, classes: &[(Name, TrafficClass)]) -> Result<Slo, String> {
+fn paced(class: &TrafficClass, classes: &[(Name, TrafficClass)]) -> Result<Slo, Unsendable> {
     if let Promise::Slo(slo) = &class.promise {
         return Ok(slo.clone());
     }
     let mut promised = classes.iter().filter_map(|(_, c)| c.promise.slo());
-    let first = promised
-        .next()
-        .ok_or("no class of the model promises anything, so a proof has nothing to judge")?;
+    let first = promised.next().ok_or_else(|| Unsendable {
+        why: "no class of the model promises anything, so a proof has nothing to judge".to_owned(),
+        change: "give one an `slo`".to_owned(),
+    })?;
     Ok(promised.fold(first.clone(), |loosest, slo| Slo {
         ttft: std::cmp::max_by_key(loosest.ttft, slo.ttft.clone(), |t| t.micros()),
         tpot: std::cmp::max_by_key(loosest.tpot, slo.tpot.clone(), |t| t.micros()),
@@ -497,6 +536,32 @@ pub fn proven(
     Ok(sha256(what.to_string().as_bytes()))
 }
 
+/// What a Job of [`proven`] proves that a version of the digest `runs_on` runs.
+pub fn run_by(proven: &str, runs_on: &str) -> String {
+    sha256(format!("{proven}\n{runs_on}").as_bytes())
+}
+
+/// Why no proof of a model with `traffic` can ever send its calls, whatever
+/// GPU it has: a class that promises something and that the load generator
+/// cannot send. Nothing for a model that can be proven.
+pub fn unprovable(traffic: &Traffic) -> Option<Unsendable> {
+    let classes = traffic
+        .iter()
+        .map(|(name, class)| (name.clone(), class.clone()));
+    sendable(&classes.collect::<Vec<_>>()).err()
+}
+
+fn sendable(classes: &[(Name, TrafficClass)]) -> Result<(), Unsendable> {
+    let without = left_out_of(classes)?;
+    let sent = |name: &Name| without.iter().all(|left| left.class != *name);
+    let sent: Vec<_> = classes.iter().filter(|(name, _)| sent(name)).collect();
+    for (name, class) in &sent {
+        // Beside the others it has the least memory.
+        Sending::new(name, &class.shape, &paced(class, classes)?)?.fits(name, room(sent.len()))?;
+    }
+    Ok(())
+}
+
 /// The digest of `bytes`, as an image's is written.
 pub fn sha256(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -519,6 +584,18 @@ impl Plan {
             alone: None,
             classes: Vec::new(),
         })
+    }
+
+    /// The same, on what the cluster has of the version, by the digest
+    /// [`runs_on`](super::super::model::runs_on). A result counts only while
+    /// both are what they were, so none is taken for what other images, or a
+    /// server with other CPU and memory, would have done.
+    #[must_use]
+    pub fn run_by(self, runs_on: &str) -> Self {
+        Self {
+            of: run_by(&self.of, runs_on),
+            ..self
+        }
     }
 
     /// What proves one class of a version: its stages, from the lowest.
@@ -714,16 +791,19 @@ pub struct LeftOut {
 
 /// The classes that promise nothing and that a proof does not send.
 pub fn left_out(model: &PlacedModel, traffic: &Traffic) -> Result<Vec<LeftOut>, String> {
-    let classes = placed(model, traffic)?;
+    Ok(left_out_of(&placed(model, traffic)?)?)
+}
+
+fn left_out_of(classes: &[(Name, TrafficClass)]) -> Result<Vec<LeftOut>, Unsendable> {
     let promised = |class: &TrafficClass| class.promise.slo().is_some();
     let mut free = CLASSES_MOST.saturating_sub(classes.iter().filter(|(_, c)| promised(c)).count());
     // What each has when as many as possible are sent at once.
     let memory = room(classes.len().min(CLASSES_MOST));
     let mut left = Vec::new();
     for (name, class) in classes.iter().filter(|(_, c)| !promised(c)) {
-        let sending = Sending::new(name, &class.shape, &paced(class, &classes)?);
+        let sending = Sending::new(name, &class.shape, &paced(class, classes)?);
         let why = match sending.and_then(|sending| sending.fits(name, memory)) {
-            Err(why) => why,
+            Err(unsendable) => unsendable.why,
             Ok(()) if free == 0 => {
                 format!("one load generator has room for {CLASSES_MOST} classes at the same time")
             }

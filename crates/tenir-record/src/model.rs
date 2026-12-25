@@ -173,8 +173,9 @@ pub struct PlacedModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_size: Option<Quantity>,
     /// Whether the server that was being started is taken down again: it did
-    /// not come up, and its team is asked what to do, in a decision about this
-    /// version. The version holds no GPU meanwhile, and its files stay in
+    /// not come up, or its proof did not let its callers in. Its team is asked
+    /// what to do, or ops where Tenir could not measure it, in a decision about
+    /// this version. The version holds no GPU meanwhile, and its files stay in
     /// their volume. Left out while the server may run. Only a model that
     /// answers no caller can be stopped. Tenir writes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
