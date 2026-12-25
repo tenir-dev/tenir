@@ -41,6 +41,8 @@ mod numbers;
 mod parts;
 mod week;
 
+pub(crate) use numbers::address as prometheus;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use k8s_openapi::api::batch::v1::Job;

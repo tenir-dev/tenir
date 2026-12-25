@@ -198,6 +198,22 @@ pub fn of_the_door(team: &str, versions: &[&str], back: Duration) -> String {
     )
 }
 
+/// The door's answers to all callers of `<team>/<model>`, by the routes that
+/// count them, and whether its pods could be read.
+pub fn of_a_model(model: &str, back: Duration) -> String {
+    let routes = ["named", "none", "unknown"].map(|class| format!("{model}/{class}"));
+    let routes = std::iter::once(String::new()).chain(routes).collect();
+    samples(
+        &[UP, ANSWERS],
+        &[
+            ("namespace", one_of(&[model_door::NAMESPACE])),
+            ("pod", Is::Like(format!("{}-.+", model_door::DEPLOYMENT))),
+            ("envoy_route", Is::OneOf(routes)),
+        ],
+        whole_seconds(back),
+    )
+}
+
 /// `names` of the servers of `versions`, and whether they could be read. The
 /// router of a version has its label `version` too.
 pub fn of_servers(namespace: &str, versions: &[&str], names: &[&str], back: Duration) -> String {

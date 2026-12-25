@@ -317,7 +317,7 @@ fn gate(slow: &Arc<Mutex<bool>>) -> Box<GateFn> {
 }
 
 struct World {
-    _dir: TempDir,
+    dir: TempDir,
     bare: PathBuf,
     slow: Arc<Mutex<bool>>,
     keeper: Keeper<LocalHost, GitDir, Applies, Passes>,
@@ -345,7 +345,7 @@ impl World {
             .with_models_on(Arc::new(Quiet));
         keeper.declared.reads = Some(Arc::new(Hub));
         Self {
-            _dir: dir,
+            dir,
             bare,
             slow,
             keeper,
@@ -402,6 +402,14 @@ impl World {
         status
     }
 
+    /// The text of a pull request.
+    fn body(&self, change: &ChangeStatus) -> String {
+        let file = format!("pulls/{}.json", change.change.number);
+        let pull = std::fs::read(self.dir.path().join(file)).unwrap();
+        let pull: serde_json::Value = serde_json::from_slice(&pull).unwrap();
+        pull["body"].as_str().unwrap().to_owned()
+    }
+
     async fn open(&self) -> Vec<ChangeStatus> {
         self.keeper.host.all_open_changes().await.unwrap()
     }
@@ -442,6 +450,14 @@ async fn a_retired_model_leaves_a_note_and_an_old_one_goes() {
 
     let entry = world.platform().await.models[0].clone();
     world.retire().await;
+    world.tick().await;
+    let [change] = &world.open().await[..] else {
+        panic!("one change is open")
+    };
+    let said = format!("- `growth/notes`, retired on {}", day(31).as_str());
+    let body = world.body(change);
+    assert!(body.contains(&said), "{body}");
+    assert!(!body.contains("growth/drafts"), "{body}");
     let platform = world.until(|p| p.models.is_empty()).await;
     let left = RetiredModel {
         team: entry.team.clone(),
@@ -526,4 +542,58 @@ async fn a_model_that_comes_back_takes_its_note_with_it() {
     let platform = world.until(|p| !p.models.is_empty()).await;
     assert_eq!(platform.models[0].name.as_str(), "answers");
     assert_eq!(platform.retired_models, [other]);
+    assert_eq!(platform.former_callers, []);
+}
+
+/// The former callers of a platform, each with the day.
+fn former(platform: &Platform) -> Vec<(String, Date)> {
+    let former = platform.former_callers.iter();
+    former
+        .map(|f| (f.caller.to_string(), f.dropped.clone()))
+        .collect()
+}
+
+/// It comes back with other callers: the one before still reaches the door for
+/// the rest of the note's days, and reads there that it may not call it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_comes_back_without_a_caller_still_tells_it() {
+    let world = World::of(&record(
+        false,
+        vec![note("answers", "pod:drafts-apps/writer", 3)],
+    ));
+    let platform = world.until(|p| !p.models.is_empty()).await;
+    assert!(platform.retired_models.is_empty());
+    let dropped = [("pod:drafts-apps/writer".to_owned(), day(3))];
+    assert_eq!(former(&platform), dropped);
+    let main = world.main().await;
+    let file = |path: &str| String::from_utf8(main.files[path].clone()).unwrap();
+    assert!(file(CALLERS).contains("metadata.name: drafts-apps"));
+    assert!(file(ROUTES).contains("system:serviceaccount:drafts-apps:writer"));
+}
+
+/// A model that goes on serving drops a caller, in a change that its team
+/// alone has to want.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_that_is_dropped_leaves_a_note() {
+    let world = World::of(&record(true, Vec::new()));
+    let main = world.main().await;
+    let path = "workloads/growth/answers/workload.yaml";
+    let text = String::from_utf8(main.files[path].clone()).unwrap();
+    assert!(text.contains("pod:helpdesk/web"), "{text}");
+    let text = text.replace("pod:helpdesk/web", "pod:elsewhere/web");
+    world.commit(
+        "main",
+        &Files::from([(path.to_owned(), Some(text.into_bytes()))]),
+    );
+    let platform = world.until(|p| !p.former_callers.is_empty()).await;
+    assert_eq!(former(&platform), [("pod:helpdesk/web".to_owned(), day(0))]);
+    let callers = platform.models[0].callers.iter().map(ToString::to_string);
+    assert!(
+        callers
+            .collect::<Vec<_>>()
+            .contains(&"pod:elsewhere/web".to_owned())
+    );
+    let main = world.main().await;
+    let callers = String::from_utf8(main.files[CALLERS].clone()).unwrap();
+    assert!(callers.contains("metadata.name: helpdesk"), "{callers}");
 }

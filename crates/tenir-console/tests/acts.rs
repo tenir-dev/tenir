@@ -734,3 +734,31 @@ async fn a_control_that_cannot_act_says_why_and_what_to_do_instead() {
     .await;
     assert!(decoded(&workload.body).contains(r#"<button type="submit">Run now</button>"#));
 }
+
+/// Before a model is retired, the page says what goes with it and who still
+/// calls it, as the command and Slack say it.
+#[tokio::test]
+async fn a_model_is_retired_with_its_card() {
+    let tree = "fixtures/records/trees/models-serving";
+    let keeper = standin::serve_record(runs(), views(), tree).await;
+    let retire = [("kind", "retire"), ("workload", "growth/answers")];
+    let read = |keeper: String| async move {
+        let world = common::world_at(&keeper, false).await;
+        let cookie = sign_in(&world, "alice").await;
+        text(&act(&world, &cookie, &retire).await.body)
+    };
+    let said = read(keeper).await;
+    assert!(!said.contains("its schedule"), "{said}");
+    assert!(
+        said.contains("What goes: version 5e4673b0, which serves on 1 copy; its address"),
+        "{said}"
+    );
+    let nobody = "Who still calls it: nobody can tell now: the cluster has no Prometheus";
+    assert!(said.contains(nobody), "{said}");
+    // The keeper, which has the record, is away.
+    let said = read("http://127.0.0.1:1".to_owned()).await;
+    assert!(
+        said.contains("Nobody can tell now who still calls one"),
+        "{said}"
+    );
+}

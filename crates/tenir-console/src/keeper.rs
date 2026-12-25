@@ -17,7 +17,9 @@ use jiff::Timestamp;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tenir_api::leaving::Leaving;
 use tenir_chat::{Listing, Matter, Request};
+use tenir_record::values::WorkloadRef;
 
 use crate::Secret;
 
@@ -378,6 +380,13 @@ impl Keeper {
                 asked_by: login,
             });
         self.send(request).await
+    }
+
+    /// The card of a model's retirement, with who still calls it. None for
+    /// another workload.
+    pub async fn leaving(&self, workload: &WorkloadRef) -> Result<Vec<String>, KeeperError> {
+        let leaving: Leaving = self.get(&format!("/workloads/{workload}/leaving")).await?;
+        Ok(leaving.card)
     }
 
     /// Where a pull request stands.

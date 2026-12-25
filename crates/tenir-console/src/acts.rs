@@ -26,6 +26,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use tenir_api::leaving;
 use tenir_api::said::{ACCEPT_IT, MERGE_IT_YOURSELF, Said};
 use tenir_chat::{Request, words};
 use tenir_githost::NewChange;
@@ -346,6 +347,7 @@ impl Action {
                         .as_ref()
                         .is_some_and(|w| tenir_api::actions::serves_placed(r, w))
                 };
+                let model = |r: &Snapshot| parsed.as_ref().is_some_and(|w| leaving::is_model(r, w));
                 let agent = |r: &Snapshot| {
                     parsed
                         .as_ref()
@@ -357,7 +359,7 @@ impl Action {
                          placed agent off the platform: once the pull request merges, it stays \
                          placed and keeps serving, and its status says its removal waits."
                     ),
-                    Some(r) if agent(r) => format!(
+                    Some(r) if agent(r) || model(r) => format!(
                         "{workload} is retired once the pull request merges: Tenir takes it off the \
                          platform."
                     ),
@@ -411,6 +413,8 @@ struct Confirm {
     title: String,
     shell: Shell,
     what: String,
+    /// What goes with a model that is retired, and who still calls it.
+    card: Vec<String>,
     fields: Vec<(String, String)>,
     back: String,
 }
@@ -593,6 +597,13 @@ pub async fn act(
         .map(|(k, v)| (k.to_owned(), v.clone()))
         .collect();
         fields.push(("nonce".into(), crate::sessions::random()));
+        let card = match &record {
+            Some(record) => card(&console, &action, record).await,
+            None if matches!(action, Action::Request(Request::Retire { .. })) => {
+                vec![A_MODEL_UNSEEN.to_owned()]
+            }
+            None => Vec::new(),
+        };
         fields.push(("confirmed".into(), "yes".into()));
         return console.views.ok(
             "confirm.html",
@@ -600,6 +611,7 @@ pub async fn act(
                 title: action.heading(),
                 shell: Shell::new(&console, &reader, "act", &looked),
                 what: action.what(record.as_ref()),
+                card,
                 fields,
                 back,
             },
@@ -692,6 +704,22 @@ pub async fn act(
             }
         }
         _ => in_own_name(&console, &reader, &action, back).await,
+    }
+}
+
+/// What stands for the card while the record cannot be read.
+const A_MODEL_UNSEEN: &str = "A model comes off with its server, its address and the volume of its files. Nobody can tell now who still calls one: Tenir's keeper, which reads the numbers, did not answer.";
+
+/// The card of the retirement of a model, and none for anything else.
+async fn card(console: &Console, action: &Action, record: &Snapshot) -> Vec<String> {
+    let Action::Request(Request::Retire { workload }) = action else {
+        return Vec::new();
+    };
+    match WorkloadRef::parse(workload) {
+        Ok(w) if leaving::is_model(record, &w) => {
+            leaving::told(record, &w, console.keeper.leaving(&w).await.ok())
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -954,6 +982,7 @@ async fn in_own_name(
             .await;
         }
     };
+    let change = leaving::on(change, &card(console, action, &record).await);
     let (number, url) = match hands.open(token.expose(), login.as_str(), &change).await {
         Ok(opened) => opened,
         Err(e) => {

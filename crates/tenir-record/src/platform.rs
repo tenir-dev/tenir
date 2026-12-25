@@ -37,9 +37,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::Version;
+use crate::agent::Caller;
 use crate::agent::{KeptDir, UrlPath};
 use crate::charter::WorkloadType;
-use crate::model::{PlacedModel, RetiredModel};
+use crate::model::{FormerCaller, PlacedModel, RetiredModel};
 use crate::name::{Id, Name};
 use crate::parse::{Errors, FieldError, Validate};
 use crate::values::{Date, Duration, ImageRef, Quantity, Timestamp, WorkloadRef};
@@ -83,6 +84,12 @@ pub struct Platform {
     /// change of a model after that.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_models: Vec<RetiredModel>,
+    /// The pods that could call a model and may no more, so that they read at
+    /// the door that they may not and whom to ask, instead of nothing. Tenir
+    /// writes a note as it drops a caller. It stays for 30 days, and goes with
+    /// Tenir's next change of a model after that.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub former_callers: Vec<FormerCaller>,
 }
 
 /// An agent as it was placed: everything of its accepted file that renders.
@@ -875,15 +882,18 @@ impl Platform {
     }
 
     /// Notes each model of `before` that this platform has no more as retired
-    /// on `today`, and drops the notes that are over and those of the models
+    /// on `today`, and each caller that a model has no more as dropped, and
+    /// drops the notes that are over and those of the models and the callers
     /// that came back.
     ///
-    /// `written` are the notes of this same change as it stands in its pull
-    /// request, if it is open. They keep their day, and one that was not over
-    /// then stays: a change that waits for an approval does not become another
-    /// one at midnight. A day that no change of the last 30 days can have is
-    /// not kept.
-    pub fn note_retired(&mut self, before: &Platform, today: &Date, written: &[RetiredModel]) {
+    /// `written` is the platform of this same change as it stands in its pull
+    /// request, if it is open. Its notes keep their day, and one that was not
+    /// over then stays: a change that waits for an approval does not become
+    /// another one at midnight. A day that no change of the last 30 days can
+    /// have is not kept.
+    pub fn note_retired(&mut self, before: &Platform, today: &Date, written: Option<&Platform>) {
+        self.note_former_callers(before, today, written);
+        let written = written.map_or(&[][..], |w| w.retired_models.as_slice());
         let gone = before.models.iter().map(|m| RetiredModel {
             team: m.team.clone(),
             name: m.name.clone(),
@@ -904,6 +914,54 @@ impl Platform {
             .collect();
         notes.sort_by_key(RetiredModel::workload);
         self.retired_models = notes;
+    }
+
+    /// Notes the pods that could call a model by `before`, and by this platform
+    /// may not call the one of that name.
+    fn note_former_callers(&mut self, before: &Platform, today: &Date, written: Option<&Platform>) {
+        let written = written.map_or(&[][..], |w| w.former_callers.as_slice());
+        let note = |team: &Name, name: &Name, caller: &Caller, dropped: &Date| FormerCaller {
+            team: team.clone(),
+            name: name.clone(),
+            caller: caller.clone(),
+            dropped: dropped.clone(),
+        };
+        let dropped = before.models.iter().flat_map(|m| {
+            m.callers.iter().map(|caller| {
+                let new = note(&m.team, &m.name, caller, today);
+                let kept = written.iter().find(|w| w.is_of(&new));
+                kept.filter(|w| w.dropped.as_str() <= today.as_str() && !w.is_over(today))
+                    .cloned()
+                    .unwrap_or(new)
+            })
+        });
+        // Those of a model that was retired, once its name is placed again.
+        let retired = before.retired_models.iter().flat_map(|r| {
+            let of_it = r.callers.iter();
+            of_it.map(|caller| note(&r.team, &r.name, caller, &r.retired))
+        });
+        let of_placed = dropped.chain(retired).filter(|f| {
+            let mut models = self.models.iter();
+            models.any(|m| m.workload() == f.workload())
+        });
+        let mut notes: Vec<FormerCaller> = before
+            .former_callers
+            .iter()
+            .cloned()
+            .chain(of_placed)
+            // No token of the cluster's names a task or an agent.
+            .filter(|f| matches!(f.caller, Caller::Pod { .. }))
+            .filter(|f| !f.is_over(today) || written.contains(f))
+            .filter(|f| !self.calls(f))
+            .collect();
+        notes.sort_by_key(|f| (f.workload(), f.caller.clone()));
+        self.former_callers = notes;
+    }
+
+    /// Whether the caller may call the model of that name.
+    fn calls(&self, former: &FormerCaller) -> bool {
+        let mut models = self.models.iter();
+        models.any(|m| m.workload() == former.workload() && m.callers.contains(&former.caller))
     }
 }
 
@@ -1156,6 +1214,22 @@ impl Validate for Platform {
                 );
             }
             r.validate(&mut errors, &field);
+        }
+        for (i, f) in self.former_callers.iter().enumerate() {
+            let field = format!("formerCallers[{i}].caller");
+            let (caller, workload) = (&f.caller, f.workload());
+            if self.calls(f) {
+                errors.push(
+                    &field,
+                    format!("{caller} may call {workload}: its note goes when it comes back"),
+                );
+            }
+            if self.former_callers[..i].iter().any(|o| o.is_of(f)) {
+                errors.push(
+                    &field,
+                    format!("{caller} appears more than once for {workload}"),
+                );
+            }
         }
         errors.into_vec()
     }

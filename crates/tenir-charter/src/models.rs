@@ -43,6 +43,7 @@ pub fn refusals(head: &Snapshot) -> Vec<RecordError> {
         [
             ("models", platform.models.is_empty()),
             ("retiredModels", platform.retired_models.is_empty()),
+            ("formerCallers", platform.former_callers.is_empty()),
         ]
         .into_iter()
         .filter(|(_, none)| !none)

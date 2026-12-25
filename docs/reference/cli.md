@@ -115,7 +115,7 @@ export TENIR_RECORD_REPOSITORY=acme/record
 
 ## Through the keeper
 
-`run`, `runs` and `status` talk to the keeper's HTTP endpoints, which listen on port 8080 inside the cluster. After `tenir onboard`, each command opens its own port-forward to the keeper's Service, through the context's kube context and your kubeconfig, as `kubectl port-forward` does, for as long as it runs. Otherwise, reach them with a port-forward, and leave it running while you use the commands:
+`run`, `runs` and `status` talk to the keeper's HTTP endpoints, and `retire` does for a model, to say who still calls it. The endpoints listen on port 8080 inside the cluster. After `tenir onboard`, each command opens its own port-forward to the keeper's Service, through the context's kube context and your kubeconfig, as `kubectl port-forward` does, for as long as it runs. Otherwise, reach them with a port-forward, and leave it running while you use the commands:
 
 ```bash
 kubectl --context kind-lab -n tenir-system port-forward svc/tenir-keeper 8080:8080
@@ -127,7 +127,7 @@ They share one flag:
 | --- | --- |
 | `--keeper <KEEPER>` | The keeper's address, through a port-forward. Env: `TENIR_KEEPER`. Default: the keeper that `tenir onboard` keeps beside the sign-in, reached through a port-forward of its own, else `http://127.0.0.1:8080`. Until onboarding has installed Tenir, its context has no keeper, and the commands say so in one line. |
 
-The keeper does not sign people in yet. Whoever may port-forward to it may use these three commands, so who may do that is decided by who may port-forward into `tenir-system`.
+The keeper does not sign people in yet. Whoever may port-forward to it may use these commands, so who may do that is decided by who may port-forward into `tenir-system`.
 
 ---
 
@@ -703,9 +703,12 @@ For an agent that serves its callers, it opens the same pull request, and nothin
 
 An agent still tried before it serves comes off as a task does: once its files are gone, Tenir opens a pull request of its own that takes its entry off, which the gate allows. An agent accepted and not placed has nothing placed to take off.
 
+For a model, it says first what goes, what comes back and who still calls it, and the pull request's description says the same. The keeper counts the calls of the last 24 hours from Prometheus. Its numbers know a model's calls and not which caller made them, so the callers that may call it are named beside the count. Where no Prometheus is there, or the keeper does not answer, it says that nobody can tell.
+
 | Argument or flag | Meaning |
 | --- | --- |
 | `<WORKLOAD>` | The workload, as `<team>/<name>`. |
+| `--keeper <KEEPER>` | For who still calls a model. See [Through the keeper](#through-the-keeper). |
 | `--as`, `--repo`, `--api`, `--token`, `--local` | See [Acting in your name](#acting-in-your-name). |
 
 Who may use it: a member of the workload's team.
@@ -714,6 +717,17 @@ Who may use it: a member of the workload's team.
 $ tenir retire growth/notes-agent
 growth/notes-agent is not retired yet. To retire it, merge #45: https://github.com/acme/record/pull/45
 Until then it stays as it is. Merge #45 yourself once the gate has passed.
+```
+
+```console
+$ tenir retire growth/answers
+What goes: version 5e4673b0, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the volume of 160Gi with its files.
+What comes back: 1 × nvidia-h100-80gb, to growth's share.
+Who still calls it: 12,480 calls in the last 24 hours, the last one at 14:05 UTC on 2026-12-25. The numbers do not say whose they were. These may call it: support/triage, pod:helpdesk/web.
+What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.
+
+growth/answers is not retired yet. To retire it, merge #46: https://github.com/acme/record/pull/46
+Until then it stays as it is. Merge #46 yourself once the gate has passed.
 ```
 
 ## `tenir login`

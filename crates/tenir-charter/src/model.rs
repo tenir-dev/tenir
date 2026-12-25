@@ -56,14 +56,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use tenir_record::agent::Caller;
 use tenir_record::charter::{Authority, AuthorityClass, Charter, WorkloadType};
 use tenir_record::model::{
-    ModelGpu, ModelPhase, ModelVersion, PlacedModel, RetiredModel, Router, claimed_from,
+    FormerCaller, ModelGpu, ModelPhase, ModelVersion, PlacedModel, RetiredModel, Router,
+    claimed_from,
 };
 use tenir_record::scenario::Check;
 use tenir_record::snapshot::{RecordError, Snapshot, WorkloadDir};
 use tenir_record::traffic::{CLASSES_TOGETHER, PlacedClass};
 use tenir_record::values::{ModelSource, Quantity, WorkloadRef};
 use tenir_record::workload::{Completeness, ModelWorkload, Workload};
-use tenir_record::{ChangeClass, Id, Name, changelog};
+use tenir_record::{ChangeClass, Id, Name, Platform, changelog};
 
 use crate::change::{Change, changed_fields};
 
@@ -886,6 +887,13 @@ pub(crate) fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
                 message,
             }));
         }
+        for (i, note) in platform.former_callers.iter().enumerate() {
+            errors.extend(former_fault(note, before).map(|message| RecordError {
+                path: format!("platform/{cluster}/platform.yaml"),
+                field: format!("formerCallers[{i}]"),
+                message,
+            }));
+        }
     }
     for (cluster, before) in &base.platforms {
         let after = head.platforms.get(cluster);
@@ -930,6 +938,36 @@ fn note_fault(
             "notes {w} as retired with other callers than it had: the note is for those who could call it, and lets nobody else reach the door"
         )),
         Some(_) => None,
+    }
+}
+
+/// What is wrong with the note of a caller that a model dropped, by the
+/// platform of the base. The door lets its namespace in, so it has to be one
+/// that the door let in for that model already.
+fn former_fault(note: &FormerCaller, before: Option<&Platform>) -> Option<String> {
+    let (w, caller) = (note.workload(), &note.caller);
+    let models = before.map_or(&[][..], |p| p.models.as_slice());
+    let mut retired = before.into_iter().flat_map(|p| &p.retired_models);
+    let mut former = before.into_iter().flat_map(|p| &p.former_callers);
+    if let Some(was) = former.find(|f| f.is_of(note)) {
+        return (was != note).then(|| {
+            format!(
+                "changes the note of {caller}, which {w} dropped: it stays as Tenir wrote it until Tenir drops it"
+            )
+        });
+    }
+    if find(models, &w).is_some_and(|m| m.callers.contains(caller)) {
+        return None;
+    }
+    match retired.find(|r| r.workload() == w && r.callers.contains(caller)) {
+        Some(retired) if retired.retired == note.dropped => None,
+        Some(retired) => Some(format!(
+            "notes {caller} as dropped on another day than {w} was retired on, {}: its 30 days are those of that model's note",
+            retired.retired.as_str()
+        )),
+        None => Some(format!(
+            "notes {caller} as a former caller of {w}, which it could not call: the note is for one that could, and lets nobody else reach the door"
+        )),
     }
 }
 

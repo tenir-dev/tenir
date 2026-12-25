@@ -35,6 +35,7 @@ use tenir_record::traffic::Slo;
 use tenir_record::values::Timestamp;
 
 mod counted;
+pub mod day;
 #[cfg(test)]
 mod days;
 mod hour;

@@ -20,6 +20,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use serde_json::json;
+use tenir_api::leaving::Leaving;
 use tenir_githost::GitHost;
 use tenir_record::values::WorkloadRef;
 
@@ -336,11 +337,33 @@ async fn list_runs(
 
 /// `GET /workloads/<team>/<name>`: the workload as the last tick saw it,
 /// with its latest proof from the record, and its recent runs when the
-/// keeper can list them.
+/// keeper can list them. `GET /workloads/<team>/<name>/leaving`: the card of
+/// its retirement, asked of Prometheus then.
 pub fn workload_router(shared: Shared, runs: Option<Arc<dyn Runs>>) -> Router {
     Router::new()
         .route("/workloads/{team}/{name}", get(workload))
+        .route("/workloads/{team}/{name}/leaving", get(leaving))
         .with_state((shared, runs))
+}
+
+async fn leaving(
+    State((shared, _)): State<(Shared, Option<Arc<dyn Runs>>)>,
+    Path((team, name)): Path<(String, String)>,
+) -> axum::response::Response {
+    let workload = match WorkloadRef::parse(&format!("{team}/{name}")) {
+        Ok(w) => w,
+        Err(why) => return not_a_workload(&why),
+    };
+    let report = shared.report().await;
+    let Some(record) = report.record else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({ "error": "the keeper has not read the record yet" })),
+        )
+            .into_response();
+    };
+    let card = crate::model::live::day::card(&record, &workload).await;
+    published(json!(Leaving { card })).into_response()
 }
 
 async fn workload(

@@ -34,7 +34,7 @@ use tenir_packs::render::model;
 use tenir_packs::render::model_door::{models_namespace, version_name};
 use tenir_packs::render::model_proof::load::{proven, unprovable};
 use tenir_record::charter::{Charter, WorkloadType};
-use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, RetiredModel, Router};
+use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, RETIRED_DAYS, Router};
 use tenir_record::platform::{Phase, Platform};
 use tenir_record::snapshot::WorkloadDir;
 use tenir_record::values::{Date, Quantity, WorkloadRef};
@@ -136,14 +136,14 @@ fn holds(placed: &PlacedModel, accepted: &Workload) -> bool {
     })
 }
 
-/// Whether what `file` changes of `placed`, whose version is being proven, is
-/// nothing that its proof is of, as another caller is not.
+/// Whether what `file` changes of `placed`, whose version is being proven or
+/// serves, is nothing that its proof is of, as another caller is not.
 fn proves_the_same(placed: &PlacedModel, file: &Workload) -> bool {
     let (Some(model), [version]) = (&file.model, &placed.versions[..]) else {
         return false;
     };
     let now = proven_of(placed, version, file);
-    version.phase == ModelPhase::Proving
+    matches!(version.phase, ModelPhase::Proving | ModelPhase::Serving)
         && holds(placed, file)
         && now.is_some()
         && now == proven(placed, version, &model.traffic).ok()
@@ -254,6 +254,34 @@ fn of_the_entry(record: &Snapshot, placed: &PlacedModel, accepted: bool, cluster
     } else {
         format!("placed on {cluster}: its server is starting")
     }
+}
+
+/// The notes of `before` that `next` drops because they are over, for whoever
+/// approves the change: who reaches the door no more.
+fn dropped_notes(before: &Platform, next: &Platform, today: &Date) -> Option<String> {
+    let retired = before.retired_models.iter().filter(|r| {
+        let stays = next.retired_models.contains(r);
+        !stays && r.is_over(today)
+    });
+    let retired = retired.map(|r| {
+        let (model, day) = (r.workload(), r.retired.as_str());
+        format!("- `{model}`, retired on {day}")
+    });
+    let former = before.former_callers.iter().filter(|f| {
+        let stays = next.former_callers.contains(f);
+        !stays && f.is_over(today)
+    });
+    let former = former.map(|f| {
+        let (caller, model, day) = (&f.caller, f.workload(), f.dropped.as_str());
+        format!("- `{caller}`, no caller of `{model}` since {day}")
+    });
+    let notes: Vec<String> = retired.chain(former).collect();
+    (!notes.is_empty()).then(|| {
+        format!(
+            "It also drops these notes, which are older than {RETIRED_DAYS} days. By them a former caller reached the door, to read there whom to ask:\n\n{}",
+            notes.join("\n")
+        )
+    })
 }
 
 /// What a model leads to now.
@@ -490,8 +518,9 @@ where
     }
 
     /// Has each change that a model leads to leave a note of the model that it
-    /// takes off, and drop the notes that are over. No change is made for that
-    /// alone, and one that is open keeps the notes it was made with.
+    /// takes off and of the callers that it drops, and drop the notes that are
+    /// over, which its text says. No change is made for that alone, and one
+    /// that is open keeps the notes it was made with.
     async fn note_retired(&self, platform: &Platform, open: &[ChangeStatus], seen: &mut Seen) {
         let Ok(today) = Date::parse(&jiff::Timestamp::now().strftime("%Y-%m-%d").to_string())
         else {
@@ -502,22 +531,24 @@ where
                 continue;
             };
             let written = match open.iter().find(|c| c.change.branch == lead.branch) {
-                Some(change) => self.notes_in(&change.head).await.unwrap_or_default(),
-                None => Vec::new(),
+                Some(change) => self.platform_in(&change.head).await,
+                None => None,
             };
-            next.note_retired(platform, &today, &written);
+            next.note_retired(platform, &today, written.as_ref());
+            if let Some(dropped) = dropped_notes(platform, next, &today) {
+                lead.body = format!("{}\n\n{dropped}", lead.body);
+            }
         }
     }
 
-    /// The notes of retired models that the head of an open change has.
-    async fn notes_in(&self, head: &Revision) -> Option<Vec<RetiredModel>> {
+    /// The platform that the head of an open change has.
+    async fn platform_in(&self, head: &Revision) -> Option<Platform> {
         let history = self.source.history().await.ok()?;
         let cluster = self.cluster.clone();
         let path = RecordPath::Platform { cluster };
         let file = format!("{}:{path}", head.0);
         let text = tenir_githost::repo::run(&history, &["show", &file]).ok()?;
-        let platform: Platform = tenir_record::from_yaml(&text).ok()?;
-        Some(platform.retired_models)
+        tenir_record::from_yaml(&text).ok()
     }
 
     /// What each model leads to, with the fetches carried one step on.
@@ -931,7 +962,7 @@ where
     }
 
     /// The change that writes what `file` says of the callers of a model into
-    /// its entry, whose server stays stopped, or goes on being proven.
+    /// its entry, whose server stays stopped, or goes on as it is.
     fn follows(&self, platform: &Platform, model: &PlacedModel, file: &Workload) -> Option<Leads> {
         let (workload, cluster) = (model.workload(), &self.cluster);
         let (versions, size) = (model.versions.clone(), model.volume_size.clone());
@@ -947,6 +978,8 @@ where
                 "which stays stopped until {} says how it goes on",
                 model.team
             )
+        } else if model.versions.iter().any(|v| v.weight > 0) {
+            "which goes on serving".to_owned()
         } else {
             "and the proof that is under way goes on".to_owned()
         };

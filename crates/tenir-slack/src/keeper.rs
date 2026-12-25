@@ -6,7 +6,9 @@
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tenir_api::leaving::Leaving;
 use tenir_chat::{Listing, Request, WorkloadLine};
+use tenir_record::values::WorkloadRef;
 
 use crate::api::Token;
 
@@ -74,6 +76,13 @@ impl Keeper {
             .await
             .map_err(|e| KeeperError::Unreachable(e.without_url().to_string()))?;
         read(answer).await
+    }
+
+    /// The card of a model's retirement, with who still calls it. None for
+    /// another workload.
+    pub async fn leaving(&self, workload: &WorkloadRef) -> Result<Vec<String>, KeeperError> {
+        let leaving: Leaving = self.get(&format!("/workloads/{workload}/leaving")).await?;
+        Ok(leaving.card)
     }
 
     /// Where a pull request stands.
@@ -159,6 +168,9 @@ pub struct Prepared {
     pub url: Option<String>,
     #[serde(default)]
     pub updated: bool,
+    /// What goes with a model that is retired, and who still calls it.
+    #[serde(default)]
+    pub card: Vec<String>,
 }
 
 /// Where a pull request stands.

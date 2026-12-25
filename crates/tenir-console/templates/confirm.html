@@ -4,6 +4,9 @@
 {% block main %}
 <h1>{{ title }}</h1>
 <p>{{ what }}</p>
+{%- for line in card %}
+<p>{{ line }}</p>
+{%- endfor %}
 <form method="post" action="/act">
   <input type="hidden" name="form" value="{{ shell.form }}">
   {%- for field in fields %}
