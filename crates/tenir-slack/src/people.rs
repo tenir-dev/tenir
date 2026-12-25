@@ -1336,7 +1336,7 @@ mod tests {
             workload: "growth/answers".into(),
         };
         let said = w.people.carry(&alice, &retire).await.unwrap();
-        let unseen = "\nWho still calls it: nobody can tell now: Tenir's keeper";
+        let unseen = "\nWho still calls it: nobody can tell: Tenir's keeper";
         assert!(said.text.contains(unseen), "{}", said.text);
         Mock::given(path("/workloads/growth/answers/leaving"))
             .respond_with(

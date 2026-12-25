@@ -121,6 +121,11 @@ fn quoted(text: &str) -> String {
 /// Every sample of `names` whose labels are as `labels` says, from the last
 /// `seconds`.
 fn samples(names: &[&str], labels: &[(&str, Is)], seconds: u64) -> String {
+    format!("{}[{seconds}s]", these(names, labels))
+}
+
+/// Every series of `names` whose labels are as `labels` says.
+fn these(names: &[&str], labels: &[(&str, Is)]) -> String {
     let names = Is::OneOf(names.iter().map(|name| (*name).to_owned()).collect());
     let matchers: Vec<String> = std::iter::once(("__name__", &names))
         .chain(labels.iter().map(|(label, is)| (*label, is)))
@@ -136,7 +141,7 @@ fn samples(names: &[&str], labels: &[(&str, Is)], seconds: u64) -> String {
             Is::Unlike(pattern) => format!("{label}!~{}", quoted(pattern)),
         })
         .collect();
-    format!("{{{}}}[{seconds}s]", matchers.join(","))
+    format!("{{{}}}", matchers.join(","))
 }
 
 /// The pods of the versions' routers.
@@ -198,18 +203,33 @@ pub fn of_the_door(team: &str, versions: &[&str], back: Duration) -> String {
     )
 }
 
-/// The door's answers to all callers of `<team>/<model>`, by the routes that
-/// count them, and whether its pods could be read.
+/// What the door says of the calls to `<team>/<model>`, once a minute: the
+/// answers by the routes that count them, all that the door answered, and
+/// whether its pods could be read.
+///
+/// The series without a name is [`ANSWERS`] of all models together. A day of
+/// each of their series would be too much.
 pub fn of_a_model(model: &str, back: Duration) -> String {
     let routes = ["named", "none", "unknown"].map(|class| format!("{model}/{class}"));
     let routes = std::iter::once(String::new()).chain(routes).collect();
-    samples(
-        &[UP, ANSWERS],
-        &[
+    let door = || {
+        [
             ("namespace", one_of(&[model_door::NAMESPACE])),
             ("pod", Is::Like(format!("{}-.+", model_door::DEPLOYMENT))),
-            ("envoy_route", Is::OneOf(routes)),
-        ],
+        ]
+    };
+    let mut of_it = door().to_vec();
+    of_it.extend([
+        ("envoy_route", Is::OneOf(routes)),
+        (
+            "envoy_http_conn_manager_prefix",
+            one_of(&["", model_door::LISTENER]),
+        ),
+    ]);
+    format!(
+        "({} or sum without (envoy_route) ({}))[{}s:60s]",
+        these(&[UP, ANSWERS, ALL_ANSWERS], &of_it),
+        these(&[ANSWERS], &door()),
         whole_seconds(back),
     )
 }
@@ -257,6 +277,7 @@ mod tests {
             ),
             of_the_door("support", &one, hour),
             of_servers("tenir-models-support", &one, &[LENGTHS, FAILED], hour),
+            of_a_model("support/assistant", hour),
         ];
         insta::assert_snapshot!(asked.join("\n"));
     }

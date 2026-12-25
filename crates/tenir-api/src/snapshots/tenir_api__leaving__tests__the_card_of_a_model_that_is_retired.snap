@@ -4,64 +4,70 @@ expression: all
 ---
 == serves
 What goes: version 5e4673b0, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the files that each copy downloaded.
-What comes back: 1 × nvidia-h100-80gb, which it holds now. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
-Who still calls it: 12,480 calls in the last 24 hours, the last one at 14:05 UTC on 2026-12-25. The numbers do not say whose they were. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
+What comes back: 1 × nvidia-h100-80gb, which it holds. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
+Who still calls it: 12,480 calls were answered in the 24 hours up to 14:20 UTC on 2026-12-25, the last one at 14:05 UTC on 2026-12-25. The numbers do not say whose they were. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
 What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.
 
 == serves, numbers of a part of the day
 What goes: version 5e4673b0, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the files that each copy downloaded.
-What comes back: 1 × nvidia-h100-80gb, which it holds now. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
-Who still calls it: at least 1 call since 08:10 UTC on 2026-12-25, from when on there are numbers, the last one at 09:00 UTC on 2026-12-25. The numbers do not say whose they were. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
+What comes back: 1 × nvidia-h100-80gb, which it holds. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
+Who still calls it: at least 1 call was answered from 08:10 UTC on 2026-12-25, when the numbers begin, to 14:20 UTC on 2026-12-25, the last one at 09:00 UTC on 2026-12-25. The numbers do not say whose they were. Besides, 1 call was refused at the door, and no number says for which model. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
 What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.
 
 == serves, and nobody calls
 What goes: version 5e4673b0, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the files that each copy downloaded.
-What comes back: 1 × nvidia-h100-80gb, which it holds now. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
-Who still calls it: nobody did in the last 24 hours. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
+What comes back: 1 × nvidia-h100-80gb, which it holds. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
+Who still calls it: nobody did in the 24 hours up to 14:20 UTC on 2026-12-25. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
 What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.
 
 == serves, and calls may be missing
 What goes: version 5e4673b0, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the files that each copy downloaded.
-What comes back: 1 × nvidia-h100-80gb, which it holds now. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
-Who still calls it: no call was counted in the last 24 hours, and some may be missing. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
+What comes back: 1 × nvidia-h100-80gb, which it holds. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
+Who still calls it: no call was counted as answered in the 24 hours up to 14:20 UTC on 2026-12-25, and some may be missing. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
+What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.
+
+== serves, and every call is refused
+What goes: version 5e4673b0, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the files that each copy downloaded.
+What comes back: 1 × nvidia-h100-80gb, which it holds. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
+Who still calls it: no call was answered in the 24 hours up to 14:20 UTC on 2026-12-25. Besides, 2,310 calls were refused at the door, and no number says for which model. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
 What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.
 
 == serves, no Prometheus
 What goes: version 5e4673b0, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the files that each copy downloaded.
-What comes back: 1 × nvidia-h100-80gb, which it holds now. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
-Who still calls it: nobody can tell now: the cluster has no Prometheus that Tenir reads. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
+What comes back: 1 × nvidia-h100-80gb, which it holds. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
+Who still calls it: nobody can tell: the cluster has no Prometheus that Tenir reads. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
 What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.
 
 == two versions
 What goes: version 5e4673b0, which another version replaces, on 1 copy; version 34942485, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the files that each copy downloaded.
 What comes back: 2 × nvidia-h100-80gb, to growth's share.
-Who still calls it: 12,480 calls in the last 24 hours, the last one at 14:05 UTC on 2026-12-25. The numbers do not say whose they were. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
+Who still calls it: 12,480 calls were answered in the 24 hours up to 14:20 UTC on 2026-12-25, the last one at 14:05 UTC on 2026-12-25. The numbers do not say whose they were. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
 What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.
 
 == files in a volume of the team's
 What goes: version 5e4673b0, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the volume of 160Gi with its files.
-What comes back: 1 × nvidia-h100-80gb, which it holds now. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
-Who still calls it: 12,480 calls in the last 24 hours, the last one at 14:05 UTC on 2026-12-25. The numbers do not say whose they were. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
+What comes back: 1 × nvidia-h100-80gb, which it holds. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
+Who still calls it: 12,480 calls were answered in the 24 hours up to 14:20 UTC on 2026-12-25, the last one at 14:05 UTC on 2026-12-25. The numbers do not say whose they were. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
 What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.
 
 == fetching
 What goes: version 5e4673b0, whose files are still being fetched; its address https://door.tenir-models.svc/growth/answers/v1, which answers nobody yet; and the volume of 160Gi with its files.
-What comes back: 2 × nvidia-h100-80gb, which its file may take of growth's share. It holds no GPU now.
+What comes back: 2 × nvidia-h100-80gb, which its file may take of growth's share. It holds no GPU.
 Who still calls it: nobody. It answers no caller yet.
 
 == proving
 What goes: version 5e4673b0, which is still being proven on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1, which answers nobody yet; and the files that each copy downloaded.
-What comes back: 1 × nvidia-h100-80gb, which it holds now. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
+What comes back: 1 × nvidia-h100-80gb, which it holds. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
 Who still calls it: nobody. It answers no caller yet.
 
 == stopped
 What goes: version 5e4673b0, whose server is stopped; its address https://door.tenir-models.svc/growth/answers/v1, which answers nobody yet; and the files that each copy downloaded.
-What comes back: 2 × nvidia-h100-80gb, which its file may take of growth's share. It holds no GPU now.
+What comes back: 2 × nvidia-h100-80gb, which its file may take of growth's share. It holds no GPU.
 Who still calls it: nobody. It answers no caller yet.
 
 == accepted
 What goes: its file alone. It is accepted, and nothing of it is on lab yet: no server, no address and no files.
-What comes back: 2 × nvidia-h100-80gb, which its file may take of growth's share. It holds no GPU now.
+What comes back: 2 × nvidia-h100-80gb, which its file may take of growth's share. It holds no GPU.
 Who still calls it: nobody. It answers no caller yet.
 
 == declared

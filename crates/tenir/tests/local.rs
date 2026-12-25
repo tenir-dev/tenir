@@ -397,7 +397,7 @@ async fn a_model_is_retired_with_a_card() {
         )
         .mount(&keeper)
         .await;
-    let nobody = "Who still calls it: nobody can tell now: Tenir's keeper, which reads the numbers, did not answer.";
+    let nobody = "Who still calls it: nobody can tell: Tenir's keeper, which reads the numbers, did not answer.";
     for (at, says) in [
         (keeper.uri(), "What goes: it.\n\n"),
         ("http://127.0.0.1:1".to_owned(), nobody),

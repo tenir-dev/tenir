@@ -22,16 +22,23 @@ use tenir_record::{Name, Snapshot};
 
 use crate::actions::charter;
 
-/// The calls that a model answered in the last day, all its callers together:
-/// the numbers of the door do not know one caller from another.
+/// The calls of a model in a day, all its callers together: the numbers of the
+/// door do not know one caller from another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Calls {
     Seen {
-        calls: u64,
-        /// When the last one was.
+        /// Those that a server of the model answered.
+        answered: u64,
+        /// When the last one of them was.
         last: Option<Timestamp>,
+        /// The calls that callers read a refusal to and that no server saw: of
+        /// the door itself, or of a model's router, which had no server or no
+        /// room for it. No number says for which model.
+        refused: u64,
         /// From when on they are known, when that is less than the day.
         since: Option<Timestamp>,
+        /// The end of the day.
+        to: Timestamp,
         /// Whether there can be more, which nobody counted.
         more: bool,
     },
@@ -46,7 +53,7 @@ pub struct Leaving {
 }
 
 /// The entry of the model, where the platform has one.
-pub(crate) fn placed<'a>(record: &'a Snapshot, workload: &WorkloadRef) -> Option<&'a PlacedModel> {
+pub fn placed<'a>(record: &'a Snapshot, workload: &WorkloadRef) -> Option<&'a PlacedModel> {
     let mut models = record.platforms.values().flat_map(|p| &p.models);
     models.find(|m| m.workload() == *workload)
 }
@@ -199,12 +206,12 @@ fn comes_back(entry: Option<&PlacedModel>, may_take: Option<String>, team: &Name
         (Some(holds), Some(all)) if holds == all => format!("{holds}, to {team}'s share"),
         (Some(holds), Some(all)) => {
             format!(
-                "{holds}, which it holds now. With it, the {all} that its file may take of {team}'s share are free"
+                "{holds}, which it holds. With it, the {all} that its file may take of {team}'s share are free"
             )
         }
         (Some(holds), None) => format!("{holds}, to {team}'s share"),
         (None, Some(all)) => {
-            format!("{all}, which its file may take of {team}'s share. It holds no GPU now")
+            format!("{all}, which its file may take of {team}'s share. It holds no GPU")
         }
         (None, None) => "nothing. It has no GPU".to_owned(),
     }
@@ -214,38 +221,49 @@ fn still_calls(calls: &Calls, callers: &str) -> String {
     let at = |time: &Timestamp| time.as_jiff().strftime("%H:%M UTC on %Y-%m-%d").to_string();
     match calls {
         Calls::Unseen(why) => {
-            format!("nobody can tell now: {why}. These may call it: {callers}")
+            format!("nobody can tell: {why}. These may call it: {callers}")
         }
         Calls::Seen {
-            calls,
+            answered,
             last,
+            refused,
             since,
+            to,
             more,
         } => {
+            let to = at(to);
             let within = since.as_ref().map_or_else(
-                || "in the last 24 hours".to_owned(),
-                |since| format!("since {}, from when on there are numbers", at(since)),
+                || format!("in the 24 hours up to {to}"),
+                |since| format!("from {}, when the numbers begin, to {to}", at(since)),
             );
-            let last = last
-                .as_ref()
-                .map(|last| format!(", the last one at {}", at(last)))
-                .unwrap_or_default();
-            match (calls, more) {
-                (0, false) => format!("nobody did {within}. These may call it: {callers}"),
-                (0, true) => format!(
-                    "no call was counted {within}, and some may be missing. These may call it: {callers}"
-                ),
-                (calls, more) => {
+            let count = |n: u64, one: &str| match n {
+                1 => format!("1 {one} was"),
+                n => format!("{} {one}s were", grouped(n)),
+            };
+            let mut said = match (answered, refused, more) {
+                (0, 0, false) => format!("nobody did {within}"),
+                (0, _, false) => format!("no call was answered {within}"),
+                (0, _, true) => {
+                    format!("no call was counted as answered {within}, and some may be missing")
+                }
+                (n, _, more) => {
                     let least = if *more { "at least " } else { "" };
-                    let calls = match calls {
-                        1 => "1 call".to_owned(),
-                        n => format!("{} calls", grouped(*n)),
-                    };
+                    let last = last.as_ref();
+                    let last = last.map(|last| format!(", the last one at {}", at(last)));
                     format!(
-                        "{least}{calls} {within}{last}. The numbers do not say whose they were. These may call it: {callers}"
+                        "{least}{} answered {within}{}. The numbers do not say whose they were",
+                        count(*n, "call"),
+                        last.unwrap_or_default()
                     )
                 }
+            };
+            if *refused > 0 {
+                let refused = count(*refused, "call");
+                said += &format!(
+                    ". Besides, {refused} refused at the door, and no number says for which model"
+                );
             }
+            format!("{said}. These may call it: {callers}")
         }
     }
 }
@@ -283,12 +301,15 @@ mod tests {
     #[test]
     fn the_card_of_a_model_that_is_retired() {
         let answers = WorkloadRef::parse("growth/answers").unwrap();
-        let seen = Calls::Seen {
-            calls: 12_480,
-            last: Some(at("2026-12-25T14:05:12Z")),
+        let day = |answered, refused, more| Calls::Seen {
+            answered,
+            last: (answered > 0).then(|| at("2026-12-25T14:05:12Z")),
+            refused,
             since: None,
-            more: false,
+            to: at("2026-12-25T14:20:00Z"),
+            more,
         };
+        let seen = day(12_480, 0, false);
         let placed = |change: &dyn Fn(&mut PlacedModel)| {
             let mut record = tree("models-serving");
             for platform in record.platforms.values_mut() {
@@ -312,23 +333,28 @@ mod tests {
             record
         };
         let few = Calls::Seen {
-            calls: 1,
+            answered: 1,
             last: Some(at("2026-12-25T09:00:00Z")),
+            refused: 1,
             since: Some(at("2026-12-25T08:10:00Z")),
+            to: at("2026-12-25T14:20:00Z"),
             more: true,
-        };
-        let none = |more| Calls::Seen {
-            calls: 0,
-            last: None,
-            since: None,
-            more,
         };
         let unseen = Calls::Unseen("the cluster has no Prometheus that Tenir reads".into());
         let cases = [
             ("serves", &serving, &seen),
             ("serves, numbers of a part of the day", &serving, &few),
-            ("serves, and nobody calls", &serving, &none(false)),
-            ("serves, and calls may be missing", &serving, &none(true)),
+            ("serves, and nobody calls", &serving, &day(0, 0, false)),
+            (
+                "serves, and calls may be missing",
+                &serving,
+                &day(0, 0, true),
+            ),
+            (
+                "serves, and every call is refused",
+                &serving,
+                &day(0, 2_310, false),
+            ),
             ("serves, no Prometheus", &serving, &unseen),
             ("two versions", &tree("models-leaving"), &seen),
             (

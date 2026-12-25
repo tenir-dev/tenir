@@ -154,8 +154,11 @@ pub(super) fn serves(record: &Snapshot, cluster: &Name, model: &PlacedModel) -> 
     let proof = model.versions.iter().find(serving);
     let proof = proof.and_then(|v| asked::proven_by(record, cluster, model, v));
     let proof = proof.map_or_else(String::new, |said| format!(". By its proof, {said}"));
+    let file = record.workloads.get(&model.workload());
+    let asks = file.and_then(|dir| super::place::not_served(model, &dir.workload));
+    let asks = asks.map_or_else(String::new, |asks| format!(". {asks}"));
     format!(
-        "it serves its callers on {cluster}, at `{}`, and Tenir keeps it{proof}",
+        "it serves its callers on {cluster}, at `{}`, and Tenir keeps it{proof}{asks}",
         address(model)
     )
 }

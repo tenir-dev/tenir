@@ -4,9 +4,12 @@
 //! How often a model was called in the last day, for whoever is about to
 //! retire it.
 //!
-//! The door counts its answers by model, and by whether a call named its
-//! class. No number of its says who called: that is in its log alone, which
-//! nobody keeps.
+//! The door counts by model what a server answered, and by whether the call
+//! named its class. No number of its says who called: that is in its log alone,
+//! which nobody keeps. A call that the model's router refused, or the door
+//! itself, is counted for the whole door alone. The router has a number of its
+//! own for those, which is not asked for: it has the refusals of the model's
+//! proof under the same name, and it goes with its version.
 
 use std::time::Duration;
 
@@ -71,20 +74,42 @@ fn count(pages: Vec<(String, Page)>, to: &Timestamp) -> Calls {
     if last_read.is_none_or(|last| end - last > BLIND_AFTER) {
         return Calls::Unseen("Prometheus cannot read the door".into());
     }
+    let has = |is: &dyn Fn(&Series) -> bool| pages.iter().flat_map(|page| &page.series).any(is);
+    let class = |series: &Series, class: &str| series.label("envoy_response_code_class") == class;
+    let door_has = |of: &str| has(&|s| s.name() == queries::ALL_ANSWERS && class(s, of));
+    let (well, all) = (door_has("2"), has(&|s| s.name() == queries::ALL_ANSWERS));
+    if !has(&|s| s.name().is_empty()) {
+        // The door shows a number from the first call on that it counts there,
+        // and only a server answers one well.
+        if well {
+            return Calls::Unseen(format!("Prometheus does not keep `{}`", queries::ANSWERS));
+        }
+        if !all {
+            return Calls::Unseen(format!(
+                "Prometheus has no answer of the door's. Nobody called any model since the door started, or Prometheus does not keep `{}`",
+                queries::ANSWERS
+            ));
+        }
+    }
     let until = until(pages.iter(), &looks, end);
-    let is = |series: &Series| series.name() == queries::ANSWERS;
-    let (mut calls, mut last) = (0, None);
+    let rose = |page: &Page, is: &dyn Fn(&Series) -> bool| -> u64 {
+        let window = page.window(start, end);
+        let rises = window.into_iter().flat_map(|reads| page.rises(reads));
+        rises.filter(|(s, _)| is(s)).map(|(_, rose)| rose).sum()
+    };
+    let of_it = |series: &Series| series.name() == queries::ANSWERS;
+    let (mut answered, mut refused, mut last) = (0, 0, None);
     for page in &pages {
+        answered += rose(page, &of_it);
+        for of in ["4", "5"] {
+            let all = rose(page, &|s| s.name() == queries::ALL_ANSWERS && class(s, of));
+            refused += all.saturating_sub(rose(page, &|s| s.name().is_empty() && class(s, of)));
+        }
         let Some((from, to)) = page.window(start, end) else {
             continue;
         };
-        let rose = page.rises((from, to)).filter(|(series, _)| is(series));
-        calls += rose.map(|(_, rose)| rose).sum::<u64>();
-        let risen = page.risen(is);
-        let before = |read: usize| match (read, from) {
-            (0, _) => 0,
-            (read, _) => risen[read - 1],
-        };
+        let risen = page.risen(of_it);
+        let before = |read: usize| read.checked_sub(1).map_or(0, |before| risen[before]);
         let first = from.map_or(0, |from| from + 1);
         let latest = (first..=to).rev().find(|read| risen[*read] > before(*read));
         last = last.max(latest.map(|read| page.reads[read]));
@@ -98,10 +123,12 @@ fn count(pages: Vec<(String, Page)>, to: &Timestamp) -> Calls {
     let late = |page: &Page| !page.born && page.reads.first().is_none_or(|first| *first > start);
     let gaps = |page: &Page| !page.lapses(start, until, &looks).is_empty();
     Calls::Seen {
-        calls,
+        answered,
         last: last.map(time),
+        refused,
         since: began.map(time),
-        more: pages.iter().any(|page| late(page) || gaps(page)),
+        to: *to,
+        more: !all || pages.iter().any(|page| late(page) || gaps(page)),
     }
 }
 
@@ -118,11 +145,20 @@ mod tests {
     const HOUR: i64 = 3_600_000;
 
     /// One pod of the door that was read each minute between these hours before
-    /// now, with what it had counted by each read, which `level` says by the
-    /// hours before now.
-    fn pod(name: &str, from: i64, to: i64, level: impl Fn(f64) -> f64) -> Vec<Series> {
+    /// now, with what the model's servers had answered by each read, which
+    /// `level` says by the hours before now, and with so many calls that were
+    /// refused before a server.
+    fn pod(
+        name: &str,
+        (from, to): (i64, i64),
+        level: impl Fn(f64) -> f64,
+        refused: impl Fn(f64) -> f64,
+    ) -> Vec<Series> {
         let times = (NOW - from * HOUR..=NOW - to * HOUR).step_by(60_000);
-        let series = |labels: &[(&str, &str)], value: &dyn Fn(i64) -> Option<f64>| Series {
+        #[allow(clippy::cast_precision_loss)]
+        let ago = |at: i64| (NOW - at) as f64 / HOUR as f64;
+        // Envoy shows a counter from its first call on.
+        let series = |labels: &[(&str, &str)], value: &dyn Fn(f64) -> f64| Series {
             labels: [("namespace", "tenir-models"), ("pod", name)]
                 .iter()
                 .chain(labels)
@@ -130,42 +166,54 @@ mod tests {
                 .collect(),
             samples: times
                 .clone()
-                .filter_map(|at| {
-                    Some(Sample {
-                        at,
-                        value: value(at)?,
-                    })
+                .map(|at| Sample {
+                    at,
+                    value: value(ago(at)),
                 })
+                .filter(|sample| sample.value > 0.0)
                 .collect(),
         };
-        #[allow(clippy::cast_precision_loss)]
-        let ago = |at: i64| (NOW - at) as f64 / HOUR as f64;
-        vec![
-            series(&[("__name__", queries::UP)], &|_| Some(1.0)),
-            series(
-                &[
-                    ("__name__", queries::ANSWERS),
-                    ("envoy_route", "support/assistant/named"),
-                    ("envoy_response_code_class", "2"),
-                ],
-                // Envoy shows a counter from its first call on.
-                &|at| Some(level(ago(at))).filter(|level| *level > 0.0),
-            ),
-        ]
+        let class = "envoy_response_code_class";
+        let all = ("__name__", queries::ALL_ANSWERS);
+        let of_it = [
+            ("__name__", queries::ANSWERS),
+            ("envoy_route", "support/assistant/named"),
+            (class, "2"),
+        ];
+        let mut page = vec![
+            series(&[("__name__", queries::UP)], &|_| 1.0),
+            series(&of_it, &level),
+            series(&[(class, "2")], &level),
+            series(&[all, (class, "2")], &level),
+            // A server's own refusal, which a route counts too.
+            series(&[(class, "5")], &|_| 2.0),
+            series(&[all, (class, "5")], &|ago| 2.0 + refused(ago)),
+        ];
+        page.retain(|series| !series.samples.is_empty());
+        page
+    }
+
+    fn none(_: f64) -> f64 {
+        0.0
     }
 
     fn counted(series: Vec<Series>) -> Calls {
         count(pages(series).unwrap(), &time(NOW))
     }
 
-    fn seen(calls: u64, last: Option<i64>, since: Option<i64>, more: bool) -> Calls {
-        let ago = |hours: i64| time(NOW - hours * HOUR);
+    fn seen(answered: u64, last: Option<i64>, refused: u64) -> Calls {
         Calls::Seen {
-            calls,
+            answered,
             last: last.map(ago),
-            since: since.map(ago),
-            more,
+            refused,
+            since: None,
+            to: time(NOW),
+            more: false,
         }
+    }
+
+    fn ago(hours: i64) -> Timestamp {
+        time(NOW - hours * HOUR)
     }
 
     #[test]
@@ -174,11 +222,60 @@ mod tests {
         // five hours ago. The other had one alone, two hours ago.
         let long = |ago: f64| if ago > 5.0 { 100.0 } else { 120.0 };
         let one = |ago: f64| if ago > 2.0 { 0.0 } else { 1.0 };
-        let both = [pod("door-a", 25, 0, long), pod("door-b", 25, 0, one)].concat();
-        assert_eq!(counted(both), seen(21, Some(2), None, false));
+        let both = [
+            pod("door-a", (25, 0), long, none),
+            pod("door-b", (25, 0), one, none),
+        ];
+        assert_eq!(counted(both.concat()), seen(21, Some(2), 0));
         // Nobody called.
-        let quiet = pod("door-a", 25, 0, |_| 100.0);
-        assert_eq!(counted(quiet), seen(0, None, None, false));
+        let quiet = pod("door-a", (25, 0), |_| 100.0, |_| 7.0);
+        assert_eq!(counted(quiet), seen(0, None, 0));
+    }
+
+    /// The model's router had no server for any call, or no room: the door
+    /// counts them for no route, and nobody is said not to have called.
+    #[test]
+    fn a_day_on_which_every_call_was_refused_is_no_quiet_one() {
+        let refused = |ago: f64| if ago > 24.0 { 0.0 } else { 240.0 - 10.0 * ago };
+        let before = pod("door-a", (25, 0), |_| 100.0, refused);
+        assert_eq!(counted(before), seen(0, None, 240));
+        // None was ever answered, by any model.
+        let mut never = pod("door-a", (25, 0), none, refused);
+        never.retain(|series| !series.name().is_empty());
+        assert_eq!(counted(never), seen(0, None, 240));
+    }
+
+    /// A Prometheus of the cluster may drop a number, which is not nobody's
+    /// calls.
+    #[test]
+    fn a_number_that_is_not_kept_is_no_quiet_day() {
+        let without = |gone: &[&str]| {
+            let mut page = pod("door-a", (25, 0), |ago| 100.0 - ago, none);
+            page.retain(|series| !gone.contains(&series.name()));
+            counted(page)
+        };
+        let routes = [queries::ANSWERS, ""];
+        let not_kept = "Prometheus does not keep `envoy_vhost_route_upstream_rq_xx`";
+        assert_eq!(without(&routes), Calls::Unseen(not_kept.into()));
+        // Neither: either it keeps none, or the door is as new.
+        let Calls::Unseen(why) = without(&[queries::ANSWERS, "", queries::ALL_ANSWERS]) else {
+            panic!("it is not known")
+        };
+        assert!(
+            why.starts_with("Prometheus has no answer of the door's. "),
+            "{why}"
+        );
+        // What was refused is not known.
+        let Calls::Seen {
+            answered,
+            refused,
+            more,
+            ..
+        } = without(&[queries::ALL_ANSWERS])
+        else {
+            panic!("the answers are known")
+        };
+        assert_eq!((answered, refused, more), (24, 0, true));
     }
 
     /// The card as the keeper gives it, from what a Prometheus has, and
@@ -190,7 +287,7 @@ mod tests {
         let mut record = Snapshot::from_dir(&tree).unwrap().0;
         let answers = WorkloadRef::parse("growth/answers").unwrap();
         let who = |card: Vec<String>| card[2].clone();
-        let nobody = "Who still calls it: nobody can tell now: ";
+        let nobody = "Who still calls it: nobody can tell: ";
         let said = who(card(&record, &answers).await);
         let without = "the cluster has no Prometheus that Tenir reads. These may call it: ";
         assert!(said.starts_with(&format!("{nobody}{without}")), "{said}");
@@ -214,7 +311,12 @@ mod tests {
             .respond_with(answer(json!({ "resultType": "scalar", "result": now })))
             .mount(&server)
             .await;
-        let series = pod("door-a", 25, 0, |ago| if ago > 2.0 { 0.0 } else { 3.0 });
+        let series = pod(
+            "door-a",
+            (25, 0),
+            |ago| if ago > 2.0 { 0.0 } else { 3.0 },
+            none,
+        );
         let result: Vec<_> = series
             .iter()
             .map(|s| {
@@ -231,22 +333,38 @@ mod tests {
             .mount(&server)
             .await;
         let said = who(card(&record, &answers).await);
-        let seen = "Who still calls it: 3 calls in the last 24 hours, the last one at 06:00 UTC on 2027-01-15. The numbers do not say whose they were. ";
+        let seen = "Who still calls it: 3 calls were answered in the 24 hours up to 08:00 UTC on 2027-01-15, the last one at 06:00 UTC on 2027-01-15. The numbers do not say whose they were. ";
         assert!(said.starts_with(seen), "{said}");
     }
 
     #[test]
     fn what_was_not_counted_is_said() {
+        let missing = |calls: Calls, began: Option<i64>| {
+            let Calls::Seen {
+                answered,
+                last,
+                since,
+                more,
+                ..
+            } = calls
+            else {
+                panic!("{calls:?}")
+            };
+            assert_eq!((answered, last, more), (1, Some(ago(2)), true));
+            assert_eq!(since, began.map(ago));
+        };
         // The door is three hours old, or Prometheus is.
         let one = |ago: f64| if ago > 2.0 { 0.0 } else { 1.0 };
-        let young = pod("door-a", 3, 0, one);
-        assert_eq!(counted(young), seen(1, Some(2), Some(3), true));
+        missing(counted(pod("door-a", (3, 0), one, none)), Some(3));
         // A pod that is gone counted some that nobody read.
-        let gone = [pod("door-a", 25, 4, |_| 7.0), pod("door-b", 25, 0, one)].concat();
-        assert_eq!(counted(gone), seen(1, Some(2), None, true));
+        let gone = [
+            pod("door-a", (25, 4), |_| 7.0, none),
+            pod("door-b", (25, 0), one, none),
+        ];
+        missing(counted(gone.concat()), None);
         // The door is not read, or not any more.
         let cannot = Calls::Unseen("Prometheus cannot read the door".into());
         assert_eq!(counted(Vec::new()), cannot);
-        assert_eq!(counted(pod("door-a", 25, 1, one)), cannot);
+        assert_eq!(counted(pod("door-a", (25, 1), one, none)), cannot);
     }
 }

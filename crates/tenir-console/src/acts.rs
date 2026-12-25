@@ -347,6 +347,11 @@ impl Action {
                         .as_ref()
                         .is_some_and(|w| tenir_api::actions::serves_placed(r, w))
                 };
+                let nowhere = |r: &Snapshot| {
+                    parsed
+                        .as_ref()
+                        .is_some_and(|w| leaving::is_model(r, w) && leaving::placed(r, w).is_none())
+                };
                 let model = |r: &Snapshot| parsed.as_ref().is_some_and(|w| leaving::is_model(r, w));
                 let agent = |r: &Snapshot| {
                     parsed
@@ -359,6 +364,9 @@ impl Action {
                          placed agent off the platform: once the pull request merges, it stays \
                          placed and keeps serving, and its status says its removal waits."
                     ),
+                    Some(r) if nowhere(r) => {
+                        format!("{workload} is retired once the pull request merges.")
+                    }
                     Some(r) if agent(r) || model(r) => format!(
                         "{workload} is retired once the pull request merges: Tenir takes it off the \
                          platform."
@@ -599,9 +607,6 @@ pub async fn act(
         fields.push(("nonce".into(), crate::sessions::random()));
         let card = match &record {
             Some(record) => card(&console, &action, record).await,
-            None if matches!(action, Action::Request(Request::Retire { .. })) => {
-                vec![A_MODEL_UNSEEN.to_owned()]
-            }
             None => Vec::new(),
         };
         fields.push(("confirmed".into(), "yes".into()));
@@ -706,9 +711,6 @@ pub async fn act(
         _ => in_own_name(&console, &reader, &action, back).await,
     }
 }
-
-/// What stands for the card while the record cannot be read.
-const A_MODEL_UNSEEN: &str = "A model comes off with its server, its address and the volume of its files. Nobody can tell now who still calls one: Tenir's keeper, which reads the numbers, did not answer.";
 
 /// The card of the retirement of a model, and none for anything else.
 async fn card(console: &Console, action: &Action, record: &Snapshot) -> Vec<String> {

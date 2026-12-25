@@ -136,17 +136,46 @@ fn holds(placed: &PlacedModel, accepted: &Workload) -> bool {
     })
 }
 
-/// Whether what `file` changes of `placed`, whose version is being proven or
-/// serves, is nothing that its proof is of, as another caller is not.
+/// Whether what `file` changes of `placed`, whose version is being proven, is
+/// nothing that its proof is of, as another caller is not.
 fn proves_the_same(placed: &PlacedModel, file: &Workload) -> bool {
     let (Some(model), [version]) = (&file.model, &placed.versions[..]) else {
         return false;
     };
     let now = proven_of(placed, version, file);
-    matches!(version.phase, ModelPhase::Proving | ModelPhase::Serving)
+    version.phase == ModelPhase::Proving
         && holds(placed, file)
         && now.is_some()
         && now == proven(placed, version, &model.traffic).ok()
+}
+
+/// Whether a version of `model` answers callers, or did until another took
+/// over.
+fn answers(model: &PlacedModel) -> bool {
+    model.versions.iter().any(|v| !v.phase.on_trial())
+}
+
+/// What `file` asks for that `model`, which serves, does not do: a new version
+/// would, and none comes beside one that serves.
+pub(super) fn not_served(model: &PlacedModel, file: &Workload) -> Option<String> {
+    let differs = model.differs(file).into_iter();
+    let mut asks: Vec<&str> = differs
+        .filter_map(|field| match field {
+            "model.source" => Some("another source"),
+            "model.name" => Some("another name"),
+            "traffic" => Some("other classes or promises"),
+            _ => None,
+        })
+        .collect();
+    if asks.is_empty() && !holds(model, file) {
+        asks.push("other GPUs or a longer call");
+    }
+    (!asks.is_empty()).then(|| {
+        format!(
+            "Its file asks for {} by now, and it serves as before: this build of Tenir proves no new version beside one that serves",
+            asks.join(", ")
+        )
+    })
 }
 
 /// What a proof of `version` is of, with the name and the classes that `file`
@@ -692,6 +721,17 @@ where
                 }
                 says
             };
+            if answers(model) {
+                // Whatever else its file asks for by now: who may call it does
+                // not wait for a new version.
+                let mut leads = seen.leads.iter();
+                if model.differs(&dir.workload).contains(&"serve.callers")
+                    && !leads.any(|lead| lead.workload == workload)
+                {
+                    seen.leads
+                        .extend(self.lets_in(platform, model, &dir.workload));
+                }
+            }
             seen.said.insert(workload.clone(), says);
             // One that never served is placed anew. A new version beside one
             // that serves is another matter, and none comes here.
@@ -978,8 +1018,6 @@ where
                 "which stays stopped until {} says how it goes on",
                 model.team
             )
-        } else if model.versions.iter().any(|v| v.weight > 0) {
-            "which goes on serving".to_owned()
         } else {
             "and the proof that is under way goes on".to_owned()
         };
@@ -993,6 +1031,32 @@ where
             step: Step::Follows {
                 stopped: model.stopped,
             },
+            why: None,
+            decisions: Vec::new(),
+            entry: None,
+            workload,
+        })
+    }
+
+    /// The change that writes the callers of `file` alone into the entry of a
+    /// model that serves. The rest of its file may ask for what nothing proved.
+    fn lets_in(&self, platform: &Platform, model: &PlacedModel, file: &Workload) -> Option<Leads> {
+        let (workload, cluster) = (model.workload(), &self.cluster);
+        let callers = &file.model.as_ref()?.callers;
+        let mut next = platform.clone();
+        let mut models = next.models.iter_mut();
+        models
+            .find(|m| m.workload() == workload)?
+            .callers
+            .clone_from(callers);
+        Some(Leads {
+            branch: branch(&self.branch_prefix, &workload, file),
+            title: format!("Follow the callers of {workload} on {cluster}"),
+            body: format!(
+                "The file of `{workload}` names other callers now, and this writes them into its entry, and nothing else of the file. It changes nothing of its server, which goes on serving."
+            ),
+            next: Next::Now(Box::new(next)),
+            step: Step::Follows { stopped: false },
             why: None,
             decisions: Vec::new(),
             entry: None,

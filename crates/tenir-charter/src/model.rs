@@ -1104,8 +1104,11 @@ fn entry_faults(
     // its callers keeps the classes it had, beside a new version too.
     let keeps = was.is_some_and(|was| was.classes == entry.classes && (stays || answers(was)));
     let mut differs = entry.differs(accepted);
+    // So it is with its name, which its server was started with.
+    let named = was.is_some_and(|was| was.served_name == entry.served_name && answers(was));
     differs.retain(|field| match *field {
         "model.source" => !stays,
+        "model.name" => !(stays && named),
         "traffic" => !keeps,
         _ => true,
     });
@@ -2159,6 +2162,19 @@ mod tests {
         assert_eq!(faults(&base, &head), Vec::<String>::new());
         entry(&mut head).versions[0].replicas = 2;
         assert_eq!(faults(&base, &head), Vec::<String>::new());
+
+        // Its server goes by the name that it was started with, and only what
+        // serves keeps one that its file no longer has.
+        let another = Some(Name::new("another").unwrap());
+        let (mut was, mut renamed) = (base.clone(), head.clone());
+        accepted(&mut was).name.clone_from(&another);
+        accepted(&mut renamed).name.clone_from(&another);
+        assert_eq!(faults(&was, &renamed), Vec::<String>::new());
+        entry(&mut renamed).served_name = Name::new("a-third").unwrap();
+        assert_eq!(
+            faults(&was, &renamed),
+            ["places growth/answers with another model.name than its accepted file"]
+        );
 
         // Everything else of the entry is held as ever.
         let mut other = head.clone();
