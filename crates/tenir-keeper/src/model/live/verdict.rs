@@ -169,7 +169,6 @@ impl Counted {
     }
 
     /// The calls with a whole answer, an error too.
-
     pub fn ended(&self) -> u64 {
         self.first.all() + self.not_streamed
     }

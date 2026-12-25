@@ -513,7 +513,20 @@ fn the_answers_of_a_real_prometheus() {
     assert_eq!(documents.gets.failed, just(16));
     assert_eq!(documents.verdict, Some(Verdict::TooFew));
     assert_eq!((batch.gets.calls, &batch.verdict), (just(32), &None));
-    // What is said of the door alone is of ten.
+    // The door's numbers are of the whole hour, and Prometheus came late in it.
+    assert_eq!((seen.door, seen.door_itself), (None, None));
+    // Had it read the same all the time before, they are of ten seconds.
+    let mut answers_before = answers();
+    for series in &mut answers_before.door {
+        let value = series.samples[0].value;
+        let before = (1..=62).rev().map(|minute| Sample {
+            at: ANSWERED_AT - minute * MINUTE,
+            value,
+        });
+        series.samples = before.chain(series.samples.clone()).collect();
+    }
+    let asked_late = asked_of_the_real_one();
+    let seen = read(&asked_late, answers_before, &time(ANSWERED_AT)).unwrap();
     let door = Answered {
         well: 240,
         ..Answered::default()

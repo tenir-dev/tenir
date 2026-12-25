@@ -40,9 +40,12 @@ const EACH_EDGES: [(i64, &str); 5] = [
     (100, "0.1"),
 ];
 
+/// The two times, in thousandths of a second, and the share of the calls.
+type Promised = (i64, i64, u64);
+
 /// The classes of the model in the tests: their priorities, and the times and
 /// the share that they are promised.
-const CLASSES: [(&str, Option<(i64, i64, u64)>); 3] = [
+const CLASSES: [(&str, Option<Promised>); 3] = [
     ("100", Some((1_000, 50, 99))),
     ("90", Some((5_000, 80, 95))),
     ("-10", None),
@@ -244,7 +247,7 @@ fn pods(day: Day, dice: &mut Dice) -> Hour {
         silent: (0, 0),
     };
     let everything = day == EverythingHappens;
-    let mut happens = |usual: Day, times: i64, dice: &mut Dice| {
+    let happens = |usual: Day, times: i64, dice: &mut Dice| {
         day == usual || everything && dice.in_10_000(times)
     };
     let some_time = |dice: &mut Dice| dice.between(START - 4 * MINUTE, NOW - MINUTE);
