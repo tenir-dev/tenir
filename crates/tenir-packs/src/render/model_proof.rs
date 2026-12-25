@@ -698,7 +698,8 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
     // calls, and where the tokenizer is.
     let mut proofs: BTreeSet<String> = BTreeSet::new();
     for (model, version) in on.proving() {
-        let classes = model.classes.iter().map(|class| Some(&class.name));
+        let classes = model.classes_for(version).iter();
+        let classes = classes.map(|class| Some(&class.name));
         let names: Vec<String> = [None]
             .into_iter()
             .chain(classes)

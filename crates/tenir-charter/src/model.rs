@@ -56,7 +56,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tenir_record::agent::Caller;
 use tenir_record::charter::{Authority, AuthorityClass, Charter, WorkloadType};
 use tenir_record::model::{
-    FormerCaller, ModelGpu, ModelPhase, ModelVersion, PlacedModel, RetiredModel, Router,
+    FormerCaller, ModelGpu, ModelPhase, ModelVersion, PlacedModel, RetiredModel, Router, Step,
     claimed_from,
 };
 use tenir_record::scenario::Check;
@@ -330,7 +330,7 @@ pub(crate) fn broken_by_charter(
         match (still, accepted_before) {
             (Some(_), _) if alone => {
                 tell(&mut broken, asked);
-                let open = find(placed, w).is_some_and(answers);
+                let open = find(placed, w).is_some_and(PlacedModel::answers);
                 tell(if open { &mut serving } else { &mut trying }, runs);
             }
             // One that this same change retires is still its team's to
@@ -819,7 +819,7 @@ pub(crate) fn proof_without_budget(
         if v.replicas > old.replicas {
             return Some(format!("version {} with {} copies", v.id, v.replicas));
         }
-        was.is_some_and(|was| was.classes != entry.classes)
+        was.is_some_and(|was| was.classes_for(old) != entry.classes_for(v))
             .then(|| format!("version {} for other classes", v.id))
     })?;
     Some(format!(
@@ -980,6 +980,13 @@ pub(crate) fn opened(was: &PlacedModel, entry: &PlacedModel) -> Option<String> {
     (version.phase == ModelPhase::Proving && opening(was) == *entry).then(|| version.id.clone())
 }
 
+/// The newer version that a change moves the callers on to, and does nothing
+/// else. True for the step that lets the first of them in, with its proof.
+pub(crate) fn moved_on(was: &PlacedModel, entry: &PlacedModel) -> Option<(String, bool)> {
+    let step = step(was, entry)?;
+    Some((was.versions.last()?.id.clone(), step == Step::Opens))
+}
+
 /// The version whose move from `fetching` to `proving` is the whole change
 /// from `was` to `entry`: its files are in the volume, and its proof begins.
 pub(crate) fn fetched(was: &PlacedModel, entry: &PlacedModel) -> Option<String> {
@@ -1092,7 +1099,16 @@ fn entry_faults(
         // The version on trial goes alone: nothing that stays changes, so
         // there is nothing to hold to the accepted file, which may still
         // ask for the version that failed.
-        Some(was) if without_proving(was).as_ref() == Some(entry) => return Vec::new(),
+        Some(was) if was.without_tried().as_ref() == Some(entry) => return Vec::new(),
+        // So does a step of the callers to a newer version. The file may ask
+        // for the next one by then, which waits until they are all there.
+        Some(was) if step(was, entry).is_some() => {
+            let mut faults = step_faults(entry, was, proof);
+            if !holds_no_more(was, entry) {
+                faults.extend(gpu_faults(Some(was), entry, model));
+            }
+            return faults;
+        }
         Some(was) => move_faults(entry, was, charter, proof),
     };
     faults.extend(sizes);
@@ -1100,15 +1116,15 @@ fn entry_faults(
     // not this change's to meet: the file may ask for one that failed its
     // proof, and what it says of the callers is placed all the same.
     let stays = was.is_some_and(|was| same_versions(was, entry));
-    // The file may promise by now what nothing proved. A model that answers
-    // its callers keeps the classes it had, beside a new version too.
-    let keeps = was.is_some_and(|was| was.classes == entry.classes && (stays || answers(was)));
+    // The file may promise by now what nothing proved: each version that stays
+    // keeps the classes it has.
+    let keeps = stays && was.is_some_and(|was| same_classes(was, entry));
     let mut differs = entry.differs(accepted);
-    // So it is with its name, which its server was started with.
-    let named = was.is_some_and(|was| was.served_name == entry.served_name && answers(was));
+    // A model that answers keeps the name that its callers send.
+    let named = was.is_some_and(|was| was.served_name == entry.served_name && was.answers());
     differs.retain(|field| match *field {
         "model.source" => !stays,
-        "model.name" => !(stays && named),
+        "model.name" => !named,
         "traffic" => !keeps,
         _ => true,
     });
@@ -1141,6 +1157,8 @@ fn same_version(a: &ModelVersion, b: &ModelVersion) -> bool {
         cpu_tier,
         kv_cache,
         mtp,
+        // What it is held to is told apart where it counts.
+        classes: _,
         replicas: _,
         weight: _,
         phase: _,
@@ -1172,32 +1190,91 @@ fn same_versions(was: &PlacedModel, entry: &PlacedModel) -> bool {
     was.versions.len() == entry.versions.len() && none_moves(was, entry)
 }
 
+/// Whether each version that was there is held to the classes it had.
+fn same_classes(was: &PlacedModel, entry: &PlacedModel) -> bool {
+    entry.versions.iter().all(|v| {
+        let mut before = was.versions.iter().filter(|b| same_version(b, v));
+        before.all(|b| was.classes_for(b) == entry.classes_for(v))
+    })
+}
+
 /// Whether the entry has only versions that were there and did not move, and
 /// takes no more GPUs of any type than it did. What the file says of the GPUs
 /// by now does not hold back what else changes, such as a caller that goes.
 fn takes_no_more(was: &PlacedModel, entry: &PlacedModel) -> bool {
+    none_moves(was, entry) && holds_no_more(was, entry)
+}
+
+/// Whether the entry holds no more GPUs of any type than it did.
+fn holds_no_more(was: &PlacedModel, entry: &PlacedModel) -> bool {
     let before = held_by_entry(was);
-    none_moves(was, entry)
-        && held_by_entry(entry)
-            .iter()
-            .all(|(gpu, held)| before.get(gpu).is_some_and(|b| held <= b))
+    held_by_entry(entry)
+        .iter()
+        .all(|(gpu, held)| before.get(gpu).is_some_and(|b| held <= b))
 }
 
-/// Whether a version answers callers, or did until another took over.
-fn answers(model: &PlacedModel) -> bool {
-    model.versions.iter().any(|v| !v.phase.on_trial())
+/// The step that the change is, when it moves the callers one step on to a
+/// newer version, or takes away the older one after the last, and does
+/// nothing else.
+fn step(was: &PlacedModel, entry: &PlacedModel) -> Option<Step> {
+    let (step, next) = was.next_step()?;
+    (next == *entry).then_some(step)
 }
 
-/// `was` without the version on trial beside the one that serves, if it has
-/// both.
-fn without_proving(was: &PlacedModel) -> Option<PlacedModel> {
-    let mut rest = was.clone();
-    rest.versions.retain(|v| !v.phase.on_trial());
-    // Nothing is left in its volume when it was the only one fetched.
-    if rest.versions.iter().all(|v| v.source.is_a_volume()) {
-        rest.volume_size = None;
+/// What is wrong with such a step, by the record alone: no caller gets to a
+/// version whose proof did not pass.
+fn step_faults(
+    entry: &PlacedModel,
+    was: &PlacedModel,
+    proof: impl Fn(&str) -> Proof,
+) -> Vec<String> {
+    let opens = was.next_step().filter(|(step, _)| *step == Step::Opens);
+    let newer = opens.and_then(|_| was.versions.last());
+    newer
+        .and_then(|v| proof_fault(&entry.workload(), &v.id, proof(&v.id)))
+        .into_iter()
+        .collect()
+}
+
+/// Why the callers of the model may not get to version `id`: it does not
+/// have the proof that lets them in.
+fn proof_fault(w: &WorkloadRef, id: &str, proof: Proof) -> Option<String> {
+    let Proof::Missing(why) = proof else {
+        return None;
+    };
+    Some(format!(
+        "lets the callers of {w} in to version {id}, {why}: a version serves from the change that records its passed proof, the changelog entry {}<number> with the outcome done and passed steps: one for each class with an slo, named after the class, and for a model with several classes the step {CLASSES_TOGETHER}",
+        proof_stem(w, id)
+    ))
+}
+
+/// The change that moves the callers of the model on, as a sentence ends that
+/// refused another one.
+fn step_to_come(was: &PlacedModel) -> String {
+    let rule = "the callers of a model move to a newer version in steps, each a change that does nothing else";
+    let (Some((step, next)), Some(newer)) = (was.next_step(), was.versions.last()) else {
+        return format!(
+            "{rule}, and no version of it is proven beside the one that serves. A newer one is placed beside it first, as proving or fetching, with a weight of 0"
+        );
+    };
+    let id = &newer.id;
+    let weights = || {
+        let each = next.versions.iter();
+        let each = each.map(|v| format!("{} for {}", v.weight, v.id));
+        each.collect::<Vec<_>>().join(" and ")
+    };
+    match step {
+        Step::Opens => format!(
+            "{rule}. The next one lets them in to version {id}, with its passed proof and the weights {}",
+            weights()
+        ),
+        Step::Grows => format!("{rule}. The next one gives version {id} one copy more"),
+        Step::Shifts => format!("{rule}. The next one sets the weights {}", weights()),
+        Step::Ends => format!(
+            "{rule}. The next one takes version {} away, which is leaving",
+            was.versions[0].id
+        ),
     }
-    (!rest.versions.is_empty() && rest.versions.len() < was.versions.len()).then_some(rest)
 }
 
 /// A model comes with one version, which answers nobody until it is proven.
@@ -1431,15 +1508,13 @@ fn move_faults(
     }
     let come = || entry.versions.iter().filter(|v| before(v).is_none());
     let mut faults = comes_faults(&w, charter, come());
-    // What nothing judges yet: the end of every sentence about it.
-    const NOT_YET: &str = "this build of Tenir does not move callers from one version of a model to another, so the versions that answer them keep their phase and their weight";
-    let first = !answers(was);
+    let first = !was.answers();
     if first {
         faults.extend(later_settings(&w, come()));
     }
-    if answers(was) && was.classes != entry.classes {
+    if was.answers() && was.classes != entry.classes {
         faults.push(format!(
-            "changes the classes of {w} while it answers its callers: a new class or promise needs a proof first, and this release proves none for a model that serves. Its entry keeps the classes it had"
+            "changes the classes of {w} while it answers its callers: a new class or promise needs a proof first. A version that is tried beside the one that serves has it as classes of its own, and the callers get it once that version answers all of them"
         ));
     }
     for (version, old) in entry.versions.iter().filter_map(|v| Some((v, before(v)?))) {
@@ -1470,13 +1545,7 @@ fn move_faults(
                 "makes version {id} of {w} fetching, and it is {from}: the files of a version are fetched once, before it is proven, and no phase leads back to that"
             )),
             (ModelPhase::Proving, ModelPhase::Serving) if first => {
-                match proof(id) {
-                    Proof::Passed => {}
-                    Proof::Missing(why) => faults.push(format!(
-                        "lets the callers of {w} in to version {id}, {why}: a version serves from the change that records its passed proof, the changelog entry {}<number> with the outcome done and passed steps: one for each class with an slo, named after the class, and for a model with several classes the step {CLASSES_TOGETHER}",
-                        proof_stem(&w, id)
-                    )),
-                }
+                faults.extend(proof_fault(&w, id, proof(id)));
                 let more = changed_beside(&opening(was), entry);
                 if !more.is_empty() {
                     faults.push(format!(
@@ -1499,8 +1568,10 @@ fn move_faults(
             )
             | (ModelPhase::Leaving, ModelPhase::Serving | ModelPhase::Leaving) => {
                 faults.push(format!(
-                    "moves version {id} of {w} from {from}, with a weight of {}, to {to}, with a weight of {}: {NOT_YET}",
-                    old.weight, version.weight
+                    "moves version {id} of {w} from {from}, with a weight of {}, to {to}, with a weight of {}: {}",
+                    old.weight,
+                    version.weight,
+                    step_to_come(was)
                 ));
             }
         }
@@ -1512,15 +1583,27 @@ fn move_faults(
         .filter(|v| entry.versions.iter().all(|e| !same_version(e, v)))
     {
         faults.push(format!(
-            "removes version {} of {w}, which is {}: {NOT_YET}. To take the whole model off, its team retires it, by removing workloads/{w}/",
+            "removes version {} of {w}, which is {}: {}. To take the whole model off, its team retires it, by removing workloads/{w}/",
             gone.id,
-            gone.phase.as_str()
+            gone.phase.as_str(),
+            step_to_come(was)
         ));
     }
-    if entry.versions.len() > 1 && !answers(entry) {
+    if entry.versions.len() > 1 && !entry.answers() {
         faults.push(format!(
             "proves {} versions of {w} at once, and none serves: the new one takes the place of the one before it",
             entry.versions.len()
+        ));
+    }
+    // By that order the record tells which of two takes over from the other.
+    let came = |v: &ModelVersion| match v.phase {
+        ModelPhase::Leaving => 0,
+        ModelPhase::Serving => 1,
+        ModelPhase::Proving | ModelPhase::Fetching => 2,
+    };
+    if faults.is_empty() && !entry.versions.is_sorted_by_key(came) {
+        faults.push(format!(
+            "lists the versions of {w} in another order than they came: the one that leaves is first, then the one that serves, then the one that is tried"
         ));
     }
     faults
@@ -1742,6 +1825,7 @@ fn held_by(version: &ModelVersion) -> (&Name, u128) {
         cpu_tier: _,
         kv_cache: _,
         mtp: _,
+        classes: _,
         replicas,
         weight: _,
         phase: _,
@@ -1835,18 +1919,19 @@ fn proof(base: &Snapshot, head: &Snapshot, cluster: &Name, entry: &PlacedModel, 
     // The steps of the classes that are promised something, and of all
     // together. Another is of a class that is not judged, or of one that the
     // model had when its Job ran and has no more.
+    let classes = version_classes(entry, id);
     let mut steps = last_results(recorded);
     let passed = |r: &Option<changelog::StepResult>| *r == Some(changelog::StepResult::Passed);
     let promised = |c: &&PlacedClass| c.promise.slo().is_some();
-    let several = entry.classes.len() > 1;
+    let several = classes.len() > 1;
     steps.retain(|id, _| {
         let of_a_class = |c: &PlacedClass| c.name == **id;
-        let mut judged = entry.classes.iter().filter(promised);
+        let mut judged = classes.iter().filter(promised);
         judged.any(of_a_class) || (several && id.as_str() == CLASSES_TOGETHER)
     });
     let mut unproven: Vec<String> = Vec::new();
     let without = |c: &&PlacedClass| !steps.contains_key(&c.name);
-    for class in entry.classes.iter().filter(promised).filter(without) {
+    for class in classes.iter().filter(promised).filter(without) {
         unproven.push(format!("for its class {}", class.name));
     }
     if several && !steps.keys().any(|id| id.as_str() == CLASSES_TOGETHER) {
@@ -1866,6 +1951,12 @@ fn proof(base: &Snapshot, head: &Snapshot, cluster: &Name, entry: &PlacedModel, 
     } else {
         return Proof::Passed;
     })
+}
+
+/// The classes that version `id` was to be proven for.
+fn version_classes<'a>(entry: &'a PlacedModel, id: &str) -> &'a [PlacedClass] {
+    let version = entry.versions.iter().find(|v| v.id == id);
+    version.map_or(&entry.classes, |v| entry.classes_for(v))
 }
 
 /// The result of each step of a proof, at its last try.
@@ -3865,16 +3956,33 @@ mod tests {
         };
         let mut head = base.clone();
         *entry(&mut head) = placed(&mut head);
-        const REFUSED: &str = "changes the classes of growth/answers while it answers its callers: a new class or promise needs a proof first, and this release proves none for a model that serves. Its entry keeps the classes it had";
+        const REFUSED: &str = "changes the classes of growth/answers while it answers its callers: a new class or promise needs a proof first. A version that is tried beside the one that serves has it as classes of its own, and the callers get it once that version answers all of them";
         assert_eq!(faults(&base, &head), [REFUSED]);
-        // Not with a new version beside it either, which comes with the
-        // classes that the entry had.
+        // Not with a new version beside it either, which comes with classes
+        // of its own.
         let mut beside = head.clone();
         let version = tree("models-beside").platforms[&lab()].models[0].versions[1].clone();
         entry(&mut beside).versions.push(version);
         assert_eq!(faults(&base, &beside), [REFUSED]);
+        let promised = entry(&mut beside).classes.clone();
         entry(&mut beside).classes = entry(&mut base).classes.clone();
+        const UNTOLD: &str = "places growth/answers with another traffic than its accepted file";
+        assert_eq!(faults(&base, &beside), [UNTOLD]);
+        entry(&mut beside).versions[1].classes = Some(promised);
         assert_eq!(faults(&base, &beside), Vec::<String>::new());
+        // It keeps the one that it came with, or takes the file's next one.
+        let mut asks = beside.clone();
+        accepted(&mut asks).traffic = traffic("ttft: 1s", "ttft: 2s");
+        let mut noted = asks.clone();
+        entry(&mut noted).callers.pop();
+        accepted(&mut noted).callers.pop();
+        assert_eq!(faults(&asks, &noted), Vec::<String>::new());
+        let mut follows = asks.clone();
+        let classes = tenir_record::model::classes_of(accepted(&mut asks));
+        entry(&mut follows).versions[1].classes = Some(classes);
+        assert_eq!(faults(&asks, &follows), Vec::<String>::new());
+        entry(&mut follows).versions[1].classes = None;
+        assert_eq!(faults(&asks, &follows), [UNTOLD]);
         // A caller and a copy need no proof, and come and go.
         accepted(&mut base).callers.pop();
         let mut head = base.clone();
@@ -3904,6 +4012,93 @@ mod tests {
         version.max_model_len = 65_536;
         version.id = version.computed_id();
         assert_eq!(faults(&base, &head), [OTHER]);
+    }
+
+    /// The callers move to a newer version one step at a time, whatever the
+    /// file asks for by then, and nothing else moves them.
+    #[test]
+    fn the_callers_move_to_a_newer_version_in_steps() {
+        let mut base = tree("models-beside");
+        entry(&mut base).versions[0].replicas = 3;
+        accepted(&mut base).gpus = BTreeMap::from([(gpu(H100), 6)]);
+        let charter = base.charters.get_mut(&lab()).unwrap();
+        let team = charter
+            .allocations
+            .values_mut()
+            .filter_map(|a| a.gpus.get_mut(&gpu(H100)));
+        team.for_each(|share| *share = 6);
+        let id = "prove-growth-answers-34942485-1";
+        let (_, proven, key) = opened_with(id, PROOF);
+        let mut told = Vec::new();
+        while let Some((step, next)) = entry(&mut base).next_step() {
+            let mut head = base.clone();
+            *entry(&mut head) = next.clone();
+            if step == Step::Opens {
+                let said = faults(&base, &head);
+                assert_eq!(said.len(), 1, "{said:#?}");
+                assert!(
+                    said[0].contains("34942485, with no proof of it"),
+                    "{said:#?}"
+                );
+                let entry = proven.changelog[&key].clone();
+                head.changelog.insert(key.clone(), entry);
+            }
+            assert_eq!(faults(&base, &head), Vec::<String>::new(), "{step:?}");
+            // The file may ask for something else by now.
+            let mut asks = (base.clone(), head.clone());
+            for record in [&mut asks.0, &mut asks.1] {
+                accepted(record).traffic = traffic(BATCH, "");
+                accepted(record).callers.pop();
+            }
+            assert_eq!(faults(&asks.0, &asks.1), Vec::<String>::new(), "{step:?}");
+            // With a caller beside it, it is no step. A copy and a caller
+            // come together, as they do for a version alone.
+            let mut more = asks.1.clone();
+            entry(&mut more).callers.pop();
+            let refused = !faults(&asks.0, &more).is_empty();
+            assert_eq!(refused, step != Step::Grows, "{step:?}");
+            // Nor is a weight that goes back, or the version that answers
+            // most of the calls that goes.
+            if step == Step::Shifts {
+                let mut back = base.clone();
+                let versions = &mut entry(&mut back).versions;
+                (versions[0].weight, versions[1].weight) = (100, 0);
+                versions[1].phase = ModelPhase::Proving;
+                let said = faults(&base, &back).join("\n");
+                assert!(said.contains("The next one sets the weights"), "{said}");
+                let mut gone = base.clone();
+                entry(&mut gone).versions.remove(0);
+                entry(&mut gone).versions[0].weight = 100;
+                let said = faults(&base, &gone).join("\n");
+                assert!(said.contains("removes version 5e4673b0"), "{said}");
+            }
+            // More copies than the file allows are no step either.
+            if step == Step::Grows {
+                let mut tight = (base.clone(), head.clone());
+                for record in [&mut tight.0, &mut tight.1] {
+                    accepted(record).gpus = BTreeMap::from([(gpu(H100), 1)]);
+                }
+                assert_eq!(faults(&tight.0, &tight.1).len(), 1);
+            }
+            told.push(step);
+            base = head;
+        }
+        use Step::{Ends, Grows, Opens, Shifts};
+        assert_eq!(told, [Opens, Grows, Shifts, Grows, Shifts, Ends]);
+    }
+
+    /// The one that takes over is the last of the two.
+    #[test]
+    fn a_new_version_comes_after_the_one_that_serves() {
+        let (base, mut head) = (tree("models-serving"), tree("models-beside"));
+        assert_eq!(faults(&base, &head), Vec::<String>::new());
+        entry(&mut head).versions.reverse();
+        let said = faults(&base, &head);
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(
+            said[0].contains("in another order than they came"),
+            "{said:#?}"
+        );
     }
 
     /// The versions that stay are not held to the size of a node again: a

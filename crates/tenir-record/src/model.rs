@@ -68,6 +68,10 @@ use crate::traffic::{PlacedClass, check_classes};
 use crate::values::{Date, ModelSource, Quantity, WorkloadRef};
 use crate::workload::{Workload, callers_once};
 
+mod switch;
+
+pub use switch::Step;
+
 /// The most characters in a model's name. The cluster runs each version
 /// under the name and the version's id, and other names are made from that
 /// one, inside Kubernetes's 63.
@@ -191,8 +195,8 @@ pub struct PlacedModel {
     /// answers no caller can be stopped. Tenir writes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
-    /// The versions that run: one, or two while one takes over from the
-    /// other.
+    /// The versions that run, in the order they came: one, or two while one
+    /// is tried beside the other or takes over from it.
     pub versions: Vec<ModelVersion>,
 }
 
@@ -291,7 +295,7 @@ impl FormerCaller {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ModelVersion {
     /// Eight characters computed from the version's settings, which are every
-    /// field but `replicas`, `weight` and `phase`. Tenir writes it.
+    /// field but `classes`, `replicas`, `weight` and `phase`. Tenir writes it.
     pub id: String,
     /// Where the model's files are. A source on Hugging Face names one
     /// commit, so its files never change.
@@ -314,6 +318,12 @@ pub struct ModelVersion {
     /// it guesses none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtp: Option<u32>,
+    /// The classes that this version is held to, where the model's file asks
+    /// for others than its callers are promised so far. They become the
+    /// model's once this version answers every call. Left out when they are
+    /// the model's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classes: Option<Vec<PlacedClass>>,
     /// How many copies run.
     pub replicas: u32,
     /// Out of 100 calls to the model, how many this version answers.
@@ -452,6 +462,8 @@ impl PlacedModel {
     /// one that serves still has the old source. So a file that is put back
     /// while its change is on trial differs until that version is gone.
     ///
+    /// So it is with the classes: those of the version that came last count.
+    ///
     /// An empty answer is not yet "equal". The GPUs that the file allows and
     /// the lengths of its shapes are in no entry: whoever judges a placement
     /// compares them with the versions' GPUs and `maxModelLen`.
@@ -469,11 +481,16 @@ impl PlacedModel {
                 .versions
                 .iter()
                 .all(|v| !v.phase.on_trial() || accepted_source(v));
+        let newest = self
+            .versions
+            .iter()
+            .rfind(|v| v.phase != ModelPhase::Leaving);
+        let classes = newest.map_or(self.classes.as_slice(), |v| self.classes_for(v));
         [
             ("model.source", !held),
             ("model.name", Some(&self.served_name) != model.name.as_ref()),
             ("serve.callers", set(&self.callers) != set(&model.callers)),
-            ("traffic", self.classes != classes_of(model)),
+            ("traffic", classes != classes_of(model)),
         ]
         .into_iter()
         .filter_map(|(field, differs)| differs.then_some(field))
@@ -573,6 +590,9 @@ impl PlacedModel {
                 );
             }
             version.validate(errors, &field);
+            if let Some(classes) = &version.classes {
+                self.validate_classes(errors, &format!("{field}.classes"), version, classes);
+            }
         }
         if let Some(why) = self.volume_size_problem() {
             errors.push(format!("{field}.volumeSize"), why);
@@ -605,10 +625,37 @@ impl PlacedModel {
             );
         }
     }
+
+    /// What is wrong with the classes of a version's own: only one that is to
+    /// take over from another has any, and only where they are others.
+    fn validate_classes(
+        &self,
+        errors: &mut Errors,
+        field: &str,
+        version: &ModelVersion,
+        classes: &[PlacedClass],
+    ) {
+        check_classes(
+            errors,
+            field,
+            classes.iter().map(|c| (&c.name, &c.promise)),
+            |i, _| format!("{field}[{i}].name"),
+        );
+        let last = self.versions.last().is_some_and(|v| v.id == version.id);
+        let older = self.versions.len() > 1 && self.answers();
+        if !last || !older || version.phase == ModelPhase::Leaving {
+            errors.push(
+                field,
+                "only the version that is to take over from another has classes of its own: those of any other are the model's",
+            );
+        } else if classes == self.classes {
+            errors.push(field, "are the model's: leave them out");
+        }
+    }
 }
 
 /// The classes of an accepted model as its entry holds them.
-fn classes_of(model: &crate::workload::ModelWorkload) -> Vec<PlacedClass> {
+pub fn classes_of(model: &crate::workload::ModelWorkload) -> Vec<PlacedClass> {
     model
         .traffic
         .iter()
@@ -624,8 +671,9 @@ impl ModelVersion {
     /// `field=value` line for each, in the order below, each ended by a line
     /// break. A field that is left out has no line, so a setting added later
     /// changes no id. An amount is written in thousandths, so `1Gi` and
-    /// `1024Mi` are the same version. The number of copies, the weight and
-    /// the phase are no part of it: they change while the version stays.
+    /// `1024Mi` are the same version. The classes, the number of copies, the
+    /// weight and the phase are no part of it: they change while the version
+    /// stays.
     ///
     /// This is the one place that computes it. The names of what runs in the
     /// cluster hold it, so a change here would start every model again.
@@ -775,6 +823,7 @@ mod tests {
             cpu_tier: None,
             kv_cache: None,
             mtp: None,
+            classes: None,
             replicas: 1,
             weight: 0,
             phase: ModelPhase::Proving,
@@ -817,7 +866,8 @@ mod tests {
             change(&mut other);
             assert!(ids.insert(other.computed_id()), "{other:?}");
         }
-        let kept: [fn(&mut ModelVersion); 4] = [
+        let kept: [fn(&mut ModelVersion); 5] = [
+            |v| v.classes = Some(Vec::new()),
             |v| v.replicas = 4,
             |v| v.weight = 100,
             |v| v.phase = ModelPhase::Serving,

@@ -1,9 +1,9 @@
-# Half of the calls go to the version on trial: nothing judges a switch yet, so it is refused.
+# The new version passed its proof beside the one that serves: it answers every call, and the old one ends what it began.
 base: models-beside
 modelsServed: true
 author: tenir[bot]
 approvals: []
-passes: false
+passes: true
 expect:
-  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, class: workload-same-version }
-errors: ["moves version 5e4673b0 of growth/answers from serving, with a weight of 100, to serving, with a weight of 50: this build of Tenir does not move callers from one version of a model to another", "moves version 34942485 of growth/answers from proving, with a weight of 0, to serving, with a weight of 50: this build of Tenir does not move callers from one version of a model to another"]
+  - { change: "model growth/answers lets its callers in to its version 34942485 on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }
+  - { change: "changelog lab/prove-growth-answers-34942485-1 added", outcome: allowed, why: "Tenir writes the changelog" }

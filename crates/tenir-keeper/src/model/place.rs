@@ -1073,6 +1073,7 @@ where
             cpu_tier: None,
             kv_cache: None,
             mtp: None,
+            classes: None,
             replicas: 1,
             weight: 0,
             phase: if charter.fetches(&model.source) {

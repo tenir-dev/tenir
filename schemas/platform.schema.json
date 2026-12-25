@@ -444,6 +444,16 @@
       "description": "One way of running a model.",
       "type": "object",
       "properties": {
+        "classes": {
+          "description": "The classes that this version is held to, where the model's file asks\nfor others than its callers are promised so far. They become the\nmodel's once this version answers every call. Left out when they are\nthe model's.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/PlacedClass"
+          }
+        },
         "cpuTier": {
           "description": "The memory outside the GPU that keeps prompts already read, for each\ncopy. Left out when there is none.",
           "anyOf": [
@@ -460,7 +470,7 @@
           "$ref": "#/$defs/ModelGpu"
         },
         "id": {
-          "description": "Eight characters computed from the version's settings, which are every\nfield but `replicas`, `weight` and `phase`. Tenir writes it.",
+          "description": "Eight characters computed from the version's settings, which are every\nfield but `classes`, `replicas`, `weight` and `phase`. Tenir writes it.",
           "type": "string"
         },
         "kvCache": {
@@ -845,7 +855,7 @@
           "$ref": "#/$defs/Name"
         },
         "versions": {
-          "description": "The versions that run: one, or two while one takes over from the\nother.",
+          "description": "The versions that run, in the order they came: one, or two while one\nis tried beside the other or takes over from it.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ModelVersion"

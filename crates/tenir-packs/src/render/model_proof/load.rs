@@ -519,8 +519,10 @@ pub fn proven(
     version: &ModelVersion,
     traffic: &Traffic,
 ) -> Result<String, String> {
-    // What the version is, and not how far it has come.
+    // What the version is, and not how far it has come. The classes that it is
+    // held to are below.
     let settings = ModelVersion {
+        classes: None,
         weight: 0,
         phase: ModelPhase::Proving,
         ..version.clone()

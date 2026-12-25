@@ -17,13 +17,13 @@ models:
         maxModelLen: 131072
         router: blind
         replicas: 1
-        weight: 50
-        phase: serving
+        weight: 0
+        phase: leaving
       - id: "34942485"
         source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
         gpu: { type: nvidia-h100-80gb, count: 1 }
         maxModelLen: 131072
         router: cacheAware
         replicas: 1
-        weight: 50
+        weight: 100
         phase: serving

@@ -6,4 +6,4 @@ approvals: []
 passes: false
 expect:
   - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, class: workload-same-version }
-errors: ["removes version 5e4673b0 of growth/answers, which is serving: this build of Tenir does not move callers from one version of a model to another"]
+errors: ["removes version 5e4673b0 of growth/answers, which is serving: the callers of a model move to a newer version in steps, each a change that does nothing else, and no version of it is proven beside the one that serves"]

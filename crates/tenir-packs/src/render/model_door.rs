@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 use tenir_record::agent::Caller;
 use tenir_record::model::{FormerCaller, ModelPhase, ModelVersion, PlacedModel, RetiredModel};
+use tenir_record::traffic::PlacedClass;
 use tenir_record::{Name, Platform, RecordPath, RelPath, Tree};
 
 use super::door::{self, TYPE_URL};
@@ -1085,6 +1086,7 @@ fn model_routes(model: &PlacedModel) -> Vec<Value> {
             model,
             at: format!("{team}/{name}@{}", version.id),
             versions: vec![(version, 1)],
+            classes: model.classes_for(version),
             principals: vec![account(&models_namespace(team), PROOF_ACCOUNT)],
             refused: format!(
                 "Only the proof of version {} may. The model's callers use /{team}/{name}/v1, once a version of it serves.",
@@ -1145,6 +1147,7 @@ fn model_routes(model: &PlacedModel) -> Vec<Value> {
         principals: model.callers.iter().filter_map(principal).collect(),
         refused: ask_the_team(model),
         at,
+        classes: &model.classes,
         versions: serving,
     }));
     routes
@@ -1178,6 +1181,8 @@ struct Answers<'a> {
     at: String,
     /// The versions, each with its weight.
     versions: Vec<(&'a ModelVersion, u32)>,
+    /// The classes that a call may name.
+    classes: &'a [PlacedClass],
     principals: Vec<Value>,
     /// What to do, for a caller that is not one of these.
     refused: String,
@@ -1191,6 +1196,7 @@ fn answers(answers: &Answers) -> Vec<Value> {
         model,
         at,
         versions,
+        classes,
         principals,
         refused,
     } = answers;
@@ -1255,8 +1261,7 @@ fn answers(answers: &Answers) -> Vec<Value> {
             "typed_per_filter_config": { CALLERS_FILTER: allow(principals.clone()) },
         })
     };
-    let classes: Vec<String> = model
-        .classes
+    let classes: Vec<String> = classes
         .iter()
         .map(|class| door::literal(class.name.as_str()))
         .collect();
@@ -1309,7 +1314,10 @@ fn ask_router(model: &PlacedModel, version: &ModelVersion) -> Value {
 }
 
 /// The objective of the request's class for this version. The route matched
-/// the class against the model's own, so the name is one that exists.
+/// the class against those that the address knows, so the name is one that
+/// exists. While the callers move to a version with other classes, a class
+/// that this version does not have is of no objective of its router, which
+/// then gives the request the priority of one that names none.
 fn set_objective(model: &PlacedModel, version: &ModelVersion) -> Value {
     json!({
         "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute"),
@@ -1609,6 +1617,26 @@ mod tests {
                 .unwrap()
                 .to_owned(),
         )
+    }
+
+    /// The proof of a version with classes of its own names those, and the
+    /// callers name the ones that they are promised so far.
+    #[test]
+    fn a_version_that_is_tried_has_its_own_classes_at_its_own_address() {
+        let one = version("11111111", 100, "serving");
+        let two = version("22222222", 0, "proving").replace(
+            "replicas: 1",
+            "classes: [{ name: talk, sheddable: true }], replicas: 1",
+        );
+        let classes = "{ name: chat, sheddable: true }, { name: batch, sheddable: true }";
+        let tried = model("assistant", "growth/triage", classes, &[one, two]);
+        let config = config(&models(&tried), ISSUER);
+        let of = |name: &str| {
+            let route = route(&config, name);
+            route["match"]["headers"][0]["string_match"]["safe_regex"]["regex"].clone()
+        };
+        assert_eq!(of("support/assistant named"), "chat|batch");
+        assert_eq!(of("support/assistant@22222222 named"), "talk");
     }
 
     #[test]
