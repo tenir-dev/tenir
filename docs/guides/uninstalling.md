@@ -95,7 +95,7 @@ What each step deletes:
   The door and the drivers need Agent Substrate and the worker pool, not the keeper. An agent whose entry is still marked `trying: true` stays as it is: its driver refuses every caller but the team's trial account. Argo CD no longer applies the record, so a change to an agent that is merged after the keeper is gone does not reach them.
 
   Nothing watches them any more: every check the keeper made where agents serve stops with it, such as whether the door holds its routes and can fetch each issuer's keys, and whether Agent Substrate's access policies and egress gateway are as the record wants. One of them needs your hand: the egress gateway, the Deployment `atenet-egress` in `ate-system`, trusts the authority of the door's certificate as it was when its pods started, so after that authority is rotated an agent's call to the door fails until the gateway restarts. The keeper's check named the pod to restart; without it, restart the gateway yourself after a rotation, with `kubectl -n ate-system rollout restart deployment atenet-egress`.
-- **The models' parts, where the platform has KServe.** No release of Tenir sets a model up yet. On a platform that has them, these stay: KServe in `kserve`, each team's models in `tenir-models-<team>` with the keeper's right to read the logs there, the Role `tenir-keeper-logs`, the door in front of them in `tenir-models`, and the Prometheus in `tenir-prometheus` and the cert-manager in `cert-manager` that Tenir installed for them.
+- **The models' parts, where the platform has KServe.** No release of Tenir sets a model up yet. On a platform that has them, these stay: KServe in `kserve`, each team's models in `tenir-models-<team>` with the keeper's right to read the logs there, the Role `tenir-keeper-logs`, the door in front of them in `tenir-models`, and the Prometheus in `tenir-prometheus`, and the cert-manager in `cert-manager` and the KEDA in `keda` that Tenir installed for them.
 - **The right to fetch models' files, and its guard, once a release fetches them.** Where the charter names `checkpoints.storageClass`, the keeper may start Jobs in each `tenir-models-<team>` whose files are fetched, by the Role `tenir-keeper-fetch` and its RoleBinding. A cluster-wide ValidatingAdmissionPolicy with its binding, `tenir-keeper-fetch-<team>`, holds that right to the Jobs that fetch. Remove the right first, in each team's namespace, and the policy after it, so that the right is never there without its guard. The models keep serving.
 
   ```bash
@@ -205,7 +205,24 @@ Check which cluster `kubectl` points at, with `kubectl config current-context`: 
    kubectl delete clusterrolebinding,clusterrole llmisvc-manager-rolebinding kserve-llmisvc-manager-role tenir-kserve-models --ignore-not-found
    ```
 
-   Two more kinds came with it, unless the cluster had its own, as GKE has the first. Delete them only if nothing else uses them:
+   If Tenir installed KEDA, its namespace `keda` has the label `app.kubernetes.io/managed-by: tenir`. Delete its APIService first: Kubernetes ends the deletion of no namespace while an API that it lists does not answer.
+
+   ```bash
+   kubectl get namespace keda --show-labels
+   kubectl delete apiservice v1beta1.external.metrics.k8s.io --ignore-not-found
+   kubectl delete namespace keda --ignore-not-found
+   kubectl -n kube-system delete rolebinding keda-auth-reader --ignore-not-found
+   kubectl delete clusterrolebinding,clusterrole keda-hpa-controller-external-metrics keda-operator keda-system-auth-delegator keda-external-metrics-reader tenir-keda-models --ignore-not-found
+   ```
+
+   Its kinds stay too. Deleting them deletes every object of theirs, whoever made it, so look first whether there is one:
+
+   ```bash
+   kubectl get scaledobjects.keda.sh,scaledjobs.keda.sh --all-namespaces
+   kubectl delete crd scaledobjects.keda.sh scaledjobs.keda.sh triggerauthentications.keda.sh clustertriggerauthentications.keda.sh cloudeventsources.eventing.keda.sh clustercloudeventsources.eventing.keda.sh --ignore-not-found
+   ```
+
+   Two more kinds came with KServe, unless the cluster had its own, as GKE has the first. Delete them only if nothing else uses them:
 
    ```bash
    kubectl delete crd inferencepools.inference.networking.k8s.io inferenceobjectives.llm-d.ai --ignore-not-found
@@ -280,7 +297,7 @@ Check which cluster `kubectl` points at, with `kubectl config current-context`: 
 9. Check. Both commands print nothing once it is all gone:
 
    ```bash
-   kubectl get namespace,crd,clusterrole,clusterrolebinding,validatingadmissionpolicy,validatingadmissionpolicybinding,mutatingwebhookconfiguration,validatingwebhookconfiguration -o name | grep -E 'tenir|kserve|llmisvc|llm-d|ate[.-](system|dev)|ate-api-server|ate-controller|atelet|ax-system|podcert|sandboxconfig|k8s-credential-provider'
+   kubectl get namespace,crd,clusterrole,clusterrolebinding,validatingadmissionpolicy,validatingadmissionpolicybinding,mutatingwebhookconfiguration,validatingwebhookconfiguration -o name | grep -E 'tenir|keda|kserve|llmisvc|llm-d|ate[.-](system|dev)|ate-api-server|ate-controller|atelet|ax-system|podcert|sandboxconfig|k8s-credential-provider'
    kubectl get clustertrustbundle -o name | grep 'ate.dev'
    ```
 

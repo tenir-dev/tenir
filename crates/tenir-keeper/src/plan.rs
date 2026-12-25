@@ -22,7 +22,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use tenir_packs::index::WORKER_POOL;
 use tenir_packs::mirror::{self, Copy};
-use tenir_packs::needs::{self, AGENT_SUBSTRATE, ARGO_CD, AX, DOOR, MODEL_DOOR, Needs, PROMETHEUS};
+use tenir_packs::needs::{
+    self, AGENT_SUBSTRATE, ARGO_CD, AX, DOOR, KEDA, MODEL_DOOR, Needs, PROMETHEUS,
+};
 use tenir_packs::sizing::worker_pool;
 use tenir_packs::{Index, Pack};
 use tenir_record::charter::{Charter, Pin, RegistryUse, SnapshotStorage, WorkloadType};
@@ -68,6 +70,10 @@ const MADE_ONCE: [&str; 3] = [
     "databaseStorageClass",
     "crdsInCluster",
 ];
+
+/// The `prometheus` pack's parameter for the namespace of the KEDA that the
+/// cluster has from someone else.
+pub(crate) const KEDA_NAMESPACE: &str = "kedaNamespace";
 
 /// The door's parameter for the issuer of the cluster's service account
 /// tokens, which the door trusts: the planner fills it from what the API
@@ -431,6 +437,9 @@ fn plan_by(
     if charter.must_reuse.prometheus.is_some() {
         needs = needs.but(PROMETHEUS);
     }
+    if !for_models::more_than_one_copy(record, cluster) {
+        needs = needs.but(KEDA);
+    }
     let tasks = kinds.contains(&WorkloadType::Task);
     let agents = kinds.contains(&WorkloadType::Agent);
     let mut agent_teams = if may_run(WorkloadType::Agent) {
@@ -689,8 +698,9 @@ fn plan_by(
     let mut declined_before = BTreeMap::new();
     for (pack_name, reason, mut parameters) in wanted {
         // The door in front of models follows the cluster's issuer as the
-        // agents' door does, and no platform without models has one.
-        let compare = compare || pack_name == MODEL_DOOR;
+        // agents' door does, and Tenir's Prometheus the KEDA of the cluster. No
+        // platform without models has either.
+        let compare = compare || matches!(pack_name, MODEL_DOOR | PROMETHEUS);
         let Some(pack) = packs.get(pack_name) else {
             continue;
         };
@@ -1089,6 +1099,7 @@ fn compared(pack: &str, agents: bool) -> &'static [&'static str] {
         ],
         "worker-pool" => &["preStopSeconds", "size", "workerCpu", "workerMemory"],
         "door" | "model-door" => &[DOOR_ISSUER],
+        PROMETHEUS => &[KEDA_NAMESPACE],
         _ => &[],
     }
 }
@@ -1425,6 +1436,12 @@ pub(crate) fn settings_words(settings: &Settings, agents: bool) -> Vec<String> {
                     issuer(change.from.as_ref())
                 ));
             }
+            KEDA_NAMESPACE => lines.push(match &change.to {
+                Some(Parameter::Text(namespace)) if !namespace.is_empty() => format!(
+                    "Tenir's Prometheus answers the operator of the cluster's KEDA, in namespace {namespace}, which scales the models by its numbers. Its network policy lets in that operator and the keeper, and nobody else."
+                ),
+                _ => "Tenir's Prometheus no longer answers the operator of the cluster's KEDA, which scales no model any more. Its network policy lets in the keeper alone.".to_owned(),
+            }),
             _ => pool = true,
         }
     }
@@ -2033,8 +2050,20 @@ pub(crate) fn privileges(pack: &Pack, component: &Component) -> Vec<String> {
             }
             lines
         }
-        "prometheus" => vec![
-            "Prometheus finds pods only in the namespaces that hold models and in that of their door, and keeps their numbers for 15 days on a volume of 10Gi.".into(),
+        "prometheus" => {
+            let mut lines = vec![
+                "Prometheus finds pods only in the namespaces that hold models and in that of their door, and keeps their numbers for 15 days on a volume of 10Gi.".to_owned(),
+            ];
+            if let Some(Parameter::Text(namespace)) = component.parameters.get(KEDA_NAMESPACE) {
+                lines.push(format!(
+                    "It answers the operator of the cluster's KEDA, in namespace {namespace}, which scales the models."
+                ));
+            }
+            lines
+        }
+        "keda" => vec![
+            "KEDA sets how many copies a Deployment has, only in the namespaces that hold models. It reads no Secret but those in its own namespace.".into(),
+            "It answers for the cluster's external metrics (external.metrics.k8s.io), which one alone can do: an adapter that needs them cannot be installed beside it.".into(),
         ],
         "kserve" => vec![
             "KServe's controller reads every Secret on the cluster, so whoever controls it can take over the cluster. It writes only in the namespaces that hold models.".into(),
