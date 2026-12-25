@@ -1029,7 +1029,7 @@ async fn why_the_hub_gives_nothing_is_told_apart() {
         ),
         (
             "list",
-            Deed::Says(401, "x-error-message: Invalid credentials in"),
+            Deed::Says(401, "x-error-message: Invalid username or password."),
             Kind::TokenRefused,
             "does not accept the token",
         ),
