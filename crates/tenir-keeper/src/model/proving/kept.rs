@@ -567,15 +567,16 @@ impl<'a> Known<'a> {
                 ));
                 says.push(self.got(&classes, None));
                 let is_blind = blind.since.is_some_and(|since| !self.is_recent(since));
-                turns.push(
-                    if self.stands() || in_trouble || classes.iter().any(Class::misses) {
-                        turn
-                    } else if is_blind {
-                        format!("after an hour without sight the model counts as unmet: {turn}")
-                    } else {
-                        format!("the model is unmet until Tenir has seen that it is kept: {turn}")
-                    },
-                );
+                let whole = self.looked.whole;
+                let is_known = classes.iter().all(|class| whole || class.last.is_some());
+                let is_why = in_trouble || classes.iter().any(Class::misses);
+                turns.push(if is_why || (self.stands() && is_known) {
+                    turn
+                } else if is_blind {
+                    format!("after an hour without sight the model counts as unmet: {turn}")
+                } else {
+                    format!("the model is unmet until Tenir has seen that it is kept: {turn}")
+                });
             }
         }
         if !self.as_accepted {

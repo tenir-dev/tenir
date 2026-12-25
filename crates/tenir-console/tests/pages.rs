@@ -246,7 +246,7 @@ async fn a_model_has_no_runs() {
     let (status, _, read) = page(&world, "alice", "/workloads/growth/answers").await;
     assert_eq!(status, StatusCode::OK, "{read}");
     assert!(read.contains("serves its callers on lab"), "{read}");
-    for word in ["not run yet", "No chart", "Next run"] {
+    for word in ["It has not run yet", "No chart", "Next run"] {
         assert!(!read.contains(word), "{word}\n{read}");
     }
 }

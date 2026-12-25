@@ -1,0 +1,15 @@
+---
+source: crates/tenir-keeper/tests/prove_model.rs
+expression: "said.join(\"\\n\\n\").replace(&version, \"<version>\")"
+---
+# the server starts again
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat has had calls that failed or waited since <time> UTC, because a pod of the model keeps going away; it kept its promise when last judged, <time> to <time> UTC. Ops look at why, in the namespace `tenir-models-growth`
+
+# the router starts again
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat has had calls that failed or waited since <time> UTC, because a pod of the model keeps going away; it kept its promise when last judged, <time> to <time> UTC. Ops look at why, in the namespace `tenir-models-growth`
+
+# the router is down for long
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat could not be judged since <time> UTC, because a pod of the model keeps going away; it kept its promise when last judged, <time> to <time> UTC. Ops look at why, in the namespace `tenir-models-growth`
+
+# the server is not read
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat has had calls that failed or waited since <time> UTC, and Prometheus does not read every pod of the model, which would tell why; it kept its promise when last judged, <time> to <time> UTC. Ops look at whether Prometheus reads the pods of `answers-<version>` in the namespace `tenir-models-growth`

@@ -250,7 +250,7 @@ unmet: serves its callers on lab at `https://door.tenir-models.svc/support/suppo
 
 unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 14:20 UTC: Prometheus at `http://prometheus.monitoring.svc:9090` does not answer: none came within 10 seconds; chat missed its promise when last judged, 13:20 to 14:20 UTC; documents kept its promise then. Ops look at it; support says what to do with `tenir decide promise-support-support-assistant-fa78ff25-1 <option>`: `promise`, `gpus` or `leave`
 
-unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 14:20 UTC: Prometheus at `http://prometheus.monitoring.svc:9090` does not answer: none came within 10 seconds. Ops look at it
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 14:20 UTC: Prometheus at `http://prometheus.monitoring.svc:9090` does not answer: none came within 10 seconds. The model is unmet until Tenir has seen that it is kept: ops look at it
 
 unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir cannot see what they get: Prometheus at `http://prometheus.monitoring.svc:9090` does not answer: none came within 10 seconds. The model is unmet until Tenir has seen that it is kept: ops look at it
 

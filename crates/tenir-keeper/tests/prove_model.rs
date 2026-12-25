@@ -2022,7 +2022,7 @@ async fn a_server_that_is_away_is_no_promise_that_was_missed() {
     serving.numbers.says().slow = vec![(hour(3), hour(8))];
     // The pod that went is gone since, and the keeper never saw it.
     let half = jiff::SignedDuration::from_mins(30);
-    serving.numbers.says().restarted = vec![hour(3) + half];
+    serving.numbers.says().restarted = vec![hour(3) + jiff::SignedDuration::from_mins(40)];
     serving.numbers.says().replaced = Some(hour(4) + half);
     serving.numbers.says().clock = Some(hour(4) + half);
     let back = serving.looks().await;
@@ -2230,6 +2230,8 @@ async fn a_model_whose_pods_keep_going_away_is_for_ops() {
             _ => {
                 let down = (4..9).map(|n| (hour(n) - minutes(20), hour(n) + minutes(5)));
                 serving.numbers.says().router_down = down.collect();
+                let back = (4..9).map(|n| hour(n) + minutes(6));
+                serving.numbers.says().router_restarted = back.collect();
             }
         }
         // One such hour takes nothing from the model.
