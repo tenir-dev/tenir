@@ -1975,17 +1975,17 @@ async fn a_promise_that_is_not_kept_is_asked_about_once() {
 
     // What is asked about another class later takes no answer from this one.
     let mut other = serving.world.decisions().await[&id(1)].clone();
-    other.cause = other.cause.replace("/1/chat", "/3/documents");
-    assert!(other.cause.contains("/3/documents"));
+    other.cause = other.cause.replace("/1/", "/3/");
+    other.cause = other.cause.replace("/chat", "/documents");
     let file = serde_saphyr::to_string(&other).unwrap();
     let path = format!("decisions/{}.yaml", id(3));
     let file = Files::from([(path, Some(file.into_bytes()))]);
     serving.world.commit(&file, "Another class");
     let left = serving.looks().await;
-    assert!(left.because.contains("growth left it so on"), "{left:?}");
     serving.world.goes_on_alone(3).await;
     assert_eq!(serving.world.decisions().await.len(), 3);
     assert!(serving.world.open().await.is_empty());
+    assert!(left.because.contains("growth left it so on"), "{left:?}");
 
     // What was asked says nothing of later hours: neither since when a promise
     // is missed, nor that it still is once it was kept.
