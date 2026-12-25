@@ -8,6 +8,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
+use tenir_record::agent::Caller;
 use tenir_record::charter::WorkloadType;
 use tenir_record::model::{ModelPhase, PlacedModel};
 use tenir_record::platform::Platform;
@@ -283,7 +284,7 @@ fn a_model_that_goes_leaves_a_note() {
     let model = before.models[0].clone();
     let mut off = before.clone();
     off.models.retain(|m| m.workload() != model.workload());
-    off.note_retired(&before, &day("2026-12-24"), &[]);
+    off.note_retired(&before, &day("2026-12-24"), None);
     let written = serde_saphyr::to_string(&off.retired_models).unwrap();
     let callers = serde_json::to_value(&model.callers).unwrap();
     assert_eq!(
@@ -301,7 +302,7 @@ fn a_model_that_goes_leaves_a_note() {
         ("2027-01-24", false),
     ] {
         let mut next = off.clone();
-        next.note_retired(&off, &day(today), &[]);
+        next.note_retired(&off, &day(today), None);
         assert_eq!(next.retired_models == notes, stays, "{today}");
         assert_eq!(next.retired_models.is_empty(), !stays, "{today}");
     }
@@ -309,30 +310,105 @@ fn a_model_that_goes_leaves_a_note() {
     // The change that is open since the day before stays as it is.
     let mut later = before.clone();
     later.models.clone_from(&off.models);
-    later.note_retired(&before, &day("2026-12-25"), &notes);
+    later.note_retired(&before, &day("2026-12-25"), Some(&off));
     assert_eq!(later, off);
     let mut open = off.clone();
-    open.note_retired(&off, &day("2027-01-24"), &notes);
+    open.note_retired(&off, &day("2027-01-24"), Some(&off));
     assert_eq!(open, off);
     // A day still to come is not kept, nor one more than 30 days ago.
     for (kept, today) in [("2099-01-01", "2026-12-25"), ("2026-12-24", "2027-02-02")] {
-        let mut odd = notes.clone();
-        odd[0].retired = day(kept);
+        let mut odd = off.clone();
+        odd.retired_models[0].retired = day(kept);
         let mut change = later.clone();
-        change.note_retired(&before, &day(today), &odd);
+        change.note_retired(&before, &day(today), Some(&odd));
         assert_eq!(change.retired_models[0].retired, day(today));
     }
     // Not with other callers than the model has by now.
-    let mut other = notes.clone();
-    other[0].callers.clear();
+    let mut other = off.clone();
+    other.retired_models[0].callers.clear();
     let mut changed = later.clone();
-    changed.note_retired(&before, &day("2026-12-25"), &other);
+    changed.note_retired(&before, &day("2026-12-25"), Some(&other));
     assert_eq!(changed.retired_models[0].callers, model.callers);
     assert_eq!(changed.retired_models[0].retired, day("2026-12-25"));
 
     // The same name is placed again.
     let mut again = off.clone();
     again.models.push(model);
-    again.note_retired(&off, &day("2026-12-25"), &[]);
+    again.note_retired(&off, &day("2026-12-25"), None);
     assert!(again.retired_models.is_empty());
+}
+
+/// A pod that a model drops leaves a note, for as long as a retired model
+/// does, and so does each of a retired model's once the name is placed again
+/// without it. One that comes back takes its note with it.
+#[test]
+fn a_caller_that_a_model_drops_leaves_a_note() {
+    let day = |text: &str| Date::parse(text).unwrap();
+    let path = common::fixtures_dir().join("platforms/valid/models.yaml");
+    let mut before: Platform = from_yaml(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let callers = |of: &[&str]| -> Vec<Caller> {
+        of.iter().map(|text| Caller::parse(text).unwrap()).collect()
+    };
+    let named = |platform: &Platform, of: &[&str]| {
+        let mut next = platform.clone();
+        next.models[0].callers = callers(of);
+        next
+    };
+    let notes = |platform: &Platform| -> Vec<(String, String)> {
+        let former = platform.former_callers.iter();
+        former
+            .map(|f| (f.caller.to_string(), f.dropped.as_str().to_owned()))
+            .collect()
+    };
+    let of = |caller: &str, day: &str| (caller.to_owned(), day.to_owned());
+    before = named(
+        &before,
+        &["growth/triage", "pod:apps/web", "pod:apps/batch"],
+    );
+
+    // The task has no token of its own, so the door has nothing to tell it.
+    let mut one = named(&before, &["pod:apps/web"]);
+    one.note_retired(&before, &day("2026-12-24"), None);
+    assert_eq!(notes(&one), [of("pod:apps/batch", "2026-12-24")]);
+    for (today, stays) in [("2027-01-23", true), ("2027-01-24", false)] {
+        let mut next = one.clone();
+        next.note_retired(&one, &day(today), None);
+        assert_eq!(next == one, stays, "{today}");
+        assert_eq!(notes(&next).is_empty(), !stays, "{today}");
+        // Nor does a change that is open become another one.
+        next.note_retired(&one, &day(today), Some(&one));
+        assert_eq!(next, one);
+    }
+    let mut later = named(&before, &["pod:apps/web"]);
+    later.note_retired(&before, &day("2026-12-25"), Some(&one));
+    assert_eq!(later, one);
+    // A day still to come is not kept.
+    let mut odd = one.clone();
+    odd.former_callers[0].dropped = day("2099-01-01");
+    later.note_retired(&before, &day("2026-12-25"), Some(&odd));
+    assert_eq!(notes(&later), [of("pod:apps/batch", "2026-12-25")]);
+
+    // It is a caller again.
+    let mut again = named(&one, &["pod:apps/web", "pod:apps/batch"]);
+    again.note_retired(&one, &day("2026-12-25"), None);
+    assert_eq!(notes(&again), []);
+
+    // The model is retired, and its name placed again with another caller.
+    let mut off = one.clone();
+    let model = off.models.remove(0);
+    off.note_retired(&one, &day("2026-12-26"), None);
+    assert_eq!(off.retired_models.len(), 1);
+    assert_eq!(notes(&off), [of("pod:apps/batch", "2026-12-24")]);
+    let mut anew = off.clone();
+    anew.models.insert(0, model);
+    anew = named(&anew, &["pod:other/web"]);
+    anew.note_retired(&off, &day("2026-12-28"), None);
+    assert!(anew.retired_models.is_empty());
+    assert_eq!(
+        notes(&anew),
+        [
+            of("pod:apps/batch", "2026-12-24"),
+            of("pod:apps/web", "2026-12-26")
+        ]
+    );
 }

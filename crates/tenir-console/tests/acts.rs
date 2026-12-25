@@ -764,3 +764,31 @@ async fn a_control_that_cannot_act_says_why_and_what_to_do_instead() {
     .await;
     assert!(decoded(&workload.body).contains(r#"<button type="submit">Run now</button>"#));
 }
+
+/// Before a model is retired, the page says what goes with it and who still
+/// calls it, as the command and Slack say it.
+#[tokio::test]
+async fn a_model_is_retired_with_its_card() {
+    let retire = [("kind", "retire"), ("workload", "growth/answers")];
+    let read = |tree: &'static str| async move {
+        let tree = format!("fixtures/records/trees/{tree}");
+        let keeper = standin::serve_record(runs(), views(), &tree).await;
+        let world = common::world_at(&keeper, false).await;
+        let cookie = sign_in(&world, "alice").await;
+        text(&act(&world, &cookie, &retire).await.body)
+    };
+    let off = "pull request merges: Tenir takes it off the platform.";
+    let said = read("models-serving").await;
+    assert!(said.contains(off), "{said}");
+    assert!(!said.contains("its schedule"), "{said}");
+    assert!(
+        said.contains("What goes: version 5e4673b0, which serves on 1 copy; its address"),
+        "{said}"
+    );
+    let nobody = "Who still calls it: nobody can tell: the cluster has no Prometheus";
+    assert!(said.contains(nobody), "{said}");
+    // One that is nowhere yet.
+    let said = read("models-accepted").await;
+    assert!(!said.contains(off), "{said}");
+    assert!(said.contains("What goes: its file alone."), "{said}");
+}

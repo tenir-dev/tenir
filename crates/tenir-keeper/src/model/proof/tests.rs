@@ -77,7 +77,7 @@ impl Placed {
     }
 
     fn of(&self) -> String {
-        proven(&self.model, self.version(), &self.traffic).unwrap()
+        proven(&self.model, self.version(), &self.traffic).unwrap_or_default()
     }
 
     fn plans(&self) -> Vec<Plan> {
@@ -151,6 +151,8 @@ impl Placed {
             model: &self.model,
             version: self.version(),
             traffic: &self.traffic,
+            // Some of these have a class that the file does not have.
+            of: Box::leak(self.of().into_boxed_str()),
             charter: &self.charter,
             number: 1,
             ran,
@@ -716,7 +718,7 @@ fn the_entry_of_a_proof_that_was_missed() {
     );
     assert_eq!(
         few.steps[0].checks[0].evidence,
-        "36 a minute, 1 in flight at most: 36 sent, of 100 that Tenir wants, 36 answered, 35 within its times (97.22%); 99% promised"
+        "36 a minute, reckoned as 1 in flight at most: 36 sent, of 100 that Tenir wants, 36 answered, 35 within its times (97.22%); 99% promised"
     );
 
     let mut one = chat(1, 0);
@@ -726,7 +728,7 @@ fn the_entry_of_a_proof_that_was_missed() {
     assert!(
         one.steps[0].checks[0]
             .evidence
-            .starts_with("0.02 a minute, 1 in flight at most: 1 sent,"),
+            .starts_with("0.02 a minute, reckoned as 1 in flight at most: 1 sent,"),
         "{:?}",
         one.steps[0].checks[0]
     );
@@ -1046,7 +1048,7 @@ fn the_entry_says_how_few_requests_a_strict_promise_had() {
     };
     assert_eq!(
         step(1_000).summary,
-        "chat: keeps its promise at 1000 a minute, 1 in flight at most, the most that was sent, judged on 1000 requests, the most that Tenir asks for, where one may miss from 10000 on"
+        "chat: keeps its promise at 1000 a minute, reckoned as 1 in flight at most, the most that was sent, judged on 1000 requests, the most that Tenir asks for, where one may miss from 10000 on"
     );
     assert_eq!(
         step(999).summary,
@@ -1454,44 +1456,4 @@ async fn a_proof_that_is_started_wrong_sends_nothing() {
         assert_eq!(failed.kind, Kind::Arguments, "{version}");
         assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0, "{version}");
     }
-}
-
-/// Nothing in Tenir makes a proof's Job yet but the function that would, and
-/// `tenir verify` refuses a record with a model in this build. Whoever changes
-/// the first gives the keeper what it does with the results.
-#[test]
-fn nothing_starts_a_proof_yet() {
-    fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
-        for entry in std::fs::read_dir(folder).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                sources(&path, found);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                found.push(path);
-            }
-        }
-    }
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let mut files = Vec::new();
-    for one in std::fs::read_dir(&crates).unwrap() {
-        let src = one.unwrap().path().join("src");
-        if src.is_dir() {
-            sources(&src, &mut files);
-        }
-    }
-    let makes: Vec<PathBuf> = files
-        .into_iter()
-        .filter(|path| {
-            std::fs::read_to_string(path)
-                .unwrap()
-                .contains("proof_job(")
-        })
-        .filter(|path| !path.ends_with("tenir-packs/src/render/model_proof.rs"))
-        .filter(|path| !path.ends_with("tenir-keeper/src/model/proof/tests.rs"))
-        .collect();
-    assert_eq!(makes, Vec::<PathBuf>::new());
-
-    let root = fixtures().join("records/trees/models-proving");
-    let (record, _) = Snapshot::from_dir(&root).unwrap();
-    assert!(!tenir_charter::models::refusals(&record).is_empty());
 }

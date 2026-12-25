@@ -3,7 +3,8 @@
 
 //! One model on its way, by the keeper alone: declared, accepted, fetched and
 //! started, on a cluster that has nothing yet and whose charter allows
-//! nothing but models. Then its file stops being accepted, and it leaves.
+//! nothing but models. There it is proven, opened to its callers and called.
+//! Then its file stops being accepted, and it leaves.
 //!
 //! 1. A person of the team declares a small open model at a pinned commit,
 //!    with a caller, a class with a promise and one that is refused first.
@@ -15,12 +16,35 @@
 //!    middle, and the same Job goes on. The keeper has the rights that this
 //!    asks for and none of those next to them, and its fetches reach nothing
 //!    but names and port 443.
-//! 4. The server starts and reads ready, and only its proof is answered.
-//! 5. Declarations that Tenir cannot serve, and one that finds no GPU free,
+//! 4. The server starts and reads ready. The keeper proves it: one Job after
+//!    another sends the calls of each class alone, and then those of all. Until
+//!    that is over only the proof is answered. The keeper stops and starts again
+//!    in the middle of a Job: the same one goes on, and each runs once.
+//! 5. One change opens the model, with what the proof measured and what it
+//!    cost in the changelog. No person approves it, though ops had to approve
+//!    the change that placed the model. The caller that the file names is
+//!    answered at the address that the status gives, and one that it does not
+//!    name is refused there.
+//! 6. The model is kept by what its callers get. Until one calls, the
+//!    status says that nobody has since it opened. Then the caller that the file
+//!    names asks for more streamed answers than a judgment needs, at a load far
+//!    under the one that the proof found, and the status counts them as the
+//!    caller does, with none of the proof's, and says kept. The keeper stops and starts again: it does not
+//!    say kept before it has looked, and says it again after a look or two.
+//! 7. Declarations that Tenir cannot serve, and one that finds no GPU free,
 //!    each get one comment that says why and what to do next. Nothing opens on
-//!    the platform for them, and the placed model's pods stay as they are.
-//! 6. The model's file is taken out, and everything of it leaves, with the
-//!    namespace of the team's models. The volume keeps its files, since its
+//!    the platform for them, the model's pods stay as they are, its caller is
+//!    still answered, and it is still kept.
+//! 8. Prometheus goes away. The model answers all the time, and the status says
+//!    since when Tenir cannot see and that ops look at it, and nothing against
+//!    the model: it stays kept, since the last verdict stands for an hour.
+//!    Prometheus comes back, and the calls of the time between are counted too.
+//! 9. The model's file is taken out. Before that `tenir retire` says, with the
+//!    keeper's count, how many calls the model answered and when the last one
+//!    was, which is what its caller had, and none of the proof's is among them;
+//!    and what goes and which GPUs come back, as the cluster has them. Then
+//!    everything of the model leaves, with the namespace of the team's models.
+//!    The volume keeps its files, since its
 //!    class says so, and what models run on is still there: Tenir opens a pull
 //!    request that begins to take it out, with Prometheus, and the scenario
 //!    ends there. Nobody approves it. The model's caller reads at the door
@@ -48,6 +72,24 @@
 //! - llm-d's inference simulator stands in for the model server, on a GPU that
 //!   does not exist. It reads no weights, so that the server can use the files
 //!   is not shown; that they are the model's own is, by the fetch.
+//! - So the numbers of the proof say nothing of the model or of a GPU. The
+//!   simulator waits 200 ms, then gives a token each 20 ms, to eight requests
+//!   at once, whatever the prompt is ([`TRAFFIC`]). What they show is that the
+//!   calls went through the door to the server and back, that the load rose
+//!   until it was more than eight at once can take, and that what was measured
+//!   is what the record has. The node's four processors do everything else at
+//!   the same time, and the load generator's delays are on top.
+//! - The keeper's own way to Prometheus is not shown: from outside the cluster
+//!   it asks through a port-forward ([`FromOutside`]). The questions and what
+//!   it makes of the answers are its own.
+//!
+//! What is not shown: a promise that is not kept. Tenir asks the team about it
+//! after two full hours of the clock with calls enough, and nothing here can
+//! shorten them. `crates/tenir-keeper/tests/prove_model.rs` tests it, with a
+//! Prometheus of its own (`a_promise_that_is_not_kept_is_asked_about_once`,
+//! `a_server_that_is_away_is_no_promise_that_was_missed`), and so do the tests of
+//! `crates/tenir-keeper/src/model/live/`, which judge days of calls. Nor is it
+//! shown that a model is unmet once Tenir could not see for a whole hour.
 //!
 //! Tenir ships with models off, and no setting of it turns them on. So the
 //! scenario needs a checkout that `suite/cluster/models-on.sh` has changed.
@@ -57,7 +99,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tenir_cluster::{Reader, Scope, Writer};
@@ -65,6 +107,7 @@ use tenir_githost::local::LocalHost;
 use tenir_githost::{ChangeRef, ChangeStatus, Files, GitHost};
 use tenir_keeper::Status;
 use tenir_keeper::for_models::{ClusterForModels, asked};
+use tenir_keeper::model::live::ENOUGH;
 use tenir_keeper::model::on_cluster::Cluster as ModelsOnCluster;
 use tenir_keeper::model::reads::ClusterReads;
 use tenir_keeper::plan::Inputs;
@@ -72,17 +115,24 @@ use tenir_keeper::runs::ClusterRuns;
 use tenir_keeper::state::Shared;
 use tenir_packs::render::model_door::models_namespace;
 use tenir_packs::render::model_fetch::{FETCH_JOB_LABEL, Fetch, fetch_guard, fetch_job};
+use tenir_packs::render::model_proof::proof_guard;
 use tenir_packs::render::{door, model_door};
 use tenir_record::model::{PlacedModel, RetiredModel};
-use tenir_record::{Name, Snapshot};
+use tenir_record::values::WorkloadRef;
+use tenir_record::{Id, Name, Snapshot};
 
 use super::common::{self, ArgoImages, SuiteKeeper, lab};
 use super::model::argo::{self, APPLICATIONS, settled};
 use super::model::caller::Caller;
+use super::model::card::{Card, Got, in_time};
 use super::model::heard::{IN_A_ROW, Refusals, Through, is_forbidden};
+use super::model::leaving::{self, Had, Holds};
+use super::model::prometheus::{self, FromOutside};
 use super::model::watch::{Load, Trace, pods, watched};
-use super::model::words::{State, Told, Words, asks_again, is_of, passes};
-use super::model::{self, Callers, Served, minutes};
+use super::model::words::{
+    State, Told, Words, as_told, asks_again, fails, is_of, part_of_the_proof, passes,
+};
+use super::model::{self, Callers, Served, minutes, proof};
 use super::task::{endpoints, run as command, tenir};
 use crate::cluster::{Cluster, wait_until};
 use crate::keeper::{tick_once, waited_for_ops};
@@ -155,14 +205,56 @@ const NEVER: [(&str, &str, &str); 8] = [
 ];
 
 /// What the team promises its callers.
+///
+/// The load of a proof and its length come from the promise: a stage takes the
+/// time of a hundred answers that only just keep it, one after another, and
+/// each next one doubles the load for a minute at least. So answers are short
+/// here. One that keeps this promise takes 1.95 s at most, and a stage at the
+/// lowest load 195 s. With answers of 300 and 500 tokens the proof would take
+/// more than two hours.
+///
+/// The simulator gives such an answer in 0.58 s, and eight at once: it keeps
+/// the promise with room up to about 14 requests a second, and the sixth stage
+/// sends 16. Its own count of a prompt is not the tokenizer's, and was a third
+/// more at most in thousands of prompts that were made as the proof makes them.
+/// So the longest call here is a little over 1,024 tokens, for which Tenir
+/// gives the server 2,048.
 const TRAFFIC: &str = "\
 chat:
-  shape: { prompt: 2000, sharedPrefix: 1500, output: 300 }
-  slo: { ttft: 1s, tpot: 50ms, goodput: 99% }
+  shape: { prompt: 500, sharedPrefix: 300, output: 20 }
+  slo: { ttft: 1s, tpot: 50ms, goodput: 95% }
 batch:
-  shape: { prompt: 4000, output: 500 }
+  shape: { prompt: 1100, output: 20 }
   sheddable: true
 ";
+
+/// What [`TRAFFIC`] promises to its one class with a promise: the first token
+/// and each next one within so many seconds, for so many percent of its calls.
+const PROMISED: &str = "chat";
+const FIRST: f64 = 1.0;
+const EACH: f64 = 0.05;
+const GOODPUT: f64 = 95.0;
+
+/// What the caller asks for so that Tenir can judge: so many answers in one
+/// run of its pod's shell, and so many runs, with a tick of the keeper between
+/// them. It asks for one after the other, about one a second, and that is a
+/// tenth of what the proof finds that the server can take.
+const AT_A_TIME: usize = 20;
+const TIMES: usize = 6;
+
+/// How often the keeper looks at what callers get, how often when it could not
+/// see, and what one look may take with the ticks around it.
+const LOOKS_EACH: u64 = 5;
+const LOOKS_AGAIN: Duration = Duration::from_secs(60);
+const A_LOOK: Duration = Duration::from_secs(45);
+
+/// How long after the end of the proof Tenir begins to count the calls of a
+/// model, so that none of the proof's is among them, and a little more.
+const COUNTS_AFTER: Duration = Duration::from_secs(65);
+
+/// The longest that the whole proof may take here: three times what its Jobs
+/// are reckoned to take.
+const PROOF_WITHIN: u64 = 70;
 
 /// What agents alone need: none of its images is copied.
 const NOT_FOR_MODELS: [&str; 4] = ["agent-substrate", "worker-pool", "ax", "door"];
@@ -172,6 +264,9 @@ const FOR_MODELS: [&str; 4] = ["cert-manager", "kserve", "model-door", "promethe
 
 /// How long the keeper waits between two looks when nothing moves.
 const PAUSE: Duration = Duration::from_secs(1);
+/// And while a Job of the proof runs: each look takes some of the processors
+/// that the server and the load generator need.
+const PAUSE_WHILE_PROVEN: Duration = Duration::from_secs(5);
 
 /// A declaration that Tenir cannot serve, and what its comment has to say.
 struct Bad {
@@ -237,10 +332,11 @@ const NO_GPU_FREE: Bad = Bad {
 };
 
 /// The titles of what the keeper opens for the model itself.
-fn titles() -> [String; 3] {
+fn titles() -> [String; 4] {
     [
         format!("Place {TEAM}/{MODEL} on lab"),
         format!("Start {TEAM}/{MODEL} on lab, now that its files are there"),
+        format!("Open {TEAM}/{MODEL} on lab to its callers"),
         format!("Take {TEAM}/{MODEL} off lab"),
     ]
 }
@@ -362,16 +458,18 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
 
     trace.part("the server, to ready");
     trace.step("3-proving");
+    // The sentence that is read of it says that the first Job is made.
     world.until(State::BeingProven, minutes(15)).await?;
     let head = world.head()?;
-    let version = world.placed()?.versions[0].id.clone();
-    let served = Served::in_record(&world.bare, &packs, TEAM, MODEL, Some(&version))?;
+    let placed = world.placed()?;
+    let version = &placed.versions[0];
+    let on_trial = Served::in_record(&world.bare, &packs, TEAM, MODEL, Some(&version.id))?;
     // The team was told that the server is ready: its pods have to be.
-    if let Err(why) = model::ready(cluster, &served) {
+    if let Err(why) = model::ready(cluster, &on_trial) {
         trace.say(format!("TOO EARLY: the team was told so, and {why}"));
         world.too_early = Some(why);
         wait_until("the model's server is ready", minutes(5), || async {
-            Ok(model::ready(cluster, &served))
+            Ok(model::ready(cluster, &on_trial))
         })
         .await?;
     }
@@ -379,11 +477,68 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     let held = gpus_held(&all_pods(cluster)?);
     ensure!(held == 1, "the model holds {held} GPUs, and is to hold one");
     trace.say("CHECKED: the server is ready and holds one GPU");
-    let callers = Callers::start(cluster, trace, &served)?;
-    model::proven(cluster, trace, &served, &callers).await?;
+
+    trace.part("the proof, by the keeper");
+    let callers = Callers::start(cluster, trace, &on_trial)?;
+    let parts = proof::parts(&placed, version);
+    let opened = world.opened.len();
+    let runs = world.runs(&parts[0])?;
+    proof::sends(cluster, &on_trial.namespace, &parts[0], minutes(10)).await?;
+    model::proven(cluster, trace, &on_trial, &callers).await?;
+    world.starts_again().await?;
+    let line = world.says_after_its_start(State::BeingProven).await?;
+    ensure!(
+        world.runs(&parts[0])? == runs,
+        "after its start the keeper goes on with another Job than {runs}"
+    );
+    trace.say(format!(
+        "CHECKED: the keeper stopped while {} ran, and started again: the same Job goes on, and the new keeper says \"{line}\"",
+        parts[0]
+    ));
+    // It says nothing of its callers before it has looked, and then it says
+    // that the model is kept: its proof stands as long as they are few.
+    world.until(State::Kept, minutes(PROOF_WITHIN)).await?;
+    world.proofs.keep(cluster, trace, &on_trial.namespace);
+    world.proven_in(&placed, &parts)?;
+    let [_, _, open, _] = titles();
+    ensure!(
+        world.opened[opened..] == [open.clone()],
+        "from the start of the proof until the model serves, the keeper opened {:?}, and is to open \"{open}\" alone",
+        &world.opened[opened..]
+    );
+    let entry = world.entry_of_the_proof(&placed, &version.id)?;
+    trace.say(format!(
+        "CHECKED: one change, \"{open}\", let the callers in, with the entry {entry} in the changelog: it has what was measured of each class alone and beside the other, what the server said of itself, and what that cost"
+    ));
+
+    trace.part("the model, open to its callers");
+    trace.step("4-serving");
+    let serving = Served::in_record(&world.bare, &packs, TEAM, MODEL, None)?;
+    let told = address_in(world.words.now()).unwrap_or_default();
+    let called = format!("https://{}/{}/v1", model_door::HOST, serving.address);
+    ensure!(
+        told == called,
+        "the team reads that the model is at {told:?}, and it is at {called}"
+    );
+    world.applied(&APPLICATIONS, minutes(5)).await?;
+    world.calls_count(&entry).await?;
+    model::serves(cluster, trace, &serving, &callers).await?;
+    trace.say(format!(
+        "CHECKED: at {told}, as the status gives it, {CALLER} is answered, and an account that the file does not name is refused"
+    ));
+
+    trace.part("the model, kept by what its callers get");
+    trace.step("5-kept");
+    let asks = Asks {
+        caller: &callers.named,
+        address: &serving.address,
+        called: serving.called(),
+    };
+    world.kept_by_its_callers(&asks).await?;
+    world.kept_after_a_start(&asks).await?;
 
     trace.part("declarations that Tenir cannot serve");
-    trace.step("4-refused");
+    trace.step("6-refused");
     for bad in &REFUSED {
         let line = world.answered(bad).await?;
         ensure!(
@@ -398,22 +553,49 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
         "the status of {} says \"{line}\"",
         NO_GPU_FREE.name
     );
+    let class = &serving.priorities()[0].0;
+    let answer = callers
+        .named
+        .streams(&serving.address, &serving.called(), class)
+        .await?;
+    world.tick().await?;
+    let card = world.card()?;
+    ensure!(
+        card.is_kept(),
+        "after the declarations that Tenir cannot serve, the status says {}",
+        card.told()
+    );
+    trace.say(format!(
+        "CHECKED: the model still answers its caller after them, and is still kept: {}",
+        answer.said
+    ));
+
+    trace.part("Prometheus, away and back");
+    trace.step("7-unseen");
+    let last = world.without_prometheus(&asks).await;
+    // The node takes pods again, whatever came of it.
+    let back = prometheus::give_back(cluster);
+    let last = last?;
+    back?;
+    world.sees_again(&asks, &serving, &last).await?;
 
     trace.part("the model, taken off");
-    trace.step("5-gone");
+    trace.step("8-gone");
     // The suite's own pod is no part of the model.
     cluster.kubectl(&[
         "-n",
-        &served.namespace,
+        &serving.namespace,
         "delete",
         "pod",
         &callers.beside.name,
         "--wait=true",
     ])?;
-    world.retire().await?;
+    let had = [&callers.named, &callers.stranger, &callers.beside];
+    let had = Had::of(&callers.named, &serving.address, &had)?;
+    world.retire(&had, &called, &serving.namespace).await?;
     world.until(State::Leaving, minutes(5)).await?;
     world.gone(minutes(10)).await?;
-    everything_left(cluster, trace, &served.namespace).await?;
+    everything_left(cluster, trace, &serving.namespace).await?;
     let platform = common::head_record(&world.bare)?
         .platforms
         .remove(&lab())
@@ -423,7 +605,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     let [note] = platform.retired_models.as_slice() else {
         bail!("the record notes {:?} as retired", platform.retired_models);
     };
-    former_caller(trace, &callers.named, &served, note)?;
+    former_caller(trace, &callers.named, &on_trial, note)?;
     world.applied(&APPLICATIONS, minutes(5)).await?;
     trace.say(
         "CHECKED: with no model there again, every application of Argo CD is applied and healthy",
@@ -443,8 +625,8 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
 }
 
 /// What the model's caller reads once the model is gone, at its address and at
-/// that of its version: that it was retired, when, and whom to ask. `note` is
-/// what the record keeps of the model for that.
+/// that of its version, which is `served`'s: that it was retired, when, and
+/// whom to ask. `note` is what the record keeps of the model for that.
 fn former_caller(
     trace: &Trace,
     caller: &Caller<'_>,
@@ -548,6 +730,68 @@ fn is_a_card(card: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Who asks the model that serves, and where.
+struct Asks<'a> {
+    caller: &'a Caller<'a>,
+    address: &'a str,
+    called: String,
+}
+
+impl Asks<'_> {
+    /// So many answers of the class with a promise, one after the other.
+    fn times(&self, times: usize) -> anyhow::Result<()> {
+        self.caller
+            .keeps_asking(self.address, &self.called, PROMISED, times)
+    }
+
+    /// How many answers of that class the caller has had.
+    fn had(&self) -> usize {
+        self.caller.times(PROMISED).len()
+    }
+}
+
+/// What a team reads until somebody calls the model.
+const NOBODY_CALLED: &str = "Nobody has called it since it opened; its proof stands";
+
+/// Whether a sentence says that a class has too few calls to be judged.
+fn says_too_few(line: &str) -> bool {
+    [NOBODY_CALLED, " had no calls", "too few to tell"]
+        .iter()
+        .any(|words| line.contains(words))
+}
+
+/// What is wrong with what the status says while Prometheus is away, which has
+/// to tell since when, what does not answer and whose turn it is, and nothing
+/// against the model. `last` is the end of the last hour that Tenir saw: it
+/// takes that answer in a moment later, which is what it says.
+fn wrong_while_blind(line: &str, last: &str) -> Vec<String> {
+    let since = line.split_once(" what they get since ");
+    let since = since.and_then(|(_, after)| minute_of(after));
+    let is_then = since.zip(minute_of(last)).is_some_and(|(since, last)| {
+        // The day has 1,440 minutes, and may end in between.
+        (since + 1_440 - last) % 1_440 <= 2
+    });
+    let since = (!is_then).then(|| format!("it does not say since when, which is {last}"));
+    let missing = ["Prometheus", "ops look at"]
+        .into_iter()
+        .filter(|words| !line.to_lowercase().contains(&words.to_lowercase()))
+        .map(|words| format!("it does not say \"{words}\""));
+    let against = [
+        (line.contains("missed"), "that a promise was missed"),
+        (says_too_few(line), "that there are too few calls"),
+        (line.contains("unmet"), "that the model is unmet"),
+    ];
+    let against = against.into_iter().filter(|(is, _)| *is);
+    let against = against.map(|(_, what)| format!("it says {what}"));
+    since.into_iter().chain(missing).chain(against).collect()
+}
+
+/// The minute of the day that `text` begins with, as `08:11 UTC` does.
+fn minute_of(text: &str) -> Option<u32> {
+    let (hour, minute) = text.get(..5)?.split_once(':')?;
+    Some(hour.parse::<u32>().ok()? * 60 + minute.parse::<u32>().ok()?)
+}
+
 /// The keeper on the record of the scenario, and what was seen of it.
 struct World<'c> {
     cluster: &'c Cluster,
@@ -566,6 +810,8 @@ struct World<'c> {
     opened: Vec<String>,
     /// Every fetch that was ever seen, by its Job's uid.
     fetches: BTreeSet<String>,
+    /// Every Job of the proof that was ever seen.
+    proofs: proof::Jobs,
     /// What Argo CD held against its applications on the way.
     errors: BTreeSet<String>,
     /// What the cluster refused the keeper.
@@ -593,7 +839,7 @@ impl<'c> World<'c> {
         trace.write("traffic.yaml", TRAFFIC);
         let refusals = Refusals::default();
         let keeper = keeper_on(cluster, reader, &writer, host, &refusals)?;
-        let shared = Shared::new("lab");
+        let shared = shared_with(&keeper);
         let url = endpoints(shared.clone(), runs(reader, &writer)).await?;
         Ok(World {
             cluster,
@@ -609,6 +855,7 @@ impl<'c> World<'c> {
             words: Words::default(),
             opened: Vec::new(),
             fetches: BTreeSet::new(),
+            proofs: proof::Jobs::default(),
             errors: BTreeSet::new(),
             refusals,
             too_early: None,
@@ -628,7 +875,7 @@ impl<'c> World<'c> {
             host,
             &self.refusals,
         )?;
-        self.shared = Shared::new("lab");
+        self.shared = shared_with(&self.keeper);
         self.url = endpoints(self.shared.clone(), runs(self.reader, &self.writer)).await?;
         self.trace.say("the keeper stopped and started again");
         Ok(())
@@ -673,9 +920,269 @@ impl<'c> World<'c> {
     /// What `tenir status` says of a model, without its name and its state.
     /// Nothing while the keeper knows no such model.
     fn status(&self, name: &str) -> Option<String> {
+        Some(self.state_and_line(name)?.1)
+    }
+
+    fn state_and_line(&self, name: &str) -> Option<(String, String)> {
         let workload = format!("{TEAM}/{name}");
         let said = tenir(&["status", &workload, "--keeper", &self.url]).ok()?;
-        because(&said, &workload)
+        state_and_because(&said, &workload)
+    }
+
+    /// The same of the model, with the numbers in its card.
+    fn card(&self) -> anyhow::Result<Card> {
+        let workload = format!("{TEAM}/{MODEL}");
+        Card::of(&tenir(&[
+            "status", &workload, "--json", "--keeper", &self.url,
+        ])?)
+    }
+
+    /// Ticks until `is` finds in the card what it looks for, and gives that.
+    async fn until_the_card<T>(
+        &mut self,
+        what: &str,
+        limit: Duration,
+        mut is: impl FnMut(&Card) -> anyhow::Result<Option<T>>,
+    ) -> anyhow::Result<(Card, T)> {
+        let began = Instant::now();
+        loop {
+            self.tick().await?;
+            let card = self.card()?;
+            if let Some(found) = is(&card)? {
+                return Ok((card, found));
+            }
+            ensure!(
+                began.elapsed() < limit,
+                "{what}: not within {} s. The status says {}",
+                limit.as_secs(),
+                card.told()
+            );
+        }
+    }
+
+    /// Ticks until the model is kept and its card counts every answer that the
+    /// caller has had, and holds the card against them. With `fresh`, the keeper
+    /// just started, and may not say kept without the numbers of a look. Else the
+    /// model is kept already, and has to stay so all the time.
+    async fn kept_with_all_calls(
+        &mut self,
+        asks: &Asks<'_>,
+        what: &str,
+        fresh: bool,
+        limit: Duration,
+    ) -> anyhow::Result<(Card, Got)> {
+        let had = asks.caller.times(PROMISED);
+        let (card, got) = self
+            .until_the_card(what, limit, |card| {
+                let got = card.got(PROMISED)?;
+                if fresh {
+                    ensure!(
+                        !card.is_kept() || got.is_some(),
+                        "the model is said to be kept, without a number of what {PROMISED} got: {}",
+                        card.told()
+                    );
+                } else {
+                    ensure!(card.is_kept(), "the model was kept, and is {}", card.told());
+                }
+                Ok(got.filter(|got| card.is_kept() && got.counts(had.len())))
+            })
+            .await?;
+        got.is_what(&had, FIRST, EACH)
+            .with_context(|| card.told())?;
+        ensure!(
+            !says_too_few(&card.because),
+            "with {} answers the status still says that they are too few: {}",
+            had.len(),
+            card.told()
+        );
+        Ok((card, got))
+    }
+
+    /// Waits until the calls of the model's callers count, which is a while after
+    /// the proof that `entry` tells of. Until then nobody but the proof has called.
+    async fn calls_count(&self, entry: &str) -> anyhow::Result<()> {
+        let record = common::head_record(&self.bare)?;
+        let id = (lab(), entry.parse::<Id>().map_err(anyhow::Error::msg)?);
+        let proof = record
+            .changelog
+            .get(&id)
+            .context("the entry of the proof")?;
+        let ended = proof.steps.iter().filter_map(|step| step.finished_at);
+        let ended = ended.max_by_key(|at| at.as_jiff());
+        let ended = ended.context("no step of the proof says when it was over")?;
+        let since = jiff::Timestamp::now().duration_since(ended.as_jiff());
+        // One that lies ahead is of a clock that is not this one's.
+        let since = Duration::try_from(since).unwrap_or_default();
+        tokio::time::sleep(COUNTS_AFTER.saturating_sub(since)).await;
+        Ok(())
+    }
+
+    /// The caller asks for more than Tenir needs to judge, and the status goes
+    /// from no calls to what the caller had.
+    async fn kept_by_its_callers(&mut self, asks: &Asks<'_>) -> anyhow::Result<()> {
+        // As Tenir saw it before anybody called.
+        let card = self.card()?;
+        let few = card.got(PROMISED)?;
+        ensure!(
+            card.is_kept()
+                && few.as_ref().is_some_and(|got| got.calls == (0, 0))
+                && card.because.ends_with(NOBODY_CALLED),
+            "before its caller called, the status is to say \"{NOBODY_CALLED}\", with none of the proof's calls among its numbers, and it says {}",
+            card.told()
+        );
+        self.trace
+            .say(format!("NOBODY CALLED YET: {}", card.told()));
+
+        let began = Instant::now();
+        for _ in 0..TIMES {
+            asks.times(AT_A_TIME)?;
+            self.tick().await?;
+        }
+        let took = began.elapsed().as_secs();
+        let had = asks.caller.times(PROMISED);
+        ensure!(
+            had.len() as u64 >= ENOUGH,
+            "the caller had {} answers, and Tenir judges by {ENOUGH}",
+            had.len()
+        );
+        let good = in_time(&had, FIRST, EACH);
+        ensure!(
+            good >= GOODPUT,
+            "by the caller's own clock {good:.1}% of its {} answers were in time, and {GOODPUT}% are promised: this machine was too busy to show a kept promise",
+            had.len()
+        );
+        // It may have looked while the last calls were made, and looks again
+        // after its time.
+        let limit = minutes(LOOKS_EACH) + A_LOOK * 2;
+        let (card, _) = self
+            .kept_with_all_calls(
+                asks,
+                "the model is kept by its caller's calls",
+                false,
+                limit,
+            )
+            .await?;
+        let row = |class: &str| card.row(class).unwrap_or("nothing").to_owned();
+        self.trace.say(format!(
+            "CHECKED: the caller had {} answers of {PROMISED}, the {} last ones in {took} s, {good:.1}% in time by its own clock, and the model is kept: {}",
+            had.len(),
+            AT_A_TIME * TIMES,
+            row(PROMISED)
+        ));
+        // The class without a promise is counted too.
+        let others = asks.caller.times("batch");
+        let batch = card.got("batch")?;
+        let batch = batch.with_context(|| format!("no row of batch: {}", card.told()))?;
+        batch
+            .is_what(&others, FIRST, EACH)
+            .with_context(|| card.told())?;
+        self.trace.say(format!("AND of batch: {}", row("batch")));
+        Ok(())
+    }
+
+    /// A keeper that starts again knows nothing of what callers got. It says
+    /// kept only once it has looked, and that takes it two looks at most.
+    async fn kept_after_a_start(&mut self, asks: &Asks<'_>) -> anyhow::Result<()> {
+        self.starts_again().await?;
+        self.tick().await?;
+        let card = self.card()?;
+        ensure!(
+            !card.is_kept() && card.row(PROMISED).is_none(),
+            "right after its start, before it has looked, the keeper says {}",
+            card.told()
+        );
+        let before = card.because;
+        let began = Instant::now();
+        let limit = LOOKS_AGAIN + A_LOOK * 2;
+        self.kept_with_all_calls(asks, "the model is kept again after a start", true, limit)
+            .await?;
+        self.trace.say(format!(
+            "CHECKED: the keeper stopped and started again. It said first \"{before}\", and {} s later that the model is kept, with the same calls",
+            began.elapsed().as_secs()
+        ));
+        Ok(())
+    }
+
+    /// Takes Prometheus away until the status says so, while the caller is
+    /// answered. Gives the end of the last hour that Tenir saw.
+    async fn without_prometheus(&mut self, asks: &Asks<'_>) -> anyhow::Result<String> {
+        const ASKS_EACH: Duration = Duration::from_secs(15);
+        let card = self.card()?;
+        let got = card.got(PROMISED)?;
+        let mut last = got.with_context(|| card.told())?.until;
+        prometheus::take_away(self.cluster)?;
+        self.trace.say("Prometheus is taken away");
+        let (began, had) = (Instant::now(), asks.had());
+        let mut asked = None;
+        let limit = minutes(LOOKS_EACH) + A_LOOK * 2;
+        let (card, ()) = self
+            .until_the_card("Tenir says that it cannot see", limit, |card| {
+                if asked.is_none_or(|at: Instant| at.elapsed() >= ASKS_EACH) {
+                    asks.times(2)
+                        .context("while Prometheus is away, the model does not answer")?;
+                    asked = Some(Instant::now());
+                }
+                ensure!(
+                    card.is_kept(),
+                    "Prometheus is away for a few minutes, the last verdict stands for an hour, and the model is {}",
+                    card.told()
+                );
+                Ok(match card.got(PROMISED)? {
+                    // What was asked before Prometheus went may still come in.
+                    Some(got) => {
+                        last = got.until;
+                        None
+                    }
+                    None => Some(()),
+                })
+            })
+            .await?;
+        let wrong = wrong_while_blind(&card.because, &last);
+        ensure!(
+            wrong.is_empty(),
+            "while Prometheus is away: {}. The status says {}",
+            wrong.join("; "),
+            card.told()
+        );
+        self.trace.say(format!(
+            "CHECKED: {} s after Prometheus went away the status says since when Tenir cannot see and that ops look at it, and the model answered {} calls meanwhile and stayed kept: {}",
+            began.elapsed().as_secs(),
+            asks.had() - had,
+            card.because
+        ));
+        Ok(last)
+    }
+
+    /// Prometheus is back: it reads everything again, and the model is kept,
+    /// with every call that was answered while Tenir could not see.
+    async fn sees_again(
+        &mut self,
+        asks: &Asks<'_>,
+        serving: &Served,
+        last: &str,
+    ) -> anyhow::Result<()> {
+        let began = Instant::now();
+        model::read_by_prometheus(self.cluster, self.trace, serving).await?;
+        let limit = LOOKS_AGAIN * 2 + A_LOOK * 2;
+        let (card, got) = self
+            .kept_with_all_calls(
+                asks,
+                "the model is kept once Prometheus is back",
+                false,
+                limit,
+            )
+            .await?;
+        ensure!(
+            got.until != last,
+            "the status still has the hour until {last}: {}",
+            card.told()
+        );
+        self.trace.say(format!(
+            "CHECKED: {} s after Prometheus was given back Tenir sees again, the model was kept all the time, and its card has the calls of the time between: {}",
+            began.elapsed().as_secs(),
+            card.row(PROMISED).unwrap_or_default()
+        ));
+        Ok(())
     }
 
     /// One tick of the keeper, and what the team reads after it. Fails at once
@@ -697,7 +1204,8 @@ impl<'c> World<'c> {
             self.trace
                 .say(format!("NOT READ, and the keeper asks again: {what}"));
         }
-        if let Some(line) = self.status(MODEL)
+        if let Some((state, line)) = self.state_and_line(MODEL)
+            && let line = as_told(&state, &line)
             && let Some(told) = self.words.hear(&line, !missed.is_empty())
         {
             let what = match told {
@@ -707,6 +1215,12 @@ impl<'c> World<'c> {
             };
             self.trace.say(format!("{what}: {line}"));
             ensure!(!is_forbidden(&line), "the team reads: {line}");
+            if let Some(why) = fails(&line) {
+                bail!("{why}. The status says \"{line}\"");
+            }
+            if told == Told::Wrong && is_of(State::Stopped, true, &line) {
+                return Err(self.stopped(&line).await);
+            }
         }
         if let Some(why) = self.refusals.fatal() {
             bail!("the keeper cannot go on: {why}");
@@ -733,6 +1247,15 @@ impl<'c> World<'c> {
             self.looks += 1;
         }
         self.fetches.extend(fetches(self.cluster)?.into_keys());
+        if self.words.reached(State::FilesThere) {
+            self.proofs.look(self.cluster)?;
+            if let Some(again) = self.proofs.again() {
+                bail!(
+                    "a part of the proof ran more than once: {again} was made; the status says \"{}\"",
+                    self.words.now()
+                );
+            }
+        }
         for error in argo::errors(self.cluster).unwrap_or_default() {
             if self.errors.insert(error.clone()) {
                 self.trace.say(format!("ARGO CD: {error}"));
@@ -743,9 +1266,96 @@ impl<'c> World<'c> {
             self.opened.push(title);
         }
         if pause || idle {
-            tokio::time::sleep(PAUSE).await;
+            let proven = self.proofs.running().is_some();
+            tokio::time::sleep(if proven { PAUSE_WHILE_PROVEN } else { PAUSE }).await;
         }
         Ok(())
+    }
+
+    /// Why the scenario ends once the team reads `line`, that Tenir stops the
+    /// model: in the words of the decision, which is in the record as soon as
+    /// the change that stops the server is merged.
+    async fn stopped(&self, line: &str) -> anyhow::Error {
+        let limit = minutes(3);
+        let began = Instant::now();
+        loop {
+            let asked = common::head_record(&self.bare).map(|record| question(&record));
+            match asked {
+                Ok(Some(asked)) => {
+                    return anyhow!("{TEAM}/{MODEL} is stopped, and does not serve. {asked}");
+                }
+                Err(e) => return e.context(format!("the status says \"{line}\"")),
+                Ok(None) if began.elapsed() > limit => {
+                    return anyhow!(
+                        "{TEAM}/{MODEL} is stopped, and within {} s nobody is asked about it; the status says \"{line}\"",
+                        limit.as_secs()
+                    );
+                }
+                Ok(None) => {}
+            }
+            if let Err(e) = tick_once(&self.keeper, self.cluster, OPS).await {
+                return e.context(format!("the status says \"{line}\""));
+            }
+            tokio::time::sleep(PAUSE).await;
+        }
+    }
+
+    /// The uid of the Job `part`, which runs, and no other does.
+    fn runs(&mut self, part: &str) -> anyhow::Result<String> {
+        self.proofs.look(self.cluster)?;
+        match self.proofs.running() {
+            Some((uid, name)) if name == part => Ok(uid.to_owned()),
+            other => bail!(
+                "{part} is to run, and {other:?} does: {}",
+                self.proofs.times()
+            ),
+        }
+    }
+
+    /// The team read of each part of the proof while it ran, and each of
+    /// `parts` is a Job that ran once, one after another.
+    fn proven_in(&self, model: &PlacedModel, parts: &[String]) -> anyhow::Result<()> {
+        for (n, part) in parts.iter().enumerate() {
+            let class = model.classes.get(n).map(|class| class.name.as_str());
+            let words = part_of_the_proof(class, n + 1, parts.len());
+            ensure!(
+                self.words.was_read(&words),
+                "while {part} ran, nobody was told: \"{words}\""
+            );
+        }
+        self.proofs.one_after_another(parts)?;
+        self.trace.say(format!(
+            "CHECKED: the keeper alone proved the version, by Jobs that ran once each and one after another, and the team read which class each sent: {}",
+            self.proofs.times()
+        ));
+        Ok(())
+    }
+
+    /// The name of the entry in the changelog that has what the first proof of
+    /// the version `id` measured, once it is as it should be.
+    fn entry_of_the_proof(&self, model: &PlacedModel, id: &str) -> anyhow::Result<String> {
+        let name = format!("prove-{TEAM}-{MODEL}-{id}-1");
+        let record = common::head_record(&self.bare)?;
+        let path = format!("changelog/{}/{name}.yaml", lab());
+        if let Some(text) = record.files.get(&path) {
+            let text = String::from_utf8_lossy(text);
+            self.trace.seen(&format!("proof/{name}.yaml"), &text);
+        }
+        let of_the_proof = (lab(), name.parse::<Id>().map_err(anyhow::Error::msg)?);
+        let entry = record.changelog.get(&of_the_proof);
+        let entry = entry.with_context(|| format!("main has no {path}"))?;
+        for line in proof::measured(entry, model)? {
+            self.trace.say(format!("PROVEN: {line}"));
+        }
+        let card = self.card()?;
+        ensure!(
+            card.row("proof")
+                .is_some_and(|row| row.contains(&entry.reason)),
+            "the entry says \"{}\", and the status {}",
+            entry.reason,
+            card.told()
+        );
+        Ok(name)
     }
 
     /// Ticks until the team was told of `state`.
@@ -913,14 +1523,55 @@ impl<'c> World<'c> {
         self.publish().await
     }
 
-    /// `tenir retire` in the person's name.
-    async fn retire(&self) -> anyhow::Result<()> {
+    /// `tenir retire` in the person's name, which asks the keeper who still
+    /// calls the model. `had` is what its callers know, and `address` where the
+    /// status says that it answers.
+    async fn retire(&self, had: &Had, address: &str, namespace: &str) -> anyhow::Result<()> {
         let workload = format!("{TEAM}/{MODEL}");
+        let holds = self.holds(address, namespace)?;
+        let ago = jiff::Timestamp::now().as_second() - had.last.as_second();
+        let left = u64::try_from(leaving::COUNTED_AFTER - ago).unwrap_or(0);
+        tokio::time::sleep(Duration::from_secs(left)).await;
         let local = self.local();
-        let said = tenir(&["retire", &workload, "--local", &local, "--as", PERSON])?;
+        let said = tenir(&[
+            "retire", &workload, "--local", &local, "--as", PERSON, "--keeper", &self.url,
+        ])?;
+        self.trace.seen("retired.md", &said);
+        for line in leaving::is_true(&said, had, &holds)? {
+            self.trace.say(format!("TOLD BEFORE IT GOES: {line}"));
+        }
+        self.trace.say(format!(
+            "CHECKED: `tenir retire` says what goes and which GPUs come back as the cluster has them, and counts the {} calls that {CALLER} had answered at the model's address, the last one at {}, with none of the proof's. The {} calls that the door refused, whoever made them, are among those of no model",
+            had.answered, had.last, had.refused
+        ));
         self.trace.say(format!("RETIRED: {}", one_line(&said)));
         ensure!(!self.is_accepted()?, "main still holds {workload}: {said}");
         self.publish().await
+    }
+
+    /// What there is of the model on the cluster, as the card of its
+    /// retirement has to say.
+    fn holds(&self, address: &str, namespace: &str) -> anyhow::Result<Holds> {
+        let placed = self.placed()?;
+        let [version] = placed.versions.as_slice() else {
+            bail!("the platform has {} versions", placed.versions.len());
+        };
+        let sizes = "jsonpath={.items[*].spec.resources.requests.storage}";
+        let claims = ["-n", namespace, "get", "persistentvolumeclaims", "-o"];
+        let volumes = self.cluster.kubectl(&[&claims[..], &[sizes]].concat())?;
+        let volumes: Vec<&str> = volumes.split_whitespace().collect();
+        let [volume] = volumes[..] else {
+            bail!("the namespace {namespace} claims the volumes {volumes:?}");
+        };
+        let held = gpus_held(&all_pods(self.cluster)?);
+        Ok(Holds {
+            version: version.id.to_string(),
+            copies: version.replicas as usize,
+            address: address.to_owned(),
+            volume: volume.to_owned(),
+            gpus: (held, version.gpu.kind.to_string()),
+            caller: CALLER.to_owned(),
+        })
     }
 
     fn is_accepted(&self) -> anyhow::Result<bool> {
@@ -998,14 +1649,18 @@ impl<'c> World<'c> {
 
     /// Asks the cluster, as the keeper, to delete the fetch, and a Job that is
     /// none, without deleting either. That Job is the suite's: it is
-    /// suspended, so it never has a pod.
+    /// suspended, so it never has a pod. It is no proof either, so the guard of
+    /// the proofs refuses it too, and Kubernetes says the word of either one.
     fn guard_deletes_fetches_alone(
         &self,
         trace: &Trace,
         fetch: &Value,
         guard: &str,
     ) -> anyhow::Result<()> {
-        const RULE: &str = "the Job of a fetch alone";
+        let refusals = [
+            (guard.to_owned(), "the Job of a fetch alone"),
+            (proof_guard(&Name::new(TEAM)?), "the Job of a proof alone"),
+        ];
         let word = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         let namespace = word(&fetch["metadata"]["namespace"]);
         let mut none = fetch.clone();
@@ -1023,8 +1678,11 @@ impl<'c> World<'c> {
         let other = delete("suite-no-fetch", &dry);
         delete("suite-no-fetch", &["--wait=true"])?;
         ensure!(
-            other.is_err() && told(&other).contains(guard) && told(&other).contains(RULE),
-            "the guard {guard} does not keep the keeper from deleting a Job that is no fetch: {}",
+            other.is_err()
+                && refusals.iter().any(|(guard, rule)| {
+                    told(&other).contains(guard.as_str()) && told(&other).contains(rule)
+                }),
+            "neither {guard} nor the guard of the proofs keeps the keeper from deleting a Job that is no fetch: {}",
             told(&other)
         );
         trace.say(format!("deleting a Job that is no fetch: {}", told(&other)));
@@ -1122,7 +1780,8 @@ impl<'c> World<'c> {
             bail!("{}", wrong.join("; "));
         }
         // Ops let in what the platform runs, and the team's first model with
-        // its namespace and its GPUs. The rest is Tenir's alone.
+        // its namespace and its GPUs. The rest is Tenir's alone, and so is
+        // the change that opens the model.
         let [place, ..] = titles();
         waited_for_ops(&|title| common::a_build_step_for_ops(title) || title == place)?;
         self.trace.say(format!(
@@ -1154,6 +1813,7 @@ fn keeper_on<'c>(
             asked: asked(&keeper.packs, "argocd"),
         },
         refusals: refusals.clone(),
+        prometheus: FromOutside::to(cluster),
     };
     let on_cluster = Through {
         asks: ModelsOnCluster {
@@ -1161,6 +1821,7 @@ fn keeper_on<'c>(
             writer: writer.clone(),
         },
         refusals: refusals.clone(),
+        prometheus: FromOutside::to(cluster),
     };
     Ok(keeper
         .with_checkpoints(Arc::new(ClusterReads {
@@ -1169,6 +1830,15 @@ fn keeper_on<'c>(
         }))
         .with_for_models(Arc::new(for_models))
         .with_models_on(Arc::new(on_cluster)))
+}
+
+/// What the keeper's endpoints read. They ask Prometheus as the keeper does.
+fn shared_with(keeper: &SuiteKeeper<'_, '_>) -> Shared {
+    let shared = Shared::new("lab");
+    if let Some(on) = &keeper.placing.on {
+        shared.asks_models_through(on.clone());
+    }
+    shared
 }
 
 /// What `tenir keeper` starts with: it carries Tenir itself, whose rights
@@ -1267,14 +1937,33 @@ fn placed_in(record: &Snapshot) -> Option<PlacedModel> {
         .cloned()
 }
 
-/// The first line of `tenir status` of one workload, after its state.
-fn because(said: &str, workload: &str) -> Option<String> {
+/// What the open decision about the model asks, and whom.
+fn question(record: &Snapshot) -> Option<String> {
+    let about = |about: &WorkloadRef| about.team.as_str() == TEAM && about.name.as_str() == MODEL;
+    let mut decisions = record.decisions.iter();
+    let (id, decision) =
+        decisions.find(|(_, d)| d.is_open() && d.about.as_ref().is_some_and(about))?;
+    Some(format!(
+        "The decision {id} asks {}: {}",
+        decision.owner, decision.question
+    ))
+}
+
+/// The address in the sentence that a model serves.
+fn address_in(line: &str) -> Option<&str> {
+    let (_, after) = line.split_once("serves its callers on lab at `")?;
+    Some(after.split_once('`')?.0)
+}
+
+/// The state in the first line of `tenir status` of one workload, and the rest
+/// of that line.
+fn state_and_because(said: &str, workload: &str) -> Option<(String, String)> {
     let line = said.lines().next()?;
-    let (_, because) = line
+    let (state, because) = line
         .strip_prefix(workload)?
         .strip_prefix(" is ")?
         .split_once(": ")?;
-    Some(because.to_owned())
+    Some((state.to_owned(), because.to_owned()))
 }
 
 /// What a command said, whichever way it ended, in one line.
@@ -1772,6 +2461,9 @@ fn opened_again(titles: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use tenir_packs::render::model_proof::Plan;
+    use tenir_record::traffic::Traffic;
+
     use super::*;
 
     fn record() -> Snapshot {
@@ -1829,6 +2521,106 @@ mod tests {
         assert_eq!(seen.len(), 17);
     }
 
+    /// The proof fits the time that it is given, its load rises past what the
+    /// simulator takes at once, and no prompt is too long for it.
+    #[test]
+    fn the_proof_is_as_short_as_the_traffic_makes_it() {
+        const AT_ONCE: f64 = 8.0;
+        let vllm = include_str!("../../cluster/models-engine/vllm");
+        assert!(vllm.contains(&format!("--max-num-seqs {AT_ONCE} ")));
+        let traffic = tenir_record::parse::yaml_value(TRAFFIC).expect("the file");
+        let traffic: Traffic = serde_json::from_value(traffic).expect("the traffic");
+        let root = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fixtures/records/trees/models-proving"
+        );
+        let (record, _) = Snapshot::from_dir(root.as_ref()).expect("the tree");
+        let mut model = record.platforms[&lab()].models[0].clone();
+        for class in &mut model.classes {
+            let of = traffic.iter().find(|(name, _)| **name == class.name);
+            class.promise = of.expect("the class").1.promise.clone();
+        }
+        let version = model.versions[0].clone();
+        let plans = Plan::all(&model, &version, &traffic, 1).expect("the plans");
+        assert_eq!(plans.len(), proof::parts(&model, &version).len());
+
+        let seconds: u64 = plans.iter().map(Plan::seconds).sum();
+        assert!(seconds * 3 <= PROOF_WITHIN * 60, "{seconds} s");
+        let answer = |tokens: u32| 0.2 + 0.02 * f64::from(tokens - 1);
+        let chat = &plans[0].classes[0];
+        let most = AT_ONCE / answer(chat.traffic.shape.output);
+        let rates = chat.stages.iter();
+        #[allow(clippy::cast_precision_loss)]
+        let rates: Vec<f64> = rates
+            .map(|s| s.requests as f64 / s.seconds as f64)
+            .collect();
+        assert!(rates[0] * 4.0 < most, "{rates:?}, and {most} at most");
+        assert!(rates.iter().any(|rate| *rate > most), "{rates:?}");
+
+        let longest = traffic.iter().map(|(_, class)| {
+            let shape = &class.shape;
+            shape.prompt.longest() + shape.output
+        });
+        let longest = longest.max().expect("a class");
+        let room = longest.next_multiple_of(1024);
+        assert!(longest * 3 / 2 < room, "{longest} of {room}");
+    }
+
+    #[test]
+    fn the_address_is_read_from_the_status() {
+        let line = "kept: serves its callers on lab at `https://door.tenir-models.svc/support/qwen3/v1`. Nobody has called it since it opened; its proof stands";
+        assert_eq!(
+            address_in(line),
+            Some("https://door.tenir-models.svc/support/qwen3/v1")
+        );
+        assert!(is_of(State::Kept, false, line) && says_too_few(line));
+        assert_eq!(address_in("placed on lab: `x`"), None);
+    }
+
+    /// What the scenario asks of the status and of the caller is what the file
+    /// promises, and there are calls enough to judge by.
+    #[test]
+    fn the_caller_is_held_to_what_the_file_promises() {
+        let traffic = tenir_record::parse::yaml_value(TRAFFIC).expect("the file");
+        let classes = traffic.as_object().expect("classes");
+        for (name, class) in classes {
+            assert_eq!(!class["slo"].is_null(), name == PROMISED, "{name}");
+        }
+        let slo = &classes[PROMISED]["slo"];
+        assert_eq!(slo["ttft"], format!("{FIRST}s"));
+        assert_eq!(slo["tpot"], format!("{}ms", EACH * 1000.0));
+        assert_eq!(slo["goodput"], format!("{GOODPUT}%"));
+        assert!((AT_A_TIME * TIMES) as u64 >= ENOUGH);
+    }
+
+    /// The sentence that the keeper's own test keeps.
+    #[test]
+    fn a_status_without_prometheus_blames_nobody_s_model() {
+        let life = include_str!(
+            "../../../crates/tenir-keeper/src/model/proving/snapshots/tenir_keeper__model__proving__life__the_life_of_a_model.snap"
+        );
+        let with = |words: &[&str]| {
+            let mut lines = life.lines();
+            let line = lines.find(|line| words.iter().all(|words| line.contains(words)));
+            line.unwrap_or_else(|| panic!("no line with {words:?}"))
+        };
+        let blind = with(&["kept: ", "does not answer: none came"]);
+        // Tenir takes the answer in up to a minute or two after it was given.
+        for last in ["14:20 UTC", "14:19 UTC", "14:18 UTC"] {
+            assert!(wrong_while_blind(blind, last).is_empty(), "{blind}");
+        }
+        for last in ["14:17 UTC", "14:21 UTC"] {
+            assert_eq!(wrong_while_blind(blind, last).len(), 1, "{last}");
+        }
+        let unmet = with(&["does not answer: none came", "The model is unmet"]);
+        assert_eq!(wrong_while_blind(unmet, "14:20 UTC").len(), 1);
+        let missed = with(&["chat has missed its promise"]);
+        assert_eq!(wrong_while_blind(missed, "14:20 UTC").len(), 5);
+        assert!(says_too_few(with(&["had 12 calls"])) && says_too_few(with(&["had no calls"])));
+        // Too few of them were in time, which is a miss.
+        assert!(!says_too_few(missed));
+    }
+
     #[test]
     fn a_title_that_was_opened_twice_is_named() {
         let titles = ["a", "b", "a"].map(str::to_owned);
@@ -1840,10 +2632,13 @@ mod tests {
     fn a_status_is_read_from_its_first_line() {
         let said = "support/qwen3 is waiting: placed on lab: its files are being fetched\n  more";
         assert_eq!(
-            because(said, "support/qwen3").as_deref(),
-            Some("placed on lab: its files are being fetched")
+            state_and_because(said, "support/qwen3"),
+            Some((
+                "waiting".to_owned(),
+                "placed on lab: its files are being fetched".to_owned()
+            ))
         );
-        assert_eq!(because(said, "support/qwen"), None);
+        assert_eq!(state_and_because(said, "support/qwen"), None);
     }
 
     #[test]

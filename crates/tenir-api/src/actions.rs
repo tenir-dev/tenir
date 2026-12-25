@@ -17,6 +17,7 @@ use tenir_record::workload::{Completeness, Workload};
 use tenir_record::{Name, Snapshot};
 
 use crate::Refused;
+use crate::leaving::{is_model, placed};
 
 /// The longest workload name a declaration takes from an image.
 const MAX_NAME: usize = 40;
@@ -671,6 +672,8 @@ pub fn retirement(
         format!(
             "{who}: this deletes the workload's files, but Tenir cannot yet take a placed agent that serves its callers off the platform. Once this merges, the agent stays placed and keeps serving its callers, and its status says that its removal waits for retiring to be built."
         )
+    } else if is_model(record, workload) && placed(record, workload).is_none() {
+        format!("{who}: this deletes the model's files from the record.")
     } else {
         format!("{who}: Tenir takes it off the platform once this merges.")
     };

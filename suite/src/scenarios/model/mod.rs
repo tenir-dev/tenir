@@ -11,12 +11,16 @@
 //! the ways around the door. [`argo`] says when Argo CD applied the record,
 //! [`watch`] keeps what a run saw, [`words`] holds what a team is told of its
 //! model to what it should read, [`heard`] keeps what the cluster refused the
-//! keeper, and [`caller`] is a pod that calls.
+//! keeper, [`proof`] reads the proof that the keeper runs, and [`caller`] is a
+//! pod that calls.
 
 pub mod argo;
 pub mod caller;
+pub mod card;
 pub mod heard;
-mod prometheus;
+pub mod leaving;
+pub mod prometheus;
+pub mod proof;
 pub mod watch;
 pub mod words;
 
@@ -628,6 +632,16 @@ pub async fn door_holds(cluster: &Cluster, trace: &Trace, version: &str) -> anyh
         pods.join(", ")
     ));
     Ok(())
+}
+
+/// Waits until Prometheus reads everything of the model again.
+pub async fn read_by_prometheus(
+    cluster: &Cluster,
+    trace: &Trace,
+    served: &Served,
+) -> anyhow::Result<()> {
+    let (doors, _) = door_pods(cluster)?;
+    prometheus::holds(cluster, trace, served, doors.len()).await
 }
 
 /// The door's pods that run and stay, and how many there are to be.

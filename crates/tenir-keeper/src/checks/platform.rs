@@ -994,6 +994,17 @@ enum PullRead {
     Waits { words: String, for_the_secret: bool },
 }
 
+/// The pods that the evidence of a check of the door's routes names as behind.
+/// It has each as `<pod> (<address>:<port><path>)`.
+pub(crate) fn behind(evidence: &str) -> Vec<&str> {
+    let words: Vec<&str> = evidence.split_whitespace().collect();
+    let named = words.windows(2).filter(|two| {
+        let at = two[1].strip_prefix('(');
+        at.is_some_and(|at| at.contains(':') && at.contains('/'))
+    });
+    named.map(|two| two[0]).collect()
+}
+
 impl<P: Probe + Sync> PlatformChecks<P> {
     /// Whether `pack`, one of those that only models need, may still be
     /// installed: a last look just before the install opens, by the same reading as the plan's.

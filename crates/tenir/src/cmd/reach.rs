@@ -1,8 +1,8 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Which cluster's keeper a command asks, for `tenir status`, `tenir run` and
-//! `tenir runs`: the one `--cluster` names, else the address given, else the
+//! Which cluster's keeper a command asks, for `tenir status`, `tenir run`,
+//! `tenir runs` and a model's `tenir retire`: the one `--cluster` names, else the address given, else the
 //! current cluster's. The keeper says which cluster it keeps, so a command
 //! that means one cluster stops when another one's keeper answers.
 
@@ -44,6 +44,25 @@ impl At {
     pub fn meant(&self) -> anyhow::Result<Meant> {
         let clusters = Clusters::read_unless(self.keeper.is_some())?;
         self.with(super::known::variable(KEEPER), &clusters)
+    }
+
+    /// As [`Self::meant`], for a command whose record says which cluster it
+    /// is about: only the keeper that keeps `cluster` is asked.
+    pub fn meant_for(&self, cluster: &str) -> anyhow::Result<Meant> {
+        let clusters = Clusters::read_unless(self.keeper.is_some())?;
+        let variable = super::known::variable(KEEPER);
+        let nothing_known = clusters.all().next().is_none();
+        let shell = match self.cluster {
+            Some(_) => None,
+            None => variable
+                .clone()
+                .or_else(|| nothing_known.then(|| DEFAULT_KEEPER.to_owned())),
+        };
+        let at = Self {
+            cluster: Some(cluster.to_owned()),
+            keeper: self.keeper.clone().or(shell),
+        };
+        at.with(variable, &clusters)
     }
 
     fn with(&self, variable: Option<String>, clusters: &Clusters) -> anyhow::Result<Meant> {

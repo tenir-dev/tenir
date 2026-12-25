@@ -405,12 +405,12 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
                     asked: tenir_keeper::for_models::asked(&keeper.packs, &args.argocd_namespace),
                 },
             ));
-            keeper.placing.on = Some(std::sync::Arc::new(
-                tenir_keeper::model::on_cluster::Cluster {
-                    reader: reader.clone(),
-                    writer: writer.clone(),
-                },
-            ));
+            let on = std::sync::Arc::new(tenir_keeper::model::on_cluster::Cluster {
+                reader: reader.clone(),
+                writer: writer.clone(),
+            });
+            shared.asks_models_through(on.clone());
+            keeper.placing.on = Some(on);
         }
         keeper.releases = Some(std::sync::Arc::new(releases(
             args,

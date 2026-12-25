@@ -1609,6 +1609,28 @@ async fn more_gpus_than_there_are_is_on_the_card() {
     insta::assert_snapshot!("more_than_there_is", all);
 }
 
+/// Nobody could ever call a model whose proof cannot send its calls, so its
+/// card is no card.
+#[tokio::test]
+async fn a_model_that_can_never_be_proven_is_told_so() {
+    let desk = Desk::new(&charter(&[]), Fake::qwen());
+    let (change, file) = desk.bare().await;
+    let long = ANSWERED.replace("output: 250", "output: 1000");
+    let long = long.replace("tpot: 50ms", "tpot: 4s");
+    desk.push(&change, FILE, &format!("{file}{long}"));
+    let status = desk.tick().await;
+    let said = desk.only(&change).await;
+    insta::assert_snapshot!(format!("{said}\n\n{status}"), @"
+    It could never be proven, since an answer of the class chat takes up to 1h 6m and keeps its promise, and a proof sends no class whose answers take more than an hour: give chat a shorter `output` or a shorter `tpot`.
+
+    Change the file in this pull request, and Tenir looks again.
+
+    <!-- tenir:model cannot -->
+
+    Tenir cannot serve it as #1 declares it: it could never be proven, since an answer of the class chat takes up to 1h 6m and keeps its promise, and a proof sends no class whose answers take more than an hour: give chat a shorter `output` or a shorter `tpot`
+    ");
+}
+
 #[tokio::test]
 async fn a_file_of_two_gpu_types_says_what_each_may_hold() {
     let mut all = String::new();

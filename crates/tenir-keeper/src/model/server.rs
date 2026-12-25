@@ -70,6 +70,7 @@ use tenir_packs::render::model_fetch::FETCH_DEADLINE_SECONDS;
 use tenir_record::Name;
 use tenir_record::charter::{Charter, GpuType};
 use tenir_record::model::{ModelVersion, PlacedModel};
+use tenir_record::values::Timestamp;
 
 use super::fetching::lacks_a_key;
 use super::last_words::{self, End, Fetch};
@@ -187,6 +188,85 @@ fn was_up_until(pod: &Pod) -> Option<jiff::Timestamp> {
     let changed = at(ready.last_transition_time.as_ref()?)?;
     let began = at(status.start_time.as_ref()?)?;
     (changed.duration_since(began).as_secs() > 60).then_some(changed)
+}
+
+/// How the server of the version `called` so, which has to have `copies`, or its
+/// router went away between `since` and `until`, by the `pods` of both that are
+/// there now. Nothing when the same ones stood all of that time, and no
+/// container of theirs ended or started in it. What came after it is no matter.
+pub(super) fn went_away(
+    pods: &[Pod],
+    called: &str,
+    copies: u32,
+    (since, until): (Timestamp, Timestamp),
+) -> Option<String> {
+    let router = router_of(called);
+    let server = |pod: &Pod| label(pod, SERVER_POD_LABEL.0) == Some(SERVER_POD_LABEL.1);
+    for (what, of, copies) in [("server", called, copies.max(1)), ("router", &router, 1)] {
+        let away = format!("the model's {what} went away while this part ran");
+        let mut stood = 0;
+        for pod in pods {
+            if label(pod, POD_NAME_LABEL) != Some(of) || has_ended(pod) {
+                continue;
+            }
+            if what == "server" && !server(pod) {
+                continue;
+            }
+            let name = pod.metadata.name.as_deref().unwrap_or("?");
+            let status = pod.status.as_ref();
+            let all = || status.into_iter().flat_map(containers);
+            let within = |at: &jiff::Timestamp| *at > since.as_jiff() && *at <= until.as_jiff();
+            let starts = all()
+                .filter_map(runs_since)
+                .chain(all().filter_map(ran_since));
+            let starts = starts.chain(created(pod));
+            if let Some(last) = starts.filter(within).max() {
+                let last = Timestamp::from_jiff(last);
+                return Some(format!("{away}: its pod `{name}` runs only since {last}"));
+            }
+            if let Some(last) = all().flat_map(ends_of).filter(within).max() {
+                let last = Timestamp::from_jiff(last);
+                return Some(format!(
+                    "{away}: a container of its pod `{name}` ended at {last}"
+                ));
+            }
+            // What came before its containers has ended, or runs beside them.
+            let main = status.and_then(|s| s.container_statuses.as_ref());
+            let main = main.filter(|all| !all.is_empty() && !leaves(pod));
+            let runs = main.is_some_and(|all| all.iter().all(|c| runs_since(c).is_some()));
+            let after = |at: jiff::Timestamp| at > until.as_jiff();
+            let later = created(pod).into_iter().chain(all().flat_map(ends_of));
+            let later = later.chain(told_to_leave(pod)).any(after);
+            if !runs && !later {
+                return Some(format!("{away}: its pod `{name}` does not run"));
+            }
+            stood += 1;
+        }
+        if stood < copies {
+            return Some(away);
+        }
+    }
+    None
+}
+
+/// When `pod` was deleted: Kubernetes writes when its time to stop is over.
+fn told_to_leave(pod: &Pod) -> Option<jiff::Timestamp> {
+    let over = at(pod.metadata.deletion_timestamp.as_ref()?)?;
+    let has = pod.metadata.deletion_grace_period_seconds.unwrap_or(0);
+    Some(over - jiff::SignedDuration::from_secs(has))
+}
+
+/// Since when `container` ran before it started again last.
+fn ran_since(container: &ContainerStatus) -> Option<jiff::Timestamp> {
+    let before = container.last_state.as_ref()?.terminated.as_ref()?;
+    at(before.started_at.as_ref()?)
+}
+
+/// When `container` ended, the last times that the cluster knows of.
+fn ends_of(container: &ContainerStatus) -> impl Iterator<Item = jiff::Timestamp> {
+    let states = [&container.state, &container.last_state];
+    let ends = states.into_iter().flatten();
+    ends.filter_map(|state| at(state.terminated.as_ref()?.finished_at.as_ref()?))
 }
 
 fn created(pod: &Pod) -> Option<jiff::Timestamp> {
@@ -487,6 +567,22 @@ impl Of<'_> {
         } else {
             "its server is starting, and fetches its files first"
         }
+    }
+
+    /// Whether every copy of the server answers by its pods, with what passes it
+    /// its calls and the door: KServe may not have said so yet.
+    pub fn answers(&self) -> bool {
+        let router = router_of(&self.name());
+        let (key, value) = SERVER_POD_LABEL;
+        let ready = |called: &str| {
+            let pods = self.shown.there.pods.iter().filter(|p| is_ready(p));
+            pods.filter(|p| label(p, POD_NAME_LABEL) == Some(called))
+                .filter(|p| called == router || label(p, key) == Some(value))
+                .count()
+        };
+        self.shown.door.is_none()
+            && ready(&self.name()) >= self.version.replicas.max(1) as usize
+            && ready(&router) > 0
     }
 
     pub fn read(&self) -> At {
@@ -914,6 +1010,20 @@ impl Of<'_> {
         says("The cluster", raw)
     }
 
+    /// What comes of a server that does not come up again. One that served its
+    /// callers is not taken down.
+    fn gives_up(&self) -> String {
+        if self.version.phase.on_trial() {
+            let team = &self.model.team;
+            return format!("Tenir takes the server down and asks {team} how it goes on");
+        }
+        format!(
+            "ops look at `{}` in the namespace `{}`, since Tenir does not repair a model that serves yet",
+            self.name(),
+            self.namespace()
+        )
+    }
+
     /// The last pod that failed, once the cluster has made another.
     fn of_one_put_away(&self, pod: &Pod, why: &PutAway, count: usize) -> String {
         let count = match count {
@@ -921,10 +1031,10 @@ impl Of<'_> {
             n => format!(", {} by now", times(n)),
         };
         format!(
-            "Its last copy did not last{count}: {}. The cluster makes the next one by itself, and ops {}. If it goes on so, Tenir takes the server down and asks {} how it goes on{}",
+            "Its last copy did not last{count}: {}. The cluster makes the next one by itself, and ops {}. If it goes on so, {}{}",
             why.what,
             why.ops,
-            self.model.team,
+            self.gives_up(),
             Self::says_of(pod)
         )
     }
@@ -1045,7 +1155,7 @@ impl Of<'_> {
             let there = self.only(routers, &format!("{}-", router_of(&self.name())));
             let why = self.of_tenirs(&there, &self.namespace());
             return format!(
-                "its server is ready, and the router in front of it, which passes it each call, is not{why}"
+                "its server is ready, and the part of it that passes it each call is not{why}"
             );
         }
         let mut conditions = self.shown.kserve.iter().flatten();
@@ -1071,7 +1181,7 @@ impl Of<'_> {
             None => format!(". It takes a moment. {NOBODY}"),
         };
         format!(
-            "its server and its router are ready, and KServe, which runs the server, has not said so yet{ops}{}",
+            "all of its server is ready, and KServe, which runs it, has not said so yet{ops}{}",
             says("KServe", said.unwrap_or_default())
         )
     }
@@ -1262,7 +1372,7 @@ impl Of<'_> {
         let (kind, said) = self.how(ended);
         let said = said.map_or_else(String::new, |said| format!(". It said: `{said}`"));
         let team = &self.model.team;
-        let asks = format!("Tenir takes the server down and asks {team} how it goes on");
+        let asks = self.gives_up();
         if let Kind::Fetch(why) = kind {
             let of = self.of_a_fetch(ended.of, why);
             let names = |names| format!("the team {team} names {names} in `model.source`");

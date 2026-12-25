@@ -1,0 +1,25 @@
+---
+source: crates/tenir-keeper/tests/prove_model.rs
+expression: "said.replace(&version, \"<version>\")"
+---
+# it was away in one hour
+Kept: serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat could not be judged in the hour until <time> UTC, since a pod of the model went away or started again in that hour; it kept its promise when last judged, <time> to <time> UTC. Ops look at why, in the namespace `tenir-models-growth`
+  chat: 90% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
+  batch: 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each; nothing is promised (<time> to <time> UTC)
+  chat, before: 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
+  all classes: 72000 calls answered, 0 refused for what the caller sent, 0 failed (<time> to <time> UTC)
+  proof: growth/answers@<version> keeps what growth/answers promises to the class chat, alone at its lowest load and while all classes are sent
+
+# it was away in both hours
+Unmet: serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat has had calls that failed or waited since <time> UTC, because a pod of the model keeps going away; it kept its promise when last judged, <time> to <time> UTC. Ops look at why, in the namespace `tenir-models-growth`
+  chat: 90% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
+  batch: 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each; nothing is promised (<time> to <time> UTC)
+  chat, before: 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
+  all classes: 72000 calls answered, 0 refused for what the caller sent, 0 failed (<time> to <time> UTC)
+  proof: growth/answers@<version> keeps what growth/answers promises to the class chat, alone at its lowest load and while all classes are sent
+
+# it is gone
+Unmet: it is open to its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and nobody gets an answer now: its server is not on the cluster. Ops look at whether Argo CD has applied `tenir-models`, which brings it
+
+# it starts
+Unmet: it is open to its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and nobody gets an answer now: its files are there, and its server is starting. Tenir does not repair a model that serves yet. If that lasts, ops look at `answers-<version>` in the namespace `tenir-models-growth`

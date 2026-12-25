@@ -10,16 +10,26 @@
 //! and listens to the answers. A right that the keeper lacks ends the
 //! scenario at once. A question that found no answer does not, since the
 //! keeper asks again: only the third time in a row.
+//!
+//! Prometheus is asked on another way than the keeper's own: its numbers come
+//! through a port-forward ([`FromOutside`]), since the suite's
+//! keeper runs outside the cluster, where the name of a Service leads nowhere.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use k8s_openapi::api::batch::v1::Job;
+use k8s_openapi::api::core::v1::Pod;
 use tenir_cluster::for_models::{Seen, Served};
 use tenir_keeper::for_models::ReadForModels;
+use tenir_keeper::model::live::{Prometheus, Why};
 use tenir_keeper::model::on_cluster::{Answer, Fetches, OnCluster, Server};
+use tenir_packs::render::model_proof::PROOF_JOB_LABEL;
 use tenir_record::Name;
+use tenir_record::values::Timestamp;
+
+use super::prometheus::FromOutside;
 
 /// How many times in a row something may go wrong that can pass by itself,
 /// the last of them counted.
@@ -44,8 +54,8 @@ struct Kept {
     missed: Vec<String>,
     /// Argo CD applied the keeper's right to read what models run on.
     may_read: bool,
-    /// The cluster let the keeper start a fetch.
-    started: bool,
+    /// What the cluster let the keeper start: a fetch, or a proof.
+    started: BTreeSet<&'static str>,
 }
 
 /// What was refused or not answered, whichever keeper asked.
@@ -98,23 +108,25 @@ impl Refusals {
         self.heard(what, answer.as_ref().err().map(String::as_str));
     }
 
-    /// The right to start a fetch comes with the team's namespace, a moment
-    /// after the model is placed. Until the first start that works, the
-    /// cluster may refuse it.
-    fn start(&self, answer: &Result<(), String>) {
+    /// The rights to start a fetch and a proof come with the team's namespace,
+    /// a moment after the model is placed. Until the first start of each that
+    /// works, the cluster may refuse it.
+    fn start(&self, what: &'static str, answer: &Result<(), String>) {
         match answer {
-            Err(why) if is_forbidden(why) && !self.kept().started => return,
+            Err(why) if is_forbidden(why) && !self.kept().started.contains(what) => return,
             Err(_) => {}
-            Ok(()) => self.kept().started = true,
+            Ok(()) => {
+                self.kept().started.insert(what);
+            }
         }
-        self.read("starting the fetch of a model's files", answer);
+        self.read(what, answer);
     }
 
     /// A pod that only just started may have no log yet. A right that is
     /// missing is another matter.
     fn log(&self, answer: &Result<String, String>) {
         if !answer.as_ref().is_err_and(|why| !is_forbidden(why)) {
-            self.read("the log of a fetch", answer);
+            self.read("the log of a fetch or a proof", answer);
         }
     }
 
@@ -140,10 +152,26 @@ impl Refusals {
     }
 }
 
+const STARTS_A_FETCH: &str = "starting the fetch of a model's files";
+const STARTS_A_PROOF: &str = "starting a part of a model's proof";
+
+/// What the start of `job` is called.
+fn starts(job: &Job) -> &'static str {
+    let labels = job.metadata.labels.as_ref();
+    let kind = labels.and_then(|labels| labels.get(PROOF_JOB_LABEL.0));
+    if kind.is_some_and(|kind| kind == PROOF_JOB_LABEL.1) {
+        STARTS_A_PROOF
+    } else {
+        STARTS_A_FETCH
+    }
+}
+
 /// What the keeper asks with, heard.
 pub struct Through<T> {
     pub asks: T,
     pub refusals: Refusals,
+    /// The way to the cluster's Prometheus.
+    pub prometheus: FromOutside,
 }
 
 impl<T: ReadForModels> ReadForModels for Through<T> {
@@ -176,7 +204,7 @@ impl<T: OnCluster> OnCluster for Through<T> {
     fn start<'a>(&'a self, team: &'a Name, job: &'a Job) -> Answer<'a, ()> {
         Box::pin(async move {
             let answer = self.asks.start(team, job).await;
-            self.refusals.start(&answer);
+            self.refusals.start(starts(job), &answer);
             answer
         })
     }
@@ -184,7 +212,8 @@ impl<T: OnCluster> OnCluster for Through<T> {
     fn delete<'a>(&'a self, team: &'a Name, job: &'a str) -> Answer<'a, ()> {
         Box::pin(async move {
             let answer = self.asks.delete(team, job).await;
-            self.refusals.read("stopping a fetch", &answer);
+            self.refusals
+                .read("deleting the Job of a fetch or a proof", &answer);
             answer
         })
     }
@@ -203,6 +232,77 @@ impl<T: OnCluster> OnCluster for Through<T> {
             self.refusals.server(&answer);
             answer
         })
+    }
+
+    fn pods_of<'a>(&'a self, team: &'a Name, name: &'a str) -> Answer<'a, Vec<Pod>> {
+        Box::pin(async move {
+            let answer = self.asks.pods_of(team, name).await;
+            self.refusals.read("the pods of a model's server", &answer);
+            answer
+        })
+    }
+
+    fn kept<'a>(&'a self, team: &'a Name) -> Answer<'a, BTreeMap<String, String>> {
+        Box::pin(async move {
+            let answer = self.asks.kept(team).await;
+            self.refusals.read("what the proofs came to", &answer);
+            answer
+        })
+    }
+
+    fn keep<'a>(&'a self, team: &'a Name, all: &'a BTreeMap<String, String>) -> Answer<'a, ()> {
+        Box::pin(async move {
+            let answer = self.asks.keep(team, all).await;
+            self.refusals
+                .read("writing down what the proofs came to", &answer);
+            answer
+        })
+    }
+
+    fn proofs<'a>(&'a self, team: &'a Name) -> Answer<'a, Fetches> {
+        Box::pin(async move {
+            let answer = self.asks.proofs(team).await;
+            self.refusals.read("the proofs of models", &answer);
+            answer
+        })
+    }
+
+    fn door_ca(&self) -> Answer<'_, Option<String>> {
+        Box::pin(async move {
+            let answer = self.asks.door_ca().await;
+            self.refusals
+                .read("the certificate of the door's authority", &answer);
+            answer
+        })
+    }
+
+    fn number<'a>(
+        &'a self,
+        address: &'a str,
+        query: &'a str,
+        at: Timestamp,
+    ) -> Answer<'a, Option<f64>> {
+        Box::pin(async move {
+            let answer = match self.prometheus.address(address) {
+                Ok(here) => self.asks.number(&here, query, at).await,
+                Err(why) => Err(format!("{why:#}")),
+            };
+            self.refusals.read("a number of Prometheus", &answer);
+            answer
+        })
+    }
+
+    /// A Prometheus that does not answer is no refusal: the status says so
+    /// itself, and the scenario takes it away for a while.
+    fn prometheus(&self, address: &str) -> Option<Result<Prometheus, Why>> {
+        match self.prometheus.address(address) {
+            Ok(here) => self.asks.prometheus(&here),
+            Err(why) => Some(Err(Why::NoAnswer {
+                address: address.to_owned(),
+                detail: String::new(),
+                why: format!("{why:#}"),
+            })),
+        }
     }
 }
 
@@ -233,12 +333,15 @@ mod tests {
     }
 
     #[test]
-    fn a_fetch_may_be_refused_until_its_right_is_there() {
+    fn a_job_may_be_refused_until_its_right_is_there() {
         let refusals = Refusals::default();
-        refusals.start(&no(NO_RIGHT));
+        refusals.start(STARTS_A_FETCH, &no(NO_RIGHT));
         assert_eq!(refusals.fatal(), None);
-        refusals.start(&Ok(()));
-        refusals.start(&no(NO_RIGHT));
+        refusals.start(STARTS_A_FETCH, &Ok(()));
+        // The right to start a proof is another one.
+        refusals.start(STARTS_A_PROOF, &no(NO_RIGHT));
+        assert_eq!(refusals.fatal(), None);
+        refusals.start(STARTS_A_FETCH, &no(NO_RIGHT));
         let why = refusals.fatal().expect("a refusal");
         assert!(why.ends_with(NO_RIGHT), "{why}");
     }

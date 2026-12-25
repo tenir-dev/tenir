@@ -892,6 +892,7 @@ One of: string.
 | `build` | `Build` | no | Set while the first build of an empty cluster is under way, from the pull request that opens it to the one that ends it, done or undone. Its components are in the build's order, and none carries `change`. |
 | `cluster` | `Name` | yes |  |
 | `components` | list of `Component` | no |  |
+| `formerCallers` | list of `FormerCaller` | no | The pods that could call a model and may no more, so that they read at the door that they may not and whom to ask, instead of nothing. Tenir writes a note as it drops a caller. It stays for 30 days, and goes with Tenir's next change of a model after that. |
 | `kind` | `PlatformKind` | yes |  |
 | `models` | list of `PlacedModel` | no | The models on the platform, each with the versions that run. |
 | `release` | string | yes | The Tenir release whose packs the platform follows. |
@@ -953,6 +954,17 @@ One of: string.
 A length of time such as 90s, 10m, 72h or 1h30m.
 
 One of: string.
+
+### `FormerCaller`
+
+A pod that could call a model and may no more: its team took it off the model's callers, or the model was retired and its name was placed again with others. The door lets its namespace in, to tell it so. Nobody can call a model by it.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `caller` | `Caller` | yes | Who could call it. |
+| `dropped` | `Date` | yes | The day Tenir made the change that dropped it, or that retired the model it could call, in UTC. Once that is more than 30 days ago, the note goes with Tenir's next change of a model. |
+| `name` | `Name` | yes | The model's name in the team's folder. |
+| `team` | `Name` | yes | The team that owns the model. |
 
 ### `GitUrl`
 
@@ -1152,7 +1164,7 @@ A model on the platform: what its accepted file says of its callers and of what 
 | `classes` | list of `PlacedClass` | yes | The classes of its calls and what each is promised, as they were accepted, in the order of their priority. |
 | `name` | `Name` | yes | The model's name in the team's folder. |
 | `servedName` | `Name` | yes | The name that callers send as `model`, as it was accepted. |
-| `stopped` | boolean | no | Whether the server that was being started is taken down again: it did not come up, and its team is asked what to do, in a decision about this version. The version holds no GPU meanwhile, and its files stay in their volume. Left out while the server may run. Only a model that answers no caller can be stopped. Tenir writes it. |
+| `stopped` | boolean | no | Whether the server that was being started is taken down again: it did not come up, or its proof did not let its callers in. Its team is asked what to do, or ops where Tenir could not measure it, in a decision about this version. The version holds no GPU meanwhile, and its files stay in their volume. Left out while the server may run. Only a model that answers no caller can be stopped. Tenir writes it. |
 | `team` | `Name` | yes | The team that owns the model. |
 | `versions` | list of `ModelVersion` | yes | The versions that run: one, or two while one takes over from the other. |
 | `volumeSize` | `Quantity` | no | The size of the volume that Tenir fetches the model's files into, as the charter's GPUs gave it when the model came. A volume never gets smaller, so it stays whatever becomes of the charter, and a version that comes may raise it. Left out when Tenir fetches no file of the model: the charter names no `checkpoints.storageClass`, or the files are in a volume already. Tenir writes it. |

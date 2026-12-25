@@ -165,6 +165,7 @@ impl Said {
         let placed = record.platforms.values().any(|p| {
             p.workloads.iter().any(|w| w.workload == *workload)
                 || p.agents.iter().any(|a| a.workload == *workload)
+                || p.models.iter().any(|m| m.workload() == *workload)
         });
         let then = placed.then(|| match held(record) {
             Some(cluster) => format!(

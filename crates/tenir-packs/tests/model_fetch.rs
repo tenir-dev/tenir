@@ -190,7 +190,7 @@ fn the_door_says_that_a_model_s_files_are_fetched() {
     let callers = |edit: &dyn Fn(&mut Platform, &mut Charter)| {
         let record = record(edit);
         let models = &record.platforms[&lab()].models;
-        model_door::config(&models[1..], &[], "https://issuer.example").callers
+        model_door::config(&models[1..], &[], &[], "https://issuer.example").callers
     };
     assert_eq!(callers(&|_, _| {}), ["support-apps", NAMESPACE]);
     assert_eq!(callers(&fetching), ["support-apps"]);
@@ -218,13 +218,13 @@ fn a_model_that_is_stopped_holds_no_gpu_and_keeps_its_files() {
         .map(|(_, bytes)| String::from_utf8(bytes.clone()).unwrap())
         .collect();
     assert!(!door.contains("9667cf89"), "{door}");
-    assert!(door.contains("The model support/triage serves nobody yet: its server did not come up, and it is stopped. Its address answers once a version of it has passed its proof. The team support sees in `tenir status` what went wrong and how it goes on."));
+    assert!(door.contains("The model support/triage serves nobody yet: its server is stopped, since it did not come up or its proof did not let its callers in. Its address answers once a version of it has passed its proof. The team support sees in `tenir status` what went wrong and how it goes on."));
     for untrue in ["is still being proven", "was retired. Ask the team support"] {
         assert!(!door.contains(untrue), "{untrue}");
     }
     let record = record(stopped);
     let models = &record.platforms[&lab()].models;
-    let config = model_door::config(&models[1..], &[], "https://issuer.example");
+    let config = model_door::config(&models[1..], &[], &[], "https://issuer.example");
     assert_eq!(config.callers, ["support-apps"]);
 }
 

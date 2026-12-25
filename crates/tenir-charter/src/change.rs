@@ -9,8 +9,9 @@ use std::fmt;
 
 use serde::Serialize;
 use serde_json::Value;
+use tenir_record::agent::Caller;
 use tenir_record::layout::{PathError, RecordPath, RelPath};
-use tenir_record::model::{PlacedModel, RetiredModel};
+use tenir_record::model::{FormerCaller, PlacedModel, RetiredModel};
 use tenir_record::platform::{Component, Phase, Placed, PlacedAgent, Platform};
 use tenir_record::snapshot::{Snapshot, WorkloadDir};
 use tenir_record::values::WorkloadRef;
@@ -250,6 +251,15 @@ pub enum Change {
         workload: WorkloadRef,
         how: FileChange,
     },
+    /// The note of a caller that a model dropped came, went or changed.
+    /// Tenir's own, as that of a retired model is, and held to the callers
+    /// that the model had.
+    FormerCallerNoted {
+        cluster: Name,
+        workload: WorkloadRef,
+        caller: Caller,
+        how: FileChange,
+    },
 
     /// A file under `system/`, `serving/`, `apps/`, `ax/` or `models/`, or
     /// `REBUILD.md`.
@@ -433,12 +443,31 @@ impl fmt::Display for Change {
                 workload,
                 how,
             } => write!(f, "note of the retired model {workload} on {cluster} {how}"),
+            Change::FormerCallerNoted {
+                cluster,
+                workload,
+                caller,
+                how,
+            } => write!(
+                f,
+                "note of {caller}, a former caller of {workload} on {cluster}, {how}"
+            ),
             Change::Generated { path, how } => write!(f, "generated {path} {how}"),
             Change::Patch { cluster, file, how } => write!(f, "patch {cluster}/{file} {how}"),
             Change::Gate { path, how } => write!(f, "gate {path} {how}"),
             Change::Readme { how } => write!(f, "readme {how}"),
             Change::Outside { path, how } => write!(f, "outside {path} {how}"),
         }
+    }
+}
+
+/// How a note changed, if it did.
+fn how<T: PartialEq>(before: Option<&T>, after: Option<&T>) -> Option<FileChange> {
+    match (before, after) {
+        (None, Some(_)) => Some(FileChange::Added),
+        (Some(_), None) => Some(FileChange::Removed),
+        (Some(before), Some(after)) if before != after => Some(FileChange::Changed),
+        _ => None,
     }
 }
 
@@ -825,15 +854,29 @@ fn platform_changes(
             .collect()
     };
     for (workload, before, after) in pairs(&notes(b), &notes(h)) {
-        let how = match (before, after) {
-            (None, Some(_)) => FileChange::Added,
-            (Some(_), None) => FileChange::Removed,
-            (Some(before), Some(after)) if before != after => FileChange::Changed,
-            _ => continue,
+        let Some(how) = how(before, after) else {
+            continue;
         };
         out.push(Change::RetiredModelNoted {
             cluster: cluster.clone(),
             workload,
+            how,
+        });
+    }
+    let former = |p: Option<&Platform>| -> BTreeMap<(WorkloadRef, Caller), FormerCaller> {
+        p.into_iter()
+            .flat_map(|p| &p.former_callers)
+            .map(|f| ((f.workload(), f.caller.clone()), f.clone()))
+            .collect()
+    };
+    for ((workload, caller), before, after) in pairs(&former(b), &former(h)) {
+        let Some(how) = how(before, after) else {
+            continue;
+        };
+        out.push(Change::FormerCallerNoted {
+            cluster: cluster.clone(),
+            workload,
+            caller,
             how,
         });
     }

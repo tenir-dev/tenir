@@ -63,6 +63,9 @@ pub struct Prepared {
     /// It was there already, and the correction updated it.
     #[serde(default)]
     pub updated: bool,
+    /// What goes with it, for the retirement of a model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub card: Vec<String>,
 }
 
 /// Where a pull request stands.
@@ -201,6 +204,14 @@ where
         Ok(change) => change,
         Err((status, why)) => return refused(status, why),
     };
+    let card = match &asked.request {
+        Request::Retire { workload } => match WorkloadRef::parse(workload) {
+            Ok(w) => crate::model::live::day::card(&desk.shared, &record, &w).await,
+            Err(_) => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    let change = tenir_api::leaving::on(change, &card);
     let link = |number: u64| {
         desk.record_url
             .as_ref()
@@ -230,6 +241,7 @@ where
                     title,
                     url: link(open.change.number),
                     updated: true,
+                    card,
                 },
                 Err(e) => return refused(StatusCode::BAD_GATEWAY, e.to_string()),
             }
@@ -242,6 +254,7 @@ where
                     title,
                     url: link(opened.number),
                     updated: false,
+                    card,
                 },
                 Err(e) => return refused(StatusCode::BAD_GATEWAY, e.to_string()),
             }
@@ -324,9 +337,14 @@ mod tests {
     const TOKEN: &str = "slack-to-keeper";
     const CONSOLE: &str = "console-to-keeper";
 
-    fn tree() -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/records/trees/built");
+    fn root(tree: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees")
+            .join(tree)
+    }
+
+    fn tree(name: &str) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+        let root = root(name);
         let mut files = std::collections::BTreeMap::new();
         for entry in walk(&root) {
             let rel = entry
@@ -353,9 +371,13 @@ mod tests {
     }
 
     async fn desk(dir: &std::path::Path) -> Arc<Desk<LocalHost>> {
+        desk_on(dir, "built").await
+    }
+
+    async fn desk_on(dir: &std::path::Path, name: &str) -> Arc<Desk<LocalHost>> {
         let host = LocalHost::create(
             dir,
-            &tree(),
+            &tree(name),
             "tenir[bot]",
             Identity {
                 name: "tenir[bot]".into(),
@@ -366,9 +388,7 @@ mod tests {
             }),
         )
         .unwrap();
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/records/trees/built");
-        let (record, errors) = Snapshot::from_dir(&root).unwrap();
+        let (record, errors) = Snapshot::from_dir(&root(name)).unwrap();
         assert!(errors.is_empty());
         let shared = Shared::new("lab");
         shared.record_snapshot(Arc::new(record)).await;
@@ -446,6 +466,27 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{second}");
         assert_eq!(second["number"], number);
         assert_eq!(second["updated"], true);
+    }
+
+    /// The retirement of a model says what goes with it, to whoever asked and
+    /// to whoever approves it. A task's has no such card.
+    #[tokio::test]
+    async fn a_model_s_retirement_says_what_goes() {
+        for (tree, workload, says) in [
+            ("models-serving", "growth/answers", true),
+            ("built", "growth/release-notes", false),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let desk = desk_on(dir.path(), tree).await;
+            let request = asked(json!({ "kind": "retire", "workload": workload }));
+            let (status, opened) = post(desk, request, Some(TOKEN)).await;
+            assert_eq!(status, StatusCode::OK, "{opened}");
+            assert_eq!(opened.get("card").is_some(), says, "{opened}");
+            let pull = std::fs::read(dir.path().join("pulls/1.json")).unwrap();
+            let pull: serde_json::Value = serde_json::from_slice(&pull).unwrap();
+            let body = pull["body"].as_str().unwrap();
+            assert_eq!(body.contains("- Who still calls it: "), says, "{body}");
+        }
     }
 
     /// A pull request that someone else opened from the branch Tenir would

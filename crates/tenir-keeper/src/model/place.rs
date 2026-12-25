@@ -14,7 +14,9 @@
 //! 3. A server that does not come up is taken down, and its team is asked how
 //!    it goes on (`super::stopped`). What it waits for until then is
 //!    `super::server`'s to say.
-//! 4. A model that the record no longer accepts leaves, once no fetch of it
+//! 4. A version whose server is ready is proven, and what comes of that opens
+//!    it to its callers or stops it (`super::proving`).
+//! 5. A model that the record no longer accepts leaves, once no fetch of it
 //!    is on the cluster. A note of it stays, for its callers to read.
 //!
 //! On each tick the keeper works out from the record and the cluster what
@@ -30,18 +32,21 @@ use tenir_githost::{ChangeStatus, Gate, GitHost, NewChange, Revision};
 use tenir_packs::needs::MODEL_DOOR;
 use tenir_packs::render::model;
 use tenir_packs::render::model_door::{models_namespace, version_name};
+use tenir_packs::render::model_proof::load::{proven, unprovable};
+use tenir_record::agent::Caller;
 use tenir_record::charter::{Charter, WorkloadType};
-use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, RetiredModel, Router};
+use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, RETIRED_DAYS, Router};
 use tenir_record::platform::{Phase, Platform};
 use tenir_record::snapshot::WorkloadDir;
 use tenir_record::values::{Date, Quantity, WorkloadRef};
 use tenir_record::workload::Workload;
-use tenir_record::{Decision, Id, Name, RecordPath, Snapshot};
+use tenir_record::{ChangelogEntry, Decision, Id, Name, RecordPath, Snapshot};
 
 use super::card::{Cannot, Longest};
 use super::declared::{WAIT, is_accepted, others, some_download};
 use super::fetching::{Files, Placing};
 use super::on_cluster::{OnCluster, Server};
+use super::proving;
 use super::reads::{CannotRead, Cure, Wanted};
 use super::server::{At, Before, Fails, Of};
 use super::size::choose;
@@ -52,6 +57,7 @@ use crate::execute::{self, Checker};
 use crate::for_models::acted;
 use crate::in_turn::{May, Unpassed};
 use crate::plan::{self, Part};
+use crate::state::CardLine;
 use crate::{Error, Keeper, RecordSource, Status};
 
 /// The kinds of these changes, which their branches begin with. No task's and
@@ -60,14 +66,25 @@ const PLACE: &str = "place-model/";
 const FETCHED: &str = "fetched-model/";
 const UNPLACE: &str = "unplace-model/";
 const STOP: &str = "stop-model/";
-const START: &str = "start-model/";
+pub(super) const START: &str = "start-model/";
+pub(super) const PROVE: &str = "prove-model/";
+pub(super) const ASK: &str = "ask-about-model/";
 
 /// Whether `rest`, the name of a branch after Tenir's prefix, is of a change
-/// that places a model, moves it on, stops or starts its server, or takes it off.
+/// that places a model, moves it on, stops or starts its server, holds its
+/// proof or a question about that, or takes it off.
 pub(crate) fn of_a_model(rest: &str) -> bool {
-    [PLACE, FETCHED, UNPLACE, STOP, START]
+    [PLACE, FETCHED, UNPLACE, STOP, START, PROVE, ASK]
         .iter()
         .any(|k| rest.starts_with(k))
+}
+
+/// Whether `rest` is of a change that holds the proof of a model on `cluster`,
+/// or a question about that. Such a change may touch nothing of the platform.
+pub(crate) fn of_a_proof(rest: &str, cluster: &Name) -> bool {
+    let kind = [PROVE, ASK].iter().find_map(|k| rest.strip_prefix(k));
+    let here = kind.and_then(|rest| rest.strip_prefix(cluster.as_str()));
+    here.is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// The branch of the change that places `accepted`, the file of `workload`:
@@ -101,7 +118,7 @@ pub(crate) fn accepts(dir: &WorkloadDir) -> bool {
 
 /// Whether `placed` is what its team accepted. Its GPUs and its longest call
 /// are in no field of the entry's own, so they are held to its versions.
-fn as_accepted(placed: &PlacedModel, accepted: &Workload) -> bool {
+pub(super) fn as_accepted(placed: &PlacedModel, accepted: &Workload) -> bool {
     placed.differs(accepted).is_empty() && holds(placed, accepted)
 }
 
@@ -119,6 +136,97 @@ fn holds(placed: &PlacedModel, accepted: &Workload) -> bool {
         let may_hold = model.gpus.get(&v.gpu.kind).copied().unwrap_or(0);
         v.source == model.source && v.gpu.count <= may_hold && u64::from(v.max_model_len) >= longest
     })
+}
+
+/// Whether what `file` changes of `placed`, whose version is being proven, is
+/// nothing that its proof is of, as another caller is not.
+fn proves_the_same(placed: &PlacedModel, file: &Workload) -> bool {
+    let (Some(model), [version]) = (&file.model, &placed.versions[..]) else {
+        return false;
+    };
+    let now = proven_of(placed, version, file);
+    version.phase == ModelPhase::Proving
+        && holds(placed, file)
+        && now.is_some()
+        && now == proven(placed, version, &model.traffic).ok()
+}
+
+/// Whether a version of `model` answers callers, or did until another took
+/// over.
+fn answers(model: &PlacedModel) -> bool {
+    model.versions.iter().any(|v| !v.phase.on_trial())
+}
+
+/// What the status says of `file` while `model`, which serves, is not as it
+/// asks: one sentence, however much of it differs. Its callers follow it in a
+/// change of their own. The rest takes a new version, and none comes beside
+/// one that serves.
+pub(super) fn of_its_file(model: &PlacedModel, file: &Workload) -> Option<String> {
+    let callers = &file.model.as_ref()?.callers;
+    let differ = model.differs(file).contains(&"serve.callers");
+    match (
+        differ.then(|| other_callers(model, callers)),
+        not_served(model, file),
+    ) {
+        (Some(callers), Some(asks)) => Some(format!("{callers}; it also {asks}")),
+        (Some(callers), None) => Some(callers),
+        (None, asks) => asks.map(|asks| format!("Its file {asks}")),
+    }
+}
+
+/// What `file` asks for that `model` does not do before a new version does.
+fn not_served(model: &PlacedModel, file: &Workload) -> Option<String> {
+    let differs = model.differs(file).into_iter();
+    let mut asks: Vec<&str> = differs
+        .filter_map(|field| match field {
+            "model.source" => Some("another source"),
+            "model.name" => Some("another name"),
+            "traffic" => Some("other classes or promises"),
+            _ => None,
+        })
+        .collect();
+    if asks.is_empty() && !holds(model, file) {
+        asks.push("other GPUs or a longer call");
+    }
+    let named = if asks.contains(&"another name") {
+        format!(", and calls still have to name it `{}`", model.served_name)
+    } else {
+        String::new()
+    };
+    (!asks.is_empty()).then(|| {
+        format!(
+            "asks for {} by now{named}: this build of Tenir proves no new version beside one that serves, so the model serves as before, and {} takes that back or declares the model again under another name",
+            asks.join(", "),
+            model.team
+        )
+    })
+}
+
+/// Which callers `file` adds to `model`, which serves, or takes from it.
+fn other_callers(model: &PlacedModel, file: &[Caller]) -> String {
+    let not_in = |of: &[Caller], those: &[Caller]| {
+        let left = of.iter().filter(|c| !those.contains(c));
+        left.map(ToString::to_string).collect::<Vec<_>>().join(", ")
+    };
+    let (added, dropped) = (not_in(file, &model.callers), not_in(&model.callers, file));
+    let until = "which the door still admits until the change is merged";
+    match (added.as_str(), dropped.as_str()) {
+        (added, "") => format!("Its file now lets in {added}"),
+        ("", dropped) => format!("Its file no longer lets in {dropped}, {until}"),
+        _ => format!("Its file now lets in {added}, and no longer {dropped}, {until}"),
+    }
+}
+
+/// What a proof of `version` is of, with the name and the classes that `file`
+/// gives the model.
+pub(super) fn proven_of(
+    placed: &PlacedModel,
+    version: &ModelVersion,
+    file: &Workload,
+) -> Option<String> {
+    let versions = placed.versions.clone();
+    let as_the_file = PlacedModel::of(&placed.workload(), file, versions, None).ok()?;
+    proven(&as_the_file, version, &file.model.as_ref()?.traffic).ok()
 }
 
 /// What a model's file says that could not be read now, for its status.
@@ -139,6 +247,17 @@ pub(crate) struct Said {
     /// the words are old.
     pub by_record: String,
     pub words: String,
+    pub gets: Gets,
+}
+
+/// What a tick found of what the callers of a model get.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Gets {
+    /// It is what its team accepted, and every promise was kept in the last hour
+    /// that could be judged.
+    pub kept: bool,
+    /// The numbers behind that, each with its hour.
+    pub card: Vec<CardLine>,
 }
 
 /// What the record alone tells of the model `workload`, for its status:
@@ -179,18 +298,36 @@ pub(crate) fn by_the_record(
     })
 }
 
+/// What the record tells of the model `workload` once it is another than when
+/// `Said` was found, as after the merge that opens it.
+pub(crate) fn since_then(
+    record: &Snapshot,
+    cluster: &Name,
+    workload: &WorkloadRef,
+) -> Option<String> {
+    let mut models = record.platforms.get(cluster)?.models.iter();
+    let placed = models.find(|m| m.workload() == *workload)?;
+    let mut versions = placed.versions.iter();
+    versions
+        .any(|v| v.phase == ModelPhase::Serving)
+        .then(|| proving::just_opened(cluster, placed))
+}
+
 /// What the entry of a model alone tells, for its status.
 fn of_the_entry(record: &Snapshot, placed: &PlacedModel, accepted: bool, cluster: &Name) -> String {
     if !accepted {
         return Step::TakesOff.now(cluster, None);
     }
     if let Some(version) = placed.versions.first().filter(|_| placed.stopped) {
+        if let Some(left) = proving::left(record, cluster, placed, version) {
+            return format!("placed on {cluster}: {}", left.words(placed));
+        }
         let answer = stopped::answer(record, cluster, placed, version);
         return format!("placed on {cluster}: {}", stopped::words(placed, answer));
     }
     let has = |phase| placed.versions.iter().any(|v| v.phase == phase);
     if has(ModelPhase::Serving) {
-        format!("it serves its callers on {cluster}")
+        proving::serves(record, cluster, placed)
     } else if has(ModelPhase::Fetching) {
         format!("placed on {cluster}: its files are being fetched")
     } else {
@@ -198,8 +335,36 @@ fn of_the_entry(record: &Snapshot, placed: &PlacedModel, accepted: bool, cluster
     }
 }
 
+/// The notes of `before` that `next` drops because they are over, for whoever
+/// approves the change: who reaches the door no more.
+fn dropped_notes(before: &Platform, next: &Platform, today: &Date) -> Option<String> {
+    let retired = before.retired_models.iter().filter(|r| {
+        let stays = next.retired_models.contains(r);
+        !stays && r.is_over(today)
+    });
+    let retired = retired.map(|r| {
+        let (model, day) = (r.workload(), r.retired.as_str());
+        format!("- `{model}`, retired on {day}")
+    });
+    let former = before.former_callers.iter().filter(|f| {
+        let stays = next.former_callers.contains(f);
+        !stays && f.is_over(today)
+    });
+    let former = former.map(|f| {
+        let (caller, model, day) = (&f.caller, f.workload(), f.dropped.as_str());
+        format!("- `{caller}`, no caller of `{model}` since {day}")
+    });
+    let notes: Vec<String> = retired.chain(former).collect();
+    (!notes.is_empty()).then(|| {
+        format!(
+            "It also drops these notes, which are older than {RETIRED_DAYS} days. By them a former caller reached the door, to read there whom to ask:\n\n{}",
+            notes.join("\n")
+        )
+    })
+}
+
 /// What a model leads to now.
-enum Next {
+pub(super) enum Next {
     /// This platform.
     Now(Box<Platform>),
     /// The change that is open for it, if one is, merges as it is: nothing
@@ -211,36 +376,50 @@ enum Next {
 }
 
 impl Next {
-    fn is_now(&self) -> bool {
+    pub(super) fn is_now(&self) -> bool {
         matches!(self, Self::Now(_))
     }
 }
 
 /// A change that a model leads to.
-struct Leads {
-    workload: WorkloadRef,
-    branch: String,
-    title: String,
-    body: String,
-    next: Next,
-    step: Step,
-    /// Why, where the status says that beside the step.
-    why: Option<String>,
+pub(super) struct Leads {
+    pub workload: WorkloadRef,
+    pub branch: String,
+    pub title: String,
+    pub body: String,
+    pub next: Next,
+    pub step: Step,
+    /// Why, where the status says that beside the step, or what it does of
+    /// which callers.
+    pub why: Option<String>,
     /// The decisions that it opens or withdraws.
-    decisions: Vec<(Id, Decision)>,
+    pub decisions: Vec<(Id, Decision)>,
+    /// The entry of a proof that it writes into the changelog.
+    pub entry: Option<(Id, ChangelogEntry)>,
 }
 
 /// What a model's change does, for its status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Step {
+pub(super) enum Step {
     Places,
     PlacesAgain,
     Starts,
     Stops,
     StartsAgain,
-    /// Its server stays stopped, and its callers change.
-    Follows,
+    /// Its callers change, and nothing of its server, which stays stopped or
+    /// is being proven.
+    Follows {
+        stopped: bool,
+    },
+    /// The callers of one that serves change, and nothing else of it.
+    LetsIn,
     TakesOff,
+    Proof(proving::Does),
+    /// It asks the team about a promise that is not kept. Nothing that serves
+    /// is touched.
+    AsksTeam,
+    /// It takes that question back.
+    TakesBack,
 }
 
 impl Step {
@@ -252,8 +431,16 @@ impl Step {
             Self::Starts => format!("placed on {cluster}: its files are there, and "),
             Self::Stops => format!("placed on {cluster}: its server does not come up, and "),
             Self::StartsAgain => format!("placed on {cluster}: its server was stopped, and "),
-            Self::Follows => format!("placed on {cluster}: its server stays stopped, and "),
+            Self::Follows { stopped: true } => {
+                format!("placed on {cluster}: its server stays stopped, and ")
+            }
+            Self::Follows { stopped: false } => {
+                format!("placed on {cluster}: its server stays as it is, and ")
+            }
             Self::TakesOff => "no longer accepted: ".to_owned(),
+            Self::Proof(does) => format!("placed on {cluster}: {}", does.before()),
+            // The lead says all of it itself.
+            Self::LetsIn | Self::AsksTeam | Self::TakesBack => String::new(),
         }
     }
 
@@ -265,33 +452,55 @@ impl Step {
             Self::Starts => "starts its server".to_owned(),
             Self::Stops => "takes it down and asks its team".to_owned(),
             Self::StartsAgain => "starts it again".to_owned(),
-            Self::Follows => "writes what changed in its file into the platform".to_owned(),
+            Self::Follows { .. } => "writes what changed in its file into the platform".to_owned(),
+            Self::LetsIn => "writes its callers alone into the platform".to_owned(),
             Self::TakesOff => format!("takes it off {cluster}"),
+            Self::Proof(does) => does.does().to_owned(),
+            Self::AsksTeam => "asks its team what to do about it".to_owned(),
+            Self::TakesBack => "takes its question back".to_owned(),
         }
     }
 
     /// The step under way: in a pull request, where `at` names one.
-    fn now(self, cluster: &Name, at: Option<&str>) -> String {
+    pub(super) fn now(self, cluster: &Name, at: Option<&str>) -> String {
         let does = match self {
             Self::Places => format!("is placing it on {cluster}"),
             Self::PlacesAgain => format!("is placing it on {cluster} again"),
-            Self::Starts | Self::Stops | Self::StartsAgain | Self::Follows => self.does(cluster),
+            Self::Starts
+            | Self::Stops
+            | Self::StartsAgain
+            | Self::Follows { .. }
+            | Self::LetsIn
+            | Self::Proof(_)
+            | Self::AsksTeam
+            | Self::TakesBack => self.does(cluster),
             Self::TakesOff => format!("is taking it off {cluster}"),
         };
         let at = at.map_or_else(String::new, |at| format!(" in {at}"));
         format!("{}Tenir {does}{at}", self.before(cluster))
     }
 
+    /// Whether the status says of the model what its callers get, and then
+    /// this step.
+    fn is_beside_what_they_get(self) -> bool {
+        self == Self::LetsIn || self.is_of_a_promise()
+    }
+
+    /// Whether it is about a model that serves, and changes a question alone.
+    fn is_of_a_promise(self) -> bool {
+        matches!(self, Self::AsksTeam | Self::TakesBack)
+    }
+
     /// The step that comes only once something else is over, which `then`
     /// says.
-    fn later(self, cluster: &Name, at: Option<&str>, then: &str) -> String {
+    pub(super) fn later(self, cluster: &Name, at: Option<&str>, then: &str) -> String {
         let at = at.map_or_else(String::new, |at| format!(" in {at}"));
         let (before, does) = (self.before(cluster), self.does(cluster));
         format!("{before}Tenir {does}{at} {then}")
     }
 
     /// The step in a pull request that a person closed.
-    fn closed(self, cluster: &Name, number: u64) -> String {
+    pub(super) fn closed(self, cluster: &Name, number: u64) -> String {
         let (before, does) = (self.before(cluster), self.does(cluster));
         format!(
             "{before}#{number}, which {does}, was closed without a merge. Tenir goes on once someone opens it again"
@@ -309,11 +518,31 @@ enum Stops {
 
 /// What a tick works out of all models before it changes anything.
 #[derive(Default)]
-struct Seen {
-    leads: Vec<Leads>,
+pub(super) struct Seen {
+    pub leads: Vec<Leads>,
     said: BTreeMap<WorkloadRef, String>,
     /// One whose way the keeper follows, so that it is not idle.
-    on_its_way: Option<WorkloadRef>,
+    pub on_its_way: Option<WorkloadRef>,
+    /// The models whose server is ready, and answers nobody yet.
+    pub ready: BTreeSet<WorkloadRef>,
+    /// What the callers of those that serve get.
+    pub gets: BTreeMap<WorkloadRef, Gets>,
+}
+
+impl Seen {
+    /// Has the status say `words` of `workload`.
+    pub(super) fn says(&mut self, workload: WorkloadRef, words: String) {
+        self.said.insert(workload, words);
+    }
+
+    /// Has the change of the callers of `workload`, where it has one, say
+    /// `line` before what it does.
+    pub(super) fn lets_in_after(&mut self, workload: &WorkloadRef, line: &str) {
+        let mut leads = self.leads.iter_mut();
+        if let Some(lead) = leads.find(|l| l.workload == *workload && l.step == Step::LetsIn) {
+            lead.why = Some(line.to_owned());
+        }
+    }
 }
 
 impl<H, S, G, C> Keeper<H, S, G, C> {
@@ -367,14 +596,20 @@ where
         let Some(charter) = record.charters.get(&self.cluster) else {
             return Ok(None);
         };
-        let mut seen = self
-            .see_models(on.as_ref(), record, charter, head, platform, &may, runs_on)
-            .await;
-        self.note_retired(platform, &open, &mut seen).await;
         let under_change = platform
             .components
             .iter()
             .any(|c| c.change.is_some() && plan::is_for_models(c.pack.as_str()));
+        let from = proving::From {
+            on: on.as_ref(),
+            record,
+            head,
+            charter,
+            platform,
+            under_change: under_change || runs_on.is_some_and(acted),
+        };
+        let mut seen = self.see_models(&from, &may, runs_on).await;
+        self.note_retired(platform, &open, &mut seen).await;
         let may = match (may, runs_on) {
             (May::Look(after), _) => May::Look(after),
             (_, Some(status)) if under_change || acted(status) => {
@@ -390,7 +625,7 @@ where
             .await;
         let on_its_way = seen.on_its_way.take();
         let why = on_its_way.as_ref().and_then(|w| seen.said.get(w)).cloned();
-        self.say_models(record, seen.said);
+        self.say_models(record, seen.said, seen.gets);
         Ok(done?.or_else(|| {
             Some(Status::Materialising {
                 workload: on_its_way?.to_string(),
@@ -400,8 +635,9 @@ where
     }
 
     /// Has each change that a model leads to leave a note of the model that it
-    /// takes off, and drop the notes that are over. No change is made for that
-    /// alone, and one that is open keeps the notes it was made with.
+    /// takes off and of the callers that it drops, and drop the notes that are
+    /// over, which its text says. No change is made for that alone, and one
+    /// that is open keeps the notes it was made with.
     async fn note_retired(&self, platform: &Platform, open: &[ChangeStatus], seen: &mut Seen) {
         let Ok(today) = Date::parse(&jiff::Timestamp::now().strftime("%Y-%m-%d").to_string())
         else {
@@ -412,36 +648,41 @@ where
                 continue;
             };
             let written = match open.iter().find(|c| c.change.branch == lead.branch) {
-                Some(change) => self.notes_in(&change.head).await.unwrap_or_default(),
-                None => Vec::new(),
+                Some(change) => self.platform_in(&change.head).await,
+                None => None,
             };
-            next.note_retired(platform, &today, &written);
+            next.note_retired(platform, &today, written.as_ref());
+            if let Some(dropped) = dropped_notes(platform, next, &today) {
+                lead.body = format!("{}\n\n{dropped}", lead.body);
+            }
         }
     }
 
-    /// The notes of retired models that the head of an open change has.
-    async fn notes_in(&self, head: &Revision) -> Option<Vec<RetiredModel>> {
+    /// The platform that the head of an open change has.
+    async fn platform_in(&self, head: &Revision) -> Option<Platform> {
         let history = self.source.history().await.ok()?;
         let cluster = self.cluster.clone();
         let path = RecordPath::Platform { cluster };
         let file = format!("{}:{path}", head.0);
         let text = tenir_githost::repo::run(&history, &["show", &file]).ok()?;
-        let platform: Platform = tenir_record::from_yaml(&text).ok()?;
-        Some(platform.retired_models)
+        tenir_record::from_yaml(&text).ok()
     }
 
     /// What each model leads to, with the fetches carried one step on.
-    #[allow(clippy::too_many_arguments)]
     async fn see_models(
         &self,
-        on: &dyn OnCluster,
-        record: &Snapshot,
-        charter: &Charter,
-        head: &Revision,
-        platform: &Platform,
+        from: &proving::From<'_>,
         may: &May,
         runs_on: Option<&Status>,
     ) -> Seen {
+        let proving::From {
+            on,
+            record,
+            head,
+            charter,
+            platform,
+            ..
+        } = *from;
         let cluster = &self.cluster;
         let mut seen = Seen::default();
         let mut left = WAIT;
@@ -509,13 +750,27 @@ where
                 // and with the other models too.
                 let file = &dir.workload;
                 let version = model.versions.first();
+                let left = version.and_then(|v| proving::left(record, cluster, model, v));
                 let moved = version
-                    .and_then(|v| stopped::has_moved(record, cluster, model, v, file))
+                    .and_then(|v| match &left {
+                        Some(left) => left.has_moved(model, v, file),
+                        None => stopped::has_moved(record, cluster, model, v, file),
+                    })
                     .unwrap_or_else(|| !holds(model, file));
                 let follows = changed && !moved;
                 changed = moved;
-                let says = self.stopped_says(on, record, platform, model, &mut seen);
-                let says = says.await;
+                let says = match (version, &left) {
+                    (Some(version), Some(left)) => {
+                        self.stopped_after_a_proof(
+                            on, record, platform, model, version, left, &mut seen,
+                        )
+                        .await
+                    }
+                    _ => {
+                        self.stopped_says(on, record, platform, model, &mut seen)
+                            .await
+                    }
+                };
                 if follows && let Some(lead) = self.follows(platform, model, file) {
                     seen.leads.push(lead);
                 }
@@ -538,9 +793,33 @@ where
                     .iter()
                     .any(|l| l.workload == workload && l.step == Step::Stops && l.next.is_now());
                 let shorter = |v| stopped::is_for_shorter(&dir.workload, v);
-                changed |= fails && model.versions.iter().any(shorter);
+                let never = dir.workload.model.as_ref();
+                let never = never.is_some_and(|model| unprovable(&model.traffic).is_some());
+                if never {
+                    // It is stopped, and its team is asked ([`Self::prove_models`]).
+                    changed = false;
+                } else if fails && model.versions.iter().any(shorter) {
+                    changed = true;
+                } else if changed
+                    && proves_the_same(model, &dir.workload)
+                    && let Some(lead) = self.follows(platform, model, &dir.workload)
+                {
+                    seen.leads.push(lead);
+                    changed = false;
+                }
                 says
             };
+            if answers(model) {
+                // Whatever else its file asks for by now: who may call it does
+                // not wait for a new version.
+                let mut leads = seen.leads.iter();
+                if model.differs(&dir.workload).contains(&"serve.callers")
+                    && !leads.any(|lead| lead.workload == workload)
+                {
+                    seen.leads
+                        .extend(self.lets_in(record, platform, model, &dir.workload));
+                }
+            }
             seen.said.insert(workload.clone(), says);
             // One that never served is placed anew. A new version beside one
             // that serves is another matter, and none comes here.
@@ -551,6 +830,7 @@ where
                 .await;
             }
         }
+        let placed_and_accepted = accepted.clone();
         let not_yet = self.not_yet(record, platform, may, runs_on).await;
         for (workload, dir) in accepted {
             if !placed.contains(workload) {
@@ -562,6 +842,8 @@ where
                 .await;
             }
         }
+        self.prove_models(from, &placed_and_accepted, &mut seen)
+            .await;
         seen
     }
 
@@ -653,6 +935,7 @@ where
             },
             why: None,
             decisions: Vec::new(),
+            entry: None,
         };
         let step = leads.step;
         let accepted = if was.is_some() {
@@ -762,6 +1045,9 @@ where
         let Some(longest) = Longest::of(&model.traffic) else {
             return Err(Stops::Until("its file names no call".into()));
         };
+        if let Some(never) = unprovable(&model.traffic) {
+            return Err(until(Cannot::never_proven(&never)));
+        }
         let team = &workload.team;
         let choice = choose(
             &found.checkpoint,
@@ -804,7 +1090,7 @@ where
     }
 
     /// The change that writes what `file` says of the callers of a model into
-    /// its entry, whose server stays stopped.
+    /// its entry, whose server stays stopped, or goes on as it is.
     fn follows(&self, platform: &Platform, model: &PlacedModel, file: &Workload) -> Option<Leads> {
         let (workload, cluster) = (model.workload(), &self.cluster);
         let (versions, size) = (model.versions.clone(), model.volume_size.clone());
@@ -812,27 +1098,69 @@ where
         let mut next = platform.clone();
         let mut models = next.models.iter_mut();
         *models.find(|m| m.workload() == workload)? = PlacedModel {
-            stopped: true,
+            stopped: model.stopped,
             ..entry
+        };
+        let stays = if model.stopped {
+            format!(
+                "which stays stopped until {} says how it goes on",
+                model.team
+            )
+        } else {
+            "and the proof that is under way goes on".to_owned()
         };
         Some(Leads {
             branch: branch(&self.branch_prefix, &workload, file),
             title: format!("Follow the file of {workload} on {cluster}"),
             body: format!(
-                "The file of `{workload}` says something else of its callers, its classes or its name now, and this writes it into its entry. It changes nothing of its server, which stays stopped until {} says how it goes on.",
-                model.team
+                "The file of `{workload}` says something else of its callers, its classes or its name now, and this writes it into its entry. It changes nothing of its server, {stays}."
             ),
             next: Next::Now(Box::new(next)),
-            step: Step::Follows,
+            step: Step::Follows {
+                stopped: model.stopped,
+            },
             why: None,
             decisions: Vec::new(),
+            entry: None,
+            workload,
+        })
+    }
+
+    /// The change that writes the callers of `file` alone into the entry of a
+    /// model that serves. The rest of its file may ask for what nothing proved.
+    fn lets_in(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        model: &PlacedModel,
+        file: &Workload,
+    ) -> Option<Leads> {
+        let (workload, cluster) = (model.workload(), &self.cluster);
+        let callers = &file.model.as_ref()?.callers;
+        let mut next = platform.clone();
+        let mut models = next.models.iter_mut();
+        models
+            .find(|m| m.workload() == workload)?
+            .callers
+            .clone_from(callers);
+        Some(Leads {
+            branch: branch(&self.branch_prefix, &workload, file),
+            title: format!("Follow the callers of {workload} on {cluster}"),
+            body: format!(
+                "The file of `{workload}` names other callers now, and this writes them into its entry, and nothing else of the file. It changes nothing of its server, which goes on serving."
+            ),
+            next: Next::Now(Box::new(next)),
+            step: Step::LetsIn,
+            why: Some(proving::serves(record, cluster, model)),
+            decisions: Vec::new(),
+            entry: None,
             workload,
         })
     }
 
     /// Whether the last server of `version` is gone, or once what Tenir starts
     /// the next one: it would take the end of the last for the end of the next.
-    async fn is_gone(
+    pub(super) async fn is_gone(
         &self,
         on: &dyn OnCluster,
         model: &PlacedModel,
@@ -896,12 +1224,13 @@ where
             step: Step::Starts,
             why: None,
             decisions: Vec::new(),
+            entry: None,
             workload,
         }
     }
 
     /// `platform` with the server of `workload` stopped, or no longer.
-    fn with_stopped(platform: &Platform, workload: &WorkloadRef, stopped: bool) -> Next {
+    pub(super) fn with_stopped(platform: &Platform, workload: &WorkloadRef, stopped: bool) -> Next {
         let mut next = platform.clone();
         let mut models = next.models.iter_mut();
         if let Some(slot) = models.find(|m| m.workload() == *workload) {
@@ -974,6 +1303,7 @@ where
             step: Step::Stops,
             why: Some(fails.why),
             decisions: asked.into_iter().collect(),
+            entry: None,
             workload,
         })
     }
@@ -1002,6 +1332,7 @@ where
             step: Step::Stops,
             why: None,
             decisions: Vec::new(),
+            entry: None,
             workload,
         });
     }
@@ -1053,6 +1384,7 @@ where
             step: Step::StartsAgain,
             why: None,
             decisions: Vec::new(),
+            entry: None,
             workload,
         });
         says
@@ -1101,6 +1433,7 @@ where
                 &workload,
                 "The model is no longer accepted, and Tenir takes it off.",
             ),
+            entry: None,
             workload,
         });
     }
@@ -1133,6 +1466,7 @@ where
             Ok(Server::Ready) => {
                 self.placing.has_come(&workload);
                 self.placing.before(&workload, None);
+                seen.ready.insert(workload);
                 return format!(
                     "placed on {cluster}: its server is ready, and nobody may call it before it is proven"
                 );
@@ -1372,7 +1706,8 @@ where
                     continue;
                 }
             };
-            if platform == &**next {
+            let renews = lead.step == Step::Proof(proving::Does::Renews);
+            if platform == &**next && !renews && lead.entry.is_none() && lead.decisions.is_empty() {
                 continue;
             }
             let opened = branch::open(&self.host, lead.change(files)).await?;
@@ -1404,8 +1739,13 @@ where
         next: &Platform,
         open: Option<&ChangeStatus>,
     ) -> Result<Result<tenir_githost::Files, String>, Error> {
-        let made = execute::platform_files(record, &self.cluster, &self.packs, next)
-            .and_then(|files| Ok((files, stopped::files(&lead.decisions)?)));
+        // A question about a model that serves changes nothing that serves.
+        let platform = if lead.step.is_of_a_promise() {
+            Ok(tenir_githost::Files::new())
+        } else {
+            execute::platform_files(record, &self.cluster, &self.packs, next)
+        };
+        let made = platform.and_then(|files| Ok((files, stopped::files(&lead.decisions)?)));
         let (mut files, mut decisions) = match made {
             Ok(made) => made,
             Err(why) => return Ok(Err(why)),
@@ -1420,17 +1760,38 @@ where
             }
         }
         files.extend(decisions);
+        if let Some((id, entry)) = &lead.entry {
+            let path = RecordPath::ChangelogEntry {
+                cluster: self.cluster.clone(),
+                entry: id.clone(),
+            };
+            match serde_saphyr::to_string(entry) {
+                Ok(text) => files.insert(path.to_string(), Some(text.into_bytes())),
+                Err(why) => return Ok(Err(why.to_string())),
+            };
+        }
         Ok(Ok(files))
     }
 
     /// Has the status say `said` of the models from now on: its views were
     /// made before this part of the tick.
-    fn say_models(&self, record: &Snapshot, said: BTreeMap<WorkloadRef, String>) {
+    fn say_models(
+        &self,
+        record: &Snapshot,
+        said: BTreeMap<WorkloadRef, String>,
+        mut gets: BTreeMap<WorkloadRef, Gets>,
+    ) {
         let said: BTreeMap<WorkloadRef, Said> = said
             .into_iter()
             .filter_map(|(workload, words)| {
                 let by_record = by_the_record(record, &self.cluster, &workload)?;
-                Some((workload, Said { by_record, words }))
+                let gets = gets.remove(&workload).unwrap_or_default();
+                let said = Said {
+                    by_record,
+                    words,
+                    gets,
+                };
+                Some((workload, said))
             })
             .collect();
         if let Ok(mut views) = self.views.lock()
@@ -1461,13 +1822,16 @@ impl Leads {
         let Some(why) = &self.why else {
             return says;
         };
+        if self.step.is_beside_what_they_get() {
+            return format!("{why}. {says}");
+        }
         let before = self.step.before(cluster);
         let does = says.strip_prefix(&before).unwrap_or(&says);
         let before = before.strip_suffix(", and ").unwrap_or(&before);
         format!("{before}. What went wrong: {why}. {does}")
     }
 
-    fn now(&self, cluster: &Name, at: Option<&str>) -> String {
+    pub(super) fn now(&self, cluster: &Name, at: Option<&str>) -> String {
         self.with_why(cluster, self.step.now(cluster, at))
     }
 

@@ -42,7 +42,7 @@
 //! gpus:
 //!   nvidia-h100-80gb:
 //!     nodes: { cloud.google.com/gke-accelerator: nvidia-h100-80gb }
-//!     memory: 80Gi               # of one GPU
+//!     memory: 79Gi               # of one GPU, as the node reports it
 //!     perNode: 1
 //!     cpuPerGpu: "20"            # what of the node goes with each GPU
 //!     memoryPerGpu: 200Gi
@@ -1435,7 +1435,7 @@ impl Charter {
                     errors.push(
                         format!("{field}.{key}"),
                         format!(
-                            "{} is less than 1Gi: write the unit too, such as 80Gi",
+                            "{} is less than 1Gi: write the unit too, such as 79Gi",
                             amount.as_str()
                         ),
                     );

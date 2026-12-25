@@ -198,7 +198,7 @@ Tenir 0.9.0 and earlier kept `context.json` and `login.json` alone, and the last
 
 ## Through the keeper
 
-`run`, `runs` and `status` talk to the keeper's HTTP endpoints, which listen on port 8080 inside the cluster. After `tenir onboard`, each command opens its own port-forward to the keeper's Service on the cluster, through the kube context and the kubeconfig it was installed with, as `kubectl port-forward` does, for as long as it runs. Otherwise, reach them with a port-forward, and leave it running while you use the commands:
+`run`, `runs` and `status` talk to the keeper's HTTP endpoints, and `retire` does for a model, to say who still calls it. The endpoints listen on port 8080 inside the cluster. After `tenir onboard`, each command opens its own port-forward to the keeper's Service on the cluster, through the kube context and the kubeconfig it was installed with, as `kubectl port-forward` does, for as long as it runs. Otherwise, reach them with a port-forward, and leave it running while you use the commands:
 
 ```bash
 kubectl --context kind-lab -n tenir-system port-forward svc/tenir-keeper 8080:8080
@@ -211,7 +211,7 @@ They first ask the keeper which cluster it keeps, and stop when it is not the on
 | `--cluster <CLUSTER>` | The cluster, by its name in the record: one that `tenir whoami` lists. Without it, the current one. |
 | `--keeper <URL>` | The keeper's address, through a port-forward of yours. Env: `TENIR_KEEPER`. Without either, the cluster's keeper, through a port-forward of the command's own, else `http://127.0.0.1:8080`. Until onboarding has installed Tenir on a cluster, it has no keeper, and the commands say so. |
 
-The keeper does not sign people in yet. Whoever may port-forward to it may use these three commands, so who may do that is decided by who may port-forward into `tenir-system`.
+The keeper does not sign people in yet. Whoever may port-forward to it may use these commands, so who may do that is decided by who may port-forward into `tenir-system`.
 
 ---
 
@@ -715,7 +715,29 @@ It only reads. For each requirement of each pack in this release but the four th
 
 The packs' `room` requirements are judged together, as one requirement, `platform/room`: the nodes that take pods must have free what those packs' pods request and what the worker pool's workers request. The door's pods and the agents' session drivers are not counted. With `--charter`, the worker pool is the one its allocations make room for: one worker for AX's canary, one for each run a team's allocation allows at once, and one for each of the draft's. When the charter lets agents run, the count is an estimate from the charter's `atOnce`, and the finding says so: the planner counts each accepted agent's own `atOnce`, so agents with many small sessions need more workers than the charter says. Each worker fits a run as Tenir drafts it from a trial under the draft allocation, the draft's CPU and up to 1.5 times its memory, with room for its sandbox, and is at least 500m and 512 MiB. Without it, the pool is counted at its least, one worker of 500m and 512 MiB for AX's canary, and the finding says that the charter's allocations add more. The parts of the platform it finds already running, which it lists under `Platform already there`, are left out of the sum: their pods' requests are among those on the nodes already. [Packs](packs.md#room-for-the-whole-platform) says how the parts add up.
 
-With a `--charter` that allows models, it also reads the cluster's cert-manager and KServe, and says of each whether Tenir uses it or why it cannot. One line, `For models`, names what Tenir would install on that cluster for them, what each brings, what is there already, and what it would use of the cluster's. Where something is in the way, the line says what, and names no install. Where the cluster has no default StorageClass, it says that the charter can name a Prometheus of the cluster in `mustReuse.prometheus` instead. This release serves no model yet, so no charter gets that line.
+With a `--charter` that allows models, it also reads the cluster's cert-manager and KServe, and says of each whether Tenir uses it or why it cannot. One line, `For models`, names what Tenir would install on that cluster for them, what each brings, what is there already, and what it would use of the cluster's. Where something is in the way, the line says what, and names no install. Where the cluster has no default StorageClass, it says that the charter can name a Prometheus of the cluster in `mustReuse.prometheus` instead.
+
+It then checks what the charter says of the GPUs, for each type under `gpus`:
+
+| Requirement | Met when |
+| --- | --- |
+| `<type>/gpu-nodes` | A node has the labels in `nodes`, reports at least `perNode` of `nvidia.com/gpu`, and takes a model's pod, which tolerates the taint `nvidia.com/gpu` alone. A node that shares its GPUs by time-sharing, MPS or MIG is not counted: a model needs whole ones. A node that is not ready yet is `unknown`. So is a type without any node, since a node pool may add one on demand; the GPU nodes that no type describes are then named, with the labels that would select them. |
+| `<type>/gpu-room` | One of the nodes counted has the CPU and memory that go with its GPUs, after what its system pods request. |
+| `<type>/gpu-memory` | `memory` is no more than the nodes report in the label `nvidia.com/gpu.memory`. An L4, sold as 24 GB, has about 22.5 GiB. |
+| `<type>/gpu-driver` | CUDA 13.0 runs there: NVIDIA's driver is 580.65.06 or newer, and the GPU is not older than compute capability 7.5. |
+| `<type>/gpu-share` | Always. It gives the GPUs that the teams may hold, those that the nodes have now, and how many of these pods hold. |
+
+The memory, the driver's version and the compute capability come from the labels of NVIDIA's GPU feature discovery, and the driver's version from GKE's annotations too. Where a node does not say its memory or its driver, that is `unknown`, and the line says how to look. Tenir installs neither the driver nor the device plugin.
+
+Three more requirements are about all models:
+
+| Requirement | Met when |
+| --- | --- |
+| `models/amd64-node` | An amd64 node takes pods that tolerate no taint. The load generator that measures a model is built for amd64 alone. |
+| `models/network-policy` | The cluster runs a network plugin that enforces NetworkPolicies: Cilium, GKE Dataplane V2, Calico, Canal, Antrea, Azure Network Policy Manager, or kindnet from kind v0.24 on. Any other is `unknown`. Where nothing enforces them, nothing keeps other pods from a model's server. |
+| `models/storage-class` | The class that `checkpoints.storageClass` names makes ReadWriteMany volumes, as its provisioner says: Filestore, Amazon EFS, Azure Files, NFS or CephFS. Google's, Amazon's and Azure's disks are not met. Any other provisioner is `unknown`. |
+
+This release serves no model yet, so no charter gets any of this.
 
 Of the store for snapshots, it checks what it can judge without knowing the store, and never refuses one for its kind. With `--snapshot-setting`, or with `--charter` and its `snapshotStorage`, the check is met when `storage.snapshotLocation` is given and the Secret that `--snapshot-secret` names, if any, is in Agent Substrate's namespace: the one its pack names, `ate-system`, which a new install takes. A `platform.yaml` that later sets the pack's `namespace` to another moves the sidecars there, and their Secret must be there too: preflight does not read `platform.yaml`. It reads that Secret's metadata alone, never its keys, so the context needs to read Secrets there. A Secret named and not there is not met; nothing given is unknown, and says what to give. The first snapshot that Agent Substrate writes proves the store works.
 
@@ -804,9 +826,12 @@ For an agent that serves its callers, it opens the same pull request, and nothin
 
 An agent still tried before it serves comes off as a task does: once its files are gone, Tenir opens a pull request of its own that takes its entry off, which the gate allows. An agent accepted and not placed has nothing placed to take off.
 
+For a model, it says first what goes, what comes back and who still calls it, and the pull request's description says the same. The keeper counts the calls of 24 hours from Prometheus. Its numbers know which calls a model answered, and how many of those failed, and not which caller made them, so the callers that may call it are named beside the count. A call that was refused before a server saw it, for lack of room or by the door itself, is known for all models together alone, as is one for the list at `/v1/models`, and those are named apart. A call whose caller left before an answer is counted nowhere. Where there is no Prometheus, or it has no count of calls by model, or the keeper does not answer or keeps another cluster than the record's, it says that nobody can tell, and opens the pull request all the same. Why the keeper gave no answer is on standard error.
+
 | Argument or flag | Meaning |
 | --- | --- |
 | `<WORKLOAD>` | The workload, as `<team>/<name>`. |
+| `--keeper <URL>` | For who still calls a model. See [Through the keeper](#through-the-keeper). |
 | `--cluster`, `--as`, `--record`, `--api`, `--token`, `--dir` | See [Acting in your name](#acting-in-your-name). |
 
 Who may use it: a member of the workload's team.
@@ -816,6 +841,18 @@ $ tenir retire growth/notes-agent
 On lab, in the record acme/record, as avery.
 growth/notes-agent is not retired yet. To retire it, merge #45: https://github.com/acme/record/pull/45
 Until then it stays as it is. Merge #45 yourself once the gate has passed.
+```
+
+```console
+$ tenir retire growth/answers
+On lab, in the record acme/record, as avery.
+What goes: version 5e4673b0, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the volume of 160Gi with its files.
+What comes back: 1 × nvidia-h100-80gb, to growth's share.
+Who still calls it: 12,480 calls were answered, 240 with a server error, in the 24 hours up to 14:20 UTC on 2026-12-25, the last one at 14:05 UTC on 2026-12-25. The numbers do not say whose they were. The door answered or refused 2,310 more calls, and no number says for which model. These may call it: support/triage, pod:helpdesk/web.
+What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.
+
+growth/answers is not retired yet. To retire it, merge #46: https://github.com/acme/record/pull/46
+Until then it stays as it is. Merge #46 yourself once the gate has passed.
 ```
 
 ## `tenir login`
@@ -1214,7 +1251,7 @@ Twelve more commands are hidden from `tenir --help`. Tenir's own Jobs and pods r
 | `tenir agent-trial --url <URL> --ready <PATH> [OPTIONS]` | A declared agent's trial Job, in the team's runs namespace | Calls the draft version's ready path once through the door's candidate route with the pod's token, again while the router says the session is still resuming or the door or the session driver answers in the agent's stead, ends the session, and prints what it saw as one line for the keeper: each answer's status, times, class and a short excerpt. |
 | `tenir agent-proof --url <URL> --plan <PLAN> [OPTIONS]` | A placed agent's proof Job, in the team's runs namespace | Proves the agent's version with its scenarios through the door's candidate route, as the team's scenario account with the pod's token, each run in a session of its own, and prints what it saw as one line for the keeper. |
 | `tenir model-fetch --source <SOURCE> --into <FOLDER> --keep <FOLDER>... [OPTIONS]` | A model's fetch Job, in the namespace of the team's models | Fetches a model's files from Hugging Face into its volume, after it removed those of versions that are gone, and goes on where an earlier try stopped. It checks each file against the size and the hash that Hugging Face lists, and logs how far it is. When it fails, its last line says why and its exit status whether a new try can work. The keeper starts it for a placed model. Models are not ready in this release, so it starts none yet. |
-| `tenir model-proof --version <VERSION> --plan <PLAN> [OPTIONS]` | A model's proof Job, in the namespace of the team's models | Tells the load generator beside it what to send to the version `<team>/<model>@<id>`, stage by stage, reads its reports, and stops after the first stage in which a class misses its promise. Its last line says what it measured, or why it says nothing of the model. Nothing starts it yet. |
+| `tenir model-proof --version <VERSION> --plan <PLAN> [OPTIONS]` | A model's proof Job, in the namespace of the team's models | Tells the load generator beside it what to send to the version `<team>/<model>@<id>`, stage by stage, reads its reports, and stops after the first stage in which a class misses its promise. Its last line says what it measured, or why it says nothing of the model. The keeper starts it, once the version's server is ready. |
 | `tenir restart-deployment --namespace <NAMESPACE> --name <NAME> --reason <REASON>` | The Job that follows a change of the credential provider's policy | Restarts a Deployment, stamping the reason on its pod template. |
 | `tenir engine-job --keeper <KEEPER> --job <JOB> --token <TOKEN> --key <KEY> --url <URL> --model <MODEL> [OPTIONS]` | A pod the keeper starts | Runs one engine job against the model, through OpenAI's API or Anthropic's, and hands its answer back to the keeper. |
 

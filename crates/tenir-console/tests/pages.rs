@@ -223,6 +223,34 @@ async fn a_proposal_has_the_four_more_rows_until_it_is_accepted() {
     assert!(!accepted.contains("Not covered"));
 }
 
+/// A model serves, and has no run to list or to wait for.
+#[tokio::test]
+async fn a_model_has_no_runs() {
+    let model = WorkloadView {
+        workload: "growth/answers".into(),
+        state: WorkloadState::Kept,
+        because: "serves its callers on lab".into(),
+        card: Vec::new(),
+        change: None,
+        decisions: Vec::new(),
+    };
+    let views = Views {
+        matters: Vec::new(),
+        decisions: Vec::new(),
+        workloads: vec![model],
+        ..views()
+    };
+    let tree = "fixtures/records/trees/models-serving";
+    let keeper = standin::serve_record(runs(), views, tree).await;
+    let world = world_at(&keeper, false).await;
+    let (status, _, read) = page(&world, "alice", "/workloads/growth/answers").await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert!(read.contains("serves its callers on lab"), "{read}");
+    for word in ["It has not run yet", "No chart", "Next run"] {
+        assert!(!read.contains(word), "{word}\n{read}");
+    }
+}
+
 #[tokio::test]
 async fn a_workload_without_runs_says_when_it_runs_and_why_there_is_no_chart() {
     let (world, _) = console(views()).await;

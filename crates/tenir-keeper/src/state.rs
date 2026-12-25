@@ -5,13 +5,16 @@
 //! endpoint serves read only. Nothing here survives a restart, and nothing
 //! needs to.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tenir_charter::models::NOT_READY;
 use tenir_githost::Gate;
 use tenir_record::charter::WorkloadType;
 use tokio::sync::RwLock;
+
+use crate::model::live::{Prometheus, Why};
+use crate::model::on_cluster::OnCluster;
 
 /// The outcome of one tick.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -375,12 +378,22 @@ impl BuildWaits {
 }
 
 /// The report the loop writes and the endpoints read.
-#[derive(Debug, Clone)]
-pub struct Shared(pub Arc<RwLock<Report>>);
+#[derive(Clone)]
+pub struct Shared(
+    pub Arc<RwLock<Report>>,
+    /// What the keeper asks about models with, once it has it.
+    Arc<OnceLock<Arc<dyn OnCluster>>>,
+);
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Shared").field(&self.0).finish()
+    }
+}
 
 impl Shared {
     pub fn new(cluster: &str) -> Self {
-        Self(Arc::new(RwLock::new(Report {
+        let report = Arc::new(RwLock::new(Report {
             started: std::time::Instant::now(),
             ended: None,
             stale_after: crate::r#loop::TICK_LIMIT * 2,
@@ -408,7 +421,20 @@ impl Shared {
             room: None,
             build_waits: None,
             github: None,
-        })))
+        }));
+        Self(report, Arc::default())
+    }
+
+    /// Has the endpoints ask Prometheus as the keeper does, which is through
+    /// `on`. Only the first counts.
+    pub fn asks_models_through(&self, on: Arc<dyn OnCluster>) {
+        let _ = self.1.set(on);
+    }
+
+    /// The Prometheus at `address`.
+    pub(crate) fn prometheus(&self, address: &str) -> Result<Prometheus, Why> {
+        let through = self.1.get().and_then(|on| on.prometheus(address));
+        through.unwrap_or_else(|| Prometheus::at(address))
     }
 
     /// Reads the keeper's wait for GitHub's reset from its client.
@@ -1357,17 +1383,28 @@ pub(crate) fn name_models(
         let Some(by_record) = crate::model::place::by_the_record(record, cluster, &w) else {
             continue;
         };
+        let found = said.get(&w).filter(|said| said.by_record == by_record);
         if let Some(dir) = record.workloads.get(&w) {
             let complete = dir.workload.completeness(dir.scenarios.len());
+            let is_asked = record
+                .decisions
+                .values()
+                .any(|d| d.cluster == *cluster && d.about.as_ref() == Some(&w) && d.is_open());
             view.state = if complete == Completeness::Declared {
                 WorkloadState::Proposed
+            } else if !is_asked && found.is_some_and(|said| said.gets.kept) {
+                WorkloadState::Kept
             } else {
                 WorkloadState::Unmet
             };
         }
+        // A model has no scenarios and no runs. What it has is what its callers
+        // get.
+        view.card = found.map_or_else(Vec::new, |said| said.gets.card.clone());
         view.because = match said.get(&w) {
             Some(said) if said.by_record == by_record => said.words.clone(),
-            _ => by_record,
+            Some(_) => crate::model::place::since_then(record, cluster, &w).unwrap_or(by_record),
+            None => by_record,
         };
     }
 }

@@ -1930,6 +1930,7 @@ fn empty_platform(cluster: &Name, packs: &Index) -> tenir_record::Platform {
         agents: Vec::new(),
         models: Vec::new(),
         retired_models: Vec::new(),
+        former_callers: Vec::new(),
     }
 }
 

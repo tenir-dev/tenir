@@ -186,7 +186,7 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
                 // the entry loses its mark alone, which the placement rules
                 // hold it to. A model whose files are fetched, and one that
                 // passed its proof, are the same. The note of one that was
-                // retired places nothing at all.
+                // retired, or of a caller it dropped, places nothing at all.
                 Change::PlatformAdded { cluster }
                 | Change::ComponentNoted { cluster, .. }
                 | Change::AgentServes { cluster, .. }
@@ -194,7 +194,8 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
                 | Change::AgentVersionDropped { cluster, .. }
                 | Change::ModelFetched { cluster, .. }
                 | Change::ModelServes { cluster, .. }
-                | Change::RetiredModelNoted { cluster, .. } => (
+                | Change::RetiredModelNoted { cluster, .. }
+                | Change::FormerCallerNoted { cluster, .. } => (
                     Subject::PlatformNote {
                         cluster: cluster.clone(),
                     },

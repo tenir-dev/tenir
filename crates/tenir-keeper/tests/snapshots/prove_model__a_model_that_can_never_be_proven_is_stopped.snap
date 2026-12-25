@@ -1,0 +1,11 @@
+---
+source: crates/tenir-keeper/tests/prove_model.rs
+expression: "steady(&said.join(\"\\n\\n\"))"
+---
+placed on lab: it can never be proven. What went wrong: an answer of the class chat takes up to 1h 6m and keeps its promise, and a proof sends no class whose answers take more than an hour. Tenir takes its server down and asks its team in #1
+
+retry: Start its server again, once a release of Tenir can send such calls. It takes 1 `nvidia-h100-80gb` again for as long as that takes, and ends the same way before that.
+
+leave: Leave its server stopped. Nobody can call the model. Its file stays accepted, and what was fetched of it stays.
+
+placed on lab: its server is stopped, and holds no GPU, though 1 `nvidia-h100-80gb` still counts in the share of growth, so that it can come back. answers can never be proven as its file is, so nobody may call it: an answer of the class chat takes up to 1h 6m and keeps its promise, and a proof sends no class whose answers take more than an hour. In `workloads/growth/answers/workload.yaml`, give chat a shorter `output` or a shorter `tpot`, and Tenir proves the model by itself. Or remove `workloads/growth/answers/`, and Tenir takes the model off. Or growth answers with `tenir decide proof-growth-answers-6e814d75-1 retry`, which tries it again as it is, or `tenir decide proof-growth-answers-6e814d75-1 leave`

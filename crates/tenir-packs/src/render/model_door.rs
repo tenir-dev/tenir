@@ -26,10 +26,10 @@
 //! 6. The pod is called. A connection that fails is tried on another pod.
 //!
 //! What moves with the record is two files of one ConfigMap,
-//! [`ROUTES_CONFIG_MAP`], rendered from `models` and `retiredModels` in
-//! `platform.yaml` alone: the routes and the clusters. Envoy watches them and
-//! takes a new version without a restart. Everything else is in the pack's own
-//! ConfigMap, and a change of it rolls the pods.
+//! [`ROUTES_CONFIG_MAP`], rendered from `models`, `retiredModels` and
+//! `formerCallers` in `platform.yaml` alone: the routes and the clusters. Envoy
+//! watches them and takes a new version without a restart. Everything else is
+//! in the pack's own ConfigMap, and a change of it rolls the pods.
 //!
 //! The access log says which model answered whom and how it went. It never
 //! holds a prompt, an answer, a path or a token.
@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 use tenir_record::agent::Caller;
-use tenir_record::model::{ModelPhase, ModelVersion, PlacedModel, RetiredModel};
+use tenir_record::model::{FormerCaller, ModelPhase, ModelVersion, PlacedModel, RetiredModel};
 use tenir_record::{Name, Platform, RecordPath, RelPath, Tree};
 
 use super::door::{self, TYPE_URL};
@@ -56,6 +56,8 @@ pub const HOST: &str = "door.tenir-models.svc";
 pub const AUDIENCE: &str = "https://door.tenir-models.svc";
 pub const ACCOUNT: &str = "door";
 pub const DEPLOYMENT: &str = "door";
+/// The callers' listener, and what Envoy's counters of it are named by.
+pub const LISTENER: &str = "door";
 /// The ConfigMap of the routes and the clusters, rendered under
 /// `models/door/`, and the two files in it.
 pub const ROUTES_CONFIG_MAP: &str = "door-routes";
@@ -232,8 +234,8 @@ pub struct Config {
     pub routes: BTreeMap<String, String>,
     pub routes_version: String,
     /// The namespaces whose pods may reach the door: those of the callers
-    /// the models name, or named until they were retired, and of the proofs
-    /// of the versions being proven.
+    /// the models name, or named until they dropped them or were retired, and
+    /// of the proofs of the versions being proven.
     pub callers: Vec<String>,
     /// The arguments and image of the key relay's container.
     pub relay: Vec<String>,
@@ -251,7 +253,12 @@ pub(super) fn config_of(platform: &Platform, packs: &Index) -> Config {
     let parameter = |pack: &str, name: &str| door::parameter(platform, packs, pack, name);
     let issuer =
         parameter(PACK, door::ISSUER_PARAMETER).unwrap_or_else(|| door::DEFAULT_ISSUER.into());
-    let mut config = config(&platform.models, &platform.retired_models, &issuer);
+    let mut config = config(
+        &platform.models,
+        &platform.retired_models,
+        &platform.former_callers,
+        &issuer,
+    );
     if let Some(keeper) = parameter("tenir", "namespace") {
         config.keeper = keeper;
     }
@@ -273,9 +280,15 @@ pub fn routes_version(platform: &Platform, packs: &Index) -> String {
     config_of(platform, packs).routes_version
 }
 
-/// The door's files for these models and for the callers of those that were
-/// `retired`, with `issuer` the API server's issuer of service account tokens.
-pub fn config(models: &[PlacedModel], retired: &[RetiredModel], issuer: &str) -> Config {
+/// The door's files for these models, for the callers of those that were
+/// `retired` and for the `former` callers of any, with `issuer` the API
+/// server's issuer of service account tokens.
+pub fn config(
+    models: &[PlacedModel],
+    retired: &[RetiredModel],
+    former: &[FormerCaller],
+    issuer: &str,
+) -> Config {
     let mut models: Vec<&PlacedModel> = models.iter().collect();
     models.sort_by(|a, b| (&a.team, &a.name).cmp(&(&b.team, &b.name)));
     let mut retired: Vec<&RetiredModel> = retired.iter().collect();
@@ -283,7 +296,10 @@ pub fn config(models: &[PlacedModel], retired: &[RetiredModel], issuer: &str) ->
     let render = |version: &str| {
         [
             (CLUSTERS_FILE, door::yaml(&clusters(&models, version))),
-            (ROUTES_FILE, door::yaml(&routes(&models, &retired, version))),
+            (
+                ROUTES_FILE,
+                door::yaml(&routes(&models, &retired, former, version)),
+            ),
         ]
     };
     // The version is the digest of both as rendered with an empty mark.
@@ -302,10 +318,11 @@ pub fn config(models: &[PlacedModel], retired: &[RetiredModel], issuer: &str) ->
     ];
     let digest = door::digest(&files);
     let mut callers: BTreeSet<String> = BTreeSet::new();
-    // Whoever could call a model that was retired still reaches the door,
-    // which tells them so, and has no way to a model for them.
+    // Whoever could call a model that was retired, or that dropped them, still
+    // reaches the door, which tells them so, and has no way to a model for them.
     let named = models.iter().map(|m| &m.callers);
-    for caller in named.chain(retired.iter().map(|r| &r.callers)).flatten() {
+    let named = named.chain(retired.iter().map(|r| &r.callers)).flatten();
+    for caller in named.chain(former.iter().map(|f| &f.caller)) {
         if let Caller::Pod { namespace, .. } = caller {
             callers.insert(namespace.to_string());
         }
@@ -411,7 +428,8 @@ const ROUTES_HEADER: &str =
 const CALLERS_HEADER: &str =
     "# Generated by Tenir from the models in platform.yaml. Change the model instead of this file.
 # The namespaces whose pods may reach the door: those of the models' callers,
-# those of the callers of a model that was retired, who read there that it is, and,
+# those of the callers of a model that was retired, who read there that it is, those
+# of the callers that a model dropped, who read there that they may not call it, and,
 # while a version is being proven, of its proof. The door says which of them may
 # call which model.
 ";
@@ -458,7 +476,12 @@ pub fn objective_name(model: &PlacedModel, version: &ModelVersion, class: &str) 
 }
 
 fn pods_cluster_name(model: &PlacedModel, version: &ModelVersion) -> String {
-    format!("{}/{}/pods", model.team, version_name(model, version))
+    pods_cluster_of(model.team.as_str(), &version_name(model, version))
+}
+
+/// What the door calls the pods of the team's version called `version`.
+pub fn pods_cluster_of(team: &str, version: &str) -> String {
+    format!("{team}/{version}/pods")
 }
 
 fn router_cluster_name(model: &PlacedModel, version: &ModelVersion) -> String {
@@ -663,7 +686,7 @@ fn listener(issuer: &str) -> Value {
         door::router_filter(),
     ];
     json!({
-        "name": "door",
+        "name": LISTENER,
         "address": { "socket_address": { "address": "0.0.0.0", "port_value": 8443 } },
         // The listener that the pod's stop drains, and the only one.
         "traffic_direction": "INBOUND",
@@ -687,7 +710,7 @@ fn listener(issuer: &str) -> Value {
                     "@type": format!("{TYPE_URL}/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager"),
                     // The pod's stop reads this listener's count of requests
                     // in flight by this name.
-                    "stat_prefix": "door",
+                    "stat_prefix": LISTENER,
                     "codec_type": "AUTO",
                     "stream_idle_timeout": IDLE_ANSWER,
                     "request_headers_timeout": door::REQUEST_HEADERS_WITHIN,
@@ -942,9 +965,19 @@ fn status_routes(version: &str) -> Vec<Value> {
     ]
 }
 
-fn routes(models: &[&PlacedModel], retired: &[&RetiredModel], version: &str) -> Value {
+fn routes(
+    models: &[&PlacedModel],
+    retired: &[&RetiredModel],
+    former: &[FormerCaller],
+    version: &str,
+) -> Value {
     let mut all = status_routes(version);
-    all.extend(models.iter().flat_map(|model| model_routes(model)));
+    for model in models {
+        let dropped = former.iter().filter(|f| f.workload() == model.workload());
+        let dropped: Vec<Value> = dropped.filter_map(|f| principal(&f.caller)).collect();
+        let routes = model_routes(model).into_iter();
+        all.extend(routes.map(|route| without(route, model, &dropped)));
+    }
     all.extend(retired.iter().map(|model| retired_route(model)));
     all.push(no_answer(
         json!({ "prefix": "/" }),
@@ -1010,6 +1043,38 @@ fn account(namespace: &str, account: &str) -> Value {
     } })
 }
 
+/// The token of a caller. The API server signs none for a task or an agent.
+fn principal(caller: &Caller) -> Option<Value> {
+    match caller {
+        Caller::Pod {
+            namespace,
+            account: name,
+        } => Some(account(namespace.as_str(), name)),
+        Caller::Workload(_) => None,
+    }
+}
+
+/// What a caller of the model has to do that is none of its callers.
+fn ask_the_team(model: &PlacedModel) -> String {
+    format!(
+        "Ask the team {} to add you to the callers of {}, as pod:<namespace>/<service account>.",
+        model.team, model.name
+    )
+}
+
+/// A route of the model that the callers it `dropped` read nothing from but
+/// that they are none of its callers. A route to its pods refuses them by its
+/// own list; one that the door answers itself admits everybody else.
+fn without(mut route: Value, model: &PlacedModel, dropped: &[Value]) -> Value {
+    if !dropped.is_empty() && route.get("direct_response").is_some() {
+        route["typed_per_filter_config"][CALLERS_FILTER] =
+            allow(vec![json!({ "not_id": { "or_ids": { "ids": dropped } } })]);
+        route["metadata"]["filter_metadata"][ROUTE_METADATA]["refused"] =
+            ask_the_team(model).into();
+    }
+    route
+}
+
 /// The routes of one model: those of each version that is being proven, for
 /// its proof alone, then the callers'.
 fn model_routes(model: &PlacedModel) -> Vec<Value> {
@@ -1056,7 +1121,7 @@ fn model_routes(model: &PlacedModel) -> Vec<Value> {
             (
                 "model_being_proven",
                 format!(
-                    "The model {at} serves nobody yet: its server did not come up, and it is stopped. Its address answers once a version of it has passed its proof. The team {team} sees in `tenir status` what went wrong and how it goes on."
+                    "The model {at} serves nobody yet: its server is stopped, since it did not come up or its proof did not let its callers in. Its address answers once a version of it has passed its proof. The team {team} sees in `tenir status` what went wrong and how it goes on."
                 ),
             )
         } else {
@@ -1077,21 +1142,8 @@ fn model_routes(model: &PlacedModel) -> Vec<Value> {
     }
     routes.extend(answers(&Answers {
         model,
-        principals: model
-            .callers
-            .iter()
-            .filter_map(|caller| match caller {
-                Caller::Pod {
-                    namespace,
-                    account: name,
-                } => Some(account(namespace.as_str(), name)),
-                // The API server signs no token for these.
-                Caller::Workload(_) => None,
-            })
-            .collect(),
-        refused: format!(
-            "Ask the team {team} to add you to the callers of {name}, as pod:<namespace>/<service account>."
-        ),
+        principals: model.callers.iter().filter_map(principal).collect(),
+        refused: ask_the_team(model),
         at,
         versions: serving,
     }));
@@ -1447,7 +1499,7 @@ mod tests {
 
     /// The door's files where no model was retired.
     fn config(models: &[PlacedModel], issuer: &str) -> Config {
-        super::config(models, &[], issuer)
+        super::config(models, &[], &[], issuer)
     }
 
     /// The models of a platform file, as the record reads them.
@@ -1715,7 +1767,7 @@ mod tests {
         )
         .unwrap();
         let before = config(&models(&serving()), ISSUER);
-        let after = super::config(&models(&serving()), &retired, ISSUER);
+        let after = super::config(&models(&serving()), &retired, &[], ISSUER);
         assert_eq!(before.callers, ["apps"]);
         assert_eq!(after.callers, ["apps", "drafts-apps"]);
         // One route more, and nothing else but the version.
@@ -1752,8 +1804,64 @@ mod tests {
         );
 
         // The last model is gone too: its callers alone reach the door.
-        let last = super::config(&[], &retired, ISSUER);
+        let last = super::config(&[], &retired, &[], ISSUER);
         assert_eq!(last.callers, ["apps", "drafts-apps"]);
+    }
+
+    /// A caller that a model dropped still reaches the door, and reads there
+    /// whom to ask and nothing of how the model does: no route lets it in.
+    #[test]
+    fn a_caller_that_was_dropped_reads_that_it_was() {
+        let former: Vec<FormerCaller> = serde_saphyr::from_str(
+            "- { team: support, name: assistant, caller: \"pod:batch-apps/nightly\", dropped: 2026-12-20 }",
+        )
+        .unwrap();
+        let dropped = "system:serviceaccount:batch-apps:nightly";
+        let proving = model(
+            "assistant",
+            "\"pod:apps/web\"",
+            CHAT,
+            &[version("11111111", 0, "proving")],
+        );
+        for text in [serving(), proving] {
+            let before = config(&models(&text), ISSUER);
+            let after = super::config(&models(&text), &[], &former, ISSUER);
+            let mut callers = before.callers.clone();
+            callers.push("batch-apps".to_owned());
+            callers.sort();
+            assert_eq!(after.callers, callers);
+            assert_eq!(after.files, before.files);
+            let (was, now) = (routes_of(&before), routes_of(&after));
+            assert_eq!(was.len(), now.len());
+            let of_it = |route: &Value| {
+                let of = &route["metadata"]["filter_metadata"][ROUTE_METADATA]["model"];
+                of.as_str()
+                    .is_some_and(|m| m.starts_with("support/assistant"))
+            };
+            let routes: Vec<_> = now.iter().filter(|route| of_it(route)).collect();
+            assert!(!routes.is_empty());
+            for route in routes {
+                let filter = &route["typed_per_filter_config"][CALLERS_FILTER];
+                let principals = &filter["rbac"]["rules"]["policies"]["callers"]["principals"];
+                if route.get("direct_response").is_none() {
+                    assert!(!principals.to_string().contains(dropped), "{route:#}");
+                    continue;
+                }
+                let [only] = principals.as_array().unwrap().as_slice() else {
+                    panic!("{principals:#}")
+                };
+                let not = &only["not_id"]["or_ids"]["ids"];
+                assert_eq!(not, &json!([account("batch-apps", "nightly")]));
+                let refused = &route["metadata"]["filter_metadata"][ROUTE_METADATA]["refused"];
+                assert!(
+                    refused
+                        .as_str()
+                        .unwrap()
+                        .starts_with("Ask the team support to add you"),
+                    "{refused}"
+                );
+            }
+        }
     }
 
     /// Each of these was missing once, on a cluster, and what then went wrong

@@ -31,6 +31,13 @@
         "$ref": "#/$defs/Component"
       }
     },
+    "formerCallers": {
+      "description": "The pods that could call a model and may no more, so that they read at\nthe door that they may not and whom to ask, instead of nothing. Tenir\nwrites a note as it drops a caller. It stays for 30 days, and goes with\nTenir's next change of a model after that.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/FormerCaller"
+      }
+    },
     "kind": {
       "$ref": "#/$defs/PlatformKind"
     },
@@ -231,6 +238,35 @@
       "description": "A length of time such as 90s, 10m, 72h or 1h30m.",
       "type": "string",
       "pattern": "^([0-9]+[smhd])+$"
+    },
+    "FormerCaller": {
+      "description": "A pod that could call a model and may no more: its team took it off the\nmodel's callers, or the model was retired and its name was placed again\nwith others. The door lets its namespace in, to tell it so. Nobody can call\na model by it.",
+      "type": "object",
+      "properties": {
+        "caller": {
+          "description": "Who could call it.",
+          "$ref": "#/$defs/Caller"
+        },
+        "dropped": {
+          "description": "The day Tenir made the change that dropped it, or that retired the\nmodel it could call, in UTC. Once that is more than 30 days ago, the\nnote goes with Tenir's next change of a model.",
+          "$ref": "#/$defs/Date"
+        },
+        "name": {
+          "description": "The model's name in the team's folder.",
+          "$ref": "#/$defs/Name"
+        },
+        "team": {
+          "description": "The team that owns the model.",
+          "$ref": "#/$defs/Name"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "team",
+        "name",
+        "caller",
+        "dropped"
+      ]
     },
     "GitUrl": {
       "description": "An https:// Git address with no credentials in it.",
@@ -801,7 +837,7 @@
           "$ref": "#/$defs/Name"
         },
         "stopped": {
-          "description": "Whether the server that was being started is taken down again: it did\nnot come up, and its team is asked what to do, in a decision about this\nversion. The version holds no GPU meanwhile, and its files stay in\ntheir volume. Left out while the server may run. Only a model that\nanswers no caller can be stopped. Tenir writes it.",
+          "description": "Whether the server that was being started is taken down again: it did\nnot come up, or its proof did not let its callers in. Its team is asked\nwhat to do, or ops where Tenir could not measure it, in a decision about\nthis version. The version holds no GPU meanwhile, and its files stay in\ntheir volume. Left out while the server may run. Only a model that\nanswers no caller can be stopped. Tenir writes it.",
           "type": "boolean"
         },
         "team": {

@@ -1,0 +1,272 @@
+---
+source: crates/tenir-keeper/src/model/proving/life.rs
+expression: life.said.trim()
+---
+## It is declared
+
+Tenir drafted it in #7; nobody has accepted it
+
+
+## It is accepted, and placed
+
+accepted: Tenir is placing it on lab
+
+accepted: Tenir is placing it on lab in #12
+
+accepted: Tenir places it on lab after #11, which waits for ops (avery) to approve it
+
+accepted: #12, which places it on lab, was closed without a merge. Tenir goes on once someone opens it again
+
+accepted as changed: Tenir is placing it on lab again
+
+accepted as changed: Tenir is placing it on lab again in #12
+
+accepted as changed: Tenir places it on lab again after #11, which waits for ops (avery) to approve it
+
+accepted as changed: #12, which places it on lab again, was closed without a merge. Tenir goes on once someone opens it again
+
+
+## Its files are fetched, and its server starts
+
+placed on lab: its files are being fetched
+
+placed on lab: its files are there, and Tenir starts its server
+
+placed on lab: its files are there, and Tenir starts its server in #12
+
+placed on lab: its files are there, and Tenir starts its server after #11, which waits for ops (avery) to approve it
+
+placed on lab: its files are there, and #12, which starts its server, was closed without a merge. Tenir goes on once someone opens it again
+
+placed on lab: its server is starting
+
+placed on lab: its server does not come up, and Tenir takes it down and asks its team
+
+placed on lab: its server does not come up, and Tenir takes it down and asks its team in #12
+
+placed on lab: its server does not come up, and Tenir takes it down and asks its team after #11, which waits for ops (avery) to approve it
+
+placed on lab: its server does not come up, and #12, which takes it down and asks its team, was closed without a merge. Tenir goes on once someone opens it again
+
+placed on lab: its server was stopped, and Tenir starts it again
+
+placed on lab: its server was stopped, and Tenir starts it again in #12
+
+placed on lab: its server was stopped, and Tenir starts it again after #11, which waits for ops (avery) to approve it
+
+placed on lab: its server was stopped, and #12, which starts it again, was closed without a merge. Tenir goes on once someone opens it again
+
+placed on lab: its server stays stopped, and Tenir writes what changed in its file into the platform
+
+placed on lab: its server stays stopped, and Tenir writes what changed in its file into the platform in #12
+
+placed on lab: its server stays stopped, and Tenir writes what changed in its file into the platform after #11, which waits for ops (avery) to approve it
+
+placed on lab: its server stays stopped, and #12, which writes what changed in its file into the platform, was closed without a merge. Tenir goes on once someone opens it again
+
+placed on lab: its server stays as it is, and Tenir writes what changed in its file into the platform
+
+placed on lab: its server stays as it is, and Tenir writes what changed in its file into the platform in #12
+
+placed on lab: its server stays as it is, and Tenir writes what changed in its file into the platform after #11, which waits for ops (avery) to approve it
+
+placed on lab: its server stays as it is, and #12, which writes what changed in its file into the platform, was closed without a merge. Tenir goes on once someone opens it again
+
+
+## It is proven
+
+placed on lab: its server is ready, and nobody may call it before it is proven
+
+placed on lab: its server is ready, and Tenir asks ops for the GPU time to prove it
+
+placed on lab: its server is ready, and Tenir asks ops for the GPU time to prove it in #12
+
+placed on lab: its server is ready, and Tenir asks ops for the GPU time to prove it after #11, which waits for ops (avery) to approve it
+
+placed on lab: its server is ready, and #12, which asks ops for the GPU time to prove it, was closed without a merge. Tenir goes on once someone opens it again
+
+placed on lab: it is not proven yet. The charter or a release of Tenir gives its server other settings by now, and Tenir writes them first
+
+placed on lab: it is not proven yet. The charter or a release of Tenir gives its server other settings by now, and Tenir writes them first in #12
+
+placed on lab: it is not proven yet. The charter or a release of Tenir gives its server other settings by now, and Tenir writes them first after #11, which waits for ops (avery) to approve it
+
+placed on lab: it is not proven yet. The charter or a release of Tenir gives its server other settings by now, and #12, which writes them first, was closed without a merge. Tenir goes on once someone opens it again
+
+placed on lab: what is to be proven has changed, so it is proven again. Before that, Tenir writes down what its last proof took
+
+placed on lab: what is to be proven has changed, so it is proven again. Before that, Tenir writes down what its last proof took in #12
+
+placed on lab: what is to be proven has changed, so it is proven again. Before that, Tenir writes down what its last proof took after #11, which waits for ops (avery) to approve it
+
+placed on lab: what is to be proven has changed, so it is proven again. Before that, #12, which writes down what its last proof took, was closed without a merge. Tenir goes on once someone opens it again
+
+placed on lab: it misses what it promises, and Tenir takes its server down and asks its team
+
+placed on lab: it misses what it promises, and Tenir takes its server down and asks its team in #12
+
+placed on lab: it misses what it promises, and Tenir takes its server down and asks its team after #11, which waits for ops (avery) to approve it
+
+placed on lab: it misses what it promises, and #12, which takes its server down and asks its team, was closed without a merge. Tenir goes on once someone opens it again
+
+placed on lab: it is not proven, and Tenir takes its server down and asks ops
+
+placed on lab: it is not proven, and Tenir takes its server down and asks ops in #12
+
+placed on lab: it is not proven, and Tenir takes its server down and asks ops after #11, which waits for ops (avery) to approve it
+
+placed on lab: it is not proven, and #12, which takes its server down and asks ops, was closed without a merge. Tenir goes on once someone opens it again
+
+placed on lab: it can never be proven, and Tenir takes its server down and asks its team
+
+placed on lab: it can never be proven, and Tenir takes its server down and asks its team in #12
+
+placed on lab: it can never be proven, and Tenir takes its server down and asks its team after #11, which waits for ops (avery) to approve it
+
+placed on lab: it can never be proven, and #12, which takes its server down and asks its team, was closed without a merge. Tenir goes on once someone opens it again
+
+placed on lab: it keeps what it promises, and Tenir opens it to its callers
+
+placed on lab: it keeps what it promises, and Tenir opens it to its callers in #12
+
+placed on lab: it keeps what it promises, and Tenir opens it to its callers after #11, which waits for ops (avery) to approve it
+
+placed on lab: it keeps what it promises, and #12, which opens it to its callers, was closed without a merge. Tenir goes on once someone opens it again
+
+it keeps what it promises, and its callers come in on lab, at `https://door.tenir-models.svc/support/support-assistant/v1`, once the door in front of models knows its address. That takes a moment, and nobody has to do anything
+
+
+## It serves
+
+serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file no longer lets in growth/triage, pod:helpdesk/portal, which the door still admits until the change is merged; it also asks for other classes or promises by now: this build of Tenir proves no new version beside one that serves, so the model serves as before, and support takes that back or declares the model again under another name
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat and documents got what they are promised in the hour until 14:50 UTC
+
+    chat: 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:50 to 14:50 UTC)
+    documents: 99.62% of its 412 calls got the first token within 5s, and 99.9% got the next ones within 80ms each; 95% is promised (13:50 to 14:50 UTC)
+    batch: 95% of its 250 calls got the first token within 1s, and the next ones within 60ms each; nothing is promised (13:50 to 14:50 UTC)
+    chat, before: 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:00 to 14:00 UTC)
+    chat, before: 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (12:00 to 13:00 UTC)
+    documents, before: 99.62% of its 412 calls got the first token within 5s, and 99.9% got the next ones within 80ms each; 95% is promised (13:00 to 14:00 UTC)
+    documents, before: 99.62% of its 412 calls got the first token within 5s, and 99.9% got the next ones within 80ms each; 95% is promised (12:00 to 13:00 UTC)
+    all classes: 1866 calls answered, 12 refused for what the caller sent, 0 failed (13:50 to 14:50 UTC)
+    proof: support/support-assistant@fa78ff25 keeps what support/support-assistant promises to the classes chat and documents, alone at its lowest load
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat too, by the answers that ended: 37 callers left before theirs did
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat had 12 calls, too few to tell; it kept its promise when last judged, 13:00 to 14:00 UTC
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat had no calls; it kept its promise when last judged, 13:00 to 14:00 UTC
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat could not be judged, since what it got is too close to what it is promised; it kept its promise when last judged, 13:00 to 14:00 UTC
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat too, by the answers that ended: up to 21 broke off, and nothing tells why
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat could not be judged, since up to 40 calls were not counted, of all models on lab together; it kept its promise when last judged, 13:00 to 14:00 UTC
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat could not be judged, since Prometheus lacks some of the numbers from 14:10 to 14:25 UTC; it kept its promise when last judged, 13:00 to 14:00 UTC
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Nobody has called it since it opened; its proof stands
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat and documents had no calls in the hour until 14:50 UTC; no hour of the last day could be judged, so their proof stands
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat had 12 calls, too few to tell; no hour of the last day could be judged, so its proof stands
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat had 12 calls, too few to tell; Tenir has not read the hours before yet, and does so by itself
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat and documents got what they are promised in the hour until 14:50 UTC. Its file asks for other classes or promises by now: this build of Tenir proves no new version beside one that serves, so the model serves as before, and support takes that back or declares the model again under another name
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat and documents got what they are promised in the hour until 14:50 UTC. Its file now lets in pod:elsewhere/web, and no longer growth/triage, pod:support-apps/assistant, pod:helpdesk/portal, which the door still admits until the change is merged; it also asks for other classes or promises by now: this build of Tenir proves no new version beside one that serves, so the model serves as before, and support takes that back or declares the model again under another name
+
+
+## A promise is not kept
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat missed its promise in the hour until 14:50 UTC: too few of its calls got the first token in time; documents got what it is promised; Tenir asks support what to do once a promise is missed for two full hours in a row
+
+    chat: 96.2% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:50 to 14:50 UTC)
+    documents: 99.62% of its 412 calls got the first token within 5s, and 99.9% got the next ones within 80ms each; 95% is promised (13:50 to 14:50 UTC)
+    batch: 95% of its 250 calls got the first token within 1s, and the next ones within 60ms each; nothing is promised (13:50 to 14:50 UTC)
+    chat, before: 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:00 to 14:00 UTC)
+    chat, before: 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (12:00 to 13:00 UTC)
+    documents, before: 99.62% of its 412 calls got the first token within 5s, and 99.9% got the next ones within 80ms each; 95% is promised (13:00 to 14:00 UTC)
+    documents, before: 99.62% of its 412 calls got the first token within 5s, and 99.9% got the next ones within 80ms each; 95% is promised (12:00 to 13:00 UTC)
+    all classes: 1866 calls answered, 12 refused for what the caller sent, 0 failed (13:50 to 14:50 UTC)
+    proof: support/support-assistant@fa78ff25 keeps what support/support-assistant promises to the classes chat and documents, alone at its lowest load
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat could not be judged, since a pod of the model went away or started again in that hour; it kept its promise when last judged, 13:00 to 14:00 UTC. Ops look at why, in the namespace `tenir-models-support`
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat could not be judged, since calls were late or failed, and Tenir cannot tell whether that was the model or a pod of it that went away; it kept its promise when last judged, 13:00 to 14:00 UTC. Ops look at why, in the namespace `tenir-models-support`
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat has had calls that failed or waited since 12:00 UTC, because a pod of the model keeps going away; it kept its promise when last judged, 11:00 to 12:00 UTC. Ops look at why, in the namespace `tenir-models-support`
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat has had calls that failed or waited since 12:00 UTC, and Prometheus does not read every pod of the model, which would tell why; it kept its promise when last judged, 11:00 to 12:00 UTC. Ops look at whether Prometheus reads the pods of `support-assistant-fa78ff25` in the namespace `tenir-models-support`
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat has had calls that failed or waited since 12:00 UTC, because a pod of the model keeps going away; it kept its promise when last judged, 11:00 to 12:00 UTC; documents kept its promise when last judged, 13:50 to 14:50 UTC. Ops look at why, in the namespace `tenir-models-support`
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat had 12 calls in the hour until 14:50 UTC, too few to tell; it missed its promise when last judged, 13:00 to 14:00 UTC; documents got what it is promised; Tenir asks support what to do once a promise is missed for two full hours in a row
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat has missed its promise since 12:00 UTC: too few of its calls got the first token in time; documents got what it is promised in the hour until 14:50 UTC. Tenir asks its team what to do about it in #12
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat has missed its promise since 12:00 UTC: too few of its calls got the first token in time; documents got what it is promised in the hour until 14:50 UTC. #12, which asks its team what to do about it, was closed without a merge. Tenir goes on once someone opens it again
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat and documents got what they are promised in the hour until 14:50 UTC. Tenir takes its question back in #12
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat and documents got what they are promised in the hour until 14:50 UTC. #12, which takes its question back, was closed without a merge. Tenir goes on once someone opens it again
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat has missed its promise since 12:00 UTC: too few of its calls got the first token in time; documents got what it is promised in the hour until 14:50 UTC. support says what to do with `tenir decide promise-support-support-assistant-fa78ff25-1 <option>`: `promise`, `gpus` or `leave`
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat had 12 calls in the hour until 14:50 UTC, too few to tell; it missed its promise when support was asked about it, on 2026-12-24; documents got what it is promised. support says what to do with `tenir decide promise-support-support-assistant-fa78ff25-1 <option>`: `promise`, `gpus` or `leave`
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat and documents got what they are promised in the hour until 14:50 UTC. Tenir takes its question back once two full hours in a row kept the promise, and until then support says what to do with `tenir decide promise-support-support-assistant-fa78ff25-1 <option>`: `promise`, `gpus` or `leave`
+
+promise: Promise its callers less. Tenir cannot change the promise of a model that serves yet. So support declares it again under another name, with a promise that these numbers bear, and its callers move there. That one holds 2 `nvidia-h100-80gb` beside this one until support retires this one.
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat has missed its promise since 12:00 UTC: too few of its calls got the first token in time; documents got what it is promised in the hour until 14:50 UTC. support declares the model again under another name, with a promise that it can keep, as it decided on 2026-12-24
+
+gpus: Give it more GPUs. Ops give support more of them in `charter/lab.yaml`. Tenir cannot add them to a model that serves yet. So support declares it again under another name, on larger GPUs or for a part of its callers.
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat has missed its promise since 12:00 UTC: too few of its calls got the first token in time; documents got what it is promised in the hour until 14:50 UTC. Ops give support more `nvidia-h100-80gb` in `charter/lab.yaml`, as support decided on 2026-12-24, and support then declares the model again under another name
+
+leave: Leave it as it is. Its callers go on getting less than they are promised. Tenir asks again in 30 days if it is still so.
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat has missed its promise since 12:00 UTC: too few of its calls got the first token in time; documents got what it is promised in the hour until 14:50 UTC; support left it so on 2026-12-24, and Tenir asks again from 2027-01-23 on
+
+
+## Tenir cannot see
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 14:20 UTC: Prometheus at `http://prometheus.monitoring.svc:9090` does not answer: none came within 10 seconds; chat and documents kept their promise when last judged, 13:20 to 14:20 UTC. Ops look at it
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 14:20 UTC: Prometheus at `http://prometheus.monitoring.svc:9090` wants a sign-in that Tenir does not have (HTTP 401); chat and documents kept their promise when last judged, 13:20 to 14:20 UTC. Ops let the keeper of Tenir ask it without one
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 14:20 UTC: Prometheus answers with an error: too many samples; chat and documents kept their promise when last judged, 13:20 to 14:20 UTC. Ops look at it
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 14:20 UTC: Prometheus has only a part of the numbers: a store is away; chat and documents kept their promise when last judged, 13:20 to 14:20 UTC. Ops look at it
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 14:20 UTC: the numbers that Prometheus has of it do not fit each other; chat and documents kept their promise when last judged, 13:20 to 14:20 UTC. Ops look at it
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 14:20 UTC: Prometheus gets no new numbers of the model; chat and documents kept their promise when last judged, 13:20 to 14:20 UTC. Ops look at whether it reads the pods of `support-assistant-fa78ff25` in the namespace `tenir-models-support`
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 14:20 UTC: they got 300 answers, and Prometheus has no number of how those were; chat and documents kept their promise when last judged, 13:20 to 14:20 UTC. Ops look at whether it reads the pods of `support-assistant-fa78ff25` in the namespace `tenir-models-support`
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 14:20 UTC: Prometheus does not keep `llm_d_epp_request_running`, without which nothing can be told; chat and documents kept their promise when last judged, 13:20 to 14:20 UTC. Ops have it keep that one
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 13:20 UTC: Prometheus at `http://prometheus.monitoring.svc:9090` does not answer: none came within 10 seconds; chat and documents kept their promise when last judged, 12:20 to 13:20 UTC. After an hour without sight the model counts as unmet: ops look at it
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 14:20 UTC: Prometheus at `http://prometheus.monitoring.svc:9090` does not answer: none came within 10 seconds; chat missed its promise when last judged, 13:20 to 14:20 UTC; documents kept its promise then. Ops look at it
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 14:20 UTC: Prometheus at `http://prometheus.monitoring.svc:9090` does not answer: none came within 10 seconds; chat missed its promise when last judged, 13:20 to 14:20 UTC; documents kept its promise then. Ops look at it; support says what to do with `tenir decide promise-support-support-assistant-fa78ff25-1 <option>`: `promise`, `gpus` or `leave`
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 14:20 UTC: Prometheus at `http://prometheus.monitoring.svc:9090` does not answer: none came within 10 seconds. The model is unmet until Tenir has seen that it is kept: ops look at it
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir cannot see what they get: Prometheus at `http://prometheus.monitoring.svc:9090` does not answer: none came within 10 seconds. The model is unmet until Tenir has seen that it is kept: ops look at it
+
+
+## It is retired
+
+no longer accepted: Tenir is taking it off lab
+
+no longer accepted: Tenir is taking it off lab in #12
+
+no longer accepted: Tenir takes it off lab after #11, which waits for ops (avery) to approve it
+
+no longer accepted: #12, which takes it off lab, was closed without a merge. Tenir goes on once someone opens it again
