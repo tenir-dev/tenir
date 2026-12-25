@@ -1167,7 +1167,7 @@ data:
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       connect_timeout: 2s
       load_assignment:
-        cluster_name: routes-e240c51bf0fd4c1223d1d60140cd7849661551f4f96a33aaf5c75ab41e609cd3
+        cluster_name: routes-eccc2c632638a26c6e9ac981ae7c99da8c83434761f161f3369da10ba49bd442
         endpoints:
         - lb_endpoints:
           - endpoint:
@@ -1175,7 +1175,7 @@ data:
                 socket_address:
                   address: "127.0.0.1"
                   port_value: 8081
-      name: routes-e240c51bf0fd4c1223d1d60140cd7849661551f4f96a33aaf5c75ab41e609cd3
+      name: routes-eccc2c632638a26c6e9ac981ae7c99da8c83434761f161f3369da10ba49bd442
       type: STATIC
     - "@type": type.googleapis.com/envoy.config.cluster.v3.Cluster
       circuit_breakers:
@@ -1561,9 +1561,9 @@ data:
           keepalive_interval: 2
           keepalive_probes: 3
           keepalive_time: 5
-    version_info: e240c51bf0fd4c1223d1d60140cd7849661551f4f96a33aaf5c75ab41e609cd3
+    version_info: eccc2c632638a26c6e9ac981ae7c99da8c83434761f161f3369da10ba49bd442
   routes-version: |
-    e240c51bf0fd4c1223d1d60140cd7849661551f4f96a33aaf5c75ab41e609cd3
+    eccc2c632638a26c6e9ac981ae7c99da8c83434761f161f3369da10ba49bd442
   routes.yaml: |
     resources:
     - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
@@ -1584,13 +1584,13 @@ data:
               present_match: true
             - name: ":path"
               string_match:
-                exact: /routes/e240c51bf0fd4c1223d1d60140cd7849661551f4f96a33aaf5c75ab41e609cd3
+                exact: /routes/eccc2c632638a26c6e9ac981ae7c99da8c83434761f161f3369da10ba49bd442
             - name: ":method"
               string_match:
                 exact: GET
-            path: /routes/e240c51bf0fd4c1223d1d60140cd7849661551f4f96a33aaf5c75ab41e609cd3
+            path: /routes/eccc2c632638a26c6e9ac981ae7c99da8c83434761f161f3369da10ba49bd442
           route:
-            cluster: routes-e240c51bf0fd4c1223d1d60140cd7849661551f4f96a33aaf5c75ab41e609cd3
+            cluster: routes-eccc2c632638a26c6e9ac981ae7c99da8c83434761f161f3369da10ba49bd442
             prefix_rewrite: /ready
             timeout: 5s
         - match:
@@ -1969,6 +1969,7 @@ data:
                 class: none
                 code: unknown_path
                 model: support/support-assistant
+                refused: Ask the team support to add you to the callers of support-assistant, as pod:<namespace>/<service account>.
           typed_per_filter_config:
             callers:
               "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
@@ -1980,7 +1981,17 @@ data:
                       permissions:
                       - any: true
                       principals:
-                      - any: true
+                      - not_id:
+                          or_ids:
+                            ids:
+                            - metadata:
+                                filter: envoy.filters.http.jwt_authn
+                                path:
+                                - key: caller
+                                - key: sub
+                                value:
+                                  string_match:
+                                    exact: system:serviceaccount:batch-apps:nightly
         - match:
             headers:
             - name: tenir-class
@@ -2229,6 +2240,7 @@ data:
                 class: none
                 code: unknown_path
                 model: support/triage@9667cf89
+                refused: Ask the team support to add you to the callers of triage, as pod:<namespace>/<service account>.
           typed_per_filter_config:
             callers:
               "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
@@ -2240,7 +2252,17 @@ data:
                       permissions:
                       - any: true
                       principals:
-                      - any: true
+                      - not_id:
+                          or_ids:
+                            ids:
+                            - metadata:
+                                filter: envoy.filters.http.jwt_authn
+                                path:
+                                - key: caller
+                                - key: sub
+                                value:
+                                  string_match:
+                                    exact: system:serviceaccount:batch-apps:nightly
         - direct_response:
             body:
               inline_string: The model support/triage is still being proven, and serves nobody yet. Its address answers once its first version is accepted.
@@ -2253,6 +2275,7 @@ data:
                 class: none
                 code: model_being_proven
                 model: support/triage
+                refused: Ask the team support to add you to the callers of triage, as pod:<namespace>/<service account>.
           typed_per_filter_config:
             callers:
               "@type": type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute
@@ -2264,7 +2287,17 @@ data:
                       permissions:
                       - any: true
                       principals:
-                      - any: true
+                      - not_id:
+                          or_ids:
+                            ids:
+                            - metadata:
+                                filter: envoy.filters.http.jwt_authn
+                                path:
+                                - key: caller
+                                - key: sub
+                                value:
+                                  string_match:
+                                    exact: system:serviceaccount:batch-apps:nightly
         - direct_response:
             body:
               inline_string: "The model support/drafts was retired on 2026-12-20: ask the team support which model takes its place."
@@ -2314,7 +2347,7 @@ data:
                       - any: true
                       principals:
                       - any: true
-    version_info: e240c51bf0fd4c1223d1d60140cd7849661551f4f96a33aaf5c75ab41e609cd3
+    version_info: eccc2c632638a26c6e9ac981ae7c99da8c83434761f161f3369da10ba49bd442
 kind: ConfigMap
 metadata:
   annotations:
@@ -2327,7 +2360,8 @@ metadata:
 === platform/lab/models/door/network-policy.yaml
 # Generated by Tenir from the models in platform.yaml. Change the model instead of this file.
 # The namespaces whose pods may reach the door: those of the models' callers,
-# those of the callers of a model that was retired, who read there that it is, and,
+# those of the callers of a model that was retired, who read there that it is, those
+# of the callers that a model dropped, who read there that they may not call it, and,
 # while a version is being proven, of its proof. The door says which of them may
 # call which model.
 ---
@@ -2344,6 +2378,9 @@ metadata:
 spec:
   ingress:
   - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: batch-apps
     - namespaceSelector:
         matchLabels:
           kubernetes.io/metadata.name: drafts-apps
