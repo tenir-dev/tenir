@@ -344,7 +344,7 @@ impl Hub {
                 // link the hub signed can have expired, and the next try
                 // gets a new one.
                 let error = if on_hub {
-                    refused(&answer)
+                    refused(&answer, self.token.is_some())
                 } else {
                     no_use("the files' host", status)
                 };
@@ -514,8 +514,11 @@ fn asks_to_wait(answer: &Response) -> Option<Duration> {
 
 /// What the hub's refusal means. It names the reason in a header. For a
 /// repository that is not there, or is private, it asks for a sign-in and
-/// names none.
-fn refused(answer: &Response) -> SourceError {
+/// names none. A 401 to one who sent a token is read as a token that is not
+/// accepted, whatever else it says: so the hub answers one that it does not
+/// know, and by its client's words it says 403 or 404 of what a known account
+/// may not see.
+fn refused(answer: &Response, with_token: bool) -> SourceError {
     let header = |name: &str| {
         answer
             .headers()
@@ -524,13 +527,11 @@ fn refused(answer: &Response) -> SourceError {
             .unwrap_or_default()
     };
     match (answer.status().as_u16(), header("x-error-code")) {
+        (401, _) if with_token => SourceError::CredentialRefused,
         (_, "GatedRepo") => SourceError::Gated,
         (_, "RepoNotFound") => SourceError::NoRepository,
         (_, "RevisionNotFound") => SourceError::NoRevision,
         (_, "EntryNotFound") => SourceError::NoFile,
-        (401, _) if header("x-error-message").starts_with("Invalid credentials") => {
-            SourceError::CredentialRefused
-        }
         (401 | 403 | 404, _) => SourceError::NoRepository,
         _ => no_use("the hub", answer.status()),
     }
@@ -894,12 +895,6 @@ mod tests {
             ),
             (401, "GatedRepo", "", SourceError::Gated),
             (403, "GatedRepo", "", SourceError::Gated),
-            (
-                401,
-                "",
-                "Invalid credentials in Authorization header",
-                SourceError::CredentialRefused,
-            ),
         ] {
             let server = MockServer::start().await;
             serves(
@@ -910,8 +905,39 @@ mod tests {
                     .insert_header("x-error-message", message),
             )
             .await;
-            assert_eq!(at(&server, None).commit("main").await, Err(expected));
+            assert_eq!(
+                at(&server, None).commit("main").await,
+                Err(expected.clone())
+            );
+            let with_token = match status {
+                401 => SourceError::CredentialRefused,
+                _ => expected,
+            };
+            assert_eq!(
+                at(&server, Some(TOKEN)).commit("main").await,
+                Err(with_token)
+            );
         }
+    }
+
+    /// The hub answers a token that it does not know as it answers no token: on
+    /// 2026-12-25 it listed a gated repository, and asked for a sign-in at the
+    /// first file.
+    #[tokio::test]
+    async fn a_token_that_the_hub_does_not_know_is_not_a_matter_of_access() {
+        let server = MockServer::start().await;
+        let closed = ResponseTemplate::new(401)
+            .insert_header("x-error-code", "GatedRepo")
+            .insert_header(
+                "x-error-message",
+                "Access to model acme/m is restricted. You must have access to it and be authenticated to access it. Please log in.",
+            );
+        serves(&server, &resolve("config.json"), closed).await;
+        let file = config(b"{}");
+        let read = at(&server, Some(TOKEN)).read(COMMIT, &file, 9).await;
+        assert_eq!(read, Err(SourceError::CredentialRefused));
+        let read = at(&server, None).read(COMMIT, &file, 9).await;
+        assert_eq!(read, Err(SourceError::Gated));
     }
 
     #[tokio::test]

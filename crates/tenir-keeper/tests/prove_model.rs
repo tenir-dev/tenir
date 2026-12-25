@@ -2288,6 +2288,8 @@ async fn hours_that_were_read_stand() {
     serving.numbers.says().fails_for = Some(hour(4));
     serving.numbers.says().clock = Some(hour(5) + half);
     let slow = serving.asks_again().await;
-    let since = format!("since {} UTC or earlier", clock(4));
+    // From 20:00 UTC on, the day of that hour comes between the two.
+    let since = format!("since {} UTC", clock(4));
     assert!(slow.because.contains(&since), "{slow:?}");
+    assert!(slow.because.contains(" or earlier: "), "{slow:?}");
 }
