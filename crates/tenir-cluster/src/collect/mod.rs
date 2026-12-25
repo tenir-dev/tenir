@@ -318,7 +318,7 @@ impl<'a> Collector<'a> {
             if let Reading::Value(nodes) = &mut nodes.reading {
                 for node in nodes {
                     if let Some(read) = &mut node.for_models {
-                        read.system = Some(for_models::system(&node.name, &pods.items));
+                        for_models::with_pods(read, &node.name, &pods.items);
                     }
                 }
             }

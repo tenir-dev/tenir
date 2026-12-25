@@ -63,6 +63,7 @@ fn node(name: &str, labels: Value, gpus: u64) -> Value {
             "labels": labels,
             "gpus": gpus,
             "system": { "pods": 9, "cpuMillis": 600, "memoryBytes": GIB },
+            "gpusTaken": 0,
         },
     })
 }
@@ -83,6 +84,19 @@ fn l4_node(name: &str) -> Value {
 
 fn cpu_node(name: &str) -> Value {
     node(name, json!({ "kubernetes.io/hostname": name }), 0)
+}
+
+/// The same, with one label more or another value of it.
+fn with_label(mut node: Value, key: &str, value: &str) -> Value {
+    node["forModels"]["labels"][key] = json!(value);
+    node
+}
+
+fn with_taint(mut node: Value, taint: &str) -> Value {
+    let taints = node["taints"].as_array_mut().expect("taints");
+    taints.push(json!(taint));
+    node["schedulable"] = json!(false);
+    node
 }
 
 /// What was observed of a cluster with these nodes and DaemonSets, and
@@ -151,52 +165,78 @@ fn plain(gpus: Value) -> Charter {
     charter(gpus, json!({}), json!({}))
 }
 
+fn class(name: &str, provisioner: &str) -> Value {
+    json!({ "name": name, "provisioner": provisioner, "default": false })
+}
+
+/// `observed` with these StorageClasses beside its default one.
+fn with_classes(mut observed: Observed, classes: Value) -> Observed {
+    let more: Vec<StorageClassInfo> = serde_json::from_value(classes).expect("classes");
+    if let Reading::Value(all) = &mut observed.collection.storage_classes.reading {
+        all.extend(more);
+    }
+    observed
+}
+
+fn checkpoints(class: &str) -> Value {
+    json!({ "checkpoints": { "storageClass": class } })
+}
+
 #[test]
 fn a_good_gpu_cluster_is_met() {
     let charter = charter(
         l4(&[]),
         json!({ "nvidia-l4": 4 }),
-        json!({ "checkpoints": { "storageClass": "standard" } }),
+        checkpoints("standard-rwx"),
     );
-    let nodes = vec![l4_node("gpu-1"), l4_node("gpu-2"), cpu_node("cpu-1")];
-    let text = said(
-        &charter,
-        cluster(nodes, set("anetd", "gke.gcr.io/cilium/cilium:v1.18.2")),
-    );
+    let mut serves = l4_node("gpu-1");
+    serves["forModels"]["gpusTaken"] = json!(1);
+    let nodes = vec![serves, l4_node("gpu-2"), cpu_node("cpu-1")];
+    let observed = cluster(nodes, set("anetd", "gke.gcr.io/cilium/cilium:v1.18.2"));
+    let filestore = class("standard-rwx", "filestore.csi.storage.gke.io");
+    let text = said(&charter, with_classes(observed, json!([filestore])));
     snapshot("a_good_gpu_cluster", &text);
 }
 
+/// A type for each thing that can be wrong with its nodes, and one whose
+/// node takes a model's pod and gives it too little.
 #[test]
 fn everything_wrong_is_said_at_once() {
-    let mut gpus = l4(&[
-        ("memory", json!("24Gi")),
-        ("perNode", json!(4)),
-        ("cpuPerGpu", json!("12")),
-        ("memoryPerGpu", json!("64Gi")),
-    ]);
-    gpus["nvidia-t4"] = l4(&[("nodes", json!({ "pool": "t4" }))])["nvidia-l4"].clone();
-    gpus["nvidia-h100-80gb"] =
-        l4(&[("nodes", json!({ L4: "nvidia-h100-80gb" }))])["nvidia-l4"].clone();
-    let charter = charter(
-        gpus,
-        json!({ "nvidia-l4": 6 }),
-        json!({ "checkpoints": { "storageClass": "standard-rwx" } }),
-    );
-    let mut old = l4_node("gpu-1");
-    old["architecture"] = json!("arm64");
-    old["forModels"]["labels"]["nvidia.com/cuda.driver-version.full"] = json!("570.86.15");
-    let mut no_plugin = node("gpu-2", json!({ "pool": "t4" }), 0);
-    no_plugin["architecture"] = json!("arm64");
-    let mut missed = node("gpu-3", json!({ L4: "nvidia-h100-mega-80gb" }), 8);
-    missed["architecture"] = json!("arm64");
-    let text = said(
-        &charter,
-        cluster(
-            vec![old, no_plugin, missed],
-            set("kube-flannel-ds", "ghcr.io/flannel-io/flannel:v0.27.4"),
-        ),
-    );
-    snapshot("everything_wrong", &text);
+    let of = |pool: &str, change: &[(&str, Value)]| {
+        let mut change = change.to_vec();
+        change.push(("nodes", json!({ "pool": pool })));
+        l4(&change)["nvidia-l4"].clone()
+    };
+    let gpus = json!({
+        "few": of("few", &[("perNode", json!(4))]),
+        "held": of("held", &[]),
+        "missed": of("missed", &[]),
+        "no-plugin": of("no-plugin", &[]),
+        "shared": of("shared", &[]),
+        "small": of("small", &[
+            ("memory", json!("24Gi")),
+            ("cpuPerGpu", json!("12")),
+            ("memoryPerGpu", json!("64Gi")),
+        ]),
+        "starting": of("starting", &[]),
+    });
+    let charter = charter(gpus, json!({ "small": 6 }), checkpoints("standard-rwx"));
+    let gpu = |name: &str| with_label(l4_node(&format!("gpu-{name}")), "pool", name);
+    let old = "nvidia.com/cuda.driver-version.full";
+    let mut nodes = vec![
+        gpu("few"),
+        with_taint(gpu("held"), "dedicated=ml:NoSchedule"),
+        with_label(gpu("other"), L4, "nvidia-tesla-t4"),
+        node("gpu-no-plugin", json!({ "pool": "no-plugin" }), 0),
+        with_label(gpu("shared"), "nvidia.com/gpu.replicas", "4"),
+        with_label(gpu("small"), old, "570.86.15"),
+        with_taint(gpu("starting"), "node.kubernetes.io/not-ready:NoSchedule"),
+    ];
+    for node in &mut nodes {
+        node["architecture"] = json!("arm64");
+    }
+    let flannel = set("kube-flannel-ds", "ghcr.io/flannel-io/flannel:v0.27.4");
+    snapshot("everything_wrong", &said(&charter, cluster(nodes, flannel)));
 }
 
 #[test]
@@ -238,26 +278,58 @@ fn what_older_observations_lack_is_unknown() {
     assert_eq!(status("gpu-driver"), [], "one word on what was not read");
 }
 
-/// The labels in the answer select the nodes with a GPU and no other.
+/// No node has the labels: the pool may be empty, so the other GPU nodes
+/// are a possibility and no fault. The labels offered for one select no node
+/// without a GPU, and none of another kind.
 #[test]
-fn the_labels_that_would_select_the_nodes_select_no_node_without_a_gpu() {
+fn other_gpu_nodes_are_a_possibility_and_not_a_fault() {
     let charter = plain(l4(&[("nodes", json!({ "pool": "gpu" }))]));
-    let mut gpu = l4_node("gpu-1");
-    gpu["forModels"]["labels"]["pool"] = json!("default");
-    let mut cpu = cpu_node("cpu-1");
-    cpu["forModels"]["labels"]["pool"] = json!("default");
-    let (status, reason) = one(&charter, vec![gpu.clone(), cpu], "nvidia-l4/gpu-nodes");
-    assert_eq!(status, Status::NotMet);
+    let gpu = with_label(l4_node("gpu-1"), "pool", "default");
+    let said = |nodes: Vec<Value>| {
+        let (status, reason) = one(&charter, nodes, "nvidia-l4/gpu-nodes");
+        assert_eq!(status, Status::Unknown, "{reason}");
+        reason
+    };
+    let first =
+        "no node has pool: gpu now. They may come on demand. If another GPU node is meant, set ";
     assert_eq!(
-        reason,
-        "no node has pool: gpu. Change gpus.nvidia-l4.nodes: { cloud.google.com/gke-accelerator: \
-         nvidia-l4 } selects gpu-1"
+        said(vec![gpu.clone()]),
+        format!("{first}gpus.nvidia-l4.nodes: {{ pool: default }} for gpu-1")
     );
-    let (_, reason) = one(&charter, vec![gpu], "nvidia-l4/gpu-nodes");
-    assert!(
-        reason.contains("{ pool: default } selects gpu-1"),
-        "{reason}"
+    let by_kind = format!("{first}gpus.nvidia-l4.nodes: {{ {L4}: nvidia-l4 }} for gpu-1");
+    let cpu = with_label(cpu_node("cpu-1"), "pool", "default");
+    assert_eq!(said(vec![gpu.clone(), cpu]), by_kind);
+    let t4 = with_label(l4_node("gpu-2"), L4, "nvidia-tesla-t4");
+    let t4 = with_label(t4, "pool", "default");
+    assert_eq!(
+        said(vec![gpu, t4]),
+        format!(
+            "{first}gpus.nvidia-l4.nodes: {{ {L4}: nvidia-l4 }} for \
+             gpu-1, or {{ {L4}: nvidia-tesla-t4 }} for gpu-2"
+        )
     );
+}
+
+/// What is offered is what the charter takes: a label's value is text.
+#[test]
+fn a_label_that_yaml_reads_as_something_else_is_in_quotes() {
+    for (value, written) in [
+        ("8", "\"8\""),
+        ("true", "\"true\""),
+        ("No", "\"No\""),
+        ("1e3", "\"1e3\""),
+        ("", "\"\""),
+        ("nvidia-l4", "nvidia-l4"),
+    ] {
+        let one = BTreeMap::from([("pool".to_owned(), value.to_owned())]);
+        let said = labels(&one);
+        assert_eq!(said, format!("pool: {written}"));
+        let read: GpuType = serde_json::from_value(json!({
+            "nodes": one, "memory": "22Gi", "perNode": 1, "cpuPerGpu": "6", "memoryPerGpu": "24Gi",
+        }))
+        .expect("a type");
+        assert_eq!(read.nodes["pool"], value);
+    }
 }
 
 /// The nodes of another type of the charter are no sign of a wrong label.
@@ -288,6 +360,13 @@ fn a_node_that_takes_no_model_is_not_counted() {
         reason.contains("gpu-1 has the taint dedicated=ml:NoSchedule. "),
         "{reason}"
     );
+    // And nothing else is said of it.
+    let observed = cluster(vec![held.clone()], json!([]));
+    let ids: Vec<String> = judged(&charter, &observed.collection)
+        .iter()
+        .map(|f| f.id.to_string())
+        .collect();
+    assert_eq!(ids, ["gpu-nodes", "amd64-node", "network-policy"]);
     let (status, reason) = one(
         &charter,
         vec![held, l4_node("gpu-2")],
@@ -298,6 +377,61 @@ fn a_node_that_takes_no_model_is_not_counted() {
         reason.starts_with("gpu-2 has ") && reason.contains("not counted: gpu-1 has the taint"),
         "{reason}"
     );
+}
+
+/// One `nvidia.com/gpu` of a node that shares its GPUs is less than a GPU.
+/// `nvidia.com/mig.strategy: single` alone is no partition: NVIDIA's operator
+/// sets it on every node.
+#[test]
+fn a_node_that_shares_its_gpus_is_not_counted() {
+    for (key, value, status) in [
+        (
+            "cloud.google.com/gke-gpu-sharing-strategy",
+            "time-sharing",
+            Status::NotMet,
+        ),
+        (
+            "cloud.google.com/gke-gpu-sharing-strategy",
+            "mps",
+            Status::NotMet,
+        ),
+        (
+            "cloud.google.com/gke-gpu-partition-size",
+            "1g.5gb",
+            Status::NotMet,
+        ),
+        ("nvidia.com/gpu.replicas", "4", Status::NotMet),
+        ("nvidia.com/gpu.replicas", "1", Status::Met),
+        (
+            "nvidia.com/gpu.product",
+            "A100-SXM4-40GB-MIG-1g.5gb",
+            Status::NotMet,
+        ),
+        ("nvidia.com/mig.strategy", "single", Status::Met),
+    ] {
+        let node = with_label(l4_node("gpu-1"), key, value);
+        let (found, reason) = one(&plain(l4(&[])), vec![node], "nvidia-l4/gpu-nodes");
+        assert_eq!(found, status, "{key}: {value}: {reason}");
+        if status == Status::NotMet {
+            assert!(reason.contains("a model needs whole ones"), "{reason}");
+        }
+    }
+}
+
+/// A node that is not ready yet is waited for, and one that reports no GPU
+/// may have just started.
+#[test]
+fn a_node_that_starts_is_not_taken_for_one_without_a_driver() {
+    let mut fresh = l4_node("gpu-1");
+    fresh["forModels"]["gpus"] = json!(0);
+    let (status, reason) = one(&plain(l4(&[])), vec![fresh.clone()], "nvidia-l4/gpu-nodes");
+    assert_eq!(status, Status::NotMet);
+    let (starts, install) = (reason.find("just started"), reason.find("install"));
+    assert!(starts.is_some() && starts < install, "{reason}");
+    let fresh = with_taint(fresh, "node.kubernetes.io/not-ready:NoExecute");
+    let (status, reason) = one(&plain(l4(&[])), vec![fresh], "nvidia-l4/gpu-nodes");
+    assert_eq!(status, Status::Unknown);
+    assert!(reason.starts_with("gpu-1 is not ready yet"), "{reason}");
 }
 
 /// The room is what is left after the node's system pods, to the millicore.
@@ -320,8 +454,8 @@ fn the_room_beside_the_gpus_is_summed_after_the_system_pods() {
     let (_, reason) = one(&plain(gpus), vec![four.clone()], "nvidia-l4/gpu-room");
     assert!(
         reason.ends_with(
-            "Set gpus.nvidia-l4.cpuPerGpu to 1827m at most and gpus.nvidia-l4.memoryPerGpu to \
-             7168Mi at most"
+            "set gpus.nvidia-l4.cpuPerGpu to 1827m and gpus.nvidia-l4.memoryPerGpu to 7168Mi \
+             at most"
         ),
         "{reason}"
     );
@@ -330,8 +464,17 @@ fn the_room_beside_the_gpus_is_summed_after_the_system_pods() {
         .as_object_mut()
         .expect("read")
         .remove("system");
-    let (status, _) = one(&plain(l4(&[])), vec![four], "nvidia-l4/gpu-room");
+    let (status, reason) = one(&plain(l4(&[])), vec![four.clone()], "nvidia-l4/gpu-room");
     assert_eq!(status, Status::Unknown);
+    assert!(!reason.contains("after"), "{reason}");
+    let gpus = l4(&[("cpuPerGpu", json!("12"))]);
+    let (status, reason) = one(&plain(gpus), vec![four], "nvidia-l4/gpu-room");
+    assert_eq!(status, Status::NotMet);
+    assert_eq!(
+        reason,
+        "12 CPU and 24.0 GiB go with a GPU, and gpu-1 has 7910m CPU and 29.0 GiB in all: lower \
+         what goes with a GPU under gpus.nvidia-l4"
+    );
 }
 
 /// The teams' GPUs are added up, and more than the nodes have is no fault.
@@ -347,13 +490,24 @@ fn the_teams_gpus_are_summed_against_the_nodes() {
     charter
         .allocations
         .insert(Name::new("another").expect("a name"), team);
-    let nodes = vec![l4_node("gpu-1"), l4_node("gpu-2"), l4_node("gpu-3")];
-    let (status, reason) = one(&charter, nodes, "nvidia-l4/gpu-share");
+    let mut serves = l4_node("gpu-1");
+    serves["forModels"]["gpusTaken"] = json!(1);
+    let mut nodes = vec![serves, l4_node("gpu-2"), l4_node("gpu-3")];
+    let (status, reason) = one(&charter, nodes.clone(), "nvidia-l4/gpu-share");
     assert_eq!(status, Status::Met);
     assert!(
-        reason.starts_with("the teams may hold 4 GPUs, and the nodes have 3 now: "),
+        reason.starts_with(
+            "the teams may hold 4 GPUs, and the nodes have 3 now, 1 of them taken by pods. "
+        ),
         "{reason}"
     );
+    // Without the pods, what they hold is not known.
+    nodes[1]["forModels"]
+        .as_object_mut()
+        .expect("read")
+        .remove("gpusTaken");
+    let (_, reason) = one(&charter, nodes, "nvidia-l4/gpu-share");
+    assert!(!reason.contains("taken"), "{reason}");
 }
 
 #[test]
@@ -376,10 +530,23 @@ fn versions_are_compared_number_by_number() {
 
 #[test]
 fn the_driver_is_read_from_every_name_of_its_labels() {
-    let read = |labels: Value| {
-        let labels = serde_json::from_value(labels).expect("labels");
-        driver_version(&labels)
+    let of = |labels: Value, annotations: Value| {
+        driver_version(&NodeForModels {
+            labels: serde_json::from_value(labels).expect("labels"),
+            annotations: serde_json::from_value(annotations).expect("annotations"),
+            ..NodeForModels::default()
+        })
     };
+    let read = |labels: Value| of(labels, json!({}));
+    let gke = |annotations: Value| of(json!({ L4: "nvidia-l4" }), annotations);
+    let full = gke(json!({ "cloud.google.com/cuda.driver-version.full": "580.126.20" }));
+    assert_eq!(full.as_deref(), Some("580.126.20"));
+    let parts = gke(json!({
+        "cloud.google.com/cuda.driver-version.major": "580",
+        "cloud.google.com/cuda.driver-version.minor": "126",
+        "cloud.google.com/cuda.driver-version.revision": "20",
+    }));
+    assert_eq!(parts.as_deref(), Some("580.126.20"));
     let full = read(json!({ "nvidia.com/cuda.driver-version.full": "580.95.05" }));
     assert_eq!(full.as_deref(), Some("580.95.05"));
     let parts = read(json!({
@@ -451,6 +618,60 @@ fn an_amd64_node_that_takes_no_pod_runs_no_load_generator() {
     assert_eq!(status, Status::NotMet);
     assert!(
         reason.starts_with("no amd64 node can take pods: gpu-1 has the taint nvidia.com/gpu="),
+        "{reason}"
+    );
+}
+
+/// CUDA 13.0 runs on Turing and newer, whatever the driver.
+#[test]
+fn a_gpu_that_cuda_13_does_not_run_on_is_not_met() {
+    for (major, minor, status) in [
+        ("6", "1", Status::NotMet),
+        ("7", "0", Status::NotMet),
+        ("7", "5", Status::Met),
+        ("8", "9", Status::Met),
+        ("10", "0", Status::Met),
+    ] {
+        let node = with_label(l4_node("gpu-1"), "nvidia.com/gpu.compute.major", major);
+        let node = with_label(node, "nvidia.com/gpu.compute.minor", minor);
+        let (found, reason) = one(&plain(l4(&[])), vec![node], "nvidia-l4/gpu-driver");
+        assert_eq!(found, status, "{major}.{minor}: {reason}");
+    }
+}
+
+/// Only its provisioner says whether many nodes can mount a class's volumes.
+#[test]
+fn a_storage_class_is_met_only_where_its_volumes_are_known_to_be_shared() {
+    let status = |provisioner: &str, others: &[Value]| {
+        let mut classes = vec![class("files", provisioner)];
+        classes.extend(others.iter().cloned());
+        let charter = charter(json!({}), json!({}), checkpoints("files"));
+        let observed = with_classes(cluster(Vec::new(), json!([])), json!(classes));
+        let findings = judged(&charter, &observed.collection);
+        let found = findings
+            .into_iter()
+            .find(|f| f.id.as_str() == "storage-class");
+        found.map(|f| (f.status, f.reason)).expect("a finding")
+    };
+    for (provisioner, expected) in [
+        ("filestore.csi.storage.gke.io", Status::Met),
+        ("efs.csi.aws.com", Status::Met),
+        ("rook-ceph.cephfs.csi.ceph.com", Status::Met),
+        ("rook-ceph.rbd.csi.ceph.com", Status::Unknown),
+        ("pd.csi.storage.gke.io", Status::NotMet),
+        ("ebs.csi.aws.com", Status::NotMet),
+        ("rancher.io/local-path", Status::Unknown),
+        ("example.com/disk", Status::Unknown),
+    ] {
+        let (found, reason) = status(provisioner, &[]);
+        assert_eq!(found, expected, "{provisioner}: {reason}");
+    }
+    let (_, reason) = status("ebs.csi.aws.com", &[]);
+    assert!(reason.contains("name a class of Amazon EFS in"), "{reason}");
+    let shared = class("shared", "efs.csi.aws.com");
+    let (_, reason) = status("ebs.csi.aws.com", &[shared]);
+    assert!(
+        reason.ends_with(": name shared in checkpoints.storageClass"),
         "{reason}"
     );
 }

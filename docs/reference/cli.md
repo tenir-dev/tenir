@@ -623,15 +623,21 @@ It then checks what the charter says of the GPUs, for each type under `gpus`:
 
 | Requirement | Met when |
 | --- | --- |
-| `<type>/gpu-nodes` | A node has the labels in `nodes`, reports at least `perNode` of `nvidia.com/gpu`, and takes a model's pod. Where the labels miss the nodes that have a GPU, it names those nodes and the labels that would select them. No GPU node at all is `unknown`, since a node pool may add one on demand. |
-| `<type>/gpu-room` | One of these nodes has the CPU and memory that go with its GPUs, after what its system pods request. |
-| `<type>/gpu-memory` | `memory` is no more than the nodes report in the label `nvidia.com/gpu.memory`. A GPU sold as 24 GB has about 22.5 GiB. |
-| `<type>/gpu-driver` | NVIDIA's driver is 580.65.06 or newer, as CUDA 13.0 needs. |
-| `<type>/gpu-share` | Always. It gives the GPUs that the teams may hold beside those that the nodes have now, since a node pool may grow. |
+| `<type>/gpu-nodes` | A node has the labels in `nodes`, reports at least `perNode` of `nvidia.com/gpu`, and takes a model's pod, which tolerates the taint `nvidia.com/gpu` alone. A node that shares its GPUs by time-sharing, MPS or MIG is not counted: a model needs whole ones. A node that is not ready yet is `unknown`. So is a type without any node, since a node pool may add one on demand; the GPU nodes that no type describes are then named, with the labels that would select them. |
+| `<type>/gpu-room` | One of the nodes counted has the CPU and memory that go with its GPUs, after what its system pods request. |
+| `<type>/gpu-memory` | `memory` is no more than the nodes report in the label `nvidia.com/gpu.memory`. An L4, sold as 24 GB, has about 22.5 GiB. |
+| `<type>/gpu-driver` | CUDA 13.0 runs there: NVIDIA's driver is 580.65.06 or newer, and the GPU is not older than compute capability 7.5. |
+| `<type>/gpu-share` | Always. It gives the GPUs that the teams may hold, those that the nodes have now, and how many of these pods hold. |
 
-The labels with the memory and the driver's version come from NVIDIA's GPU feature discovery. Without them, both are `unknown`, and the line says how to look. Tenir installs neither the driver nor the device plugin.
+The memory, the driver's version and the compute capability come from the labels of NVIDIA's GPU feature discovery, and the driver's version from GKE's annotations too. Where a node does not say its memory or its driver, that is `unknown`, and the line says how to look. Tenir installs neither the driver nor the device plugin.
 
-Three more requirements are about all models. `models/amd64-node` is met when an amd64 node takes pods without a toleration, since the load generator that measures a model is built for amd64 alone. `models/network-policy` is met when the cluster runs a network plugin that enforces NetworkPolicies: Cilium, GKE Dataplane V2, Calico, Canal, Antrea, Azure Network Policy Manager, or kindnet from kind v0.24 on. Any other is `unknown`, and where nothing enforces them, nothing keeps other pods from a model's server. `models/storage-class` is met when the cluster has the class that `checkpoints.storageClass` names.
+Three more requirements are about all models:
+
+| Requirement | Met when |
+| --- | --- |
+| `models/amd64-node` | An amd64 node takes pods that tolerate no taint. The load generator that measures a model is built for amd64 alone. |
+| `models/network-policy` | The cluster runs a network plugin that enforces NetworkPolicies: Cilium, GKE Dataplane V2, Calico, Canal, Antrea, Azure Network Policy Manager, or kindnet from kind v0.24 on. Any other is `unknown`. Where nothing enforces them, nothing keeps other pods from a model's server. |
+| `models/storage-class` | The class that `checkpoints.storageClass` names makes ReadWriteMany volumes, as its provisioner says: Filestore, Amazon EFS, Azure Files, NFS or CephFS. Google's, Amazon's and Azure's disks are not met. Any other provisioner is `unknown`. |
 
 This release serves no model yet, so no charter gets any of this.
 
