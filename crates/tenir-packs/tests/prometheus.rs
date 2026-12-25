@@ -434,6 +434,7 @@ fn it_keeps_what_a_judgment_needs() {
         "llm_d_epp_request_streaming_tpot_seconds_bucket",
         "llm_d_epp_request_streaming_tpot_seconds_count",
         "llm_d_epp_request_total",
+        "llm_d_epp_request_running",
         "llm_d_epp_request_error_total",
     ] {
         assert_eq!(
@@ -541,18 +542,29 @@ fn it_keeps_what_a_judgment_needs() {
         relabelled(rules, &route),
         labels(&[route[0], route[2], route[3]])
     );
-    let cluster = |name: &'static str| {
-        relabelled(
-            rules,
-            &[
-                ("__name__", "envoy_cluster_upstream_rq_xx"),
-                ("envoy_cluster_name", name),
-                ("envoy_response_code_class", "2"),
-            ],
-        )
+    for metric in [
+        "envoy_cluster_upstream_rq_xx",
+        "envoy_cluster_upstream_cx_destroy_remote_with_active_rq",
+    ] {
+        let cluster = |name| [("__name__", metric), ("envoy_cluster_name", name)];
+        let pods = cluster("support/assistant-5e4673b0/pods");
+        assert_eq!(relabelled(rules, &pods), labels(&pods));
+        let router = cluster("support/assistant-5e4673b0/router");
+        assert_eq!(relabelled(rules, &router), None);
+    }
+    // What the callers' listener answered, and no other.
+    let listener = |name| {
+        [
+            ("__name__", "envoy_http_downstream_rq_xx"),
+            ("envoy_http_conn_manager_prefix", name),
+            ("envoy_response_code_class", "5"),
+        ]
     };
-    assert!(cluster("support/assistant-5e4673b0/pods").is_some());
-    assert!(cluster("support/assistant-5e4673b0/router").is_none());
+    assert_eq!(
+        relabelled(rules, &listener("door")),
+        labels(&listener("door"))
+    );
+    assert_eq!(relabelled(rules, &listener("status")), None);
 }
 
 /// One pod that answers with a redirect, with no end or with a million labels

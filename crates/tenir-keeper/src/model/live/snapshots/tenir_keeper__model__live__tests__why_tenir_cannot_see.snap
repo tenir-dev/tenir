@@ -13,3 +13,4 @@ Tenir cannot see how the model does: Prometheus answers only in part: `a store i
 Prometheus finds no router of support-assistant-16079bba
 Prometheus cannot read the router of support-assistant-16079bba
 the door answered 300 calls, and Prometheus has none of them from a router
+Prometheus does not keep `llm_d_epp_request_running`, and without it no class can be judged

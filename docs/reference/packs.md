@@ -116,7 +116,7 @@ The routers, from the first model on:
     { action: replace, source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name], regex: "(.+)-router", target_label: version }]
 ```
 
-The model servers, which say why a class waits. No judgment reads them, and what Tenir will decide from them, such as a larger cache, needs a day of them:
+The model servers. A class is judged by one of their numbers, how many answers had a single token. The others say why a class waits, and what Tenir will decide from them, such as a larger cache, needs a day of them:
 
 ```yaml
 - job_name: tenir-servers
@@ -139,7 +139,14 @@ The door, which counts the answers by their status. The router does not count an
 
 - **Its pods need the label `app.kubernetes.io/name: prometheus`,** and have to run in the namespace that the address in the charter names. No other pod is let in to the routers, the servers and the door's status.
 - **It needs the right** to list and watch the pods of those namespaces and of `tenir-models`.
-- **Keep the labels** `namespace`, `version` and `pod` that these jobs write, and the router's own `model_name`, `priority`, `streaming`, `error_code` and `le`.
+- **Keep these numbers.** A class is judged by them, and a rule of that Prometheus that drops one takes the verdict with it:
+  - of a router, `llm_d_epp_request_ttft_seconds_bucket`, `llm_d_epp_request_streaming_tpot_seconds_bucket`, `llm_d_epp_request_total`, `llm_d_epp_request_running` and `llm_d_epp_request_error_total`;
+  - of a server, `vllm:request_generation_tokens_bucket`;
+  - of the door, `envoy_vhost_route_upstream_rq_xx`, `envoy_http_downstream_rq_xx` and `envoy_cluster_upstream_cx_destroy_remote_with_active_rq`;
+  - and `up`, which Prometheus writes itself.
+
+  Tenir says which one is missing when it can tell. It cannot for `llm_d_epp_request_error_total` and `envoy_cluster_upstream_cx_destroy_remote_with_active_rq`: a router that refused nothing and a door that saw no answer cut do not show them either.
+- **Keep the labels** `namespace`, `version` and `pod` that these jobs write, the router's own `model_name`, `priority`, `streaming`, `error_code` and `le`, the server's `le`, and the door's `envoy_route`, `envoy_cluster_name`, `envoy_http_conn_manager_prefix` and `envoy_response_code_class`.
 - **It has to let the keeper in.** The keeper asks `/api/v1/query` at the address in the charter, from the pods with the label `app.kubernetes.io/name: tenir-keeper` in the keeper's namespace. A NetworkPolicy around that Prometheus has to name them. The keeper has no sign-in to give, and over HTTPS it trusts only the public authorities that its image has.
 - **Keep `follow_redirects: false`.** A model server that may reach nothing itself could otherwise send what it holds anywhere, through Prometheus.
 - **It stores every name a caller sends as `model`,** up to a thousand for each router. Tenir's own Prometheus drops the names that are not the model's.
@@ -150,12 +157,14 @@ Tenir's own Prometheus scrapes every 15 seconds and keeps this:
 | --- | --- | --- |
 | `tenir-routers`, the router of each version | how long a class waited for the first token, `llm_d_epp_request_ttft_seconds` | `model_name`, `priority` (the class), `streaming`, `le` |
 | | the time for each token after it, `llm_d_epp_request_streaming_tpot_seconds`, and the size of the requests, `llm_d_epp_request_size_bytes` | `model_name`, `priority`, `le` |
-| | the calls for which the router chose a pod, `llm_d_epp_request_total` | `model_name`, `priority` |
+| | the calls for which the router chose a pod, `llm_d_epp_request_total`, and those of them that still run, `llm_d_epp_request_running` | `model_name`, `priority` |
 | | the calls that the router itself answered with an error, `llm_d_epp_request_error_total` | `model_name`, `priority`, `error_code` |
 | | how much of a prompt the router expected in the cache, `llm_d_epp_prefix_indexer_hit_ratio`, as a sum and a count. Only a `cacheAware` router has it | `plugin_name`, `plugin_type` |
 | `tenir-servers`, the servers of each version | the lengths of prompts and answers, all classes together, `vllm:request_prompt_tokens` and `vllm:request_generation_tokens` | `le` |
 | | the requests that run and wait, how full the cache is, the requests put back, and how many tokens were looked up and found in the GPU's cache and, as `vllm:external_prefix_cache_…`, in the one beside it | |
 | `tenir-door`, the door | the answers of each model and of each version, by the hundreds of their status | `envoy_route` or `envoy_cluster_name`, `envoy_response_code_class` |
+| | the connections that a version's servers closed under a call, `envoy_cluster_upstream_cx_destroy_remote_with_active_rq` | `envoy_cluster_name` |
+| | all answers to callers, those of the door itself among them, `envoy_http_downstream_rq_xx` | `envoy_http_conn_manager_prefix`, `envoy_response_code_class` |
 
 Every series has `namespace` and `pod` too, and those of a router or a server have `version`.
 
@@ -168,13 +177,17 @@ Every series has `namespace` and `pod` too, and those of a router or a server ha
 
 #### How a class is judged
 
-A class is judged on the last hour, by its streamed calls, in the versions that serve. A call that is not streamed has its first token with its last, so it is only counted.
+A class is judged on the last hour, by its streamed calls, in the versions that serve. A call that is not streamed has its first token with its last, so it is only counted. Tenir calls a promise kept or missed only when nothing that it did not see could turn that. Otherwise the last verdict stands, and it says why.
 
-- **A share is exact only at an edge of the router's histogram.** For a target between two edges, such as 50 ms between 40 and 60, the promise is kept when enough calls are within the lower edge, and missed when too few are within the upper one. In between it is too close to tell, and the last verdict stands.
-- **Under 100 calls** say nothing of a class, and the last verdict stands.
-- **A failed call kept nothing,** however fast its error came. The router's times do not say which calls failed. It has no time for each token of them, and none of an answer of a single token either. How many of those there can be, the servers' lengths of answers and the door's statuses say, for all classes together. So Tenir knows the failed calls of a class from two sides, and gives a verdict only when both agree. A call that the router refuses because it has no pod or no room is one that failed. One that the server refuses for what the caller sent, HTTP 4xx, counts neither way.
-- **When Tenir cannot see, it says so,** with since when and why: Prometheus does not answer, it has read no router of a version for five minutes, or its answer makes no sense. That is no verdict, and never too little traffic.
-- **What is in no number:** a call that the door refuses before it asks the router. An answer that broke off or that the caller left has no time. Tenir counts it, and judges nothing by it.
+- **A share is exact only at an edge of the router's histogram.** For a target between two edges, such as 50 ms between 40 and 60, the promise is kept when enough calls are within the lower edge, and missed when too few are within the upper one. In between it is too close to tell.
+- **Under 100 calls** say nothing of a class.
+- **A failed call kept nothing,** however fast its error came. The router's times do not say which calls failed. It has no time for each token of them, and none of an answer of a single token either. How many of those there can be, the servers' lengths of answers and the door's statuses say, for all classes together. So Tenir knows the failed calls of a class from two sides, and gives a verdict only when both agree. When one pod of the door or of the servers was not read, or its process ended within the hour, nobody knows how many there can be, and only calls that need no such number count towards a verdict.
+- **A call that the router refuses** because it has no pod or no room is one that failed. The router does not say whether it was to be streamed. In a class that has calls which are not, the refused ones count only as calls that may have failed.
+- **A call that the server refuses for what the caller sent,** HTTP 4xx, counts neither way.
+- **A caller who leaves** counts neither way, whether the call still waited in the server's queue or its answer had begun. But a caller who gives up on a server that hangs looks the same as one who has read enough. So do answers that break off because a server dies: the door counts the connections that a server closed under a call, which is the most there can be of these. When the calls that ended so would turn "kept" into "missed" if the model was why, the promise is not called kept. Tenir says how many broke off or were left, and how many of them a server can have cut.
+- **A gap in the numbers** costs nothing while the same pods are there before and after it, since they count on. When a router came or went meanwhile, the door says how many calls nobody read. If those could turn the verdict, there is none, and Tenir says for which time.
+- **When Tenir cannot see, it says so,** with since when and why: Prometheus does not answer, it has read no router of a version for five minutes, it does not keep a number that is needed, or its answer makes no sense. That is no verdict, and never too little traffic.
+- **What the door refuses itself** is in no class's numbers, since no router hears of it: a token that it cannot check, or a door that is short of memory. Tenir knows how many calls that were for the whole door, all models together, with those that a router refused. A call that the door sends past a router which does not answer is in no class's numbers either.
 
 ### What a model is in the cluster
 

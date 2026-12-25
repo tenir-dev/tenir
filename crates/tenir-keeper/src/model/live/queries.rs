@@ -18,11 +18,27 @@ pub const EACH: &str = "llm_d_epp_request_streaming_tpot_seconds_bucket";
 /// The calls for which the router chose a pod. The answer comes after that, or
 /// never.
 pub const BEGUN: &str = "llm_d_epp_request_total";
+/// Those of them that the router still has: it takes one off when its answer
+/// ends, breaks off or is left.
+pub const IN_FLIGHT: &str = "llm_d_epp_request_running";
 /// The calls that the router itself answered, with an error. It counts no
 /// error of a server here.
 pub const REFUSED: &str = "llm_d_epp_request_error_total";
 /// The answers of the door by the way a call named its class, and their status.
 pub const ANSWERS: &str = "envoy_vhost_route_upstream_rq_xx";
+/// Every answer of a listener of the door's pods by its status, with those
+/// that the door gave itself and those by which a router refused a call. No
+/// route counts either.
+pub const ALL_ANSWERS: &str = "envoy_http_downstream_rq_xx";
+/// The connections to a version's pods that the pod closed under a call.
+///
+/// Envoy v1.38.9 adds one when a connection to a pod ends from the other side,
+/// a reset too, with an answer on it that is not whole. HTTP/1.1 has one
+/// call on a connection, so it is one for each answer that a server cut. It
+/// adds one as well for a call that it then sends to another pod, and none
+/// when it closes the connection itself, such as for a caller who left. So
+/// it is the most there can be, and no more is known from it.
+pub const CUT: &str = "envoy_cluster_upstream_cx_destroy_remote_with_active_rq";
 /// The servers' lengths of answers, all classes together.
 pub const LENGTHS: &str = "vllm:request_generation_tokens_bucket";
 
@@ -37,7 +53,7 @@ pub const LOOKED_UP_BESIDE: &str = "vllm:external_prefix_cache_queries_total";
 pub const FOUND_BESIDE: &str = "vllm:external_prefix_cache_hits_total";
 
 /// Those that go up and down. The rest are counters, which only start again.
-pub const LEVELS: &[&str] = &[WAITING, RUNNING, CACHE_USED];
+pub const LEVELS: &[&str] = &[WAITING, RUNNING, CACHE_USED, IN_FLIGHT];
 
 /// Whether Prometheus could read a pod. It writes one for every scrape.
 pub const UP: &str = "up";
@@ -57,6 +73,8 @@ pub const OF_A_PAGE: &[&str] = &[
     "envoy_route",
     "envoy_virtual_host",
     "envoy_response_code_class",
+    "envoy_cluster_name",
+    "envoy_http_conn_manager_prefix",
 ];
 
 /// What a label has to be.
@@ -140,7 +158,7 @@ fn whole_seconds(back: Duration) -> u64 {
 pub fn of_routers(namespace: &str, versions: &[&str], names: &[String], back: Duration) -> String {
     let names = std::iter::once(String::new()).chain(names.iter().cloned());
     samples(
-        &[UP, FIRST, EACH, BEGUN, REFUSED],
+        &[UP, FIRST, EACH, BEGUN, IN_FLIGHT, REFUSED],
         &[
             ("namespace", Is::OneOf(vec![namespace.to_owned()])),
             ("version", one_of(versions)),
@@ -161,6 +179,32 @@ pub fn of_the_door(model: &str, back: Duration) -> String {
             ("pod", Is::Like(format!("{}-.+", model_door::DEPLOYMENT))),
             // The empty one is for `up`.
             ("envoy_route", Is::Like(format!("|{}/.+", literal(model)))),
+        ],
+        whole_seconds(back),
+    )
+}
+
+/// What the door as a whole answered, all its models together, and how often a
+/// pod of `versions` closed a connection under a call.
+pub fn of_the_whole_door(team: &str, versions: &[&str], back: Duration) -> String {
+    let pods = versions
+        .iter()
+        .map(|version| model_door::pods_cluster_of(team, version));
+    samples(
+        &[UP, ANSWERS, ALL_ANSWERS, CUT],
+        &[
+            ("namespace", one_of(&[model_door::NAMESPACE])),
+            ("pod", Is::Like(format!("{}-.+", model_door::DEPLOYMENT))),
+            // Each of the three is empty for a series that has no such label.
+            (
+                "envoy_cluster_name",
+                Is::OneOf(std::iter::once(String::new()).chain(pods).collect()),
+            ),
+            (
+                "envoy_http_conn_manager_prefix",
+                one_of(&["", model_door::LISTENER]),
+            ),
+            ("envoy_response_code_class", one_of(&["", "2", "4", "5"])),
         ],
         whole_seconds(back),
     )
@@ -206,9 +250,32 @@ mod tests {
                 hour,
             ),
             of_the_door("support/assistant", hour),
+            of_the_whole_door("support", &one, hour),
             of_servers("tenir-models-support", &one, &[LENGTHS], hour),
         ];
         insta::assert_snapshot!(asked.join("\n"));
+    }
+
+    /// Who keeps a Prometheus of their own reads there what it has to keep.
+    #[test]
+    fn the_docs_name_every_number_that_a_judgment_needs() {
+        let docs = include_str!("../../../../../docs/reference/packs.md");
+        let kept = docs.split("- **Keep these numbers.**").nth(1).unwrap();
+        let kept = kept.split("- **Keep the labels**").next().unwrap();
+        for name in [
+            FIRST,
+            EACH,
+            BEGUN,
+            IN_FLIGHT,
+            REFUSED,
+            LENGTHS,
+            ANSWERS,
+            ALL_ANSWERS,
+            CUT,
+            UP,
+        ] {
+            assert!(kept.contains(&format!("`{name}`")), "{name}");
+        }
     }
 
     /// A name in a question is that name and nothing more, whatever is in it.
