@@ -1,0 +1,16 @@
+---
+source: crates/tenir-keeper/src/model/live/tests.rs
+expression: "all.join(\"\\n\")"
+---
+Tenir cannot see how the model does: Prometheus at it answers HTTP 401, and Tenir has no credential to give it.
+Tenir cannot see how the model does: Prometheus at it does not answer: HTTP 302.
+Tenir cannot see how the model does: Prometheus at it does not answer: HTTP 503.
+Tenir cannot see how the model does: Prometheus answers with an error: `query processing would load too many samples into memory`.
+Tenir cannot see how the model does: what Prometheus answers makes no sense: no answer of a Prometheus.
+Tenir cannot see how the model does: what Prometheus answers makes no sense: an answer without data.
+Tenir cannot see how the model does: what Prometheus answers makes no sense: no time to the question `time()`.
+Tenir cannot see how the model does: Prometheus answers only in part: `a store is away`.
+Prometheus finds no router of support-assistant-16079bba
+Prometheus cannot read the router of support-assistant-16079bba
+the door answered 300 calls, and Prometheus has none of them from a router
+Prometheus does not keep `llm_d_epp_request_running`, and without it no class can be judged

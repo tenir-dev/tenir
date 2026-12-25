@@ -1,0 +1,8 @@
+---
+source: crates/tenir-keeper/src/model/live/queries.rs
+expression: "asked.join(\"\\n\")"
+---
+{__name__=~"up|llm_d_epp_request_ttft_seconds_bucket|llm_d_epp_request_streaming_tpot_seconds_bucket|llm_d_epp_request_total|llm_d_epp_request_running|llm_d_epp_request_error_total",namespace="tenir-models-support",version="assistant-5e4673b0",pod=~"(?:assistant-5e4673b0-router)-.+",model_name=~"|support-assistant|publishers/tenir-models-support/models/support-assistant"}[3900s]
+{__name__=~"up|llm_d_epp_request_ttft_seconds_bucket|llm_d_epp_request_streaming_tpot_seconds_bucket|llm_d_epp_request_total|llm_d_epp_request_running|llm_d_epp_request_error_total",namespace="tenir-models-support",version=~"assistant-5e4673b0|assistant-9c925d64",pod=~"(?:assistant-5e4673b0-router|assistant-9c925d64-router)-.+",model_name=~"|support-assistant"}[3900s]
+{__name__=~"up|envoy_vhost_route_upstream_rq_xx|envoy_cluster_upstream_rq_xx|envoy_http_downstream_rq_xx|envoy_cluster_upstream_cx_destroy_remote_with_active_rq|envoy_http_ext_proc_failure_mode_allowed",namespace="tenir-models",pod=~"door-.+",envoy_cluster_name=~"|support/assistant-5e4673b0/pods",envoy_http_conn_manager_prefix=~"|door",envoy_response_code_class=~"|2|4|5"}[3900s]
+{__name__=~"up|vllm:request_generation_tokens_bucket|vllm:request_success_total",namespace="tenir-models-support",version="assistant-5e4673b0",pod!~"(?:assistant-5e4673b0-router)-.+",finished_reason=~"|error"}[3900s]

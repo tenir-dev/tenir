@@ -56,6 +56,8 @@ pub const HOST: &str = "door.tenir-models.svc";
 pub const AUDIENCE: &str = "https://door.tenir-models.svc";
 pub const ACCOUNT: &str = "door";
 pub const DEPLOYMENT: &str = "door";
+/// The callers' listener, and what Envoy's counters of it are named by.
+pub const LISTENER: &str = "door";
 /// The ConfigMap of the routes and the clusters, rendered under
 /// `models/door/`, and the two files in it.
 pub const ROUTES_CONFIG_MAP: &str = "door-routes";
@@ -458,7 +460,12 @@ pub fn objective_name(model: &PlacedModel, version: &ModelVersion, class: &str) 
 }
 
 fn pods_cluster_name(model: &PlacedModel, version: &ModelVersion) -> String {
-    format!("{}/{}/pods", model.team, version_name(model, version))
+    pods_cluster_of(model.team.as_str(), &version_name(model, version))
+}
+
+/// What the door calls the pods of the team's version called `version`.
+pub fn pods_cluster_of(team: &str, version: &str) -> String {
+    format!("{team}/{version}/pods")
 }
 
 fn router_cluster_name(model: &PlacedModel, version: &ModelVersion) -> String {
@@ -663,7 +670,7 @@ fn listener(issuer: &str) -> Value {
         door::router_filter(),
     ];
     json!({
-        "name": "door",
+        "name": LISTENER,
         "address": { "socket_address": { "address": "0.0.0.0", "port_value": 8443 } },
         // The listener that the pod's stop drains, and the only one.
         "traffic_direction": "INBOUND",
@@ -687,7 +694,7 @@ fn listener(issuer: &str) -> Value {
                     "@type": format!("{TYPE_URL}/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager"),
                     // The pod's stop reads this listener's count of requests
                     // in flight by this name.
-                    "stat_prefix": "door",
+                    "stat_prefix": LISTENER,
                     "codec_type": "AUTO",
                     "stream_idle_timeout": IDLE_ANSWER,
                     "request_headers_timeout": door::REQUEST_HEADERS_WITHIN,

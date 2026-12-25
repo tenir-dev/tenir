@@ -20,7 +20,8 @@
 //! is not ready, `server` says what that waits for, in the words of
 //! `last_words` once it ended, and `stopped` takes one down that does not
 //! come up and asks its team. [`proof`] is what says
-//! whether a version keeps the model's promises.
+//! whether a version keeps the model's promises, and [`live`] what says
+//! whether its callers get them.
 
 pub mod blanks;
 mod cache;
@@ -36,6 +37,7 @@ mod in_memory;
 pub mod inspect;
 mod known;
 mod last_words;
+pub mod live;
 pub mod on_cluster;
 pub mod place;
 pub mod proof;
