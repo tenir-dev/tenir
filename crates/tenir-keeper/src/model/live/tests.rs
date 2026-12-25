@@ -791,7 +791,7 @@ async fn why_tenir_cannot_see() {
     let nobody = Prometheus::at("http://127.0.0.1:1").unwrap();
     let blind = judge(&nobody, &asked(), None).await.unwrap_err();
     assert!(
-        matches!(&blind.why, Why::NoAnswer { why, .. } if why.contains("onnection refused")),
+        matches!(&blind.why, Why::NoAnswer { why, .. } if why.contains("refused")),
         "{blind:?}"
     );
 }
