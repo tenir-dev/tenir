@@ -744,7 +744,7 @@ mod tests {
         );
         // A model has none.
         let model = json!({ "workload": body["workload"], "model": true });
-        let out = workload(&model, &Value::Null).unwrap();
+        let out = workload(&model, &Value::Null, "").unwrap();
         assert!(!out.contains("run"), "{out}");
     }
 
