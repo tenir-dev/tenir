@@ -395,6 +395,12 @@ const SCALER: Part = Part {
     name: "keda-operator",
     labels: &[(CHART_NAME, "keda-operator")],
 };
+/// KEDA's metrics server, which answers for the cluster's external metrics.
+const SCALER_ANSWERS: Part = Part {
+    image: "keda-metrics-apiserver",
+    name: "keda-metrics-apiserver",
+    labels: &[(CHART_NAME, "keda-operator-metrics-apiserver")],
+};
 
 /// Who answers for the cluster's external metrics.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -413,7 +419,8 @@ struct Read {
     /// The versions that each API group serves.
     groups: BTreeMap<String, Vec<String>>,
     webhooks: Vec<Webhooks>,
-    /// What each Service that a webhook calls selects its pods by.
+    /// What each Service that a webhook calls, or that answers for the external
+    /// metrics, selects its pods by.
     services: BTreeMap<At, BTreeMap<String, String>>,
     deployments: Vec<Runs>,
     /// Whether KServe's preset is there, by namespace, where it could be
@@ -426,11 +433,28 @@ struct Read {
     others: Served,
     /// The holder of [`EXTERNAL_METRICS`].
     external: Option<Answers>,
+    /// KEDA's ScaledObjects.
+    scaled: Served,
 }
 
 impl Read {
     fn there(&self, name: &str) -> bool {
         self.kinds.contains(name)
+    }
+
+    fn keda_kinds(&self) -> bool {
+        KEDA_KINDS.iter().any(|kind| self.there(kind))
+    }
+
+    /// The Service that answers for the external metrics, where the cluster has
+    /// KEDA's kinds, so that it may be a KEDA's.
+    fn answers_for_keda(&self) -> impl Iterator<Item = &At> {
+        self.external
+            .iter()
+            .map(|answers| &answers.service)
+            .filter(|(namespace, name)| {
+                self.keda_kinds() && !namespace.is_empty() && !name.is_empty()
+            })
     }
 
     fn serves(&self, group: &str, version: &str) -> bool {
@@ -661,7 +685,7 @@ impl Read {
         }
         let Some(first) = running.first() else {
             return match &self.external {
-                None => There::Nothing,
+                None => self.keda_away(),
                 Some(Answers { service, .. }) => There::Unusable(format!(
                     "the Service {}/{} answers for the cluster's external metrics (APIService {EXTERNAL_METRICS}), which KEDA needs to scale a model. {ONE}, so Tenir installs no KEDA beside it. Have the autoscalers that use it go by something else and delete that APIService, and Tenir installs KEDA. Or install a KEDA for them all, and Tenir uses that one",
                     service.0, service.1
@@ -686,20 +710,31 @@ impl Read {
                 "{which}, and it does not serve ScaledObject in keda.sh/v1alpha1, which scales a model. Apply its kinds. Tenir then uses it"
             ));
         }
-        match &self.external {
-            Some(Answers { service, .. }) if &service.0 == namespace => {}
-            Some(Answers { service, .. }) => {
-                return There::Unusable(format!(
+        let Some(Answers { service, .. }) = &self.external else {
+            return There::Unusable(format!(
+                "{which}, without its metrics server: nothing answers for the cluster's external metrics (APIService {EXTERNAL_METRICS}), so it scales nothing. Install that part of it. Tenir then uses it"
+            ));
+        };
+        // An adapter of someone else's may be in KEDA's own namespace, so what
+        // counts is what runs behind the Service.
+        let behind: Vec<&Runs> = self
+            .deployments
+            .iter()
+            .filter(|d| self.answers(d, &BTreeSet::from([service])))
+            .collect();
+        let Some(answering) = behind.iter().find(|d| d.is(&SCALER_ANSWERS)) else {
+            return There::Unusable(if behind.is_empty() && &service.0 == namespace {
+                format!(
+                    "{which}, and no Deployment is behind the Service {}/{}, which has to answer for the cluster's external metrics (APIService {EXTERNAL_METRICS}), so it scales nothing. Start its metrics server. Tenir then uses it",
+                    service.0, service.1
+                )
+            } else {
+                format!(
                     "{which}, and the Service {}/{} answers for the cluster's external metrics (APIService {EXTERNAL_METRICS}) in its place, so it scales nothing. {ONE}. Give that APIService back to KEDA. Tenir then uses it",
                     service.0, service.1
-                ));
-            }
-            None => {
-                return There::Unusable(format!(
-                    "{which}, without its metrics server: nothing answers for the cluster's external metrics (APIService {EXTERNAL_METRICS}), so it scales nothing. Install that part of it. Tenir then uses it"
-                ));
-            }
-        }
+                )
+            });
+        };
         if !first.watches.is_empty()
             && !first
                 .watches
@@ -711,7 +746,7 @@ impl Read {
                 first.watches.join(", ")
             ));
         }
-        if let Some(why) = down(&[first]) {
+        if let Some(why) = down(&[first, answering]) {
             return There::Unusable(format!(
                 "{which}, which Tenir would use, and {why}. Repair it: Tenir goes on once it runs"
             ));
@@ -719,6 +754,24 @@ impl Read {
         There::Usable {
             version,
             namespace: namespace.clone(),
+        }
+    }
+
+    /// No KEDA runs. Where others have ScaledObjects, one is only away, and
+    /// Tenir's would take its place.
+    fn keda_away(&self) -> There {
+        match &self.scaled {
+            Served::Read(names) => names
+                .iter()
+                .find(|name| !name.starts_with(MODELS_NAMESPACES))
+                .map_or(There::Nothing, |name| {
+                    There::Unusable(format!(
+                        "the cluster has ScaledObjects that are not of Tenir's models, such as {name}, and no KEDA runs that scales them, so start that KEDA again, which Tenir then uses, or delete them, and Tenir installs its own"
+                    ))
+                }),
+            Served::Unread(why) => There::Unusable(format!(
+                "the cluster has the kinds of a KEDA, and whether one is only away could not be read from its ScaledObjects ({why}), so Tenir installs none"
+            )),
         }
     }
 
@@ -894,16 +947,20 @@ pub async fn read(reader: &Reader, asked: &Asked) -> Result<Seen, String> {
             each.map(|w| (&w.name, &w.client_config)),
         ));
     }
-    let called: BTreeSet<At> = [CERT_MANAGER_WEBHOOK, KSERVE_WEBHOOK]
+    found.external = external(reader)
+        .await
+        .map_err(failed("who answers for its external metrics"))?;
+    let mut called: BTreeSet<At> = [CERT_MANAGER_WEBHOOK, KSERVE_WEBHOOK]
         .iter()
         .flat_map(|part| found.called(part))
         .cloned()
         .collect();
+    called.extend(found.answers_for_keda().cloned());
     for at in called {
         let selector = reader
             .get_in::<Service>(&at.0, &at.1)
             .await
-            .map_err(failed("the Services that its webhooks call"))?
+            .map_err(failed("the Services that answer its API server"))?
             .and_then(|service| service.spec?.selector);
         if let Some(selector) = selector {
             found.services.insert(at, selector);
@@ -915,9 +972,6 @@ pub async fn read(reader: &Reader, asked: &Asked) -> Result<Seen, String> {
     of_kserve(reader, &mut found)
         .await
         .map_err(failed("KServe's settings"))?;
-    found.external = external(reader)
-        .await
-        .map_err(failed("who answers for its external metrics"))?;
     let default_storage_class = reader
         .list::<StorageClass>(&all)
         .await
@@ -965,11 +1019,9 @@ pub async fn read(reader: &Reader, asked: &Asked) -> Result<Seen, String> {
     if found.there(SERVICES_KIND) {
         found.others = served(reader, KSERVE_GROUP, "v1beta1", "InferenceService").await;
     }
-    let scaled = if found.there(SCALED_KIND) {
-        served(reader, "keda.sh", "v1alpha1", "ScaledObject").await
-    } else {
-        Served::default()
-    };
+    if found.there(SCALED_KIND) {
+        found.scaled = served(reader, "keda.sh", "v1alpha1", "ScaledObject").await;
+    }
     Ok(Seen {
         cert_manager: found.manager(),
         kserve: found.kserve(&asked.kserve),
@@ -980,7 +1032,7 @@ pub async fn read(reader: &Reader, asked: &Asked) -> Result<Seen, String> {
         unpinned: Vec::new(),
         namespaces,
         served: found.models,
-        scaled,
+        scaled: found.scaled,
     })
 }
 
@@ -1008,12 +1060,14 @@ async fn external(reader: &Reader) -> Result<Option<Answers>, Error> {
 
 /// The Deployments to look for a cert-manager, a KServe and a KEDA among: those
 /// of the namespaces the webhooks of the first two call, and every one where the
-/// kinds of either are there and no webhook says where it runs, or where KEDA's
-/// are. KEDA's own webhooks are left out of an install too often to go by.
+/// kinds of either are there and no webhook says where it runs. Where KEDA's
+/// kinds are there, those of the namespace whose Service answers for the external
+/// metrics, and in every namespace only those that its name or its chart's label
+/// finds. KEDA's own webhooks are left out of an install too often to go by.
 async fn deployments(reader: &Reader, found: &Read) -> Result<Vec<Runs>, Error> {
     let all = ListParams::default();
     let mut namespaces = BTreeSet::new();
-    let mut everywhere = KEDA_KINDS.iter().any(|kind| found.there(kind));
+    let mut everywhere = false;
     for (webhook, kinds) in [
         (CERT_MANAGER_WEBHOOK, &CERT_MANAGER_KINDS[..]),
         (KSERVE_WEBHOOK, &KSERVE_KINDS[..]),
@@ -1030,11 +1084,35 @@ async fn deployments(reader: &Reader, found: &Read) -> Result<Vec<Runs>, Error> 
     if everywhere {
         listed.extend(reader.list::<Deployment>(&all).await?.items);
     } else {
+        namespaces.extend(found.answers_for_keda().map(|at| at.0.clone()));
         for namespace in &namespaces {
             listed.extend(reader.list_in::<Deployment>(namespace, &all).await?.items);
         }
+        if found.keda_kinds() {
+            let name = format!("metadata.name={}", SCALER.name);
+            listed.extend(
+                reader
+                    .list::<Deployment>(&all.clone().fields(&name))
+                    .await?
+                    .items,
+            );
+            for (key, value) in SCALER.labels {
+                let label = format!("{key}={value}");
+                listed.extend(
+                    reader
+                        .list::<Deployment>(&all.clone().labels(&label))
+                        .await?
+                        .items,
+                );
+            }
+        }
     }
-    Ok(listed.iter().map(runs).collect())
+    let mut seen = BTreeSet::new();
+    Ok(listed
+        .iter()
+        .map(runs)
+        .filter(|d| seen.insert(d.at()))
+        .collect())
 }
 
 /// What a KServe is set to. The keeper gets the right to read the preset
@@ -1512,16 +1590,31 @@ mod tests {
         Read {
             kinds: KEDA_KINDS.map(str::to_owned).into(),
             groups: BTreeMap::from([("keda.sh".to_owned(), vec!["v1alpha1".to_owned()])]),
-            deployments: vec![deployment(
-                "scaling",
-                "keda-operator",
-                &format!("ghcr.io/kedacore/keda:{version}"),
-                1,
-            )],
+            deployments: vec![
+                deployment(
+                    "scaling",
+                    "keda-operator",
+                    &format!("ghcr.io/kedacore/keda:{version}"),
+                    1,
+                ),
+                Runs {
+                    pods: labelled(&[("app", "keda-operator-metrics-apiserver")]),
+                    ..deployment(
+                        "scaling",
+                        "keda-operator-metrics-apiserver",
+                        &format!("ghcr.io/kedacore/keda-metrics-apiserver:{version}"),
+                        1,
+                    )
+                },
+            ],
             external: Some(Answers {
                 tenirs: false,
                 service: ("scaling".into(), "keda-operator-metrics-apiserver".into()),
             }),
+            services: BTreeMap::from([(
+                ("scaling".into(), "keda-operator-metrics-apiserver".into()),
+                labelled(&[("app", "keda-operator-metrics-apiserver")]),
+            )]),
             ..Read::default()
         }
     }
@@ -1553,6 +1646,17 @@ mod tests {
         read.deployments.clear();
         read.external = None;
         assert_eq!(read.keda(), There::Nothing);
+        read.scaled = Served::Read(vec!["tenir-models-support/chat".into()]);
+        assert_eq!(read.keda(), There::Nothing);
+        // What others have scaled waits for a KEDA that is away.
+        read.scaled = Served::Read(vec!["shop/cart".into(), "tenir-models-support/chat".into()]);
+        let why = unusable(read.keda());
+        assert!(
+            why.contains("such as shop/cart, and no KEDA runs that scales them"),
+            "{why}"
+        );
+        read.scaled = Served::Unread("refused".into());
+        assert!(unusable(read.keda()).contains("could not be read"));
     }
 
     #[test]
@@ -1582,6 +1686,27 @@ mod tests {
         );
         read.external = None;
         assert!(unusable(read.keda()).contains("without its metrics server"));
+        // The adapter in KEDA's own namespace, beside its operator.
+        let mut read = keda("2.17.2");
+        let at = ("scaling".to_owned(), "prometheus-adapter".to_owned());
+        read.external.as_mut().unwrap().service = at.clone();
+        let why = unusable(read.keda());
+        assert!(
+            why.contains("no Deployment is behind the Service scaling/prometheus-adapter"),
+            "{why}"
+        );
+        let pods = labelled(&[("app", "prometheus-adapter")]);
+        read.services.insert(at, pods.clone());
+        read.deployments.push(Runs {
+            pods,
+            ..deployment("scaling", "prometheus-adapter", "example.com/adapter:v1", 1)
+        });
+        let why = unusable(read.keda());
+        assert!(
+            why.contains("the Service scaling/prometheus-adapter answers")
+                && why.contains("in its place, so it scales nothing"),
+            "{why}"
+        );
     }
 
     #[test]
@@ -1604,8 +1729,12 @@ mod tests {
             with(|r| r.deployments[0].watches = vec!["tenir-models-support".into()]),
             There::Usable { .. }
         ));
-        let why = unusable(with(|r| r.deployments[0].ready = 0));
-        assert!(why.contains("has 0 of 1 pods ready"), "{why}");
+        for part in 0..2 {
+            let mut read = keda("2.17.2");
+            read.deployments[part].ready = 0;
+            let why = unusable(read.keda());
+            assert!(why.contains("has 0 of 1 pods ready"), "{why}");
+        }
         // Tenir's own, whole or while it leaves.
         assert_eq!(
             with(|r| r.deployments[0].object.tenirs = true),

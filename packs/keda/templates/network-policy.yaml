@@ -34,4 +34,4 @@ spec:
     # The API server, which no policy can name, since it is no pod. The metrics
     # server asks it who calls, and answers only those that may.
     - ports:
-        - { protocol: TCP, port: 6443 }
+        - { protocol: TCP, port: 10250 }

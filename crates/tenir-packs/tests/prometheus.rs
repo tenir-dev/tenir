@@ -725,7 +725,10 @@ fn what_scales_the_models_reaches_it_once_it_is_there() {
     };
     let own = rendered(&format!("{}{}", door(), keda("")), MODELS);
     assert_eq!(let_in(&own), [operator("keda")]);
-    let coming = keda(", change: { phase: install, step: keda, entry: install-keda-v2-20-2 }");
+    let coming = keda(&format!(
+        ", change: {{ phase: install, step: keda, entry: install-keda-{} }}",
+        version("keda").replace('.', "-")
+    ));
     let coming = rendered(&format!("{}{coming}", door()), MODELS);
     assert_eq!(let_in(&coming), Vec::<Value>::new());
 

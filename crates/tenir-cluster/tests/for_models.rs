@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use tenir_cluster::Reader;
 use tenir_cluster::for_models::{Asked, Seen, Served, There, read};
 use tenir_cluster::gitops::AppRef;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn reader(server: &MockServer) -> (Reader, TempDir) {
@@ -366,8 +366,9 @@ async fn with_theirs(preset: Option<u16>, settings: Option<u16>) -> MockServer {
     server
 }
 
-/// A KEDA is found by its kinds and its Deployment in any namespace, and by who
-/// answers for the external metrics. What it scales is read by name.
+/// A KEDA is found by who answers for the external metrics, and by its
+/// Deployment's name or label in any namespace: no other Deployment of the
+/// cluster is read for it. What it scales is read by name.
 #[tokio::test]
 async fn someone_else_s_keda_is_found_with_what_it_scales() {
     let server = cluster(
@@ -377,18 +378,43 @@ async fn someone_else_s_keda_is_found_with_what_it_scales() {
         Vec::new(),
     )
     .await;
+    let operator = deployment("keda-operator", "scaling", "ghcr.io/kedacore/keda:2.17.2");
+    let answers = deployment(
+        "keda-metrics-apiserver",
+        "scaling",
+        "ghcr.io/kedacore/keda-metrics-apiserver:2.17.2",
+    );
+    for (key, value) in [
+        ("fieldSelector", "metadata.name=keda-operator"),
+        ("labelSelector", "app.kubernetes.io/name=keda-operator"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/apis/apps/v1/deployments"))
+            .and(query_param(key, value))
+            .respond_with(ResponseTemplate::new(200).set_body_json(list(
+                "Deployment",
+                "apps/v1",
+                vec![operator.clone()],
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
     serve(
         &server,
-        "/apis/apps/v1/deployments",
-        list(
-            "Deployment",
-            "apps/v1",
-            vec![deployment(
-                "keda-operator",
-                "scaling",
-                "ghcr.io/kedacore/keda:2.17.2",
-            )],
-        ),
+        "/apis/apps/v1/namespaces/scaling/deployments",
+        list("Deployment", "apps/v1", vec![operator, answers]),
+    )
+    .await;
+    serve(
+        &server,
+        "/api/v1/namespaces/scaling/services/keda-metrics-apiserver",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "keda-metrics-apiserver", "namespace": "scaling" },
+            "spec": { "selector": { "app": "keda-metrics-apiserver" } },
+        }),
     )
     .await;
     serve(

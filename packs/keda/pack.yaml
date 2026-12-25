@@ -146,8 +146,16 @@ patches:
         value: { name: KEDA_RESTRICT_SECRET_ACCESS, value: "true" }
       # It would look for the webhooks' configuration to write its authority there.
       - { op: add, path: /spec/template/spec/containers/0/args/-, value: "--enable-webhook-patching=false" }
+  # The API server calls the metrics server at its pod. Google Cloud lets its
+  # control planes open connections to pods on ports 443 and 10250 alone, and not
+  # on upstream's 6443. A port below 1024 may take a capability; this one takes
+  # none, and cert-manager's webhook listens on it for the same reason.
   - target: Deployment/keda-metrics-apiserver
     patch:
+      - { op: replace, path: /spec/template/spec/containers/0/args/0, value: "--secure-port=10250" }
+      - { op: replace, path: /spec/template/spec/containers/0/ports/0/containerPort, value: 10250 }
+      - { op: replace, path: /spec/template/spec/containers/0/livenessProbe/httpGet/port, value: 10250 }
+      - { op: replace, path: /spec/template/spec/containers/0/readinessProbe/httpGet/port, value: 10250 }
       - op: replace
         path: /spec/template/spec/containers/0/env/0
         value: { name: WATCH_NAMESPACE, value: "{{ models.namespaces | join(',') or 'keda' }}" }
@@ -156,6 +164,9 @@ patches:
         value: { name: KEDA_RESTRICT_SECRET_ACCESS, value: "true" }
       # Its default ends in cluster.local, which not every cluster is called.
       - { op: add, path: /spec/template/spec/containers/0/args/-, value: "--metrics-service-address=keda-operator.keda.svc:9666" }
+  - target: Service/keda-metrics-apiserver
+    patch:
+      - { op: replace, path: /spec/ports/0/targetPort, value: 10250 }
 checks:
   - id: kinds
     check:
@@ -169,7 +180,11 @@ checks:
   - id: operator
     check:
       ready: { kind: Deployment, namespace: keda, name: keda-operator }
-  # It is ready once the API server's calls for metrics can be answered.
+  # Ready, it listens. That the API server reaches it is judged by Argo CD, for
+  # which an APIService is healthy once it is Available: until then no step of this
+  # pack is applied and healthy. That the operator answers it, nothing says before
+  # a model is scaled: it connects in the background, and each call for a number
+  # waits for that.
   - id: metrics-server
     check:
       ready: { kind: Deployment, namespace: keda, name: keda-metrics-apiserver }

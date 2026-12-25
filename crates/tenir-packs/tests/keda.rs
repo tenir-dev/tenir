@@ -341,7 +341,23 @@ fn the_api_server_reaches_the_one_and_that_one_the_other() {
         api["spec"]["service"],
         json!({ "name": "keda-metrics-apiserver", "namespace": "keda" })
     );
-    let args = container(&tree, "keda-metrics-apiserver")["args"].clone();
+    // One port, wherever it is said, that a cloud's control plane may call.
+    let service = object(&tree, "Service", "keda-metrics-apiserver");
+    assert_eq!(service["spec"]["ports"][0]["port"], 443);
+    assert_eq!(service["spec"]["ports"][0]["targetPort"], 10250);
+    let server = container(&tree, "keda-metrics-apiserver");
+    assert_eq!(server["ports"][0]["containerPort"], 10250);
+    for probe in ["livenessProbe", "readinessProbe"] {
+        assert_eq!(server[probe]["httpGet"]["port"], 10250, "{probe}");
+    }
+    assert!(!server.to_string().contains("6443"), "{server:#}");
+    let args = server["args"].clone();
+    assert!(
+        args.as_array()
+            .unwrap()
+            .contains(&json!("--secure-port=10250")),
+        "{args}"
+    );
     assert!(
         args.as_array().unwrap().contains(&json!(
             "--metrics-service-address=keda-operator.keda.svc:9666"
@@ -366,7 +382,7 @@ fn the_api_server_reaches_the_one_and_that_one_the_other() {
                 "ports": [{ "protocol": "TCP", "port": 9666 }],
             }])
         } else {
-            json!([{ "ports": [{ "protocol": "TCP", "port": 6443 }] }])
+            json!([{ "ports": [{ "protocol": "TCP", "port": 10250 }] }])
         };
         assert_eq!(policy["spec"]["ingress"], expected, "{program}");
     }
