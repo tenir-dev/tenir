@@ -309,7 +309,6 @@ impl On {
                 None => whose.may_be_another_s(&place.record),
                 Some(_) => None,
             };
-            let e = anyhow::Error::from(e);
             match hint {
                 Some(hint) => e.context(hint),
                 None => e,
