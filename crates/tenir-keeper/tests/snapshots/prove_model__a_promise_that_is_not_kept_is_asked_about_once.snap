@@ -3,7 +3,7 @@ source: crates/tenir-keeper/tests/prove_model.rs
 expression: "said.collect::<Vec<_>>().join(\"\\n\\n\")"
 ---
 # one hour
-Unmet: it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and chat does not get what it is promised. From <time> to <time> UTC, 90% of its 57600 calls got the first token within 1s, and 99% is promised. That has been so since <time> UTC. batch is promised nothing, and 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each. Nobody has to do anything yet. Tenir asks growth what to do about it once that is so for two full hours in a row
+Unmet: serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat has missed its promise since <time> UTC: too few of its calls got the first token in time; Tenir asks growth what to do once a promise is missed for two full hours in a row
   chat: 90% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
   batch: 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each; nothing is promised (<time> to <time> UTC)
   chat, before: 90% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
@@ -12,7 +12,7 @@ Unmet: it serves its callers on lab, at `https://door.tenir-models.svc/growth/an
   proof: growth/answers@<version> keeps what growth/answers promises to the class chat, alone at its lowest load and while all classes are sent
 
 # two hours
-Unmet: it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and chat does not get what it is promised. From <time> to <time> UTC, 90% of its 57600 calls got the first token within 1s, and 99% is promised. That has been so since <time> UTC. batch is promised nothing, and 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each. Tenir asks its team what to do about it in #2
+Unmet: serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat has missed its promise since <time> UTC: too few of its calls got the first token in time. Tenir asks its team what to do about it in #2
   chat: 90% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
   batch: 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each; nothing is promised (<time> to <time> UTC)
   chat, before: 90% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
@@ -21,14 +21,14 @@ Unmet: it serves its callers on lab, at `https://door.tenir-models.svc/growth/an
   proof: growth/answers@<version> keeps what growth/answers promises to the class chat, alone at its lowest load and while all classes are sent
 
 # what is asked
-answers serves its callers, and has not kept what it promises them for two full hours in a row. chat is promised 99%. From <time> to <time> UTC, 90% of its 57600 calls got the first token within 1s. From <time> to <time> UTC, 90% of its 57600 calls got the first token within 1s. What should be done about it?
+answers serves its callers, and did not keep what it promises them in the last two full hours that could be judged. chat is promised 99%. From <time> to <time> UTC, 90% of its 57600 calls got the first token within 1s. From <time> to <time> UTC, 90% of its 57600 calls got the first token within 1s. What should be done about it?
 promise: Promise its callers less. Tenir cannot change the promise of a model that serves yet. So growth declares it again under another name, with a promise that these numbers bear, and its callers move there. That one holds 1 `nvidia-h100-80gb` beside this one until growth retires this one.
 gpus: Give it more GPUs. Ops give growth more of them in `charter/lab.yaml`. Tenir cannot add them to a model that serves yet. So growth declares it again under another name, on larger GPUs or for a part of its callers.
 leave: Leave it as it is. Its callers go on getting less than they are promised. Tenir asks again in 30 days if it is still so.
 answers serves on as it is.
 
 # the question is open
-Unmet: it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and chat does not get what it is promised. From <time> to <time> UTC, 90% of its 57600 calls got the first token within 1s, and 99% is promised. That has been so since <time> UTC. batch is promised nothing, and 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each. growth says what to do about its promise with `tenir decide promise-growth-answers-<version>-1 <option>`, which is `promise`, `gpus` or `leave`. Until then it serves on as it is
+Unmet: serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat has missed its promise since <time> UTC: too few of its calls got the first token in time. growth says what to do with `tenir decide promise-growth-answers-<version>-1 <option>`: `promise`, `gpus` or `leave`
   chat: 90% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
   batch: 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each; nothing is promised (<time> to <time> UTC)
   chat, before: 90% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
@@ -37,10 +37,10 @@ Unmet: it serves its callers on lab, at `https://door.tenir-models.svc/growth/an
   proof: growth/answers@<version> keeps what growth/answers promises to the class chat, alone at its lowest load and while all classes are sent
 
 # the keeper starts again
-Unmet: it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. By its proof, growth/answers@<version> keeps what growth/answers promises to the class chat, alone at its lowest load and while all classes are sent. growth says what to do about its promise with `tenir decide promise-growth-answers-<version>-1 <option>`, which is `promise`, `gpus` or `leave`. Until then it serves on as it is
+Unmet: serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. growth says what to do with `tenir decide promise-growth-answers-<version>-1 <option>`: `promise`, `gpus` or `leave`
 
 # one hour is kept again
-Unmet: it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`. From <time> to <time> UTC, chat got what it is promised. batch is promised nothing, and 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each. growth says what to do about its promise with `tenir decide promise-growth-answers-<version>-1 <option>`, which is `promise`, `gpus` or `leave`. Until then it serves on as it is. Tenir takes its question back once the promise is kept for two full hours in a row
+Unmet: serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat got what it is promised in the hour until <time> UTC. Tenir takes its question back once two full hours in a row kept the promise, and until then growth says what to do with `tenir decide promise-growth-answers-<version>-1 <option>`: `promise`, `gpus` or `leave`
   chat: 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
   batch: 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each; nothing is promised (<time> to <time> UTC)
   chat, before: 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
@@ -49,13 +49,13 @@ Unmet: it serves its callers on lab, at `https://door.tenir-models.svc/growth/an
   proof: growth/answers@<version> keeps what growth/answers promises to the class chat, alone at its lowest load and while all classes are sent
 
 # two hours are kept again
-it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`. From <time> to <time> UTC, chat got what it is promised. batch is promised nothing, and 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each. Tenir takes its question back in #3
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat got what it is promised in the hour until <time> UTC. Tenir takes its question back in #3
 
 # why it is withdrawn
 Its callers got what they are promised for two full hours in a row: chat from <time> to <time> UTC: 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each. chat from <time> to <time> UTC: 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each.
 
 # it is left as it is
-Unmet: it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and chat does not get what it is promised. From <time> to <time> UTC, 90% of its 57600 calls got the first token within 1s, and 99% is promised. That has been so since <time> UTC. batch is promised nothing, and 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each. growth decided on <today> to leave it as it is. Tenir asks again if it is still so on <then>
+Unmet: serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat has missed its promise since <time> UTC: too few of its calls got the first token in time; growth left it so on <today>, and Tenir asks again from <then> on
   chat: 90% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
   batch: 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each; nothing is promised (<time> to <time> UTC)
   chat, before: 90% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)

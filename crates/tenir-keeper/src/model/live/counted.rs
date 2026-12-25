@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use super::prometheus::{Sample, Series};
 use super::queries::{LEVELS, OF_A_PAGE, UP};
-use super::{BLIND_AFTER, Why};
+use super::{BLIND_AFTER, Stood, Why};
 
 /// What one pod says of itself, as one reader of it stored it.
 ///
@@ -159,6 +159,43 @@ impl Page {
         again
             .chain((gone && to + 1 == self.reads.len()).then_some(to))
             .filter(move |end| from.is_none_or(|from| from <= *end) && *end <= to)
+    }
+
+    /// Whether it was one and the same process from `from` to `to`, or nothing
+    /// for one that was over before.
+    ///
+    /// A server that is only slow to answer Prometheus goes on counting from
+    /// where it was, so a read that failed says nothing against it. Where it had
+    /// counted nothing yet, nobody can tell it from a new one.
+    pub fn stood(&self, from: i64, to: i64, looks: &Looks) -> Option<Stood> {
+        let gone = looks.gone_by(self);
+        if gone.is_some_and(|by| by <= from) {
+            return None;
+        }
+        let within = |read: &usize| self.reads[*read] > from && self.reads[read - 1] < to;
+        if gone.is_some() || self.born || self.again.iter().any(within) {
+            return Some(Stood::No);
+        }
+        // So long is no single look that failed.
+        let long = 3 * looks.every(self);
+        let near = |read: Option<&i64>, at: i64| read.is_some_and(|read| (read - at).abs() <= long);
+        let began = self.last(from).is_some() || near(self.reads.first(), from);
+        let same = |read: usize| {
+            self.reads[read] - self.reads[read - 1] <= long || self.had_counted(read - 1)
+        };
+        let all = (1..self.reads.len()).filter(within).all(same);
+        Some(if began && near(self.reads.last(), to) && all {
+            Stood::Yes
+        } else {
+            Stood::Unknown
+        })
+    }
+
+    /// Whether a counter of it was above zero at a read.
+    fn had_counted(&self, read: usize) -> bool {
+        let counters = self.series.iter().zip(&self.levels);
+        let mut counters = counters.filter(|(series, _)| !LEVELS.contains(&series.name()));
+        counters.any(|(_, level)| level.get(read).is_some_and(|level| *level > 0))
     }
 
     /// The times between `from` and `to` in which it counted something that

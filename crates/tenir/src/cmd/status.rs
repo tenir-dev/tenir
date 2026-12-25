@@ -515,8 +515,13 @@ pub fn workload(body: &Value, platform: &Value) -> anyhow::Result<String> {
             .collect();
         table(&mut out, &rows);
     }
-    out.push_str("\nRecent runs\n");
+    // A model serves, and never runs.
+    let is_model = body["model"] == true;
+    if !is_model {
+        out.push_str("\nRecent runs\n");
+    }
     match (body.get("runs"), body["runsError"].as_str()) {
+        _ if is_model => {}
         (_, Some(why)) => {
             let _ = writeln!(out, "  The keeper could not list them: {why}");
         }
@@ -756,6 +761,10 @@ mod tests {
                 .unwrap()
                 .contains("  It has not run yet.\n")
         );
+        // A model has none.
+        let model = json!({ "workload": body["workload"], "model": true });
+        let out = workload(&model, &Value::Null).unwrap();
+        assert!(!out.contains("run"), "{out}");
     }
 
     /// A change a person closed is named, with the way back, on the first

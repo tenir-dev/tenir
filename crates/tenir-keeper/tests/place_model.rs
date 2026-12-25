@@ -1266,12 +1266,16 @@ async fn a_team_s_models_are_fetched_one_after_the_other() {
         &text(SECOND, model("drafts")),
     );
     let world = World::of(&ready(&both));
-    world.goes_on(10).await;
+    // One without a pod gives up its place after some minutes.
+    while world.on.jobs().is_empty() {
+        world.goes_on(1).await;
+    }
+    world.on.runs(FETCH, "node-a", "");
+    world.goes_on(6).await;
     assert_eq!(world.on.jobs().len(), 1, "{:?}", world.on.jobs());
     let (_, waits) = world.tick("drafts").await;
     insta::assert_snapshot!(waits, @"placed on lab: its files are fetched after those of growth/answers: Tenir fetches one model of a team at a time");
     // The first one's pod still runs once its Job failed: it counts.
-    world.on.runs(FETCH, "node-a", "");
     world.on.over(FETCH, "DeadlineExceeded", 60);
     world.tick("answers").await;
     assert_eq!(world.on.jobs().len(), 1);

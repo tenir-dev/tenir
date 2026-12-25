@@ -5,13 +5,14 @@
 //! serves, and what the record says of the answer.
 //!
 //! `decisions/promise-<team>-<model>-<version>-<n>.yaml` names the classes that
-//! did not get what they are promised in two hours that could be judged, one
-//! after the other. One is open at a time. It is withdrawn once as many hours
-//! kept the promise again. An answer holds for [`HOLDS_FOR`], whatever it is:
-//! each of them takes a while, and until then the numbers stay as they are.
+//! did not get what they are promised in two full hours, one after the other.
+//! One is open at a time. It is withdrawn once as many hours kept the promise
+//! again. An answer holds for [`HOLDS_FOR`] for each class that it is about,
+//! whatever it is and whatever is asked later: each of them takes a while, and
+//! until then the numbers stay as they are.
 //!
-//! Its cause has the number, since when, and the classes. So the record alone
-//! says all of that to a keeper that starts again.
+//! Its cause has the number and the classes. So the record alone says both to a
+//! keeper that starts again.
 
 use tenir_record::decision::{Crew, Decision, DecisionKind};
 use tenir_record::model::{ModelVersion, PlacedModel};
@@ -31,11 +32,9 @@ const HOLDS_FOR: jiff::SignedDuration = jiff::SignedDuration::from_hours(30 * 24
 /// A question about the promises of a version.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Question<'a> {
-    number: u32,
+    pub number: u32,
     pub id: &'a Id,
     pub asked: &'a Decision,
-    /// Since when they are not kept.
-    pub since: Option<Timestamp>,
     classes: &'a str,
 }
 
@@ -43,34 +42,48 @@ fn cause(model: &PlacedModel, version: &ModelVersion) -> String {
     format!("promise/{}/{}/{}/", model.team, model.name, version.id)
 }
 
-/// The last question about the promises of `version`.
-pub(super) fn last<'a>(
+/// All questions about the promises of `version`, from the first.
+pub(super) fn questions<'a>(
     record: &'a Snapshot,
     cluster: &Name,
     model: &PlacedModel,
     version: &ModelVersion,
-) -> Option<Question<'a>> {
+) -> Vec<Question<'a>> {
     let of = cause(model, version);
     let here = record
         .decisions
         .iter()
         .filter(|(_, d)| d.cluster == *cluster);
-    here.filter_map(|(id, asked)| {
-        let mut parts = asked.cause.strip_prefix(&of)?.split('/');
-        Some(Question {
-            number: parts.next()?.parse().ok()?,
-            id,
-            asked,
-            since: Timestamp::parse(parts.next()?).ok(),
-            classes: parts.next()?,
+    let mut all: Vec<Question<'a>> = here
+        .filter_map(|(id, asked)| {
+            let (number, classes) = asked.cause.strip_prefix(&of)?.split_once('/')?;
+            Some(Question {
+                number: number.parse().ok()?,
+                id,
+                asked,
+                classes,
+            })
         })
-    })
-    .max_by_key(|question| question.number)
+        .collect();
+    all.sort_by_key(|question| question.number);
+    all
 }
 
-/// The number of the question that comes after `last`.
-pub(super) fn next(last: Option<&Question<'_>>) -> u32 {
-    last.map_or(0, |last| last.number) + 1
+/// The number of the last one, or 0 before the first.
+pub(super) fn last(questions: &[Question<'_>]) -> u32 {
+    questions.last().map_or(0, |question| question.number)
+}
+
+/// When each class of `model` was last asked about, where that still says
+/// something of its promise.
+pub(super) fn asked(model: &PlacedModel, questions: &[Question<'_>]) -> Vec<(Name, Timestamp)> {
+    let classes = model.classes.iter().map(|class| &class.name);
+    let last = classes.filter_map(|class| {
+        let last = questions.iter().rev().find(|q| q.is_about(class))?;
+        let stands = last.asked.withdrawn.is_none();
+        stands.then(|| (class.clone(), last.asked.opened_at))
+    });
+    last.collect()
 }
 
 /// The day of `at`.
@@ -89,53 +102,72 @@ impl Question<'_> {
         answer.at.as_jiff().checked_add(HOLDS_FOR).ok()
     }
 
-    /// Whether nothing is asked about `class` at `now`, since it was.
-    pub fn holds_back(&self, class: &Name, now: Timestamp) -> bool {
-        let holds = self
-            .holds_until()
-            .is_some_and(|until| now.as_jiff() < until);
-        self.asked.is_open() || (holds && self.is_about(class))
+    /// Whether its answer holds at `now`.
+    pub fn holds(&self, now: Timestamp) -> bool {
+        self.holds_until()
+            .is_some_and(|until| now.as_jiff() < until)
     }
 
-    /// Whose turn it is while it is open, and what they can say.
-    pub fn turn(&self, model: &PlacedModel) -> String {
+    /// How its team answers it, for the end of a sentence.
+    pub fn is_answered_by(&self) -> String {
         let options = self.asked.options.iter();
         let options: Vec<String> = options.map(|o| format!("`{}`", o.id)).collect();
         let options = match options.split_last() {
             Some((last, first)) if !first.is_empty() => format!("{} or {last}", first.join(", ")),
             _ => options.concat(),
         };
+        format!("`tenir decide {} <option>`: {options}", self.id)
+    }
+
+    /// Whose turn it is while it is open.
+    pub fn turn(&self, model: &PlacedModel) -> String {
         format!(
-            "{} says what to do about its promise with `tenir decide {} <option>`, which is {options}. Until then it serves on as it is",
-            model.team, self.id
+            "{} says what to do with {}",
+            model.team,
+            self.is_answered_by()
         )
     }
 
-    /// What its team decided, while that holds.
-    pub fn answered(&self, model: &PlacedModel) -> Option<String> {
+    /// Who does what now that it is answered. Nothing when it is nobody's turn.
+    pub fn is_to_do(&self, model: &PlacedModel, version: &ModelVersion) -> Option<String> {
         let answer = self.asked.answer.as_ref()?;
-        let what = match answer.option.as_str() {
-            PROMISE => "to promise its callers less, under another name",
-            GPUS => "to ask ops for more GPUs for it",
-            _ => "to leave it as it is",
-        };
+        let (team, on) = (&model.team, day(answer.at.as_jiff()));
+        match answer.option.as_str() {
+            PROMISE => Some(format!(
+                "{team} declares the model again under another name, with a promise that it can keep, as it decided on {on}"
+            )),
+            GPUS => Some(format!(
+                "Ops give {team} more `{}` in `charter/{}.yaml`, as {team} decided on {on}, and {team} then declares the model again under another name",
+                version.gpu.kind, self.asked.cluster
+            )),
+            _ => None,
+        }
+    }
+
+    /// What its team decided, where it leaves the model as it is.
+    pub fn is_left(&self, model: &PlacedModel) -> Option<String> {
+        let answer = self.asked.answer.as_ref()?;
         Some(format!(
-            "{} decided on {} {what}. Tenir asks again if it is still so on {}",
+            "{} left it so on {}, and Tenir asks again from {} on",
             model.team,
             day(answer.at.as_jiff()),
             day(self.holds_until()?)
         ))
     }
+
+    /// The day on which it was asked.
+    pub fn asked_on(&self) -> String {
+        day(self.asked.opened_at.as_jiff())
+    }
 }
 
 /// The question number `number`: `misses` says of each class what it got in both
-/// hours, the first of which began at `since`.
+/// hours.
 pub(super) fn asks(
     record: &Snapshot,
     cluster: &Name,
     (model, version): (&PlacedModel, &ModelVersion),
     number: u32,
-    since: Timestamp,
     classes: &[&Name],
     misses: &str,
 ) -> Result<(Id, Decision), String> {
@@ -167,11 +199,7 @@ pub(super) fn asks(
         )?,
     ];
     let names: Vec<&str> = classes.iter().map(|class| class.as_str()).collect();
-    let cause = format!(
-        "{}{number}/{since}/{}",
-        cause(model, version),
-        names.join("+")
-    );
+    let cause = format!("{}{number}/{}", cause(model, version), names.join("+"));
     let first = format!("promise-{team}-{name}-{}-{number}", version.id);
     let id = id_of(record, cluster, &first, &cause)?;
     let asked = Decision {
@@ -182,7 +210,7 @@ pub(super) fn asks(
         cause,
         about: Some(model.workload()),
         question: format!(
-            "{name} serves its callers, and has not kept what it promises them for two full hours in a row. {misses}. What should be done about it?"
+            "{name} serves its callers, and did not keep what it promises them in the last two full hours that could be judged. {misses}. What should be done about it?"
         ),
         options,
         fallback: format!("{name} serves on as it is."),

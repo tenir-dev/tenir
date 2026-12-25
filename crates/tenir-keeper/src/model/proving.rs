@@ -154,24 +154,19 @@ pub(super) fn just_opened(cluster: &Name, model: &PlacedModel) -> String {
 /// Where the callers of a model that is open come in: the start of all that the
 /// status says of one.
 fn open_at(cluster: &Name, model: &PlacedModel) -> String {
-    format!(
-        "it serves its callers on {cluster}, at `{}`",
-        address(model)
-    )
+    format!("serves its callers on {cluster} at `{}`", address(model))
 }
 
 /// What the status says of a model whose callers the door lets in, by the record
-/// alone. What its proof left out stands in the words of its entry.
+/// alone.
 pub(super) fn serves(record: &Snapshot, cluster: &Name, model: &PlacedModel) -> String {
-    let serving = |v: &&ModelVersion| v.phase == ModelPhase::Serving;
-    let version = model.versions.iter().find(serving);
-    let proof = version.and_then(|v| asked::proven_by(record, cluster, model, v));
-    let proof = proof.map_or_else(String::new, |said| format!(". By its proof, {said}"));
-    let question = version.and_then(|v| promise::last(record, cluster, model, v));
-    let question = question.filter(|q| q.asked.is_open());
-    let question = question.map_or_else(String::new, |q| format!(". {}", q.turn(model)));
+    let mut versions = model.versions.iter();
+    let version = versions.find(|v| v.phase == ModelPhase::Serving);
+    let questions = version.map(|v| promise::questions(record, cluster, model, v));
+    let open = questions.into_iter().flatten().find(|q| q.asked.is_open());
+    let open = open.map_or_else(String::new, |q| format!(". {}", q.turn(model)));
     format!(
-        "{}. Tenir has not looked yet at what they get, and does so by itself{proof}{question}",
+        "{}. Tenir has not looked yet at what they get, and does so by itself{open}",
         open_at(cluster, model)
     )
 }
@@ -1176,9 +1171,10 @@ where
                         opened(&self.cluster, model)
                     } else {
                         // It was open when this keeper began.
-                        let serves = self.keeps(from, model, version, dir, seen).await;
+                        self.keeps(from, model, version, dir, seen).await;
                         format!(
-                            "{serves}. A pod of the door in front of models is behind the others"
+                            "{}, and a pod of the door in front of models is behind the others",
+                            open_at(&self.cluster, model)
                         )
                     };
                     seen.says(workload, format!("{says}. {until}"));
