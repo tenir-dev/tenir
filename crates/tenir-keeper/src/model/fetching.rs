@@ -90,6 +90,8 @@ struct Memory {
     nodes: BTreeMap<String, String>,
     /// How its server ended while it started.
     ends: Ends,
+    /// The version whose callers every pod of the door was seen to let in.
+    let_in: Option<String>,
 }
 
 /// What the keeper saw of a server's ends, of which the cluster keeps the last
@@ -390,6 +392,20 @@ impl Placing {
         if let Some(memory) = self.memory().get_mut(workload) {
             memory.misses = None;
         }
+    }
+
+    /// Whether every pod of the door was seen to let the callers of `version`
+    /// in.
+    pub(super) fn is_let_in(&self, workload: &WorkloadRef, version: &str) -> bool {
+        let memory = self.memory();
+        let of = memory.get(workload).and_then(|of| of.let_in.as_deref());
+        of == Some(version)
+    }
+
+    /// Every pod of the door does now.
+    pub(super) fn lets_in(&self, workload: &WorkloadRef, version: &str) {
+        let mut memory = self.memory();
+        memory.entry(workload.clone()).or_default().let_in = Some(version.to_owned());
     }
 
     /// What was seen of the server of `workload` before its `last` end, which is

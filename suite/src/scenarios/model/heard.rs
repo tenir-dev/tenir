@@ -20,6 +20,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use k8s_openapi::api::batch::v1::Job;
+use k8s_openapi::api::core::v1::Pod;
 use tenir_cluster::for_models::{Seen, Served};
 use tenir_keeper::for_models::ReadForModels;
 use tenir_keeper::model::on_cluster::{Answer, Fetches, OnCluster, Server};
@@ -228,6 +229,31 @@ impl<T: OnCluster> OnCluster for Through<T> {
         Box::pin(async move {
             let answer = self.asks.server(team, name, copies).await;
             self.refusals.server(&answer);
+            answer
+        })
+    }
+
+    fn pods_of<'a>(&'a self, team: &'a Name, name: &'a str) -> Answer<'a, Vec<Pod>> {
+        Box::pin(async move {
+            let answer = self.asks.pods_of(team, name).await;
+            self.refusals.read("the pods of a model's server", &answer);
+            answer
+        })
+    }
+
+    fn kept<'a>(&'a self, team: &'a Name) -> Answer<'a, BTreeMap<String, String>> {
+        Box::pin(async move {
+            let answer = self.asks.kept(team).await;
+            self.refusals.read("what the proofs came to", &answer);
+            answer
+        })
+    }
+
+    fn keep<'a>(&'a self, team: &'a Name, all: &'a BTreeMap<String, String>) -> Answer<'a, ()> {
+        Box::pin(async move {
+            let answer = self.asks.keep(team, all).await;
+            self.refusals
+                .read("writing down what the proofs came to", &answer);
             answer
         })
     }

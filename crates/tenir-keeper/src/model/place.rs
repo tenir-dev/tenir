@@ -233,7 +233,7 @@ fn of_the_entry(record: &Snapshot, placed: &PlacedModel, accepted: bool, cluster
     }
     let has = |phase| placed.versions.iter().any(|v| v.phase == phase);
     if has(ModelPhase::Serving) {
-        proving::serves(record, cluster, placed)
+        proving::opened(cluster, placed)
     } else if has(ModelPhase::Fetching) {
         format!("placed on {cluster}: its files are being fetched")
     } else {

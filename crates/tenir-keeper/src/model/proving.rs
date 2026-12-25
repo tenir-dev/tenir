@@ -107,16 +107,30 @@ impl Does {
     }
 }
 
-/// What the status says of a model that serves, after the name of its
-/// cluster. What its proof left out stands in the words of its entry.
+/// Where the callers of `model` find it.
+fn address(model: &PlacedModel) -> String {
+    format!("https://{HOST}/{}/{}/v1", model.team, model.name)
+}
+
+/// What the record alone tells of a model that is open to its callers: the door
+/// learns that a moment after the merge.
+pub(super) fn opened(cluster: &Name, model: &PlacedModel) -> String {
+    format!(
+        "it keeps what it promises, and its callers come in on {cluster}, at `{}`, once every pod of the door in front of models knows that. Until then the door may tell them that it is still being proven",
+        address(model)
+    )
+}
+
+/// What the status says of a model whose callers the door lets in. What its
+/// proof left out stands in the words of its entry.
 pub(super) fn serves(record: &Snapshot, cluster: &Name, model: &PlacedModel) -> String {
     let serving = |v: &&ModelVersion| v.phase == ModelPhase::Serving;
     let proof = model.versions.iter().find(serving);
     let proof = proof.and_then(|v| asked::proven_by(record, cluster, model, v));
     let proof = proof.map_or_else(String::new, |said| format!(". By its proof, {said}"));
     format!(
-        "it serves its callers on {cluster}, at `https://{HOST}/{}/{}/v1`, and Tenir keeps it{proof}",
-        model.team, model.name
+        "it serves its callers on {cluster}, at `{}`, and Tenir keeps it{proof}",
+        address(model)
     )
 }
 
@@ -411,6 +425,7 @@ where
             self.prove_team(from, team, &models, there, &jobs, accepted, seen)
                 .await;
         }
+        self.opens_its_door(from, accepted, seen).await;
         // Whatever takes a model away or places it anew ends its questions.
         for lead in &mut seen.leads {
             let why = match (&lead.step, &lead.next) {
@@ -960,21 +975,59 @@ where
         Some(model)
     }
 
-    /// The certificate of the door's authority, once every pod of the door has
-    /// the routes of what the record places: a door that does not know the
-    /// version yet would answer its proof as if there were none. Or what is
-    /// missing, after `once `.
-    async fn door(&self, from: &From<'_>) -> Result<String, String> {
-        const DOOR: &str = "the door in front of models";
+    /// What keeps a pod of the door from having the routes of what the record
+    /// places. Nothing once all of them do.
+    async fn door_lags(&self, from: &From<'_>) -> Option<String> {
         let door = from.platform.component(MODEL_DOOR);
         let pack = self.packs.get(MODEL_DOOR);
         let (Some(door), Some(pack)) = (door, pack) else {
-            return Err(format!("{DOOR} is there"));
+            return Some("the platform has no door".to_owned());
         };
         let routes = routes_version(from.platform, &self.packs);
         let holds = self.checker.door_holds(&self.cluster, door, pack, &routes);
-        if let Some(lags) = holds.await.filter(|c| c.result != CheckResult::Passed) {
-            return Err(format!("{DOOR} knows its address: {}", lags.evidence));
+        let lags = holds.await.filter(|c| c.result != CheckResult::Passed)?;
+        Some(lags.evidence)
+    }
+
+    /// Says of each model that is open whether its callers come in by now. Once
+    /// they did, another model's routes change nothing of that.
+    async fn opens_its_door(
+        &self,
+        from: &From<'_>,
+        accepted: &BTreeMap<&WorkloadRef, &WorkloadDir>,
+        seen: &mut Seen,
+    ) {
+        let mut lags = None;
+        for model in &from.platform.models {
+            let workload = model.workload();
+            let mut versions = model.versions.iter();
+            let serving = versions.find(|v| v.phase == ModelPhase::Serving);
+            let Some(version) = serving.filter(|_| accepted.contains_key(&workload)) else {
+                continue;
+            };
+            if !self.placing.is_let_in(&workload, &version.id) {
+                if lags.is_none() {
+                    lags = Some(self.door_lags(from).await);
+                }
+                if let Some(Some(why)) = &lags {
+                    seen.on_its_way.get_or_insert_with(|| workload.clone());
+                    let says = opened(&self.cluster, model);
+                    seen.says(workload, format!("{says}. What it waits for: {why}"));
+                    continue;
+                }
+                self.placing.lets_in(&workload, &version.id);
+            }
+            seen.says(workload, serves(from.record, &self.cluster, model));
+        }
+    }
+
+    /// The certificate of the door's authority, once every pod of the door has
+    /// the routes: a door that does not know the version yet would answer its
+    /// proof as if there were none. Or what is missing, after `once `.
+    async fn door(&self, from: &From<'_>) -> Result<String, String> {
+        const DOOR: &str = "the door in front of models";
+        if let Some(why) = self.door_lags(from).await {
+            return Err(format!("{DOOR} knows its address: {why}"));
         }
         match from.on.door_ca().await {
             Ok(Some(door_ca)) => Ok(door_ca),

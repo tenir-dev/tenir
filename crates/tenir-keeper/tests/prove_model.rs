@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use k8s_openapi::api::batch::v1::Job;
@@ -80,8 +81,10 @@ impl GitOpsEngine for Applies {
     }
 }
 
-/// Every step's check passes.
-struct Passes;
+/// Every step's check passes, and that of the door's routes unless this says
+/// that a pod lags.
+#[derive(Default)]
+struct Passes(AtomicBool);
 
 impl Checker for Passes {
     async fn check(&self, _: &Name, _: &Component, _: &Pack, step: &Step) -> Vec<CheckRecord> {
@@ -95,6 +98,20 @@ impl Checker for Passes {
 
     async fn survey(&self, _: &Name, _: &Component, _: &Pack) -> OnTheCluster {
         OnTheCluster::Nothing
+    }
+
+    async fn door_holds(&self, _: &Name, _: &Component, _: &Pack, _: &str) -> Option<CheckRecord> {
+        let lags = self.0.load(Ordering::Relaxed);
+        Some(CheckRecord {
+            name: "routes".into(),
+            result: if lags {
+                CheckResult::Failed
+            } else {
+                CheckResult::Passed
+            },
+            at: now(),
+            evidence: "1 of the 2 pods of the door does not hold the routes".into(),
+        })
     }
 }
 
@@ -763,12 +780,17 @@ impl World {
         on: &OnLab,
     ) -> Keeper<LocalHost, GitDir, Applies, Passes> {
         let mut keeper = Keeper::new(lab(), host, GitDir(bare.to_owned()), packs)
-            .with(Applies, Passes, inputs())
+            .with(Applies, Passes::default(), inputs())
             .with_trials(Arc::new(Wraps))
             .with_for_models(Arc::new(ForThem))
             .with_models_on(Arc::new(on.clone()));
         keeper.declared.reads = Some(Arc::new(Hub));
         keeper
+    }
+
+    /// Whether a pod of the door has old routes from now on.
+    fn door_lags(&self, lags: bool) {
+        self.keeper.checker.0.store(lags, Ordering::Relaxed);
     }
 
     /// The keeper stops, and starts again with nothing in its memory.
@@ -1480,4 +1502,30 @@ async fn a_model_that_can_never_be_proven_is_stopped() {
     world.goes_on_alone(2).await;
     assert_eq!(parts(&world), ["answers: chat-1"]);
     insta::assert_snapshot!(steady(&said.join("\n\n")));
+}
+
+/// The status says that a model serves once every pod of the door has its
+/// routes, and not when the change that opens it has merged. A caller is told
+/// until then that it is being proven. Another model's routes, which the door
+/// learns later, take nothing of that back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_serves_once_every_pod_of_the_door_knows_it() {
+    let world = World::of(&alone());
+    world.says().await;
+    world.on.measures(100);
+    world.says().await;
+    world.door_lags(true);
+    world.goes_on(2).await;
+    let placed = world.placed("answers").await.unwrap();
+    assert_eq!(placed.versions[0].phase, ModelPhase::Serving);
+    let opens = world.says().await;
+    insta::assert_snapshot!(opens, @"it keeps what it promises, and its callers come in on lab, at `https://door.tenir-models.svc/growth/answers/v1`, once every pod of the door in front of models knows that. Until then the door may tell them that it is still being proven. What it waits for: 1 of the 2 pods of the door does not hold the routes");
+    world.door_lags(false);
+    let serves = world.says().await;
+    assert!(
+        serves.starts_with("it serves its callers on lab, at `"),
+        "{serves}"
+    );
+    world.door_lags(true);
+    assert_eq!(world.says().await, serves);
 }

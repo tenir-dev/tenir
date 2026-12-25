@@ -328,7 +328,7 @@ mod tests {
     fn measured_times_are_the_server_s_or_longer() {
         let said = |first: &str, next: &str| {
             format!(
-                "3.7 a minute, 1 in flight at most: 100 sent, 100 answered, 99 within its times (99%); first token after {first}, 207.9 and 239 ms, each next after {next}, 21.8 and 22.1 ms, at p50, p90 and p99; 95% promised"
+                "3.7 a minute, reckoned as 1 in flight at most: 100 sent, 100 answered, 99 within its times (99%); first token after {first}, 207.9 and 239 ms, each next after {next}, 21.8 and 22.1 ms, at p50, p90 and p99; 95% promised"
             )
         };
         has_times(&said("205.5", "21.7")).expect("the server's times");

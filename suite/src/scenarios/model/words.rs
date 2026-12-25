@@ -119,12 +119,18 @@ const WORDS: [(State, &str, &[&str]); 13] = [
             "placed on lab: its server is ready, and Tenir asks ops for the GPU time to prove it*",
             "placed on lab: its server is ready, and nobody may call it before it is proven. Its proof has waited for *",
             "placed on lab: what is to be proven has changed, and Tenir writes down what its last proof took, before it proves it again*",
+            "placed on lab: what is to be proven has changed, and Tenir stops the part of its last proof that runs, before it proves it again",
+            "placed on lab: its server stays as it is, and Tenir writes what changed in its file into the platform*",
         ],
     ),
     (
         State::Opens,
         "placed on lab: it keeps what it promises, and Tenir opens it to its callers in #*",
-        &["placed on lab: it keeps what it promises, and Tenir opens it to its callers*"],
+        &[
+            "placed on lab: it keeps what it promises, and Tenir opens it to its callers*",
+            // The door learns that a moment after the merge.
+            "it keeps what it promises, and its callers come in on lab, at `https://door.tenir-models.svc/*/v1`, once every pod of the door in front of models knows that. *",
+        ],
     ),
     (
         State::Serves,
@@ -137,6 +143,7 @@ const WORDS: [(State, &str, &[&str]); 13] = [
         &[
             "placed on lab: it misses what it promises. What went wrong: *",
             "placed on lab: it is not proven. What went wrong: *",
+            "placed on lab: it can never be proven. What went wrong: *",
             "placed on lab: its server does not come up. What went wrong: *",
             "placed on lab: its server stays stopped, and Tenir writes what changed in its file into the platform*",
             "placed on lab: its server was stopped, and Tenir starts it again*",
@@ -149,6 +156,7 @@ const WORDS: [(State, &str, &[&str]); 13] = [
         &[
             "no longer accepted: Tenir is taking it off lab",
             "no longer accepted: Tenir takes it off lab once the fetch of its files has stopped",
+            "no longer accepted: Tenir takes it off lab once its proof has stopped",
             "no longer accepted: Tenir takes it off lab after *",
         ],
     ),
@@ -157,7 +165,7 @@ const WORDS: [(State, &str, &[&str]); 13] = [
 
 /// What a team may read while Hugging Face, or the cluster, gives the keeper
 /// no answer: true, of no state of its own, and gone once there is one.
-const PASSING: [&str; 11] = [
+const PASSING: [&str; 12] = [
     "Tenir has not read it yet in #*: Hugging Face gave no answer about *",
     "Hugging Face does not answer now; what Tenir last said in #* holds",
     "accepted: Tenir could not read the model yet, and asks again by itself: Hugging Face gave no answer about *",
@@ -165,6 +173,7 @@ const PASSING: [&str; 11] = [
     SLOW_DOWN,
     "placed on lab: its files are being fetched. The cluster does not say now how far that is, and Tenir asks again by itself",
     "no longer accepted: Tenir takes it off lab once it knows that no fetch of its files runs. The cluster does not say so now, and Tenir asks again by itself",
+    "no longer accepted: Tenir takes it off lab once it knows what its proof took. The cluster does not say so now, and Tenir asks again by itself",
     "placed on lab: its files are there. Tenir cannot see its server now, and asks again by itself",
     "placed on lab: Tenir cannot see its server now, and asks again by itself",
     "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir cannot see its proof now, and asks again by itself*",
@@ -386,7 +395,7 @@ impl Words {
 mod tests {
     use super::*;
 
-    const WHOLE_WAY: [&str; 21] = [
+    const WHOLE_WAY: [&str; 22] = [
         "Tenir is reading the model's files in #1",
         "Tenir drafted it in #1; nobody has accepted it",
         "accepted: Tenir first puts in place on lab what models run on, of which the door in front of models is still missing",
@@ -405,6 +414,7 @@ mod tests {
         "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir proves it once the door in front of models has its certificate",
         "placed on lab: it is being proven, and nobody may call it before that is over. Tenir sends it the calls of its class chat alone, part 1 of 1. From now on it takes 3 hours and 5 minutes at most, when no part has to run again",
         "placed on lab: it keeps what it promises, and Tenir opens it to its callers in #8",
+        "it keeps what it promises, and its callers come in on lab, at `https://door.tenir-models.svc/growth/answers/v1`, once every pod of the door in front of models knows that. Until then the door may tell them that it is still being proven",
         "it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and Tenir keeps it. By its proof, growth/answers@6e814d75 keeps what growth/answers promises to the class chat, alone at its lowest load",
         "no longer accepted: Tenir is taking it off lab in #8",
         "its file is gone from the record",
@@ -460,7 +470,7 @@ mod tests {
         let near = "placed on lab: its files are being fetched";
         assert!(is_of(State::Fetching, false, far) && !is_of(State::Fetching, false, near));
         assert!(is_of(State::Fetching, true, near));
-        assert!(!is_of(State::Fetching, true, WHOLE_WAY[20]));
+        assert!(!is_of(State::Fetching, true, WHOLE_WAY[21]));
         for stopped in ["", ", as growth decided"] {
             let line = format!("placed on lab: its server is stopped{stopped}, and holds no GPU");
             assert!(is_of(State::Stopped, false, &line), "{line}");
@@ -473,7 +483,7 @@ mod tests {
         assert!(words.wrong().is_empty(), "{:#?}", words.wrong());
         assert!(words.reached(State::Gone));
         assert_eq!(words.told().len(), WHOLE_WAY.len());
-        assert_eq!(words.now(), WHOLE_WAY[20]);
+        assert_eq!(words.now(), WHOLE_WAY[21]);
     }
 
     #[test]
