@@ -146,7 +146,7 @@ pub struct Counted {
     pub begun: u64,
     /// Those of them that are over without a whole answer: it broke off, or
     /// the caller left. Below zero when the router's counts are a call or two
-    /// apart ([`super::APART`]).
+    /// apart (`APART`).
     pub unended: i64,
 }
 
