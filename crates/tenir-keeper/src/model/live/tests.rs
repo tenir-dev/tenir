@@ -9,10 +9,10 @@ use wiremock::matchers::{method, path, query_param, query_param_contains, query_
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::prometheus::{Sample, Series, series_of};
-use super::verdict::{Against, Counted, Elsewhere, Histogram, NO_END, Unread, judged};
+use super::verdict::{Against, Counted, Histogram, Lost, Most, NO_END, Unread, judged};
 use super::{
-    Answered, Answers, Asked, Between, Blind, Hole, Judged, OfDoor, Prometheus, Seen, Span, Target,
-    Verdict, Watch, Why, at, judge, queries, read, servers, time,
+    Answered, Answers, Asked, Between, Blind, Hole, Judged, OfDoor, Pods, Prometheus, Seen, Span,
+    Target, Verdict, Watch, Why, at, judge, queries, read, servers, time,
 };
 
 /// The answers of a Prometheus v3.17.0, with the rules of the pack
@@ -22,17 +22,16 @@ use super::{
 /// how many of each the door has are ours.
 const ROUTERS: &[u8] = include_bytes!("answers/routers.json");
 const DOOR: &[u8] = include_bytes!("answers/door.json");
-const WHOLE_DOOR: &[u8] = include_bytes!("answers/whole_door.json");
 const SERVERS: &[u8] = include_bytes!("answers/servers.json");
 const ANSWERED_AT: i64 = 1_798_160_875_000;
 
-const VERSION: &str = "support-assistant-16079bba";
-const MINUTE: i64 = 60_000;
+pub(super) const VERSION: &str = "support-assistant-16079bba";
+pub(super) const MINUTE: i64 = 60_000;
 /// The end of the hour in the tests that make their own samples.
-const NOW: i64 = 1_800_000_000_000;
-const START: i64 = NOW - 60 * MINUTE;
+pub(super) const NOW: i64 = 1_800_000_000_000;
+pub(super) const START: i64 = NOW - 60 * MINUTE;
 
-fn model() -> PlacedModel {
+pub(super) fn model() -> PlacedModel {
     serde_saphyr::from_str(
         r#"
 team: support
@@ -66,7 +65,6 @@ fn answers() -> Answers {
     Answers {
         routers: of(ROUTERS),
         door: of(DOOR),
-        whole_door: of(WHOLE_DOOR),
         servers: of(SERVERS),
     }
 }
@@ -92,17 +90,25 @@ fn counted(all: u64, first: u64, each: [u64; 3]) -> Counted {
 }
 
 /// Nothing failed or broke off, and no answer had a single token.
-const CLEAR: Elsewhere = Elsewhere {
-    single: Some(0),
-    callers: Some(0),
-    failed: Some(0),
-    cut: Some(0),
+const CLEAR: Most = Most {
+    single: 0,
+    callers: 0,
+    failed: 0,
+    cut: 0,
 };
 
 /// The verdict for the promise `{ ttft, tpot, goodput }`.
-fn verdict(promise: &str, counted: &Counted, elsewhere: Elsewhere) -> Verdict {
+fn verdict(promise: &str, counted: &Counted, most: Most) -> Verdict {
     let slo = serde_saphyr::from_str(promise).unwrap();
-    judged(Some(&slo), counted, elsewhere, None).1.unwrap()
+    judged(Some(&slo), counted, most, &[], None).1.unwrap()
+}
+
+/// A number that is known.
+fn just(number: u64) -> Between<u64> {
+    Between {
+        least: number,
+        most: number,
+    }
 }
 
 const CHAT: &str = "{ ttft: 1s, tpot: 50ms, goodput: 99% }";
@@ -172,13 +178,17 @@ fn a_target_outside_the_edges_is_judged_from_the_side_that_is_there() {
 fn a_verdict_comes_with_its_numbers() {
     let slo = serde_saphyr::from_str(CHAT).unwrap();
     let calls = counted(1_000, 995, [700, 925, 1_000]);
-    let (gets, verdict) = judged(Some(&slo), &calls, CLEAR, None);
+    let (gets, verdict) = judged(Some(&slo), &calls, CLEAR, &[], None);
     assert_eq!(verdict, Some(Verdict::Missed(vec![Target::Each])));
-    assert_eq!((gets.calls, gets.share), (1_000, 9_900));
+    assert_eq!((gets.calls, gets.share), (just(1_000), 9_900));
     assert_eq!(
         gets.each.promised,
         Some(Against {
             target: 50_000,
+            calls: Between {
+                least: 700,
+                most: 925
+            },
             kept: Between {
                 least: 7_000,
                 most: 9_250
@@ -216,9 +226,15 @@ fn a_verdict_comes_with_its_numbers() {
 
 #[test]
 fn a_class_without_a_promise_has_numbers_and_no_verdict() {
-    let (gets, verdict) = judged(None, &counted(1_000, 900, [940, 950, 990]), CLEAR, None);
+    let (gets, verdict) = judged(
+        None,
+        &counted(1_000, 900, [940, 950, 990]),
+        CLEAR,
+        &[],
+        None,
+    );
     assert_eq!(verdict, None);
-    assert_eq!((gets.calls, gets.share), (1_000, 9_500));
+    assert_eq!((gets.calls, gets.share), (just(1_000), 9_500));
     assert_eq!(gets.each.promised, None);
     assert_eq!(
         gets.each.now,
@@ -240,11 +256,8 @@ fn some_untimed(untimed: u64) -> Counted {
 #[test]
 fn a_failed_call_never_counts_as_one_that_kept_its_promise() {
     let both = vec![Target::First, Target::Each];
-    let failed = |failed| Elsewhere {
-        failed: Some(failed),
-        ..CLEAR
-    };
-    let of = |untimed, elsewhere| verdict(CHAT, &some_untimed(untimed), elsewhere);
+    let failed = |failed| Most { failed, ..CLEAR };
+    let of = |untimed, most| verdict(CHAT, &some_untimed(untimed), most);
     // All their first tokens came at once.
     assert_eq!(of(20, failed(20)), Verdict::Missed(both.clone()));
     assert_eq!(of(1_000, failed(1_000)), Verdict::Missed(both.clone()));
@@ -263,31 +276,79 @@ fn a_failed_call_never_counts_as_one_that_kept_its_promise() {
 /// of one class leaves its verdict open.
 #[test]
 fn what_only_the_model_can_be_told_decides_nothing_for_a_class() {
-    let both = || Verdict::TooClose(vec![Target::First, Target::Each]);
+    let both = || Verdict::TooClose(BOTH.to_vec());
     let of = |untimed, single, callers, failed| {
-        let elsewhere = Elsewhere {
+        let most = Most {
             single,
             callers,
             failed,
-            ..CLEAR
+            cut: 0,
         };
-        verdict(CHAT, &some_untimed(untimed), elsewhere)
+        verdict(CHAT, &some_untimed(untimed), most)
     };
     // Answers of one token are whole, and have no time for each token.
-    assert_eq!(of(1_000, Some(1_000), Some(0), Some(0)), Verdict::Kept);
-    assert_eq!(of(20, Some(20), Some(0), Some(0)), Verdict::Kept);
+    assert_eq!(of(1_000, 1_000, 0, 0), Verdict::Kept);
+    assert_eq!(of(20, 20, 0, 0), Verdict::Kept);
     // As many failed, of this class or of another.
-    assert_eq!(of(20, Some(20), Some(0), Some(20)), both());
+    assert_eq!(of(20, 20, 0, 20), both());
     // What a caller did wrong is no miss of the model's.
-    assert_eq!(of(500, Some(0), Some(500), Some(0)), Verdict::Kept);
-    assert_eq!(of(950, Some(0), Some(950), Some(0)), Verdict::TooFew);
-    assert_eq!(of(20, Some(0), Some(20), Some(20)), both());
-    // Nobody could be asked.
-    assert_eq!(of(20, None, None, None), both());
-    assert_eq!(of(0, None, None, None), Verdict::Kept);
-    assert_eq!(of(20, Some(0), None, Some(20)), both());
-    // One can fail after a status of 200, and no server says it did not.
-    assert_eq!(of(20, None, Some(0), Some(0)), both());
+    assert_eq!(of(500, 0, 500, 0), Verdict::Kept);
+    assert_eq!(of(950, 0, 950, 0), Verdict::TooFew);
+    assert_eq!(of(20, 0, 20, 20), both());
+}
+
+/// A pod of the door or of the servers was not read. What it can have counted
+/// takes no call out of the count, and is told from a time between two edges.
+#[test]
+fn a_pod_that_was_not_read_is_named() {
+    let slo = serde_saphyr::from_str(CHAT).unwrap();
+    let hole = |of| Hole {
+        of,
+        from: time(START),
+        to: time(NOW),
+    };
+    let (door, servers) = (hole(Pods::Door), hole(Pods::Servers));
+    let of = |calls: &Counted, read, door_lost: u64, servers_lost: u64| {
+        let lost = [
+            Lost {
+                hole: door,
+                more: Most {
+                    callers: door_lost,
+                    failed: door_lost,
+                    ..CLEAR
+                },
+            },
+            Lost {
+                hole: servers,
+                more: Most {
+                    single: servers_lost,
+                    failed: servers_lost,
+                    ..CLEAR
+                },
+            },
+        ];
+        judged(Some(&slo), calls, read, &lost, None)
+    };
+    let single = |single| Most { single, ..CLEAR };
+    // 1,000 good answers of one token, all of them known to a server.
+    let (gets, verdict) = of(&some_untimed(1_000), single(1_000), 1_000, 0);
+    assert_eq!(verdict, Some(Verdict::Unseen(door)));
+    let some = Between {
+        least: 0,
+        most: 1_000,
+    };
+    assert_eq!((gets.calls, gets.callers), (some, some));
+    // The door knows of no error, so a server's numbers would settle it.
+    let (gets, verdict) = of(&some_untimed(20), CLEAR, 0, 20);
+    assert_eq!(verdict, Some(Verdict::Unseen(servers)));
+    assert_eq!((gets.calls, gets.failed.most), (just(1_000), 20));
+    // Too little was lost to matter.
+    let (_, verdict) = of(&some_untimed(20), single(20), 5, 5);
+    assert_eq!(verdict, Some(Verdict::Kept));
+    // The promised time is between two edges, whatever was read.
+    let close = counted(1_000, 1_000, [989, 1_000, 1_000]);
+    let (_, verdict) = of(&close, CLEAR, 5, 5);
+    assert_eq!(verdict, Some(Verdict::TooClose(vec![Target::Each])));
 }
 
 /// The router does not say which of the calls it refused were to be streamed.
@@ -301,32 +362,39 @@ fn refused_calls_of_a_class_that_does_not_stream_all_are_known_from_two_sides() 
             Some(&serde_saphyr::from_str(CHAT).unwrap()),
             &calls,
             CLEAR,
+            &[],
             None,
         )
     };
     let (gets, verdict) = of(0);
     assert_eq!(verdict, Some(Verdict::Missed(both.clone())));
-    assert_eq!(gets.calls, 1_050);
+    assert_eq!(gets.calls, just(1_050));
     // All fifty may have been among the others.
     let (gets, verdict) = of(400);
     assert_eq!(verdict, Some(Verdict::TooClose(both)));
+    let some = Between {
+        least: 1_000,
+        most: 1_050,
+    };
     let failed = Between { least: 0, most: 50 };
-    assert_eq!((gets.calls, gets.failed), (1_000, failed));
+    assert_eq!((gets.calls, gets.failed), (some, failed));
 }
 
 /// A server that died, a server that hangs and a caller who has read enough
 /// all leave an answer without an end.
 #[test]
 fn answers_that_broke_off_never_hide_behind_kept() {
-    let slo = serde_saphyr::from_str(CHAT).unwrap();
-    let of = |ended, unended, cut| {
-        let mut calls = counted(ended, ended, [ended; 3]);
+    let of = |promise: &str, ended, first, unended, cut| {
+        let slo = serde_saphyr::from_str(promise).unwrap();
+        let mut calls = counted(ended, first, [ended; 3]);
         calls.unended = unended;
-        judged(Some(&slo), &calls, Elsewhere { cut, ..CLEAR }, None)
+        let (gets, verdict) = judged(Some(&slo), &calls, Most { cut, ..CLEAR }, &[], None);
+        (gets, verdict.unwrap())
     };
-    let (gets, verdict) = of(800, 200, Some(200));
-    assert_eq!(verdict, Some(Verdict::BrokeOff(200)));
-    assert_eq!((gets.unended, gets.cut), (200, Some(200)));
+    let good = |ended, unended, cut| of(CHAT, ended, ended, unended, cut);
+    let (gets, verdict) = good(800, 200, 200);
+    assert_eq!(verdict, Verdict::BrokeOff(200));
+    assert_eq!((gets.unended, gets.cut, gets.left().least), (200, 200, 0));
     assert_eq!(
         gets.failed,
         Between {
@@ -334,24 +402,31 @@ fn answers_that_broke_off_never_hide_behind_kept() {
             most: 200
         }
     );
-    // No server closed a connection: callers left, for whatever reason.
-    let (gets, verdict) = of(800, 200, Some(0));
-    assert_eq!(verdict, Some(Verdict::BrokeOff(200)));
-    assert_eq!((gets.cut, gets.failed.most), (Some(0), 0));
-    // The door cannot say, so any of them may have been cut.
-    let (gets, _) = of(800, 200, None);
-    assert_eq!((gets.cut, gets.failed.most), (None, 200));
+    // No server closed a connection: callers left, for whatever reason. All
+    // the others got what they were promised.
+    let (gets, verdict) = good(800, 200, 0);
+    assert_eq!(verdict, Verdict::Left(200));
+    assert_eq!((gets.left(), gets.failed.most), (just(200), 0));
+    let first = gets.first.promised.unwrap();
+    assert_eq!((gets.calls, first.calls), (just(800), just(800)));
+    // The servers cut too few to matter.
+    assert_eq!(good(800, 200, 5).1, Verdict::Left(200));
+    assert_eq!(good(800, 200, 5).0.left().least, 195);
     // The share is over all of them: 990 of 1,000 is enough, to the call.
-    assert_eq!(of(990, 10, Some(10)).1, Some(Verdict::Kept));
-    assert_eq!(of(990, 11, Some(10)).1, Some(Verdict::BrokeOff(11)));
+    assert_eq!(good(990, 10, 10).1, Verdict::Kept);
+    assert_eq!(good(990, 11, 11).1, Verdict::BrokeOff(11));
     // It is not that few called.
-    assert_eq!(of(60, 60, Some(0)).1, Some(Verdict::BrokeOff(60)));
-    assert_eq!(of(60, 30, Some(0)).1, Some(Verdict::TooFew));
+    assert_eq!(good(60, 60, 0).1, Verdict::Left(60));
+    assert_eq!(good(0, 150, 150).1, Verdict::BrokeOff(150));
+    assert_eq!(good(60, 30, 0).1, Verdict::TooFew);
+    // But that is said of answers that kept the promise, and only where the
+    // others could turn it.
+    assert_eq!(of(CHAT, 95, 35, 6, 6).1, Verdict::TooFew);
+    let lower = "{ ttft: 1s, tpot: 50ms, goodput: 90% }";
+    assert_eq!(of(lower, 95, 95, 6, 6).1, Verdict::TooFew);
     // They prove no miss, and hide none.
-    let mut slow = counted(1_000, 900, [1_000; 3]);
-    slow.unended = 500;
-    let (_, verdict) = judged(Some(&slo), &slow, CLEAR, None);
-    assert_eq!(verdict, Some(Verdict::Missed(vec![Target::First])));
+    let missed = Verdict::Missed(vec![Target::First]);
+    assert_eq!(of(CHAT, 1_000, 900, 500, 0).1, missed);
 }
 
 #[test]
@@ -359,17 +434,21 @@ fn calls_that_nobody_read_turn_no_verdict() {
     use Target::{Each, First};
     let slo = serde_saphyr::from_str(CHAT).unwrap();
     let hole = Hole {
+        of: Pods::Routers,
         from: time(START),
         to: time(NOW),
     };
-    let of = |first, each: u64, unread| {
-        let calls = counted(1_000, first, [each; 3]);
+    let by = |all, first, each: u64, hole, unread| {
+        let calls = counted(all, first, [each; 3]);
         let unread = Unread {
             hole,
             calls: unread,
         };
-        judged(Some(&slo), &calls, CLEAR, Some(unread)).1.unwrap()
+        judged(Some(&slo), &calls, CLEAR, &[], Some(unread))
+            .1
+            .unwrap()
     };
+    let of = |first, each, unread| by(1_000, first, each, Some(hole), unread);
     // Nothing is missing, or not enough to matter: 1,000 of 1,010.
     assert_eq!(of(1_000, 1_000, Some(0)), Verdict::Kept);
     assert_eq!(of(1_000, 1_000, Some(10)), Verdict::Kept);
@@ -381,113 +460,14 @@ fn calls_that_nobody_read_turn_no_verdict() {
     assert_eq!(of(880, 980, Some(9_000)), Verdict::Missed(vec![First]));
     assert_eq!(of(980, 980, Some(500)), Verdict::Missed(vec![First, Each]));
     assert_eq!(of(890, 1_000, Some(20_000)), Verdict::Unseen(hole));
-    assert_eq!(of(0, 0, None), Verdict::Unseen(hole));
-}
-
-/// Hours made up at random, of which the truth is known. Whatever Tenir did
-/// not see of them, "kept" and "missed" are both true.
-#[test]
-fn no_verdict_says_what_the_truth_denies() {
-    let slo = serde_saphyr::from_str(CHAT).unwrap();
-    let hole = Hole {
-        from: time(START),
-        to: time(NOW),
-    };
-    // Xorshift: the same hours every time.
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    let mut below = |most: u64| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state % (most + 1)
-    };
-    let mut said = [0_u32; 3];
-    for _ in 0..200_000 {
-        // Most kinds of trouble are away most of the time.
-        let mut some = |most: u64| match below(3) {
-            0 => below(most),
-            _ => 0,
-        };
-        let good = 80 + some(2_000);
-        let (slow_first, slow_each) = (some(30), some(30));
-        // Between two edges, some of them in time.
-        let near = some(20);
-        let near_good = near.min(some(20));
-        let (single, slow_single) = (some(40), some(10));
-        let (failed, callers) = (some(20), some(40));
-        let not_streamed = some(50);
-        let refused = some(20);
-        let refused_streamed = if not_streamed == 0 {
-            refused
-        } else {
-            refused.min(some(20))
-        };
-        let (cut, left) = (some(20), some(20));
-        let (unread_good, unread_bad) = (some(100), some(20));
-        // Those of the other classes, and what the counts have too many.
-        let (single_more, callers_more) = (some(20), some(20));
-        let (failed_more, cut_more, unread_more) = (some(20), some(20), some(20));
-        let mut known = |count: u64| (some(1) == 0).then_some(count);
-
-        let timed = good + slow_first + slow_each + near;
-        let ended = timed + single + slow_single + failed + callers;
-        let fast = ended - slow_first - slow_single;
-        let calls = Counted {
-            first: histogram(&[(1.0, fast)], ended),
-            each: histogram(
-                &[(0.04, good + slow_first), (0.06, good + slow_first + near)],
-                timed,
-            ),
-            not_streamed,
-            refused,
-            begun: ended + not_streamed + cut + left,
-            unended: i64::try_from(cut + left).unwrap(),
-        };
-        let elsewhere = Elsewhere {
-            single: known(single + slow_single + single_more),
-            callers: known(callers + callers_more),
-            failed: known(failed + failed_more),
-            cut: known(cut + cut_more),
-        };
-        let unread_all = unread_good + unread_bad;
-        let unread = (unread_all > 0).then(|| Unread {
-            hole,
-            calls: known(unread_all + unread_more),
-        });
-
-        let bad = failed + refused_streamed + cut + unread_bad;
-        let all = timed + single + slow_single + bad + unread_good;
-        let first = good + slow_each + near + single + unread_good;
-        let each = good + slow_first + near_good + single + slow_single + unread_good;
-        let enough = |kept: u64, of: u64| kept * 100 >= of * 99;
-        match judged(Some(&slo), &calls, elsewhere, unread).1.unwrap() {
-            // Also when every caller who left had given up on the model.
-            Verdict::Kept => {
-                said[0] += 1;
-                assert!(
-                    enough(first, all + left) && enough(each, all + left),
-                    "{calls:?} {elsewhere:?} {unread:?}"
-                );
-            }
-            // Also when they all left on purpose.
-            Verdict::Missed(targets) => {
-                said[1] += 1;
-                for target in targets {
-                    let kept = match target {
-                        Target::First => first,
-                        Target::Each => each,
-                    };
-                    assert!(
-                        !enough(kept, all),
-                        "{target:?} {calls:?} {elsewhere:?} {unread:?}"
-                    );
-                }
-            }
-            _ => said[2] += 1,
-        }
-    }
-    // Each is said often enough for this to mean something.
-    assert!(said.iter().all(|count| *count > 5_000), "{said:?}");
+    // Too few are too few when the others are among them.
+    assert_eq!(by(40, 40, 40, Some(hole), Some(59)), Verdict::TooFew);
+    assert_eq!(by(40, 40, 40, Some(hole), Some(60)), Verdict::Unseen(hole));
+    assert_eq!(by(0, 0, 0, Some(hole), None), Verdict::Unseen(hole));
+    // Every router was read, and the door sent some calls past one.
+    let past = |calls| by(1_000, 1_000, 1_000, None, Some(calls));
+    assert_eq!(past(300), Verdict::Past(300));
+    assert_eq!(past(10), Verdict::Kept);
 }
 
 // The reading.
@@ -505,10 +485,10 @@ fn the_answers_of_a_real_prometheus() {
         panic!("{:?}", seen.classes);
     };
     // Ten seconds of four calls, each under two names, twice a second.
-    assert_eq!((chat.class.as_str(), chat.gets.calls), ("chat", 160));
+    assert_eq!((chat.class.as_str(), chat.gets.calls), ("chat", just(160)));
     assert_eq!(chat.verdict, Some(Verdict::Kept));
     assert_eq!(chat.gets.failed, Between { least: 0, most: 0 });
-    assert_eq!((chat.gets.unended, chat.gets.cut), (0, Some(0)));
+    assert_eq!((chat.gets.unended, chat.gets.cut), (0, 0));
     let first = chat.gets.first;
     assert_eq!(
         first.now,
@@ -528,14 +508,14 @@ fn the_answers_of_a_real_prometheus() {
         }
     );
     // One call, and one that the router refused, twice a second.
-    assert_eq!(documents.gets.calls, 40 + 20);
+    assert_eq!(documents.gets.calls, just(40 + 20));
     let refused = Between {
         least: 20,
         most: 20,
     };
     assert_eq!(documents.gets.failed, refused);
     assert_eq!(documents.verdict, Some(Verdict::TooFew));
-    assert_eq!((batch.gets.calls, &batch.verdict), (40, &None));
+    assert_eq!((batch.gets.calls, &batch.verdict), (just(40), &None));
     let door = Answered {
         well: 240,
         ..Answered::default()
@@ -551,6 +531,7 @@ fn the_answers_of_a_real_prometheus() {
     // Of the hour before that it had read ten seconds. Nobody knows the rest.
     let seen = read(&asked(), answers(), &time(ANSWERED_AT)).unwrap();
     let hole = Hole {
+        of: Pods::Routers,
         from: time(ANSWERED_AT - 60 * MINUTE),
         to: time(1_798_160_863_215),
     };
@@ -558,7 +539,7 @@ fn the_answers_of_a_real_prometheus() {
     assert_eq!(seen.classes[0].verdict, Some(Verdict::Unseen(hole)));
 }
 
-fn series(labels: &[(&str, &str)], samples: Vec<(i64, f64)>) -> Series {
+pub(super) fn series(labels: &[(&str, &str)], samples: Vec<(i64, f64)>) -> Series {
     let labels = labels
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
@@ -614,46 +595,39 @@ fn up(from: i64, to: i64) -> Vec<(i64, f64)> {
     minutes(from, to).map(|at| (at, 1.0)).collect()
 }
 
-/// A page of a pod of the door, and the same as both questions get it.
-/// `answers` are those to calls of a class of the model, by their status, and
-/// `cut` the connections that a server closed under a call.
+/// A page of a pod of the door. `answers` are those to calls of a class of the
+/// model, by their status, and `cut` the connections that a server closed under
+/// a call.
 fn door_pod(
     pod: &str,
     up: &[(i64, f64)],
     answers: &[(&str, Vec<(i64, f64)>)],
     cut: &[(i64, f64)],
-) -> [Vec<Series>; 2] {
+) -> Vec<Series> {
     let of = |name, more: &[(&str, &str)], samples: &[(i64, f64)]| {
         let mut labels = vec![("__name__", name), ("pod", pod)];
         labels.extend(more);
         series(&labels, samples.to_vec())
     };
-    let mut named = vec![of(queries::UP, &[], up)];
-    for (status, samples) in answers {
-        let labels = [
-            ("envoy_route", "support/support-assistant/named"),
-            ("envoy_response_code_class", *status),
-        ];
-        named.push(of(queries::ANSWERS, &labels, samples));
-    }
-    let mut whole = named.clone();
-    for (status, samples) in answers {
-        let labels = [
-            ("envoy_http_conn_manager_prefix", "door"),
-            ("envoy_response_code_class", *status),
-        ];
-        whole.push(of(queries::ALL_ANSWERS, &labels, samples));
-    }
-    let pods = [(
+    let route = ("envoy_route", "support/support-assistant/named");
+    let pods = (
         "envoy_cluster_name",
         "support/support-assistant-16079bba/pods",
-    )];
-    whole.push(of(queries::CUT, &pods, cut));
-    [named, whole]
+    );
+    let listener = ("envoy_http_conn_manager_prefix", "door");
+    let mut page = vec![of(queries::UP, &[], up)];
+    for (status, samples) in answers {
+        let status = ("envoy_response_code_class", *status);
+        page.push(of(queries::ANSWERS, &[route, status], samples));
+        page.push(of(queries::ANSWERED, &[pods, status], samples));
+        page.push(of(queries::ALL_ANSWERS, &[listener, status], samples));
+    }
+    page.push(of(queries::CUT, &[pods], cut));
+    page
 }
 
 /// The door, read all the time, with `well` answers a minute.
-fn door(from: i64, well: f64) -> [Vec<Series>; 2] {
+fn door(from: i64, well: f64) -> Vec<Series> {
     let answers = [("2", calls(from, NOW, well, well))];
     door_pod("door-a", &up(from, NOW), &answers, &[])
 }
@@ -692,12 +666,10 @@ fn seen_of(routers: Vec<Series>) -> Judged {
     beside(routers, door(BEFORE, 0.0), Vec::new())
 }
 
-fn beside(routers: Vec<Series>, door: [Vec<Series>; 2], servers: Vec<Series>) -> Judged {
-    let [door, whole_door] = door;
+fn beside(routers: Vec<Series>, door: Vec<Series>, servers: Vec<Series>) -> Judged {
     let answers = Answers {
         routers,
         door,
-        whole_door,
         servers,
     };
     read(&asked(), answers, &time(NOW))
@@ -705,7 +677,7 @@ fn beside(routers: Vec<Series>, door: [Vec<Series>; 2], servers: Vec<Series>) ->
 
 fn chat(judged: &Judged) -> (u64, Option<Verdict>) {
     let chat = &judged.as_ref().unwrap().classes[0];
-    (chat.gets.calls, chat.verdict.clone())
+    (chat.gets.calls.most, chat.verdict.clone())
 }
 
 /// `rate` calls a minute from `from`, on top of `before`.
@@ -823,14 +795,10 @@ fn a_pod_that_is_read_twice_counts_once() {
 fn nothing_counts_before_the_version_serves() {
     let mut all = calls(START, START + 40 * MINUTE, 0.0, 1_000.0);
     all.extend(calls(START + 41 * MINUTE, NOW, 40_002.0, 2.0));
-    let answers = || {
-        let [door, whole_door] = door(BEFORE, 0.0);
-        Answers {
-            routers: router(ROUTER, up(START, NOW), &all, "1.0"),
-            door,
-            whole_door,
-            servers: Vec::new(),
-        }
+    let answers = || Answers {
+        routers: router(ROUTER, up(START, NOW), &all, "1.0"),
+        door: door(BEFORE, 0.0),
+        servers: Vec::new(),
     };
     let since = |minute| Asked::of(&model(), |_| Some(time(START + minute * MINUTE))).unwrap();
     let judged = read(&since(40), answers(), &time(NOW));
@@ -943,13 +911,6 @@ fn to_samples(of: &[(i64, f64)]) -> Vec<Sample> {
     of.iter().map(sample).collect()
 }
 
-/// Both answers of two pods of the door.
-fn two([mut a, mut b]: [Vec<Series>; 2], [c, d]: [Vec<Series>; 2]) -> [Vec<Series>; 2] {
-    a.extend(c);
-    b.extend(d);
-    [a, b]
-}
-
 const BOTH: [Target; 2] = [Target::First, Target::Each];
 
 /// One of two servers has 25 of the 150 answers of a single token. Without
@@ -1034,7 +995,7 @@ fn a_door_that_was_not_read_makes_no_promise_missed() {
     let of = |other| {
         chat(&beside(
             some_timed(1_200.0, 1_080.0),
-            two(one(), other),
+            [one(), other].concat(),
             servers(),
         ))
     };
@@ -1043,7 +1004,7 @@ fn a_door_that_was_not_read_makes_no_promise_missed() {
     let fails = still(BEFORE, NOW, 0.0);
     let close = Some(Verdict::TooClose(BOTH.to_vec()));
     assert_eq!(of(door_pod("door-b", &fails, &[], &[])).1, close);
-    assert_eq!(of([Vec::new(), Vec::new()]).1, close);
+    assert_eq!(of(Vec::new()).1, close);
     // One that came in the hour had counted them before its first scrape.
     let came = START + 30 * MINUTE;
     let new = [
@@ -1069,7 +1030,7 @@ fn a_door_that_was_not_read_makes_no_promise_kept() {
             }
         }
         let one = [("2", in_the_hour(600.0))];
-        let door = two(door_pod("door-a", &all_up, &one, &[]), other);
+        let door = [door_pod("door-a", &all_up, &one, &[]), other].concat();
         chat(&beside(routers, door, servers())).1
     };
     let rest = [("2", in_the_hour(400.0)), ("5", in_the_hour(20.0))];
@@ -1077,7 +1038,7 @@ fn a_door_that_was_not_read_makes_no_promise_kept() {
     assert_eq!(of(door_pod("door-b", &all_up, &rest, &[])), close);
     let fails = still(BEFORE, NOW, 0.0);
     assert_eq!(of(door_pod("door-b", &fails, &[], &[])), close);
-    assert_eq!(of([Vec::new(), Vec::new()]), close);
+    assert_eq!(of(Vec::new()), close);
 }
 
 /// 1,000 calls began. A server that died cut 200 of them, and the others were
@@ -1187,9 +1148,9 @@ fn a_number_that_is_not_kept_is_no_verdict() {
     assert_eq!(chat(&of(queries::EACH, 600.0)).1, Some(Verdict::Kept));
 
     // Without the door's number of all its answers, it is not said to be none.
-    let [named, mut whole] = door(BEFORE, 10.0);
-    let refused = |whole| {
-        let judged = beside(some_timed(600.0, 600.0), [named.clone(), whole], Vec::new());
+    let mut whole = door(BEFORE, 10.0);
+    let refused = |door| {
+        let judged = beside(some_timed(600.0, 600.0), door, Vec::new());
         judged.unwrap().door_itself
     };
     assert_eq!(refused(whole.clone()), Some(OfDoor::default()));
@@ -1377,8 +1338,7 @@ async fn real() -> MockServer {
         .await;
     for (name, answer) in [
         (queries::FIRST, ROUTERS),
-        (queries::ALL_ANSWERS, WHOLE_DOOR),
-        ("envoy_route", DOOR),
+        (queries::ALL_ANSWERS, DOOR),
         (queries::LENGTHS, SERVERS),
     ] {
         Mock::given(path(at))

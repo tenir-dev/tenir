@@ -1,178 +1,271 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! From samples to numbers: what each counter of a page rose by, and whether
-//! Prometheus saw the pod all the while. What it did not see is told here
-//! ([`Page::unread`]), since a count that lacks it proves nothing.
+//! From samples to numbers: what each counter of a page rose by between two
+//! reads of it, and in which times a pod counted something that Prometheus
+//! never read ([`Page::lapses`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::prometheus::{Sample, Series};
 use super::queries::{LEVELS, OF_A_PAGE, UP};
-use super::{BLIND_AFTER, Blind, Hole, Why, time};
+use super::{BLIND_AFTER, Why};
 
 /// What one pod says of itself, as one reader of it stored it.
+///
+/// Every series of a page is read at the same moments. One that is not there
+/// at a read is at zero: a router shows a class from its first call on.
 #[derive(Debug, Default)]
 pub struct Page {
     /// Whether each scrape of it worked.
     pub up: Vec<Sample>,
     pub series: Vec<Series>,
+    /// When it was read, from the oldest.
+    pub reads: Vec<i64>,
+    /// Which of the reads are the first of a new process: one of its counters
+    /// got lower.
+    again: Vec<usize>,
+    /// How high each series is at each read.
+    levels: Vec<Vec<u64>>,
+    /// What each counted until each read, all processes of the pod together.
+    risen: Vec<Vec<u64>>,
+    /// Whether the pod came while Prometheus was looking, so that all it ever
+    /// counted is of the time that is asked about.
+    pub born: bool,
 }
+
+/// Between which two reads of a page something is counted. Without the first
+/// it is counted from nothing.
+pub type Reads = (Option<usize>, usize);
 
 impl Page {
-    /// When it was read, from the oldest.
-    pub fn reads(&self) -> impl DoubleEndedIterator<Item = i64> + '_ {
-        let good = |sample: &&Sample| sample.value > 0.0;
-        self.up.iter().filter(good).map(|sample| sample.at)
-    }
-
-    fn times(&self) -> BTreeSet<i64> {
-        let samples = self.series.iter().flat_map(|series| &series.samples);
-        samples.map(|sample| sample.at).collect()
-    }
-
-    /// Where a count after `from` begins: the last time at or before it that
-    /// the page had any of its series, or else the first one.
-    pub fn begins(&self, from: i64) -> Option<i64> {
-        let times = self.times();
-        times.range(..=from).next_back().or(times.first()).copied()
-    }
-
-    /// Whether it was read before `at`, and had none of its series yet: they
-    /// count from nothing then.
-    fn had_none_before(&self, at: i64) -> bool {
-        self.reads().any(|read| read < at)
-    }
-
-    /// When its process started again: one of its counters got lower.
-    fn restarts(&self) -> BTreeSet<i64> {
-        let times = self.times();
-        let counters = self.series.iter();
-        counters
-            .filter(|series| !LEVELS.contains(&series.name()))
-            .flat_map(|series| series.samples.windows(2))
-            .filter(|two| two[1].value < two[0].value)
-            .filter_map(|two| times.range(two[0].at + 1..).next().copied())
-            .collect()
-    }
-
-    /// What each of its series rose by after `from` and until `to`.
-    ///
-    /// A counter starts again at zero with its process, and all of a page's
-    /// do so at once. One that got lower shows it, and stands for the others,
-    /// which can be higher again by then. A series that is not on the page at
-    /// first counted nothing before: a router shows a class from its first
-    /// call on.
-    pub fn rises(&self, from: i64, to: i64) -> Vec<u64> {
-        let start = self.begins(from);
-        self.risen(
-            start,
-            start.is_some_and(|at| at > from && self.had_none_before(at)),
-            to,
-        )
-    }
-
-    /// The most that each can have risen by after `from`. A pod that was first
-    /// read later may have counted all that it shows since then.
-    pub fn at_most(&self, from: i64, to: i64) -> Vec<u64> {
-        let start = self.begins(from);
-        self.risen(start, start.is_some_and(|at| at > from), to)
-    }
-
-    fn risen(&self, start: Option<i64>, from_nothing: bool, to: i64) -> Vec<u64> {
-        let Some(start) = start else {
-            return vec![0; self.series.len()];
+    fn new(up: Vec<Sample>, series: Vec<Series>) -> Self {
+        let good = up.iter().filter(|sample| sample.value > 0.0);
+        let reads: Vec<i64> = good.map(|sample| sample.at).collect();
+        let level = |series: &Series| {
+            let mut samples = series.samples.iter().peekable();
+            let at = |read: &i64| {
+                while samples.next_if(|sample| sample.at < *read).is_some() {}
+                let here = samples.next_if(|sample| sample.at == *read);
+                here.map_or(0, |sample| whole(sample.value))
+            };
+            reads.iter().map(at).collect()
         };
-        let restarts = self.restarts();
-        let rise = |series: &Series| {
-            let mut rose = 0.0;
-            // Where the last sample was, and how high.
-            let mut last = (start - 1, 0.0);
-            for sample in series.samples.iter().filter(|sample| sample.at <= to) {
-                if sample.at > start || sample.at == start && from_nothing {
-                    let again = restarts.range(last.0 + 1..=sample.at).next().is_some();
-                    rose += sample.value - if again { 0.0 } else { last.1 };
-                }
-                last = (sample.at, sample.value);
-            }
-            whole(rose)
-        };
-        self.series.iter().map(rise).collect()
-    }
-
-    /// How much more a level such as the calls in flight is at `to` than where
-    /// a count after `from` begins. A pod that is gone at `end` has none.
-    pub fn change(&self, level: &Series, from: i64, to: i64, end: i64) -> i64 {
-        let times = self.times();
-        let at = |time: Option<i64>| {
-            let sample = level.samples.iter().find(|sample| Some(sample.at) == time);
-            sample.map_or(0, |sample| {
-                i64::try_from(whole(sample.value)).unwrap_or(i64::MAX)
+        let levels: Vec<Vec<u64>> = series.iter().map(level).collect();
+        // A counter starts again at zero with its process, and all of a page's
+        // do so at once. One that got lower stands for the others, which can be
+        // higher again by then.
+        let lower = |read: &usize| {
+            series.iter().zip(&levels).any(|(series, level)| {
+                !LEVELS.contains(&series.name()) && level[*read] < level[read - 1]
             })
         };
-        let start = self.begins(from);
-        let began = start.filter(|at| *at <= from || !self.had_none_before(*at));
-        let there = self
-            .reads()
-            .next_back()
-            .is_some_and(|last| end - last <= BLIND_AFTER);
-        let last = times.range(..=to).next_back().copied();
-        at(last.filter(|_| there)).saturating_sub(at(began))
-    }
-
-    /// The last time after `from` in which the pod counted something that
-    /// Prometheus never read, if there is one. A gap in between loses nothing
-    /// when the same process was read before and after it, since it counts on.
-    ///
-    /// What it counted after its last scrape is lost with a pod that is gone
-    /// or whose process started again: a little when all is well, and nobody
-    /// knows how much.
-    fn lost(&self, from: i64, to: i64) -> Option<(i64, i64)> {
-        let tried = self.up.last().map(|sample| sample.at)?;
-        if tried <= from {
-            return None;
-        }
-        let Some(last) = self.reads().next_back() else {
-            return Some((self.up.first().map_or(from, |first| first.at), to));
+        let again: Vec<usize> = (1..reads.len()).filter(lower).collect();
+        let risen = |level: &Vec<u64>| {
+            let mut all = 0;
+            let mut before = 0;
+            let mut again = again.iter().peekable();
+            let rose = |(read, now): (usize, &u64)| {
+                if again.next_if(|again| **again == read).is_some() {
+                    before = 0;
+                }
+                all += now.saturating_sub(before);
+                before = *now;
+                all
+            };
+            level.iter().enumerate().map(rose).collect()
         };
-        if to - last > BLIND_AFTER {
-            return Some((last, to));
+        Self {
+            risen: levels.iter().map(risen).collect(),
+            up,
+            series,
+            reads,
+            again,
+            levels,
+            born: false,
         }
-        let again = self.restarts().range(from + 1..=to).next_back().copied();
-        again.map(|again| {
-            let before = self.reads().take_while(|read| *read < again).last();
-            (before.unwrap_or(from), again)
-        })
     }
 
-    /// The same, and what it had counted before the first scrape of it.
-    pub fn unread(&self, from: i64, to: i64) -> Option<(i64, i64)> {
-        self.lost(from, to).or_else(|| {
-            let first = self.begins(from).filter(|first| *first > from)?;
-            let had_counted = self
-                .series
-                .iter()
-                .filter(|series| !LEVELS.contains(&series.name()))
-                .filter_map(|series| series.samples.first())
-                .any(|sample| sample.at == first && sample.value > 0.0);
-            (had_counted && !self.had_none_before(first)).then_some((from, first))
-        })
+    /// The last read at or before `at`.
+    pub fn last(&self, at: i64) -> Option<usize> {
+        self.reads
+            .partition_point(|read| *read <= at)
+            .checked_sub(1)
+    }
+
+    /// The first read at or after `at`, or else the last one.
+    pub fn next(&self, at: i64) -> Option<usize> {
+        let next = self.reads.partition_point(|read| *read < at);
+        Some(next.min(self.reads.len().checked_sub(1)?))
+    }
+
+    /// From the last read up to `from`, or the first after it, to the last one
+    /// up to `to`. When it was not read for long around `from`, it is from the
+    /// first after it on.
+    pub fn window(&self, from: i64, to: i64) -> Option<Reads> {
+        let first = match (self.last(from), self.stale(from)) {
+            (None, _) if self.born => None,
+            (None, _) => Some(0),
+            (_, Some(_)) => self.next(from),
+            (last, None) => last,
+        };
+        Some((first, self.last(to)?))
+    }
+
+    /// The time from `from` on in which it was not read, when that is long with
+    /// the time before it.
+    pub fn stale(&self, from: i64) -> Option<(i64, i64)> {
+        let last = self.last(from)?;
+        let next = *self.reads.get(last + 1)?;
+        (next - self.reads[last] > BLIND_AFTER).then_some((from, next))
+    }
+
+    /// All that it can have counted between the two: a pod that was first read
+    /// later may have counted what it showed then since `from`.
+    pub fn around(&self, from: i64, to: i64) -> Option<Reads> {
+        Some((self.last(from), self.next(to)?))
+    }
+
+    /// What each of its series rose by between two reads.
+    pub fn rises(&self, (from, to): Reads) -> impl Iterator<Item = (&Series, u64)> {
+        let rose = move |all: &Vec<u64>| all[to].saturating_sub(from.map_or(0, |from| all[from]));
+        self.series.iter().zip(self.risen.iter().map(rose))
+    }
+
+    /// What those series that `is` names counted until each read, together.
+    pub fn risen(&self, is: impl Fn(&Series) -> bool) -> Vec<u64> {
+        self.sum(&self.risen, is)
+    }
+
+    /// How high they are at each read, together.
+    pub fn levels(&self, is: impl Fn(&Series) -> bool) -> Vec<u64> {
+        self.sum(&self.levels, is)
+    }
+
+    fn sum(&self, of: &[Vec<u64>], is: impl Fn(&Series) -> bool) -> Vec<u64> {
+        let mut all = vec![0; self.reads.len()];
+        for (_, of) in self.series.iter().zip(of).filter(|(s, _)| is(s)) {
+            all.iter_mut().zip(of).for_each(|(all, more)| *all += more);
+        }
+        all
+    }
+
+    /// The reads up to `to` that were the last of a process, when that is over
+    /// by then: it started again, or `gone` says that its pod is.
+    pub fn ends(&self, (from, to): Reads, gone: bool) -> impl Iterator<Item = usize> {
+        let again = self.again.iter().map(|again| again - 1);
+        again
+            .chain((gone && to + 1 == self.reads.len()).then_some(to))
+            .filter(move |end| from.is_none_or(|from| from <= *end) && *end <= to)
+    }
+
+    /// The times between `from` and `to` in which it counted something that
+    /// Prometheus never read, when each pod that could be read of late was read
+    /// at `to` or later. A read that fails now and then loses nothing, since the
+    /// next one has all that the process counted. What it counted after its last
+    /// read is lost: a little when all is well, and nobody knows how much.
+    pub fn lapses(&self, from: i64, to: i64, looks: &Looks) -> Vec<(i64, i64)> {
+        let gone = looks.gone_by(self);
+        let again = self.again.iter();
+        let mut lapses: Vec<_> = again
+            .map(|again| (self.reads[again - 1], self.reads[*again]))
+            .collect();
+        match self.reads.last() {
+            None => lapses.extend(self.up.first().map(|first| (first.at, gone.unwrap_or(to)))),
+            Some(last) if gone.is_some() || *last < to => {
+                lapses.push((*last, gone.unwrap_or(to)));
+            }
+            Some(_) => {}
+        }
+        lapses.retain(|(began, ended)| *ended > from && *began < to);
+        lapses
     }
 }
 
-/// Whether `pages` have all that their pods counted after `from`, and before
-/// their first scrape too when [`Page::at_most`] counts. Only then do they say
-/// how many of something there were at most.
-pub fn all_there(pages: &[&Page], from: i64, to: i64) -> bool {
-    !pages.is_empty()
-        && pages
-            .iter()
-            .all(|page| !page.up.is_empty() && page.lost(from, to).is_none())
+/// When Prometheus looked at any pod.
+#[derive(Debug, Default)]
+pub struct Looks {
+    times: Vec<i64>,
+    /// How long it is between two looks at the same pod.
+    every: i64,
+}
+
+/// The length between two looks at a pod, by the one in the middle.
+fn middle(mut gaps: Vec<i64>) -> Option<i64> {
+    gaps.sort_unstable();
+    gaps.get(gaps.len() / 2).copied()
+}
+
+fn gaps(page: &Page) -> impl Iterator<Item = i64> {
+    page.up.windows(2).map(|two| two[1].at - two[0].at)
+}
+
+impl Looks {
+    pub fn of<'a>(pages: impl Iterator<Item = &'a Page> + Clone) -> Self {
+        let looks = pages.clone().flat_map(|page| &page.up);
+        let mut times: Vec<i64> = looks.map(|look| look.at).collect();
+        times.sort_unstable();
+        Self {
+            times,
+            every: middle(pages.flat_map(gaps).collect()).unwrap_or(BLIND_AFTER),
+        }
+    }
+
+    /// Each job has its own time between two looks.
+    fn every(&self, page: &Page) -> i64 {
+        middle(gaps(page).collect()).unwrap_or(self.every)
+    }
+
+    /// Whether Prometheus stood still between two looks.
+    fn paused(&self, before: i64, after: i64) -> bool {
+        after - before > 2 * self.every
+    }
+
+    /// By when the pod of `page` was over, if it is: Prometheus went on to look
+    /// at others, and at this one no more. It has to have gone round twice,
+    /// since the last look at a slow pod may not have ended yet.
+    pub fn gone_by(&self, page: &Page) -> Option<i64> {
+        let every = self.every(page);
+        let mut since = page.up.last()?.at;
+        let mut before = since;
+        let mut by = None;
+        for look in &self.times[self.times.partition_point(|look| *look <= since)..] {
+            if self.paused(before, *look) {
+                (since, by) = (*look, None);
+            }
+            if look - since >= every {
+                by = by.or(Some(*look));
+            }
+            if look - since >= 2 * every {
+                return by;
+            }
+            before = *look;
+        }
+        None
+    }
+
+    /// Whether the pod of `page` came after `from`, or as it was: Prometheus was
+    /// looking, went round twice, and did not find it.
+    pub fn came_after(&self, page: &Page, from: i64) -> bool {
+        let Some(first) = page.up.first().map(|look| look.at) else {
+            return false;
+        };
+        let missed = first - 2 * self.every(page);
+        let before = &self.times[..self.times.partition_point(|look| *look < first)];
+        let mut since = first;
+        for look in before.iter().rev() {
+            if since <= missed || self.paused(*look, since) {
+                break;
+            }
+            since = *look;
+        }
+        from <= first && since <= missed
+    }
 }
 
 /// A count, which a page writes as a floating-point number.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-pub fn whole(count: f64) -> u64 {
+fn whole(count: f64) -> u64 {
     count.round().max(0.0) as u64
 }
 
@@ -180,7 +273,7 @@ pub fn whole(count: f64) -> u64 {
 /// two jobs or two copies of a Prometheus read the same pod, the one that has
 /// more of it counts.
 pub fn pages(answer: Vec<Series>) -> Result<Vec<(String, Page)>, Why> {
-    let mut read: BTreeMap<BTreeMap<String, String>, Page> = BTreeMap::new();
+    let mut read: BTreeMap<BTreeMap<String, String>, (Vec<Sample>, Vec<Series>)> = BTreeMap::new();
     for mut series in answer {
         let sound = |sample: &Sample| sample.value.is_finite() && sample.value >= 0.0;
         if !series.samples.iter().all(sound) {
@@ -194,15 +287,15 @@ pub fn pages(answer: Vec<Series>) -> Result<Vec<(String, Page)>, Why> {
         of.retain(|label, _| !OF_A_PAGE.contains(&label.as_str()));
         let page = read.entry(of).or_default();
         if series.name() == UP {
-            page.up = series.samples;
+            page.0 = series.samples;
         } else {
-            page.series.push(series);
+            page.1.push(series);
         }
     }
-    let mut pods: BTreeMap<(String, String), Page> = BTreeMap::new();
-    let size = |page: &Page| {
-        let samples = page.series.iter().map(|series| series.samples.len());
-        (samples.sum::<usize>(), page.up.len())
+    let mut pods: BTreeMap<(String, String), (Vec<Sample>, Vec<Series>)> = BTreeMap::new();
+    let size = |(up, all): &(Vec<Sample>, Vec<Series>)| {
+        let samples = all.iter().map(|series| series.samples.len());
+        (samples.sum::<usize>(), up.len())
     };
     for (of, page) in read {
         let label = |name: &str| of.get(name).cloned().unwrap_or_default();
@@ -213,106 +306,6 @@ pub fn pages(answer: Vec<Series>) -> Result<Vec<(String, Page)>, Why> {
     }
     Ok(pods
         .into_iter()
-        .map(|((version, _), page)| (version, page))
+        .map(|((version, _), (up, series))| (version, Page::new(up, series)))
         .collect())
-}
-
-/// When one of `pages` was read, from the oldest.
-pub fn reads(pages: &[&Page]) -> BTreeSet<i64> {
-    pages.iter().flat_map(|page| page.reads()).collect()
-}
-
-/// The last moment up to which each of the `pages` that can be read was read,
-/// or nothing when none could be of late.
-pub fn read_until(pages: &[&Page], to: i64) -> Option<i64> {
-    pages
-        .iter()
-        .filter_map(|page| page.reads().next_back())
-        .filter(|at| to - at <= BLIND_AFTER)
-        .min()
-}
-
-/// Whether Prometheus sees the router of `version` at `to`. `door` says when
-/// it read the door: that is there before any router, so a time in which it
-/// read the door and no router is one before the router came.
-///
-/// A scrape that fails now and then loses nothing, since the next one has all
-/// that the pod counted. So Tenir is blind only after [`BLIND_AFTER`] without
-/// one. The answer is every time that long before `to` in which nothing was
-/// read, from the oldest.
-pub fn seen(
-    version: &str,
-    pages: &[&Page],
-    door: &BTreeSet<i64>,
-    from: i64,
-    to: i64,
-) -> Result<Vec<Hole>, Blind> {
-    let good = reads(pages);
-    let tried = |after: i64| {
-        let up = pages.iter().flat_map(|page| &page.up);
-        up.filter(|sample| sample.at > after).count() > 0
-    };
-    let blind = |last: Option<i64>| Blind {
-        since: last.map(time),
-        why: if tried(last.unwrap_or(i64::MIN)) {
-            Why::RouterFails(version.to_owned())
-        } else {
-            Why::NoRouter(version.to_owned())
-        },
-    };
-    let last = good.last().copied();
-    if last.is_none_or(|last| to - last > BLIND_AFTER) {
-        return Err(blind(last));
-    }
-    // Another pod of it that is still tried, and has not answered for long.
-    for page in pages {
-        let edges = page.up.first().zip(page.up.last());
-        let Some((first, tried)) = edges.map(|(first, last)| (first.at, last.at)) else {
-            continue;
-        };
-        let last = page.reads().next_back();
-        let failing = to - last.unwrap_or(first) > BLIND_AFTER;
-        if to - tried <= BLIND_AFTER && failing {
-            return Err(Blind {
-                since: Some(time(last.unwrap_or(first))),
-                why: Why::RouterFails(version.to_owned()),
-            });
-        }
-    }
-    let first = good.range(..=from).next_back().or(good.first());
-    let first = first.copied().unwrap_or(to);
-    // The router may have come later than `from`.
-    let failed = pages.iter().flat_map(|page| &page.up).any(|s| s.at < first);
-    let had_come = failed || !door.iter().any(|at| *at <= from + BLIND_AFTER);
-    let before = if first > from && had_come {
-        from
-    } else {
-        first
-    };
-    Ok(gaps(&good, before, first))
-}
-
-/// The times longer than [`BLIND_AFTER`] without one of `reads`, from `first`
-/// on, when the one before that was at `before`.
-fn gaps(reads: &BTreeSet<i64>, mut before: i64, first: i64) -> Vec<Hole> {
-    let mut gaps = Vec::new();
-    for at in reads.range(first..) {
-        if at - before > BLIND_AFTER {
-            gaps.push(Hole {
-                from: time(before),
-                to: time(*at),
-            });
-        }
-        before = *at;
-    }
-    gaps
-}
-
-/// Whether one of `pages` was read all the while after `from`. Between two
-/// scrapes that are far apart, another pod can have come and gone.
-pub fn all_the_while(pages: &[&Page], from: i64, to: i64) -> bool {
-    let good = reads(pages);
-    let ends = good.last().is_some_and(|last| to - last <= BLIND_AFTER);
-    let first = good.range(..=from).next_back().or(good.first());
-    ends && first.is_some_and(|first| gaps(&good, from.min(*first), *first).is_empty())
 }

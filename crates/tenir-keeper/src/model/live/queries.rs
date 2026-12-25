@@ -26,6 +26,13 @@ pub const IN_FLIGHT: &str = "llm_d_epp_request_running";
 pub const REFUSED: &str = "llm_d_epp_request_error_total";
 /// The answers of the door by the way a call named its class, and their status.
 pub const ANSWERS: &str = "envoy_vhost_route_upstream_rq_xx";
+/// The answers of the pods of each version, whatever class or model a call
+/// named, and those that the door gave when it found no pod.
+pub const ANSWERED: &str = "envoy_cluster_upstream_rq_xx";
+/// The calls that the door sent to a pod without a router's word, since the
+/// router did not answer: Envoy v1.38.9 adds one for each. It is of all models
+/// together.
+pub const PAST: &str = "envoy_http_ext_proc_failure_mode_allowed";
 /// Every answer of a listener of the door's pods by its status, with those
 /// that the door gave itself and those by which a router refused a call. No
 /// route counts either.
@@ -41,6 +48,11 @@ pub const ALL_ANSWERS: &str = "envoy_http_downstream_rq_xx";
 pub const CUT: &str = "envoy_cluster_upstream_cx_destroy_remote_with_active_rq";
 /// The servers' lengths of answers, all classes together.
 pub const LENGTHS: &str = "vllm:request_generation_tokens_bucket";
+
+/// The answers by the reason that they ended for. vLLM v0.26.0 counts one as
+/// `error` that failed after its status was sent, and none that its caller
+/// left.
+pub const FAILED: &str = "vllm:request_success_total";
 
 /// The servers' numbers that say why a class waits.
 pub const WAITING: &str = "vllm:num_requests_waiting";
@@ -70,6 +82,7 @@ pub const OF_A_PAGE: &[&str] = &[
     "streaming",
     "error_code",
     "engine",
+    "finished_reason",
     "envoy_route",
     "envoy_virtual_host",
     "envoy_response_code_class",
@@ -169,29 +182,14 @@ pub fn of_routers(namespace: &str, versions: &[&str], names: &[String], back: Du
     )
 }
 
-/// What the door answered to the callers of `model`, `<team>/<model>`. What it
-/// answered to a proof is under another name.
-pub fn of_the_door(model: &str, back: Duration) -> String {
-    samples(
-        &[UP, ANSWERS],
-        &[
-            ("namespace", one_of(&[model_door::NAMESPACE])),
-            ("pod", Is::Like(format!("{}-.+", model_door::DEPLOYMENT))),
-            // The empty one is for `up`.
-            ("envoy_route", Is::Like(format!("|{}/.+", literal(model)))),
-        ],
-        whole_seconds(back),
-    )
-}
-
-/// What the door as a whole answered, all its models together, and how often a
-/// pod of `versions` closed a connection under a call.
-pub fn of_the_whole_door(team: &str, versions: &[&str], back: Duration) -> String {
+/// What the door answered, all its models together, and what it says of the
+/// pods of `versions`. What it answered to a proof is under a name of its own.
+pub fn of_the_door(team: &str, versions: &[&str], back: Duration) -> String {
     let pods = versions
         .iter()
         .map(|version| model_door::pods_cluster_of(team, version));
     samples(
-        &[UP, ANSWERS, ALL_ANSWERS, CUT],
+        &[UP, ANSWERS, ANSWERED, ALL_ANSWERS, CUT, PAST],
         &[
             ("namespace", one_of(&[model_door::NAMESPACE])),
             ("pod", Is::Like(format!("{}-.+", model_door::DEPLOYMENT))),
@@ -220,6 +218,8 @@ pub fn of_servers(namespace: &str, versions: &[&str], names: &[&str], back: Dura
             ("namespace", one_of(&[namespace])),
             ("version", one_of(versions)),
             ("pod", Is::Unlike(routers(versions))),
+            // Of the answers by their end, those that failed.
+            ("finished_reason", one_of(&["", "error"])),
         ],
         whole_seconds(back),
     )
@@ -249,9 +249,8 @@ mod tests {
                 &names[..1],
                 hour,
             ),
-            of_the_door("support/assistant", hour),
-            of_the_whole_door("support", &one, hour),
-            of_servers("tenir-models-support", &one, &[LENGTHS], hour),
+            of_the_door("support", &one, hour),
+            of_servers("tenir-models-support", &one, &[LENGTHS, FAILED], hour),
         ];
         insta::assert_snapshot!(asked.join("\n"));
     }
@@ -269,9 +268,12 @@ mod tests {
             IN_FLIGHT,
             REFUSED,
             LENGTHS,
+            FAILED,
             ANSWERS,
+            ANSWERED,
             ALL_ANSWERS,
             CUT,
+            PAST,
             UP,
         ] {
             assert!(kept.contains(&format!("`{name}`")), "{name}");

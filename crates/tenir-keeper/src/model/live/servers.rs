@@ -84,7 +84,7 @@ pub async fn between(
 }
 
 fn said(pages: &[Page], from: i64, to: i64) -> Result<Said, Why> {
-    let read = |page: &&Page| page.reads().any(|at| from < at && at <= to);
+    let read = |page: &&Page| page.reads.iter().any(|at| from < *at && *at <= to);
     let level = |name: &str| {
         let values: Vec<f64> = pages
             .iter()
@@ -103,16 +103,18 @@ fn said(pages: &[Page], from: i64, to: i64) -> Result<Said, Why> {
     };
     let rose = |name: &str| {
         let of_page = |page: &Page| -> Vec<u64> {
-            let all = page.series.iter().zip(page.rises(from, to));
-            all.filter(|(series, _)| {
-                series.name() == name
-                    && series
-                        .samples
-                        .iter()
-                        .any(|sample| from < sample.at && sample.at <= to)
-            })
-            .map(|(_, rose)| rose)
-            .collect()
+            let all = page.window(from, to).map(|reads| page.rises(reads));
+            all.into_iter()
+                .flatten()
+                .filter(|(series, _)| {
+                    series.name() == name
+                        && series
+                            .samples
+                            .iter()
+                            .any(|sample| from < sample.at && sample.at <= to)
+                })
+                .map(|(_, rose)| rose)
+                .collect()
         };
         let all: Vec<u64> = pages.iter().flat_map(of_page).collect();
         (!all.is_empty()).then(|| all.iter().sum::<u64>())

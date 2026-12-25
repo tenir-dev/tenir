@@ -12,22 +12,23 @@
 //! counts a first token for an error too, often a fast one. What gives it away
 //! is that it has no time for each token. An answer of a single token has none
 //! either, and a call that the server refused for what the caller wrote is no
-//! miss of the model's. How many there can be of each is known only for all
-//! classes together ([`Elsewhere`]), so a class has a least and a most of them,
-//! and a verdict is one that both bear out.
+//! miss of the model's. How many there can be of each ([`Most`]) comes from the
+//! door and the servers, for all classes together or for the times in which a
+//! pod of theirs was not read ([`Lost`]). So a class has a least and a most of
+//! them, and a verdict is one that both bear out.
 //!
-//! The same holds for what Tenir did not see. Calls that nobody read
-//! ([`Unread`]) could have gone either way. An answer that broke off is no
-//! failure for certain, since its caller may have left on purpose, and nothing
-//! tells that caller from one who gave up on a server that hangs. So it never
-//! makes a promise missed. Where it could make one missed, the promise is not
-//! called kept either.
+//! The same holds for what no router counted, or nobody read ([`Unread`]): it
+//! could have gone either way. An answer that broke off is no failure for
+//! certain, since its caller may have left on purpose, and nothing tells that
+//! caller from one who gave up on a server that hangs. So it never makes a
+//! promise missed. Where it could make one missed, the promise is not called
+//! kept either.
 
 use std::collections::BTreeMap;
 
 use tenir_record::traffic::Slo;
 
-use super::ENOUGH;
+use super::{ENOUGH, Hole};
 
 /// The edge above all others.
 pub const NO_END: u64 = u64::MAX;
@@ -78,19 +79,24 @@ impl Histogram {
     }
 
     /// Between which edges the time lies that `share` of the calls took at
-    /// most. Nothing without a call.
-    fn within(&self, share: u32) -> Option<Span> {
-        let all = self.all();
-        let enough = |count: u64| {
-            u128::from(count) * u128::from(WHOLE) >= u128::from(all) * u128::from(share)
+    /// most, when up to `none` of them, fast or slow, are no answers. Nothing
+    /// without an answer.
+    fn within(&self, share: u32, none: u64) -> Option<Span> {
+        let answers = self
+            .all()
+            .checked_sub(none)
+            .filter(|answers| *answers > 0)?;
+        let first = |none: u64| {
+            let enough = |count: u64| {
+                u128::from(count.saturating_sub(none)) * u128::from(WHOLE)
+                    >= u128::from(answers) * u128::from(share)
+            };
+            self.0.iter().find(|(_, count)| enough(**count))
         };
-        let (edge, _) = self
-            .0
-            .iter()
-            .find(|(_, count)| all > 0 && enough(**count))?;
+        let ((fastest, _), (slowest, _)) = first(0).zip(first(none))?;
         Some(Span {
-            over: self.0.range(..edge).next_back().map(|(edge, _)| *edge),
-            within: ended(*edge),
+            over: self.0.range(..fastest).next_back().map(|(edge, _)| *edge),
+            within: ended(*slowest),
         })
     }
 }
@@ -150,27 +156,69 @@ pub struct Counted {
     pub unended: i64,
 }
 
-/// The most there can be of what is counted for all classes together. Nothing
-/// where nobody could be asked, or not every pod that counts it was read.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Elsewhere {
-    /// The answers of a single token, by the servers.
-    pub single: Option<u64>,
-    /// The calls refused for what the caller sent, by the door: HTTP 4xx.
-    pub callers: Option<u64>,
-    /// The calls that failed, by the door: HTTP 5xx.
-    pub failed: Option<u64>,
-    /// The answers that a server cut, by the door.
-    pub cut: Option<u64>,
+impl Counted {
+    /// Those with no time for each token.
+    pub fn untimed(&self) -> u64 {
+        self.first.all().saturating_sub(self.each.all())
+    }
+
+    /// The calls with a whole answer, an error too.
+    pub fn ended(&self) -> u64 {
+        self.first.all() + self.not_streamed
+    }
+
+    /// Those of another router beside these.
+    pub fn add(&mut self, other: &Self) {
+        self.first.add(&other.first);
+        self.each.add(&other.each);
+        self.not_streamed += other.not_streamed;
+        self.refused += other.refused;
+        self.begun += other.begun;
+        self.unended += other.unended;
+    }
 }
 
-/// What Prometheus did not read of a version's routers.
+/// The most there can be of what the routers do not tell apart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Most {
+    /// The answers of a single token.
+    pub single: u64,
+    /// The calls refused for what the caller sent.
+    pub callers: u64,
+    /// The calls that failed, before their answer began or in it.
+    pub failed: u64,
+    /// The answers that a server cut.
+    pub cut: u64,
+}
+
+impl std::ops::Add for Most {
+    type Output = Self;
+
+    fn add(self, more: Self) -> Self {
+        Self {
+            single: self.single + more.single,
+            callers: self.callers + more.callers,
+            failed: self.failed + more.failed,
+            cut: self.cut + more.cut,
+        }
+    }
+}
+
+/// What there can be more of than was read, since a pod of the door or of the
+/// servers was not read in `hole`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lost {
+    pub hole: Hole,
+    pub more: Most,
+}
+
+/// Calls that are in no router's numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unread {
-    /// The last time in which it did not.
-    pub hole: super::Hole,
-    /// The most calls that nobody read, by the door. Nothing when the door
-    /// cannot say.
+    /// The last time in which a router was not read. Without one, the door sent
+    /// them past a router that did not answer.
+    pub hole: Option<Hole>,
+    /// The most there can be. Nothing when nobody can say.
     pub calls: Option<u64>,
 }
 
@@ -186,7 +234,9 @@ pub struct Between<T> {
 pub struct Against {
     /// The promised time, in millionths of a second.
     pub target: u64,
-    /// The share of the calls that kept it, in hundredths of a percent.
+    /// How many of the calls that count kept it ([`Gets::calls`]).
+    pub calls: Between<u64>,
+    /// The share that they are, in hundredths of a percent.
     pub kept: Between<u32>,
     /// The edges that it was counted at. They are one when the target is an
     /// edge.
@@ -207,29 +257,39 @@ pub struct Took {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gets {
     /// The calls that count: the streamed ones that ended, and the refused.
-    /// Those that a router refused are among them only when every call of the
-    /// class was a streamed one.
-    pub calls: u64,
-    /// How many failed. The most has the refused ones that may not have been
-    /// streamed, and the answers that a server may have cut.
+    /// The most has those of the refused that may not have been streamed, and
+    /// the least lacks those that the server may have refused for what the
+    /// caller sent.
+    pub calls: Between<u64>,
+    /// How many failed. The most has the answers that a server may have cut.
     pub failed: Between<u64>,
     /// The streamed calls beside them that count for nothing, since the server
     /// refused them for what the caller sent.
-    pub callers: u64,
+    pub callers: Between<u64>,
     /// The calls whose answer was not streamed.
     pub not_streamed: u64,
     /// The calls that are over and have no whole answer: it broke off, or the
     /// caller left, before the first token or after it. What still runs is not
-    /// among them.
+    /// among them. Such a call counts neither way.
     pub unended: u64,
-    /// How many of these a server cut at most. Nothing when the door does not
-    /// say.
-    pub cut: Option<u64>,
+    /// How many of these a server cut at most. The rest are callers who left
+    /// ([`Gets::left`]).
+    pub cut: u64,
     /// The share of the answers that the times are of, in hundredths of a
     /// percent: the promised one, or [`WITHOUT_A_PROMISE`].
     pub share: u32,
     pub first: Took,
     pub each: Took,
+}
+
+impl Gets {
+    /// How many callers left before their answer ended.
+    pub fn left(&self) -> Between<u64> {
+        Between {
+            least: self.unended - self.cut,
+            most: self.unended,
+        }
+    }
 }
 
 /// Whether a class's promise is kept.
@@ -238,17 +298,26 @@ pub enum Verdict {
     Kept,
     /// These targets were missed. When the calls failed, both are.
     Missed(Vec<Target>),
-    /// These could be either. The last verdict stands.
+    /// These could be either, and not because something was not read: the
+    /// promised time is between two edges, or the numbers do not say which
+    /// class's calls failed ([`Gets::failed`]). The last verdict stands.
     TooClose(Vec<Target>),
     /// Fewer than [`ENOUGH`] calls. The last verdict stands.
     TooFew,
-    /// The answers that ended kept the promise, and so many broke off or were
-    /// left that it would be missed if the model was why ([`Gets::unended`],
-    /// [`Gets::cut`]). The last verdict stands.
+    /// The answers that ended kept the promise, and the servers closed so many
+    /// connections under a call that it could be missed. The last verdict
+    /// stands.
     BrokeOff(u64),
-    /// Prometheus did not read all the calls in this time, and those could
+    /// The answers that ended kept the promise, and so many callers left before
+    /// theirs did that it would be missed if the model was why. Nothing says
+    /// that it was, or that a server cut so many. The last verdict stands.
+    Left(u64),
+    /// The door sent up to so many calls past a router that did not answer, and
+    /// no number says how they did. The last verdict stands.
+    Past(u64),
+    /// Not all of the pods were read in this time, and what they counted could
     /// turn what the others say. The last verdict stands.
-    Unseen(super::Hole),
+    Unseen(Hole),
 }
 
 impl Verdict {
@@ -257,168 +326,327 @@ impl Verdict {
         match self {
             Self::Kept => Some(true),
             Self::Missed(_) => Some(false),
-            Self::TooClose(_) | Self::TooFew | Self::BrokeOff(_) | Self::Unseen(_) => None,
+            Self::TooClose(_)
+            | Self::TooFew
+            | Self::BrokeOff(_)
+            | Self::Left(_)
+            | Self::Past(_)
+            | Self::Unseen(_) => None,
         }
     }
 }
 
+/// A class's counts, with the least and the most there can be of each kind of
+/// call that they do not tell apart.
+struct Known<'a> {
+    counted: &'a Counted,
+    single: Between<u64>,
+    callers: Between<u64>,
+    failed: Between<u64>,
+    refused: Between<u64>,
+    /// More times for each token than answers: the router's page shows some
+    /// calls in one of the two and not yet in the other.
+    apart: u64,
+}
+
+impl<'a> Known<'a> {
+    fn new(counted: &'a Counted, most: Most) -> Self {
+        let untimed = counted.untimed();
+        let least = |a: u64, b: u64| untimed.saturating_sub(a.saturating_add(b));
+        let (single, callers) = (most.single.min(untimed), most.callers.min(untimed));
+        // What nobody can explain has failed.
+        let failed = most.failed.min(untimed).max(least(single, callers));
+        Self {
+            single: Between {
+                least: least(callers, failed),
+                most: single,
+            },
+            callers: Between {
+                least: least(single, failed),
+                most: callers,
+            },
+            failed: Between {
+                least: least(single, callers),
+                most: failed,
+            },
+            // Any of the refused may have been one that was not to be streamed.
+            refused: Between {
+                least: if counted.not_streamed == 0 {
+                    counted.refused
+                } else {
+                    0
+                },
+                most: counted.refused,
+            },
+            apart: counted.each.all().saturating_sub(counted.first.all()),
+            counted,
+        }
+    }
+
+    /// The caller's own fault, when as few and when as many as can be failed.
+    fn own(&self) -> (u64, u64) {
+        let of = |failed: u64| self.callers.most.min(self.counted.untimed() - failed);
+        (of(self.failed.least), of(self.failed.most))
+    }
+
+    fn calls(&self) -> Between<u64> {
+        let ended = self.counted.first.all();
+        Between {
+            least: ended - self.own().0 + self.refused.least,
+            most: ended - self.callers.least + self.refused.most,
+        }
+    }
+
+    /// How many calls kept `target`.
+    fn kept_by(&self, target: u64, of: Target) -> Between<u64> {
+        let untimed = self.counted.untimed();
+        match of {
+            Target::First => {
+                let ((_, below), (_, above)) = self.counted.first.around(target);
+                let whole = self.callers.least + self.failed.least;
+                Between {
+                    // An error can come as fast as a first token.
+                    least: below.saturating_sub(untimed - self.single.least + self.apart),
+                    most: above.min(self.counted.first.all() - whole),
+                }
+            }
+            Target::Each => {
+                let ((_, below), (_, above)) = self.counted.each.around(target);
+                Between {
+                    least: (below + self.single.least).saturating_sub(self.apart),
+                    most: above + self.single.most,
+                }
+            }
+        }
+    }
+
+    /// The calls that kept `target`, and of how many, at worst and at best:
+    /// with `missed` more that missed it, and `any` more gone either way.
+    fn kept(&self, target: u64, of: Target, missed: u64, any: u64) -> [(u64, u64); 2] {
+        let ended = self.counted.first.all();
+        let untimed = self.counted.untimed();
+        let histogram = match of {
+            Target::First => &self.counted.first,
+            Target::Each => &self.counted.each,
+        };
+        let ((_, below), (_, above)) = histogram.around(target);
+        let (own_at_best, own_at_worst) = self.own();
+        // At worst as many as can be failed, and fast.
+        let worst = match of {
+            Target::First => below.saturating_sub(self.failed.most + own_at_worst + self.apart),
+            Target::Each => {
+                (below + untimed - self.failed.most - own_at_worst).saturating_sub(self.apart)
+            }
+        };
+        let (best, of_all) = match of {
+            Target::First => {
+                // The slow ones are the callers' own fault, and no other.
+                let whole = ended - self.failed.least;
+                let own = whole.saturating_sub(above).max(self.callers.least);
+                let whole = whole - own.min(own_at_best);
+                (above.min(whole), whole + self.failed.least)
+            }
+            Target::Each => {
+                let single = self.single.most.min(untimed - self.failed.least);
+                (above + single, ended - untimed + self.failed.least + single)
+            }
+        };
+        [
+            (
+                worst,
+                ended - own_at_worst + self.refused.most + missed + any,
+            ),
+            (best + any, of_all + self.refused.least + missed + any),
+        ]
+    }
+}
+
+/// What a class is held against.
+struct Promise {
+    goal: u32,
+    targets: [(Target, u64); 2],
+}
+
+impl Promise {
+    fn of(slo: &Slo) -> Self {
+        Self {
+            goal: slo.goodput.hundredths(),
+            targets: [
+                (Target::First, slo.ttft.micros()),
+                (Target::Each, slo.tpot.micros()),
+            ],
+        }
+    }
+
+    fn targets(&self, below: impl Fn(u64, Target) -> (u64, u64)) -> Vec<Target> {
+        let below = |(of, target): &&(Target, u64)| {
+            let (kept, all) = below(*target, *of);
+            share(kept, all) < self.goal
+        };
+        self.targets.iter().filter(below).map(|t| t.0).collect()
+    }
+
+    /// The targets that are missed for certain, had `missed` more calls missed
+    /// them too, and with `any` more gone either way.
+    fn missed(&self, known: &Known, missed: u64, any: u64) -> Vec<Target> {
+        self.targets(|target, of| known.kept(target, of, missed, any)[1])
+    }
+
+    /// Those that may be.
+    fn may_be_missed(&self, known: &Known, missed: u64, any: u64) -> Vec<Target> {
+        self.targets(|target, of| known.kept(target, of, missed, any)[0])
+    }
+
+    /// That the calls which ended kept it, and the others would have had to.
+    fn broke_off(&self, known: &Known, over: Over) -> Option<Verdict> {
+        let turns = |calls: u64| !self.missed(known, calls, 0).is_empty();
+        if turns(over.cut) {
+            Some(Verdict::BrokeOff(over.cut))
+        } else {
+            turns(over.all).then_some(Verdict::Left(over.all))
+        }
+    }
+
+    /// What the counts of a class say, or else the targets that can be either.
+    fn told(&self, known: &Known, over: Over) -> Result<Verdict, Vec<Target>> {
+        if known.calls().least < ENOUGH {
+            return Err(vec![Target::First, Target::Each]);
+        }
+        let missed = self.missed(known, 0, 0);
+        if !missed.is_empty() {
+            return Ok(Verdict::Missed(missed));
+        }
+        let either = |missed: u64| match self.may_be_missed(known, missed, 0) {
+            close if close.is_empty() => Ok(Verdict::Kept),
+            close => Err(close),
+        };
+        either(0)?;
+        match self.broke_off(known, over) {
+            Some(verdict) => Ok(verdict),
+            None => either(over.all),
+        }
+    }
+}
+
+/// The calls that are over without an end, and how many of them the servers
+/// closed.
+#[derive(Clone, Copy)]
+struct Over {
+    all: u64,
+    cut: u64,
+}
+
 /// What the callers of a class got, and whether that is what `promise` says.
-/// A class without one has no verdict. `unread` is what Tenir did not see.
+/// A class without one has no verdict. `read` is the most that the door and the
+/// servers were read to have, `lost` what they can have had besides, and
+/// `unread` the calls that are not among those `counted`.
 pub fn judged(
     promise: Option<&Slo>,
     counted: &Counted,
-    elsewhere: Elsewhere,
+    read: Most,
+    lost: &[Lost],
     unread: Option<Unread>,
 ) -> (Gets, Option<Verdict>) {
-    let ended = counted.first.all();
-    // Those with no time for each token.
-    let untimed = ended.saturating_sub(counted.each.all());
-    // More times for each token than answers: the router's page shows some
-    // calls in one of the two and not yet in the other.
-    let apart = counted.each.all().saturating_sub(ended);
-    let most = |of: Option<u64>| of.unwrap_or(untimed).min(untimed);
-    let (single, callers) = (most(elsewhere.single), most(elsewhere.callers));
-    // An answer can fail after its status 200 too. That it did shows only by
-    // the servers' count of single tokens, which is too low for it.
-    let by_door = elsewhere.failed.filter(|_| elsewhere.single.is_some());
-    let failed = Between {
-        least: untimed.saturating_sub(single + callers),
-        most: most(by_door).max(untimed.saturating_sub(single + callers)),
+    let most = |but: Option<usize>| {
+        let lost = lost.iter().enumerate().filter(|(i, _)| Some(*i) != but);
+        lost.fold(read, |all, (_, lost)| all + lost.more)
     };
-    // Any of the refused may have been one that was not to be streamed.
-    let refused = Between {
-        least: if counted.not_streamed == 0 {
-            counted.refused
-        } else {
-            0
-        },
-        most: counted.refused,
-    };
+    let all = most(None);
+    let known = Known::new(counted, all);
     let unended = u64::try_from(counted.unended).unwrap_or(0);
-
-    // At best few failed and every call that can be the caller's own fault is.
-    let own = callers.min(untimed - failed.least);
-    let calls = ended + refused.least - own;
-    // At worst as many as can be failed, and fast.
-    let own_at_worst = callers.min(untimed - failed.most);
-    let single_at_worst = untimed - failed.most - own_at_worst;
-    let single_at_best = single.min(untimed - failed.least);
-
-    let goodput = promise.map(|slo| slo.goodput.hundredths());
-    // The share that kept `target`, had `missed` more calls missed it and
-    // `any` more gone either way.
-    let kept = |target: u64, of: Target, missed: u64, any: u64| {
-        let histogram = match of {
-            Target::First => &counted.first,
-            Target::Each => &counted.each,
-        };
-        let ((_, below), (_, above)) = histogram.around(target);
-        let least = match of {
-            Target::First => below.saturating_sub(failed.most + own_at_worst + apart),
-            Target::Each => (below + single_at_worst).saturating_sub(apart),
-        };
-        let (kept, of_all) = match of {
-            Target::First => (above.min(ended - own - failed.least), calls),
-            Target::Each => (
-                above + single_at_best,
-                ended + refused.least - (untimed - failed.least - single_at_best),
-            ),
-        };
-        Between {
-            least: share(least, ended + refused.most - own_at_worst + missed + any),
-            most: share(kept + any, of_all + any),
-        }
+    let promise = promise.map(Promise::of);
+    let share_of = promise.as_ref().map_or(WITHOUT_A_PROMISE, |p| p.goal);
+    let took = |histogram: &Histogram, of: Target, none: u64| Took {
+        now: histogram.within(share_of, none),
+        promised: promise.as_ref().map(|promise| {
+            let (_, target) = promise.targets[usize::from(of == Target::Each)];
+            let ((over, _), (within, _)) = histogram.around(target);
+            let [worst, best] = known.kept(target, of, 0, 0);
+            Against {
+                target,
+                calls: known.kept_by(target, of),
+                kept: Between {
+                    least: share(worst.0, worst.1),
+                    most: share(best.0, best.1),
+                },
+                edges: Span { over, within },
+            }
+        }),
     };
-    let targets = promise.map(|slo| {
-        [
-            (Target::First, slo.ttft.micros()),
-            (Target::Each, slo.tpot.micros()),
-        ]
-    });
-    let took = |histogram: &Histogram, of: Target| Took {
-        now: histogram.within(goodput.unwrap_or(WITHOUT_A_PROMISE)),
-        promised: targets
-            .iter()
-            .flatten()
-            .find(|(target, _)| *target == of)
-            .map(|(_, target)| {
-                let ((over, _), (within, _)) = histogram.around(*target);
-                Against {
-                    target: *target,
-                    kept: kept(*target, of, 0, 0),
-                    edges: Span { over, within },
-                }
-            }),
-    };
-    let cut = elsewhere.cut.map(|cut| cut.min(unended));
+    let cut = all.cut.min(unended);
     let gets = Gets {
-        calls,
+        calls: known.calls(),
         failed: Between {
-            least: failed.least + refused.least,
-            most: failed.most + refused.most + cut.unwrap_or(unended),
+            least: known.failed.least + known.refused.least,
+            most: known.failed.most + known.refused.most + cut,
         },
-        callers: own,
+        callers: known.callers,
         not_streamed: counted.not_streamed,
         unended,
         cut,
-        share: goodput.unwrap_or(WITHOUT_A_PROMISE),
-        first: took(&counted.first, Target::First),
-        each: took(&counted.each, Target::Each),
+        share: share_of,
+        first: took(
+            &counted.first,
+            Target::First,
+            counted.untimed() - known.single.least,
+        ),
+        each: took(&counted.each, Target::Each, 0),
     };
-    let verdict = goodput.zip(targets).map(|(goal, targets)| {
-        // The targets that are missed for certain, and those that may be, with
-        // so many more calls that missed them or could have gone either way.
-        let missed = |any: u64| -> Vec<Target> {
-            let missed = |(of, target): &(Target, u64)| kept(*target, *of, 0, any).most < goal;
-            targets.iter().filter(|t| missed(t)).map(|t| t.0).collect()
-        };
-        let may_be = |missed: u64, any: u64| -> Vec<Target> {
-            let may_be =
-                |(of, target): &(Target, u64)| kept(*target, *of, missed, any).least < goal;
-            targets.iter().filter(|t| may_be(t)).map(|t| t.0).collect()
-        };
-        verdict(&gets, unread, missed, may_be)
+    let over = Over {
+        all: unended,
+        cut: read.cut.min(unended),
+    };
+    let verdict = promise.map(|promise| {
+        let told = |most: Most| promise.told(&Known::new(counted, most), over);
+        let few = known.calls().most < ENOUGH;
+        verdict(&promise, &known, over, unread).unwrap_or_else(|| match told(read) {
+            _ if few => Verdict::TooFew,
+            Err(close) => Verdict::TooClose(close),
+            // Whichever pod's numbers would settle it.
+            Ok(_) => {
+                let settles = |but: &usize| told(most(Some(*but))).is_ok();
+                let one = (0..lost.len()).find(settles);
+                Verdict::Unseen(lost[one.unwrap_or(0)].hole)
+            }
+        })
     });
     (gets, verdict)
 }
 
-/// The verdict that nothing Tenir did not see could turn.
+/// The verdict that nothing Tenir did not see could turn, or why there is none,
+/// unless what was read of the door and the servers is why.
 fn verdict(
-    gets: &Gets,
+    promise: &Promise,
+    known: &Known,
+    over: Over,
     unread: Option<Unread>,
-    missed: impl Fn(u64) -> Vec<Target>,
-    may_be_missed: impl Fn(u64, u64) -> Vec<Target>,
-) -> Verdict {
-    if gets.calls < ENOUGH {
-        return match unread {
-            Some(unread) => Verdict::Unseen(unread.hole),
-            // It is not that few called.
-            None if gets.calls + gets.unended >= ENOUGH => Verdict::BrokeOff(gets.unended),
-            None => Verdict::TooFew,
-        };
+) -> Option<Verdict> {
+    // The most calls that no router's number has.
+    let any = unread.map_or(Some(0), |unread| unread.calls);
+    let unseen = match unread.and_then(|unread| unread.hole) {
+        Some(hole) => Verdict::Unseen(hole),
+        None => Verdict::Past(any.unwrap_or(0)),
+    };
+    let calls = known.calls().most;
+    if calls < ENOUGH {
+        if any.is_none_or(|any| calls + any >= ENOUGH) {
+            return Some(unseen);
+        }
+        // It is not that few called.
+        let kept = calls == 0 || promise.may_be_missed(known, 0, 0).is_empty();
+        let many = kept && calls + over.all >= ENOUGH;
+        return many.then(|| promise.broke_off(known, over)).flatten();
     }
-    // The most calls that nobody read, or nothing when nobody knows how many.
-    let calls = unread.map_or(Some(0), |unread| unread.calls);
-    let unseen = |or: Verdict| unread.map_or(or, |unread| Verdict::Unseen(unread.hole));
-    let sure = missed(0);
-    if !sure.is_empty() {
-        let still = calls.map(missed).unwrap_or_default();
-        return if still.is_empty() {
-            unseen(Verdict::Missed(sure))
-        } else {
-            Verdict::Missed(still)
-        };
-    }
-    let close = may_be_missed(0, 0);
-    if !close.is_empty() {
-        return Verdict::TooClose(close);
-    }
-    if !may_be_missed(gets.unended, 0).is_empty() {
-        return Verdict::BrokeOff(gets.unended);
-    }
-    if calls.is_some_and(|calls| may_be_missed(gets.unended, calls).is_empty()) {
+    Some(match promise.told(known, over).ok()? {
+        Verdict::Missed(_) => match any.map(|any| promise.missed(known, 0, any)) {
+            Some(still) if !still.is_empty() => Verdict::Missed(still),
+            _ => unseen,
+        },
         Verdict::Kept
-    } else {
-        unseen(Verdict::Kept)
-    }
+            if any.is_none_or(|any| !promise.may_be_missed(known, over.all, any).is_empty()) =>
+        {
+            unseen
+        }
+        verdict => verdict,
+    })
 }
