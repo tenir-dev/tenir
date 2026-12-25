@@ -4,6 +4,7 @@
 //! What preflight reads from a cluster. Every fact carries the request it came
 //! from and when it was read, and says why when it could not be read.
 
+pub mod for_models;
 pub mod image;
 mod quantity;
 
@@ -19,6 +20,7 @@ use kube::api::ListParams;
 use serde::{Deserialize, Serialize};
 
 use crate::client::{Error, Reader};
+use for_models::{NodeForModels, RunningDaemonSet};
 
 /// One thing read from the cluster.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,6 +60,8 @@ pub struct Ask {
     pub namespaces: Vec<String>,
     /// The namespaces whose pods' requests are told apart from the rest.
     pub pods_in: Vec<String>,
+    /// Whether to keep what a model asks of the nodes too.
+    pub for_models: bool,
 }
 
 impl Default for Ask {
@@ -68,6 +72,7 @@ impl Default for Ask {
                 .map(str::to_owned)
                 .to_vec(),
             pods_in: Vec::new(),
+            for_models: false,
         }
     }
 }
@@ -87,6 +92,10 @@ pub struct Collection {
     /// observations saved before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pods_in: Option<Vec<NamespaceRequests>>,
+    /// The DaemonSets that run, where they were asked for. `None` when the
+    /// pods could not be read, and in observations saved before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_sets: Option<Vec<RunningDaemonSet>>,
     pub storage_classes: Fact<Vec<StorageClassInfo>>,
     pub namespaces: Fact<Vec<NamespaceInfo>>,
     /// The names of the custom resource definitions, such as `workerpools.ate.dev`.
@@ -147,6 +156,10 @@ pub struct NodeInfo {
     pub taints: Vec<String>,
     pub allocatable_cpu_millis: u64,
     pub allocatable_memory_bytes: u64,
+    /// What a model asks of it, where that was asked for. `None` in
+    /// observations saved before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_models: Option<NodeForModels>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,12 +290,18 @@ impl<'a> Collector<'a> {
             }),
         );
         let api_resources = self.api_resources(&api_groups, &ask.api_groups).await;
-        let nodes = self.fact(
+        let mut nodes = self.fact(
             "GET /api/v1/nodes".to_owned(),
             reader
                 .list::<Node>(&ListParams::default())
                 .await
-                .map(|list| list.items.iter().map(node_info).collect::<Vec<_>>()),
+                .map(|list| {
+                    let read = list.items.iter().map(|node| NodeInfo {
+                        for_models: ask.for_models.then(|| for_models::node(node)),
+                        ..node_info(node)
+                    });
+                    read.collect::<Vec<_>>()
+                }),
         );
         let pods = reader
             .list::<Pod>(&ListParams::default().fields(RUNNING_PODS))
@@ -293,6 +312,17 @@ impl<'a> Collector<'a> {
                 .map(|namespace| requests_in(namespace, &list.items))
                 .collect()
         });
+        let mut daemon_sets = None;
+        if let (true, Ok(pods)) = (ask.for_models, &pods) {
+            daemon_sets = Some(for_models::daemon_sets(&pods.items));
+            if let Reading::Value(nodes) = &mut nodes.reading {
+                for node in nodes {
+                    if let Some(read) = &mut node.for_models {
+                        for_models::with_pods(read, &node.name, &pods.items);
+                    }
+                }
+            }
+        }
         let pod_requests = self.fact(
             format!("GET /api/v1/pods?fieldSelector={RUNNING_PODS}"),
             pods.map(|list| requests(&list.items)),
@@ -368,6 +398,7 @@ impl<'a> Collector<'a> {
             nodes,
             pod_requests,
             pods_in,
+            daemon_sets,
             storage_classes,
             namespaces,
             crds,
@@ -528,6 +559,7 @@ pub fn node_info(node: &Node) -> NodeInfo {
         taints,
         allocatable_cpu_millis: quantity::cpu_millis(&allocatable),
         allocatable_memory_bytes: quantity::memory_bytes(&allocatable),
+        for_models: None,
     }
 }
 
