@@ -217,12 +217,12 @@ impl Left<'_> {
         }
         if asked.is_open() {
             let asks = if asked.owner == Crew::Ops {
-                "Ops answer"
+                "Ops answer".to_owned()
             } else {
-                "Or it answers"
+                format!("Or {who} answers")
             };
             return format!(
-                "{stopped}. {} {asks} with `tenir decide {id} {RETRY}`, which proves it again as it is, or `tenir decide {id} {LEAVE}`",
+                "{stopped}. {} {asks} with `tenir decide {id} {RETRY}`, which tries it again as it is, or `tenir decide {id} {LEAVE}`",
                 asked.question
             );
         }

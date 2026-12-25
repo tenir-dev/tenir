@@ -707,6 +707,7 @@ fn proving(name: &str, record: &Snapshot) -> PlacedModel {
 fn placing(record: &Snapshot, models: Vec<PlacedModel>) -> Snapshot {
     let mut platform = record.platforms[&lab()].clone();
     platform.models = models;
+    platform.retired_models.clear();
     let packs = packs();
     with(
         record,
@@ -1204,7 +1205,7 @@ async fn what_is_opened_is_what_was_measured() {
         .await;
     // The part that runs is stopped, so that its cost is known.
     let says = world.says().await;
-    insta::assert_snapshot!(says, @"");
+    insta::assert_snapshot!(says, @"placed on lab: what is to be proven has changed, and Tenir stops the part of its last proof that runs, before it proves it again");
     assert!(world.on.runs().is_none());
     world.goes_on_alone(3).await;
     let (_, entry) = world.proofs().await.remove(0);
@@ -1244,7 +1245,7 @@ async fn no_proof_starts_while_what_models_run_on_is_changed() {
     let step = packs.get("kserve").unwrap().steps.upgrade[0].id.clone();
     kserve.change = Some(
         serde_json::from_value(json!({
-            "phase": "upgrade", "target": kserve.version, "step": step, "entry": "upgrade-kserve-1",
+            "phase": "upgrade", "target": "99.0.0", "step": step, "entry": "upgrade-kserve-1",
         }))
         .unwrap(),
     );
@@ -1261,7 +1262,7 @@ async fn no_proof_starts_while_what_models_run_on_is_changed() {
     ));
     world.commit(&files, "An upgrade");
     let says = world.says().await;
-    insta::assert_snapshot!(says, @"");
+    insta::assert_snapshot!(says, @"placed on lab: its server is ready, and nobody may call it before it is proven. Tenir proves it once the change of what models run on is over");
     assert!(world.on.started().is_empty());
     world.commit(&text(PLATFORM, file(&before)), "It is over");
     world.goes_on_alone(2).await;
@@ -1397,7 +1398,7 @@ async fn a_withdrawn_question_about_hours_is_asked_again() {
         "A looser promise",
     );
     world.goes_on(5).await;
-    let twice = [("-1".to_owned(), false), ("-1-2".to_owned(), true)];
+    let twice = [("-1".to_owned(), false), ("-2".to_owned(), true)];
     assert_eq!(asked().await, twice);
 
     // Retired, and accepted again with the same settings.
@@ -1415,7 +1416,7 @@ async fn a_withdrawn_question_about_hours_is_asked_again() {
     let changed = changed.map(|(path, bytes)| (path.clone(), Some(bytes.clone())));
     world.commit(&changed.collect(), "Accept it again");
     world.goes_on_alone(3).await;
-    let thrice = [("-1", false), ("-1-2", false), ("-1-3", true)];
+    let thrice = [("-1", false), ("-2", false), ("-3", true)];
     assert_eq!(
         asked().await,
         thrice.map(|(id, open)| (id.to_owned(), open))

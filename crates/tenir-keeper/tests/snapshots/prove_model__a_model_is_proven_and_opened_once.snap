@@ -26,21 +26,21 @@ it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v
 
 prove-growth-answers-768a7493-1
 growth/answers@768a7493 keeps what growth/answers promises to the class chat, alone at its lowest load and while all classes are sent
-- Passed chat: keeps its promise up to 3.7 a minute, 1 in flight at most
-  - Passed stage 1: 3.7 a minute, 1 in flight at most: 100 sent, 100 answered, 99 within its times (99%); first token after 205.5, 207.9 and 239 ms, each next after 21.7, 21.8 and 22.1 ms, at p50, p90 and p99; 99% promised
-  - Passed stage 2: 7.5 a minute, 2 in flight at most: 100 sent, 100 answered, 95 within its times (95%); first token after 204.6, 207.4 and 1204.6 ms, each next after 21.7, 21.8 and 21.8 ms, at p50, p90 and p99; 99% promised: more than it bears
+- Passed chat: keeps its promise up to 3.7 a minute, reckoned as 1 in flight at most
+  - Passed stage 1: 3.7 a minute, reckoned as 1 in flight at most: 100 sent, 100 answered, 99 within its times (99%); first token after 205.5, 207.9 and 239 ms, each next after 21.7, 21.8 and 22.1 ms, at p50, p90 and p99; 99% promised
+  - Passed stage 2: 7.5 a minute, reckoned as 2 in flight at most: 100 sent, 100 answered, 95 within its times (95%); first token after 204.6, 207.4 and 1204.6 ms, each next after 21.7, 21.8 and 21.8 ms, at p50, p90 and p99; 99% promised: more than it bears
   - Passed raw-reports: sha256:<digest>
   - Passed gpu-time: 540 GPU-seconds, 0.15 GPU-hours
   - Passed server at stage 1: 41.2% of its cache in use at most, 75.0% of the prompts' tokens found there, 0 times a request gave its place to another; Prometheus has no number for the queue
   - Passed server at stage 2: 41.2% of its cache in use at most, 75.0% of the prompts' tokens found there, 0 times a request gave its place to another; Prometheus has no number for the queue
 - Passed batch: measured, and it promises nothing
-  - Passed stage 1: 2.3 a minute, 1 in flight at most: 100 sent, 100 answered; first token after 220.6, 235.8 and 263.9 ms, each next after 21.7, 21.8 and 22 ms, at p50, p90 and p99
+  - Passed stage 1: 2.3 a minute, reckoned as 1 in flight at most: 100 sent, 100 answered; first token after 220.6, 235.8 and 263.9 ms, each next after 21.7, 21.8 and 22 ms, at p50, p90 and p99
   - Passed raw-reports: sha256:<digest>
   - Passed gpu-time: 540 GPU-seconds, 0.15 GPU-hours
   - Passed server at stage 1: 41.2% of its cache in use at most, 75.0% of the prompts' tokens found there, 0 times a request gave its place to another; Prometheus has no number for the queue
 - Passed the class chat keeps its promise while all classes are sent
-  - Passed chat: 3.7 a minute, 1 in flight at most: 162 sent, 162 answered, 162 within its times (100%); first token after 205, 207.8 and 216.3 ms, each next after 21.7, 21.8 and 21.9 ms, at p50, p90 and p99; 99% promised
-  - Passed batch: 2.3 a minute, 1 in flight at most: 100 sent, 100 answered; first token after 222, 234.7 and 279.1 ms, each next after 21.7, 21.8 and 22 ms, at p50, p90 and p99
+  - Passed chat: 3.7 a minute, reckoned as 1 in flight at most: 162 sent, 162 answered, 162 within its times (100%); first token after 205, 207.8 and 216.3 ms, each next after 21.7, 21.8 and 21.9 ms, at p50, p90 and p99; 99% promised
+  - Passed batch: 2.3 a minute, reckoned as 1 in flight at most: 100 sent, 100 answered; first token after 222, 234.7 and 279.1 ms, each next after 21.7, 21.8 and 22 ms, at p50, p90 and p99
   - Passed raw-reports: sha256:<digest>
   - Passed gpu-time: 540 GPU-seconds, 0.15 GPU-hours
   - Passed server at stage 1: 41.2% of its cache in use at most, 75.0% of the prompts' tokens found there, 0 times a request gave its place to another; Prometheus has no number for the queue
