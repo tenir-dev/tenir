@@ -1134,19 +1134,19 @@ fn a_router_that_went_unread_is_not_forgotten() {
         let judged = beside(routers, door, Vec::new());
         (judged.as_ref().unwrap().hole, chat(&judged))
     };
-    let lost = Some(Hole {
+    let lost = Hole {
         from: time(last),
         to: time(NOW),
-    });
-    assert_eq!(of(600.0, 0.0), (lost, (600, Some(Verdict::Kept))));
+    };
+    assert_eq!(of(600.0, 0.0), (Some(lost), (600, Some(Verdict::Kept))));
     assert_eq!(
         of(700.0, 0.0),
-        (lost, (600, Some(Verdict::Unseen(lost.unwrap()))))
+        (Some(lost), (600, Some(Verdict::Unseen(lost))))
     );
     // What the new one had counted before its first scrape is missing too.
     assert_eq!(
         of(700.0, 100.0),
-        (lost, (600, Some(Verdict::Unseen(lost.unwrap()))))
+        (Some(lost), (600, Some(Verdict::Unseen(lost))))
     );
 }
 

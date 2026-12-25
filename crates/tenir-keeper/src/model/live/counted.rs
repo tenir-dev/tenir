@@ -40,7 +40,7 @@ impl Page {
 
     /// Whether it was read before `at`, and had none of its series yet: they
     /// count from nothing then.
-    fn from_nothing(&self, at: i64) -> bool {
+    fn had_none_before(&self, at: i64) -> bool {
         self.reads().any(|read| read < at)
     }
 
@@ -67,7 +67,7 @@ impl Page {
         let start = self.begins(from);
         self.risen(
             start,
-            start.is_some_and(|at| at > from && self.from_nothing(at)),
+            start.is_some_and(|at| at > from && self.had_none_before(at)),
             to,
         )
     }
@@ -111,7 +111,7 @@ impl Page {
             })
         };
         let start = self.begins(from);
-        let began = start.filter(|at| *at <= from || !self.from_nothing(*at));
+        let began = start.filter(|at| *at <= from || !self.had_none_before(*at));
         let there = self
             .reads()
             .next_back()
@@ -155,7 +155,7 @@ impl Page {
                 .filter(|series| !LEVELS.contains(&series.name()))
                 .filter_map(|series| series.samples.first())
                 .any(|sample| sample.at == first && sample.value > 0.0);
-            (had_counted && !self.from_nothing(first)).then_some((from, first))
+            (had_counted && !self.had_none_before(first)).then_some((from, first))
         })
     }
 }

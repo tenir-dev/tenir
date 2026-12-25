@@ -51,15 +51,16 @@ data:
             replacement: $1$2
             action: labelmap
         metric_relabel_configs:
-          # The times that a class is judged by, the calls that the router itself
-          # answered with an error, how large the requests are, and how much of a
-          # prompt the router expected in the cache. Nothing reads the rest, such
-          # as the router's own queues and the time of a whole answer. Its counts
-          # of tokens are left out because they are wrong for a streamed answer:
-          # the server says how many there are in every piece of it, and the router
-          # counts each piece as an answer.
+          # The times that a class is judged by, the calls that began, those still
+          # there and those that the router itself answered with an error, how
+          # large the requests are, and how much of a prompt the router expected
+          # in the cache. Nothing reads the rest, such as the router's own queues
+          # and the time of a whole answer. Its counts of tokens are left out
+          # because they are wrong for a streamed answer: the server says how many
+          # there are in every piece of it, and the router counts each piece as an
+          # answer.
           - source_labels: [__name__]
-            regex: llm_d_epp_request_(?:(?:error_)?total|(?:ttft|streaming_tpot)_seconds_(?:bucket|count)|size_bytes_(?:bucket|sum|count))|llm_d_epp_prefix_indexer_hit_ratio_(?:sum|count)
+            regex: llm_d_epp_request_(?:(?:error_)?total|running|(?:ttft|streaming_tpot)_seconds_(?:bucket|count)|size_bytes_(?:bucket|sum|count))|llm_d_epp_prefix_indexer_hit_ratio_(?:sum|count)
             action: keep
           # The router counts a call under whatever name the caller wrote. One for
           # a name that the model does not have is refused at once, and would pass
@@ -121,9 +122,12 @@ data:
             action: labelmap
         metric_relabel_configs:
           # Of Envoy's counters, the answers by route, `<team>/<model>/<how the call
-          # named its class>`, and by version, `<team>/<version>/pods`.
-          - source_labels: [__name__, envoy_cluster_name]
-            regex: envoy_vhost_route_upstream_rq_xx;|envoy_cluster_upstream_rq_xx;.+/pods
+          # named its class>`, and by version, `<team>/<version>/pods`, with the
+          # connections that a version's pods closed under a call. And all the
+          # answers of the callers' listener: those that no route has are the
+          # door's own refusals and the routers'.
+          - source_labels: [__name__, envoy_cluster_name, envoy_http_conn_manager_prefix]
+            regex: envoy_vhost_route_upstream_rq_xx;;|envoy_cluster_upstream_(?:rq_xx|cx_destroy_remote_with_active_rq);.+/pods;|envoy_http_downstream_rq_xx;;door
             action: keep
           # The door has one virtual host.
           - regex: envoy_virtual_host
