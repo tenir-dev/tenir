@@ -4,9 +4,9 @@
 //! What a model's callers get, class by class, from the last hour's numbers
 //! in Prometheus, and whether that is what the model promises.
 //!
-//! [`Asked`] says of a model what to ask, [`judge`] asks it ([`queries`]) of
+//! [`Asked`] says of a model what to ask, [`judge`] asks it (`queries`) of
 //! the [`Prometheus`] that the charter names or of Tenir's own, counts
-//! ([`counted`]) and judges ([`mod@verdict`]). [`Watch`] does so beside the
+//! (`counted`) and judges ([`mod@verdict`]). [`Watch`] does so beside the
 //! keeper's ticks, so that none waits for an answer. [`servers`] reads what the
 //! servers of one version say of themselves over any stretch of time.
 //!
