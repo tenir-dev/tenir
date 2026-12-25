@@ -84,6 +84,8 @@ pub struct Runs {
     pub rows: Vec<RunRow>,
     /// Why the runs could not be read.
     pub unread: Option<String>,
+    /// A model serves, and never runs: the page has no such part.
+    pub of_a_model: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -405,6 +407,13 @@ fn run_rows(workload: &str, runs: &[Run]) -> Vec<RunRow> {
 /// The runs part: the chart, the next run, and the table, with the words
 /// for each of their states.
 pub fn runs_part(facts: &Facts<'_>, workload: &str, runs: &Result<Vec<Run>, KeeperError>) -> Runs {
+    let kind = facts.file(workload).map(|dir| dir.workload.workload_type);
+    if kind == Some(WorkloadType::Model) {
+        return Runs {
+            of_a_model: true,
+            ..Runs::default()
+        };
+    }
     let next = facts.next_run(workload).map(day);
     let runs = match runs {
         Ok(runs) => runs,
@@ -446,10 +455,7 @@ pub fn runs_part(facts: &Facts<'_>, workload: &str, runs: &Result<Vec<Run>, Keep
             }
         });
     // An agent serves sessions, and no run starts or ends: the page says so.
-    let agent = match facts.file(workload).map(|dir| dir.workload.workload_type) {
-        Some(WorkloadType::Agent) => true,
-        Some(WorkloadType::Task | WorkloadType::Model) | None => false,
-    };
+    let agent = kind == Some(WorkloadType::Agent);
     let placed = WorkloadRef::parse(workload).is_ok_and(|w| {
         facts
             .platform()
@@ -481,6 +487,7 @@ pub fn runs_part(facts: &Facts<'_>, workload: &str, runs: &Result<Vec<Run>, Keep
         going,
         rows: run_rows(workload, runs),
         unread: None,
+        of_a_model: false,
     }
 }
 

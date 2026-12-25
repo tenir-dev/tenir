@@ -38,15 +38,24 @@ pub struct Says {
     pub quiet: Time,
     /// One in twenty callers of the class chat leaves.
     pub left: Time,
-    /// When the process of the server started again: what it counts begins
-    /// with nothing.
+    /// When the process of the server started again, or that of the router:
+    /// what it counts begins with nothing.
     pub restarted: Vec<jiff::Timestamp>,
+    pub router_restarted: Vec<jiff::Timestamp>,
+    /// The router does not answer it.
+    pub router_down: Time,
+    /// It does not look for the server.
+    pub no_server: bool,
     /// When another pod took the place of the server's.
     pub replaced: Option<jiff::Timestamp>,
     /// It answers nobody.
     pub silent: bool,
     /// It does not answer for the hour that ended then.
     pub fails_for: Option<jiff::Timestamp>,
+    /// What it has of the hour that ended then makes no sense.
+    pub nonsense_for: Option<jiff::Timestamp>,
+    /// It has no number of any pod.
+    pub empty: bool,
 }
 
 #[derive(Clone, Default)]
@@ -121,29 +130,43 @@ impl Says {
             }
         }
         all.extend(other);
+        all.retain(|series| !self.empty && !(self.no_server && is_server(series)));
         for series in all.iter_mut() {
             let is_other = series["metric"]["pod"] == "another";
             let is_there = |at: jiff::Timestamp| {
                 let replaced = self.replaced.filter(|_| is_server(series));
                 replaced.is_none_or(|replaced| (at > replaced) == is_other)
             };
+            let is_router = series["metric"]["job"] == "tenir-routers";
+            let is_down = |at| is_router && during(&self.router_down, at);
             let restarted = |at: jiff::Timestamp| {
-                let mut all = self.restarted.iter().filter(|_| is_server(series));
-                all.any(|again| *again <= at && at.duration_since(*again).as_secs() < 60)
+                let of_server = self.restarted.iter().filter(|_| is_server(series));
+                let of_router = self.router_restarted.iter().filter(|_| is_router);
+                of_server
+                    .chain(of_router)
+                    .any(|again| *again <= at && at.duration_since(*again).as_secs() < 60)
             };
             // One that goes up and down, or says whether a pod was read, stays.
             let mut count = 1_000.0;
             let first: f64 = series["values"][0][1].as_str().unwrap().parse().unwrap();
             let name = series["metric"]["__name__"].as_str().unwrap();
-            let level = name == "up" || name.ends_with("_running");
+            let is_up = name == "up";
+            let level = is_up || name.ends_with("_running");
+            let nonsense = self.nonsense_for == Some(end);
             let samples = (0..=65).rev().filter_map(|minute| {
                 let at = end - jiff::SignedDuration::from_mins(minute);
                 if restarted(at) {
                     count = 0.0;
                 }
                 count += self.grew(series, at);
-                let value = if level { first } else { (count + 1e-6).floor() };
-                is_there(at).then(|| json!([at.as_second(), value.to_string()]))
+                let value = match level {
+                    _ if nonsense => -1.0,
+                    true if is_up && is_down(at) => 0.0,
+                    true => first,
+                    false => (count + 1e-6).floor(),
+                };
+                let is_read = is_there(at) && (is_up || !is_down(at));
+                is_read.then(|| json!([at.as_second(), value.to_string()]))
             });
             let samples: Vec<Value> = samples.collect();
             series["values"] = samples.into();

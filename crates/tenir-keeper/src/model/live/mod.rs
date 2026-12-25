@@ -52,7 +52,7 @@ use hour::Hour;
 pub use prometheus::Prometheus;
 use prometheus::Series;
 pub use verdict::{Against, Between, Gets, Span, Target, Took, Verdict};
-pub use watch::{Before, IN_A_ROW, Looked, Watch};
+pub use watch::{IN_A_ROW, Looked, Trouble, Watch};
 
 /// The time that a class is judged over.
 pub const WINDOW: Duration = Duration::from_secs(3_600);
@@ -103,11 +103,16 @@ pub enum Why {
 }
 
 impl Why {
-    /// Whether Prometheus answers, and has no numbers of this model.
-    fn is_of_the_model(&self) -> bool {
+    /// Whether Prometheus answers, and what it has tells nothing: to ask again
+    /// for the same time changes that no more.
+    fn is_of_the_numbers(&self) -> bool {
         matches!(
             self,
-            Self::NoRouter(_) | Self::RouterFails(_) | Self::NotCounted(_) | Self::NotKept(_)
+            Self::NoRouter(_)
+                | Self::RouterFails(_)
+                | Self::NotCounted(_)
+                | Self::NotKept(_)
+                | Self::NoSense(_)
         )
     }
 }

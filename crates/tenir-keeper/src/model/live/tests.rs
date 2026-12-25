@@ -11,8 +11,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::prometheus::{Sample, Series, series_of};
 use super::verdict::{Against, Counted, Histogram, Lost, Most, NO_END, Unread, judged};
 use super::{
-    Answered, Answers, Asked, Before, Between, Blind, Hole, Judged, Looked, OfDoor, Pods,
-    Prometheus, Seen, Span, Stood, Target, Verdict, Watch, Why, at, judge, queries, read, time,
+    Answered, Answers, Asked, Between, Blind, Hole, Judged, Looked, OfDoor, Pods, Prometheus, Seen,
+    Span, Stood, Target, Verdict, Watch, Why, at, judge, queries, read, time,
 };
 
 /// The answers of a Prometheus v3.17.0, with the rules of the pack
@@ -1480,48 +1480,28 @@ async fn a_prometheus_that_hangs_holds_up_no_tick() {
     let server = answering(ResponseTemplate::new(200).set_delay(Duration::from_secs(86_400))).await;
     let prometheus = Prometheus::at(&server.uri()).unwrap();
     let mut watch = Watch::default();
-    let now = |minute: i64| time(NOW + minute * MINUTE);
     let before = tokio::time::Instant::now();
     let of = asked();
-    assert_eq!(
-        watch
-            .look(&prometheus, &of, &Before::default(), &now(0))
-            .await,
-        None
-    );
-    assert_eq!(
-        watch
-            .look(&prometheus, &of, &Before::default(), &now(0))
-            .await,
-        None
-    );
+    assert_eq!(watch.look(&prometheus, &of, false).await, None);
+    assert_eq!(watch.look(&prometheus, &of, false).await, None);
     assert!(before.elapsed() < Duration::from_secs(1));
 
-    // It is known to hang within its limit, and since when.
+    // It is known to hang within its limit. Since when Tenir does not see is
+    // told by what it saw before.
     tokio::time::sleep(Duration::from_secs(60)).await;
     let blind = |looked: Option<&Looked>| looked.unwrap().now.clone().unwrap_err();
-    let first = blind(
-        watch
-            .look(&prometheus, &of, &Before::default(), &now(1))
-            .await,
-    );
+    let first = blind(watch.look(&prometheus, &of, false).await);
     assert!(
         matches!(&first.why, Why::NoAnswer { why, .. } if why == "none came within 10 seconds"),
         "{first:?}"
     );
-    assert_eq!(first.since, Some(now(1)));
-    // The next one that hangs does not move it.
+    assert_eq!(first.since, None);
+    // Neither does the next one that hangs say so.
     tokio::time::sleep(Duration::from_secs(60)).await;
-    watch
-        .look(&prometheus, &of, &Before::default(), &now(2))
-        .await;
+    watch.look(&prometheus, &of, false).await;
     tokio::time::sleep(Duration::from_secs(60)).await;
-    let later = blind(
-        watch
-            .look(&prometheus, &of, &Before::default(), &now(3))
-            .await,
-    );
-    assert_eq!(later.since, Some(now(1)));
+    let later = blind(watch.look(&prometheus, &of, false).await);
+    assert_eq!(later.since, None);
 }
 
 /// Whether a server went away is read from what it counted, and never guessed:
