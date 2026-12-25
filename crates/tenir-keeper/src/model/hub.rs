@@ -514,9 +514,10 @@ fn asks_to_wait(answer: &Response) -> Option<Duration> {
 
 /// What the hub's refusal means. It names the reason in a header. For a
 /// repository that is not there, or is private, it asks for a sign-in and
-/// names none. It asks one who sent a token for a sign-in (401) only when it
-/// does not know the token, whatever else it says: with one that it knows,
-/// what the account may not see is 403 or 404.
+/// names none. A 401 to one who sent a token is read as a token that is not
+/// accepted, whatever else it says: so the hub answers one that it does not
+/// know, and by its client's words it says 403 or 404 of what a known account
+/// may not see.
 fn refused(answer: &Response, with_token: bool) -> SourceError {
     let header = |name: &str| {
         answer
@@ -919,9 +920,9 @@ mod tests {
         }
     }
 
-    /// The hub answers an expired token as it answers no token: on 2026-12-25 it
-    /// listed a gated repository to one that it does not know, and asked for a
-    /// sign-in at the first file.
+    /// The hub answers a token that it does not know as it answers no token: on
+    /// 2026-12-25 it listed a gated repository, and asked for a sign-in at the
+    /// first file.
     #[tokio::test]
     async fn a_token_that_the_hub_does_not_know_is_not_a_matter_of_access() {
         let server = MockServer::start().await;
