@@ -139,7 +139,8 @@ use crate::keeper::{tick_once, waited_for_ops};
 use crate::record::{self, IN_CLUSTER_URL, Record};
 use crate::{images, packs as suite_packs};
 
-/// The scenario beside it that begins with a model that serves.
+// The scenario beside it that begins with a model that serves. Not a doc
+// comment: the links in the module's own would then be looked up here.
 #[path = "model_refused.rs"]
 pub(super) mod refused;
 
