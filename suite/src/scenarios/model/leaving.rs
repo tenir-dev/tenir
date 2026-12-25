@@ -137,7 +137,7 @@ fn calls(line: &str) -> Option<Calls> {
     let last = said.split_once("the last one at ").and_then(|(_, at)| {
         let at = at.get(..minute.len())?;
         let at = DateTime::strptime("%H:%M UTC on %Y-%m-%d", at).ok()?;
-        Some(at.to_zoned(TimeZone::UTC).ok()?.timestamp())
+        TimeZone::UTC.to_timestamp(at).ok()
     });
     let others = said.split_once("The door answered or refused ");
     Some(Calls {
@@ -151,7 +151,7 @@ fn calls(line: &str) -> Option<Calls> {
 mod tests {
     use tenir_api::leaving;
     use tenir_record::Snapshot;
-    use tenir_record::values::{Timestamp as Time, WorkloadRef};
+    use tenir_record::values::{Quantity, Timestamp as Time, WorkloadRef};
 
     use super::*;
 
@@ -159,7 +159,10 @@ mod tests {
     fn card(answered: u64, others: u64, more: bool) -> String {
         let tree = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../fixtures/records/trees/models-serving");
-        let record = Snapshot::from_dir(&tree).unwrap().0;
+        let mut record = Snapshot::from_dir(&tree).unwrap().0;
+        for platform in record.platforms.values_mut() {
+            platform.models[0].volume_size = Some(Quantity::parse("160Gi").unwrap());
+        }
         let time = |at: &str| Time::parse(&format!("2026-12-25T{at}Z")).unwrap();
         let calls = leaving::Calls::Seen {
             answered,

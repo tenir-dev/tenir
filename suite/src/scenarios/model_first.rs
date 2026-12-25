@@ -25,8 +25,8 @@
 //!    the change that placed the model. The caller that the file names is
 //!    answered at the address that the status gives, and one that it does not
 //!    name is refused there.
-//! 6. The model is kept by what its callers get. As long as they are few, the
-//!    status says that they are too few to tell. Then the caller that the file
+//! 6. The model is kept by what its callers get. Until one calls, the
+//!    status says that nobody has since it opened. Then the caller that the file
 //!    names asks for more streamed answers than a judgment needs, at a load far
 //!    under the one that the proof found, and the status counts them as the
 //!    caller does, with none of the proof's, and says kept. The keeper stops and starts again: it does not
@@ -592,7 +592,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     ])?;
     let had = [&callers.named, &callers.stranger, &callers.beside];
     let had = Had::of(&callers.named, &serving.address, &had)?;
-    world.retire(&had, &told, &serving.namespace).await?;
+    world.retire(&had, &called, &serving.namespace).await?;
     world.until(State::Leaving, minutes(5)).await?;
     world.gone(minutes(10)).await?;
     everything_left(cluster, trace, &serving.namespace).await?;
@@ -750,9 +750,12 @@ impl Asks<'_> {
     }
 }
 
+/// What a team reads until somebody calls the model.
+const NOBODY_CALLED: &str = "Nobody has called it since it opened; its proof stands";
+
 /// Whether a sentence says that a class has too few calls to be judged.
 fn says_too_few(line: &str) -> bool {
-    [" had no calls", "too few to tell"]
+    [NOBODY_CALLED, " had no calls", "too few to tell"]
         .iter()
         .any(|words| line.contains(words))
 }
@@ -1023,8 +1026,8 @@ impl<'c> World<'c> {
         ensure!(
             card.is_kept()
                 && few.as_ref().is_some_and(|got| got.calls == (0, 0))
-                && says_too_few(&card.because),
-            "before its caller called, the status is to say that {PROMISED} had no calls, with none of the proof's among them, and it says {}",
+                && card.because.ends_with(NOBODY_CALLED),
+            "before its caller called, the status is to say \"{NOBODY_CALLED}\", with none of the proof's calls among its numbers, and it says {}",
             card.told()
         );
         self.trace
@@ -2565,7 +2568,7 @@ mod tests {
 
     #[test]
     fn the_address_is_read_from_the_status() {
-        let line = "kept: serves its callers on lab at `https://door.tenir-models.svc/support/qwen3/v1`. chat had no calls in the hour until 14:05 UTC; no hour of the last day could be judged, so its proof stands";
+        let line = "kept: serves its callers on lab at `https://door.tenir-models.svc/support/qwen3/v1`. Nobody has called it since it opened; its proof stands";
         assert_eq!(
             address_in(line),
             Some("https://door.tenir-models.svc/support/qwen3/v1")

@@ -10,8 +10,8 @@
 //! there changes here too. The sentence of a model that serves is the exception:
 //! it is long and has many forms, so only its beginning is held here, with the
 //! state that `tenir status` gives beside it ([`as_told`]). What it says of the
-//! callers is for the scenario to hold against what they had. Two things it may
-//! never say here, and both end the scenario ([`fails`]).
+//! callers is for the scenario to hold against what they had. Three things it may
+//! never say here, and each ends the scenario ([`fails`]).
 
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,16 @@ const OFF_THE_WAY: State = State::Stopped;
 const SERVES: &str = "serves its callers on lab at `https://door.tenir-models.svc/*/v1`*";
 /// In every form of the sentence that classes do not get what they are promised.
 const MISSED: [&str; 2] = [" missed its promise", " missed their promise"];
+/// In every form of the sentence that a pod of the model went away, or that
+/// Prometheus does not read one. Nothing here takes one away.
+const OF_THE_PODS: [&str; 6] = [
+    " a pod of the model keeps going away",
+    " a pod of the model went away or started again",
+    " a pod of it that went away",
+    " Prometheus does not read every pod of the model",
+    " Prometheus gets no new numbers of the model",
+    " answers, and Prometheus has no number of how those were",
+];
 /// The model is open, and its server is away or does not answer.
 const NO_ANSWER: &str = "it is open to its callers on lab, at `https://door.tenir-models.svc/*/v1`, and nobody gets an answer now: *";
 /// What stands before a sentence that is read with the state `kept`.
@@ -229,8 +239,12 @@ pub fn as_told(state: &str, because: &str) -> String {
 pub fn fails(line: &str) -> Option<&'static str> {
     if fits(NO_ANSWER, line) {
         Some("the model is open to its callers, and does not answer them")
-    } else if is_of(State::Kept, true, line) && MISSED.iter().any(|words| line.contains(words)) {
+    } else if !is_of(State::Kept, true, line) {
+        None
+    } else if MISSED.iter().any(|words| line.contains(words)) {
         Some("the callers of the model do not get what they are promised")
+    } else if OF_THE_PODS.iter().any(|words| line.contains(words)) {
+        Some("a pod of the model went away, or Prometheus does not read it")
     } else {
         None
     }
@@ -468,7 +482,7 @@ mod tests {
         "placed on lab: it keeps what it promises, and Tenir opens it to its callers in #8",
         "it keeps what it promises, and its callers come in on lab, at `https://door.tenir-models.svc/growth/answers/v1`, once the door in front of models knows its address. That takes a moment, and nobody has to do anything",
         "serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself",
-        "kept: serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat had no calls in the hour until 14:05 UTC; no hour of the last day could be judged, so its proof stands",
+        "kept: serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Nobody has called it since it opened; its proof stands",
         "no longer accepted: Tenir is taking it off lab in #8",
         "its file is gone from the record",
     ];
@@ -680,13 +694,22 @@ mod tests {
         assert!(words.reached(State::Kept));
         let missed = kept_of_a_proof("a_promise_that_is_not_kept_is_asked_about_once");
         let away = kept_of_a_proof("a_server_that_is_away_is_no_promise_that_was_missed");
-        for (lines, why) in [(missed, "promised"), (away, "does not answer")] {
+        let goes = kept_of_a_proof("a_model_whose_pods_keep_going_away_is_for_ops");
+        assert!(goes.iter().all(|line| fails(line).is_some()), "{goes:?}");
+        for (lines, whys) in [
+            (missed, &["promised"][..]),
+            (away, &["does not answer", "a pod of the model"]),
+            (goes, &["a pod of the model"]),
+        ] {
             let wrong: Vec<&String> = lines.iter().filter(|l| fails(l).is_some()).collect();
             assert!(!wrong.is_empty(), "{lines:?}");
             for line in wrong {
+                // Two in a row can be the same but for their times.
+                words.hear(WHOLE_WAY[20], false);
                 assert_eq!(words.hear(line, false), Some(Told::Wrong), "{line}");
                 let said = words.wrong.last().expect("a wrong");
-                assert!(said.contains(why) && said.contains(line), "{said}");
+                assert!(whys.iter().any(|why| said.contains(why)), "{said}");
+                assert!(said.contains(line), "{said}");
             }
         }
     }
@@ -711,7 +734,6 @@ mod tests {
             let mut words = read(&WHOLE_WAY[..21]);
             let told = words.hear(&line, false);
             if fails(&line).is_some() {
-                assert!(!line.starts_with(KEPT), "{line}");
                 assert_eq!(told, Some(Told::Wrong), "{line}");
                 wrong += 1;
             } else {
