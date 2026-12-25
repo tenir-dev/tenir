@@ -1772,9 +1772,9 @@ mod tests {
              rights on every Secret), KServe v0.21.0 (kinds and a webhook for the whole cluster, \
              and a controller that reads every Secret), a door in front of models, Envoy v1.38.9 \
              (the one address of every model) and Prometheus v3.17.0 (a volume of 10Gi). KEDA \
-             v2.20.2 comes with the first model that may have more than one copy, and not before \
+             v2.21.2 comes with the first model that may have more than one copy, and not before \
              (kinds for the whole cluster, and the one API of its external metrics). Kubernetes \
-             v1.37.0 is newer than 1.33 to 1.35, which this pack was proven on"
+             v1.37.0 is newer than 1.34 to 1.36, which this pack was proven on"
         );
         assert!(
             !report.findings.iter().any(|f| f.pack.as_str() == KEDA),

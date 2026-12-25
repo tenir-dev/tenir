@@ -50,7 +50,7 @@ The files under `packs/kserve/upstream/` are what three charts of KServe v0.21.0
 
 ## KEDA's manifest
 
-The files under `packs/keda/upstream/` are the `keda-2.20.2-core.yaml` of KEDA v2.20.2's release, from <https://github.com/kedacore/keda>, unchanged and split by object, without its `Namespace`. It is licensed under the Apache License, Version 2.0; `packs/keda/LICENSE` holds upstream's copy. The images it names are KEDA's own, pulled from `ghcr.io/kedacore`.
+The files under `packs/keda/upstream/` are the `keda-2.21.2-core.yaml` of KEDA v2.21.2's release, from <https://github.com/kedacore/keda>, unchanged and split by object, without its `Namespace` and its ClusterRoles `keda:edit` and `keda:view`. It is licensed under the Apache License, Version 2.0; `packs/keda/LICENSE` holds upstream's copy. The images it names are KEDA's own, pulled from `ghcr.io/kedacore`.
 
 ## AX's manifests and API definitions
 

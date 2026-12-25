@@ -322,6 +322,7 @@ fn its_account_does_nothing_outside_the_models_namespaces() {
         ("", "secrets", "get"),
         ("", "secrets", "list"),
         ("", "pods", "create"),
+        ("apps", "deployments/scale", "patch"),
         ("apps", "deployments", "update"),
         ("apps", "deployments", "create"),
         ("batch", "jobs", "create"),
@@ -397,7 +398,8 @@ fn a_kind_too_large_for_an_annotation_is_merged_by_the_api_server() {
 }
 
 /// The files that upstream's manifest was cut into hold it whole, but for its
-/// Namespace: the kinds, and what the second step applies.
+/// Namespace and the two roles that would give KEDA's kinds to everyone who may
+/// edit or view a namespace: the kinds, and what the second step applies.
 #[test]
 fn what_it_takes_of_upstream_is_the_whole_release_without_webhooks() {
     let packs = Index::builtin().unwrap();
@@ -407,6 +409,11 @@ fn what_it_takes_of_upstream_is_the_whole_release_without_webhooks() {
         let objects: Vec<Value> = serde_saphyr::from_multiple(text.expect("the file")).unwrap();
         for object in objects {
             let kind = object["kind"].as_str().unwrap().to_owned();
+            let labels = object["metadata"]["labels"].as_object();
+            assert!(
+                labels.is_none_or(|l| l.keys().all(|k| !k.contains("aggregate-to"))),
+                "{object:#}"
+            );
             *kinds.entry(kind).or_default() += 1;
         }
     }

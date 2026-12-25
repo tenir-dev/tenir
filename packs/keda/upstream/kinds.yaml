@@ -5,7 +5,7 @@ metadata:
     controller-gen.kubebuilder.io/version: v0.21.0
   labels:
     app.kubernetes.io/part-of: keda-operator
-    app.kubernetes.io/version: 2.20.2
+    app.kubernetes.io/version: 2.21.2
   name: cloudeventsources.eventing.keda.sh
 spec:
   group: eventing.keda.sh
@@ -181,7 +181,7 @@ metadata:
     controller-gen.kubebuilder.io/version: v0.21.0
   labels:
     app.kubernetes.io/part-of: keda-operator
-    app.kubernetes.io/version: 2.20.2
+    app.kubernetes.io/version: 2.21.2
   name: clustercloudeventsources.eventing.keda.sh
 spec:
   group: eventing.keda.sh
@@ -355,7 +355,7 @@ metadata:
     controller-gen.kubebuilder.io/version: v0.21.0
   labels:
     app.kubernetes.io/part-of: keda-operator
-    app.kubernetes.io/version: 2.20.2
+    app.kubernetes.io/version: 2.21.2
   name: clustertriggerauthentications.keda.sh
 spec:
   group: keda.sh
@@ -670,6 +670,96 @@ spec:
                 required:
                 - secrets
                 - vaultUri
+                type: object
+              azureServicePrincipal:
+                description: |-
+                  AzureServicePrincipal defines Microsoft Entra service principal credentials
+                  that can be shared by Azure scalers.
+                properties:
+                  activeDirectoryEndpoint:
+                    description: ActiveDirectoryEndpoint is required when cloud is
+                      set to Private.
+                    type: string
+                  clientCertificate:
+                    description: |-
+                      AzureServicePrincipalCredential references credential data stored in a
+                      Kubernetes Secret.
+                    properties:
+                      valueFrom:
+                        properties:
+                          secretKeyRef:
+                            properties:
+                              key:
+                                type: string
+                              name:
+                                type: string
+                            required:
+                            - key
+                            - name
+                            type: object
+                        required:
+                        - secretKeyRef
+                        type: object
+                    required:
+                    - valueFrom
+                    type: object
+                  clientCertificatePassword:
+                    description: |-
+                      AzureServicePrincipalCredential references credential data stored in a
+                      Kubernetes Secret.
+                    properties:
+                      valueFrom:
+                        properties:
+                          secretKeyRef:
+                            properties:
+                              key:
+                                type: string
+                              name:
+                                type: string
+                            required:
+                            - key
+                            - name
+                            type: object
+                        required:
+                        - secretKeyRef
+                        type: object
+                    required:
+                    - valueFrom
+                    type: object
+                  clientId:
+                    type: string
+                  clientSecret:
+                    description: |-
+                      AzureServicePrincipalCredential references credential data stored in a
+                      Kubernetes Secret.
+                    properties:
+                      valueFrom:
+                        properties:
+                          secretKeyRef:
+                            properties:
+                              key:
+                                type: string
+                              name:
+                                type: string
+                            required:
+                            - key
+                            - name
+                            type: object
+                        required:
+                        - secretKeyRef
+                        type: object
+                    required:
+                    - valueFrom
+                    type: object
+                  cloud:
+                    description: Cloud specifies the Azure cloud environment. Defaults
+                      to AzurePublicCloud.
+                    type: string
+                  tenantId:
+                    type: string
+                required:
+                - clientId
+                - tenantId
                 type: object
               boundServiceAccountToken:
                 items:
@@ -1023,7 +1113,7 @@ metadata:
     controller-gen.kubebuilder.io/version: v0.21.0
   labels:
     app.kubernetes.io/part-of: keda-operator
-    app.kubernetes.io/version: 2.20.2
+    app.kubernetes.io/version: 2.21.2
   name: scaledobjects.keda.sh
 spec:
   group: keda.sh
@@ -1510,7 +1600,7 @@ metadata:
     controller-gen.kubebuilder.io/version: v0.21.0
   labels:
     app.kubernetes.io/part-of: keda-operator
-    app.kubernetes.io/version: 2.20.2
+    app.kubernetes.io/version: 2.21.2
   name: triggerauthentications.keda.sh
 spec:
   group: keda.sh
@@ -1821,6 +1911,96 @@ spec:
                 required:
                 - secrets
                 - vaultUri
+                type: object
+              azureServicePrincipal:
+                description: |-
+                  AzureServicePrincipal defines Microsoft Entra service principal credentials
+                  that can be shared by Azure scalers.
+                properties:
+                  activeDirectoryEndpoint:
+                    description: ActiveDirectoryEndpoint is required when cloud is
+                      set to Private.
+                    type: string
+                  clientCertificate:
+                    description: |-
+                      AzureServicePrincipalCredential references credential data stored in a
+                      Kubernetes Secret.
+                    properties:
+                      valueFrom:
+                        properties:
+                          secretKeyRef:
+                            properties:
+                              key:
+                                type: string
+                              name:
+                                type: string
+                            required:
+                            - key
+                            - name
+                            type: object
+                        required:
+                        - secretKeyRef
+                        type: object
+                    required:
+                    - valueFrom
+                    type: object
+                  clientCertificatePassword:
+                    description: |-
+                      AzureServicePrincipalCredential references credential data stored in a
+                      Kubernetes Secret.
+                    properties:
+                      valueFrom:
+                        properties:
+                          secretKeyRef:
+                            properties:
+                              key:
+                                type: string
+                              name:
+                                type: string
+                            required:
+                            - key
+                            - name
+                            type: object
+                        required:
+                        - secretKeyRef
+                        type: object
+                    required:
+                    - valueFrom
+                    type: object
+                  clientId:
+                    type: string
+                  clientSecret:
+                    description: |-
+                      AzureServicePrincipalCredential references credential data stored in a
+                      Kubernetes Secret.
+                    properties:
+                      valueFrom:
+                        properties:
+                          secretKeyRef:
+                            properties:
+                              key:
+                                type: string
+                              name:
+                                type: string
+                            required:
+                            - key
+                            - name
+                            type: object
+                        required:
+                        - secretKeyRef
+                        type: object
+                    required:
+                    - valueFrom
+                    type: object
+                  cloud:
+                    description: Cloud specifies the Azure cloud environment. Defaults
+                      to AzurePublicCloud.
+                    type: string
+                  tenantId:
+                    type: string
+                required:
+                - clientId
+                - tenantId
                 type: object
               boundServiceAccountToken:
                 items:

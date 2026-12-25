@@ -24,7 +24,7 @@ rules:
     verbs: [get, list, watch]
   - apiGroups: [apps]
     resources: [deployments/scale]
-    verbs: [get, patch, update]
+    verbs: [get, update]
   - apiGroups: [autoscaling]
     resources: [horizontalpodautoscalers]
     verbs: [create, delete, get, list, patch, update, watch]
