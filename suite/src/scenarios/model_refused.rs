@@ -27,7 +27,8 @@
 //! the person who declared it; and the token, in its Secret, by ops, after
 //! which Tenir looks again by itself.
 //!
-//! At the end every request of the caller has been answered.
+//! At the end every request of the caller has been answered, to its last
+//! token, and none of them late ([`LATE`]).
 //!
 //! What stands in for something else:
 //!
@@ -83,7 +84,7 @@ use crate::keeper::tick_once;
 use crate::record::Record;
 use crate::scenarios::common::{self, ArgoImages, SuiteKeeper, lab};
 use crate::scenarios::model::argo::{APPLICATIONS, settled};
-use crate::scenarios::model::caller::Caller;
+use crate::scenarios::model::caller::{Caller, Times};
 use crate::scenarios::model::heard::{IN_A_ROW, Refusals, is_forbidden};
 use crate::scenarios::model::watch::{Load, Pod, Trace, pods, watched};
 use crate::scenarios::model::words::asks_again;
@@ -105,6 +106,9 @@ const HOLDS: (&str, &str) = (
     "allocation: { gpus: { simulated: 2 } }",
 );
 
+/// The state of every declaration here, since nobody accepts one.
+const PROPOSED: &str = "proposed";
+
 /// The Secret that the charter names for the token.
 const SECRET: &str = "hf-token";
 /// A token that the hub does not take.
@@ -112,6 +116,12 @@ const EXPIRED: &str = "of-an-account-that-is-gone";
 
 /// How many questions the caller asks in one run of its pod's shell.
 const AT_ONCE: usize = 5;
+
+/// The most seconds that one answer may take, and that may pass from the end
+/// of one to the end of the next. On the suite's runner an answer takes 0.6
+/// and they end about 1.1 apart. A runner that is busy for a few seconds stays
+/// well within this, and a caller who waits longer was left alone.
+const LATE: f64 = 10.0;
 
 /// How long Tenir may take to answer a pull request, and to look again by
 /// itself: it waits longer each time that nothing changed.
@@ -293,7 +303,7 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
     );
     println!(
         "  CHECKED: Hugging Face was asked {} times, and it was the stand-in each time",
-        asked.len()
+        hub.requests()
     );
     Ok(())
 }
@@ -373,9 +383,11 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     ));
     let routes = &world.serving.routes;
     model::door_holds(cluster, trace, routes).await?;
-    let (asked, answered) = calls.end()?;
+    let tally = calls.end()?;
+    let (asked, answered) = (tally.asked, tally.answered);
     trace.say(format!(
-        "CHECKED: from before the first bad declaration until after the last, the caller of {TEAM}/{SERVES} asked {asked} times and was answered {answered} times"
+        "CHECKED: from before the first bad declaration until after the last, the caller of {TEAM}/{SERVES} asked {asked} times and was answered {answered} times, each time with all its tokens. The slowest answer took {:.2} s, and the longest gap between two was {:.2} s; {LATE} s is the limit of both",
+        tally.slowest, tally.gap
     ));
     load.told(trace, "the whole scenario", Duration::ZERO);
     Ok(())
@@ -601,7 +613,13 @@ struct Calls {
 struct Tally {
     asked: usize,
     answered: usize,
-    /// The first request without a whole answer, and when that was.
+    /// The seconds that the slowest answer took, and the most between the ends
+    /// of two.
+    slowest: f64,
+    gap: f64,
+    /// When the last answer ended, by the node's clock.
+    ended: Option<f64>,
+    /// The first request without a whole answer in time, and when that was.
     wrong: Option<String>,
 }
 
@@ -661,14 +679,16 @@ impl Calls {
         .await
     }
 
-    /// Ends the questions, and gives how many there were and how many were
-    /// answered, once that is the same number.
-    fn end(mut self) -> anyhow::Result<(usize, usize)> {
+    /// Ends the questions, and gives what came of them, once each has its
+    /// answer.
+    fn end(mut self) -> anyhow::Result<Tally> {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(asks) = self.asks.take() {
             ensure!(asks.join().is_ok(), "the caller's thread broke");
         }
-        whole(&self.tally())
+        let tally = self.tally();
+        tally.is_whole()?;
+        Ok(tally)
     }
 }
 
@@ -678,18 +698,40 @@ impl Drop for Calls {
     }
 }
 
-/// How many requests were asked and answered, once each has its answer.
-fn whole(tally: &Tally) -> anyhow::Result<(usize, usize)> {
-    let Tally {
-        asked,
-        answered,
-        wrong,
-    } = tally;
-    ensure!(
-        wrong.is_none() && asked == answered && *asked > 0,
-        "the caller asked {asked} times and was answered {answered} times; the first that went wrong: {wrong:?}"
-    );
-    Ok((*asked, *answered))
+impl Tally {
+    /// Adds the answers of one run, and says which of them came late.
+    fn had(&mut self, answers: &[Times]) -> Option<String> {
+        let mut late = None;
+        for Times { asked, ended, .. } in answers {
+            let took = ended - asked;
+            let gap = self.ended.map_or(0.0, |before| ended - before);
+            self.answered += 1;
+            self.slowest = self.slowest.max(took);
+            self.gap = self.gap.max(gap);
+            self.ended = Some(*ended);
+            if took > LATE || gap > LATE {
+                late.get_or_insert(format!(
+                    "an answer took {took:.2} s and came {gap:.2} s after the one before it, and {LATE} s is the limit of both"
+                ));
+            }
+        }
+        late
+    }
+
+    /// Whether each request has its answer.
+    fn is_whole(&self) -> anyhow::Result<()> {
+        let Self {
+            asked,
+            answered,
+            wrong,
+            ..
+        } = self;
+        ensure!(
+            wrong.is_none() && asked == answered && *asked > 0,
+            "the caller asked {asked} times and was answered {answered} times; the first that went wrong: {wrong:?}"
+        );
+        Ok(())
+    }
 }
 
 /// One run of the caller's questions, counted, and whether all went well.
@@ -704,12 +746,14 @@ fn ask(
     let outcome = caller.keeps_asking(address, called, class, AT_ONCE);
     let mut tally = tally.lock().unwrap_or_else(PoisonError::into_inner);
     tally.asked += AT_ONCE;
-    tally.answered += caller.times(class).len() - before;
-    if let Err(e) = &outcome {
-        let at = jiff::Timestamp::now().strftime("%H:%M:%S").to_string();
-        tally.wrong.get_or_insert(format!("at {at}: {e:#}"));
+    let late = tally.had(&caller.times(class)[before..]);
+    let wrong = outcome.err().map(|e| format!("{e:#}")).or(late);
+    let went_well = wrong.is_none();
+    if let Some(wrong) = wrong {
+        let at = jiff::Timestamp::now().strftime("%H:%M:%S");
+        tally.wrong.get_or_insert(format!("at {at}: {wrong}"));
     }
-    outcome.is_ok()
+    went_well
 }
 
 /// What may not move for a declaration: the record's main branch, the objects
@@ -1034,18 +1078,20 @@ impl<'c> World<'c> {
         Ok(())
     }
 
-    /// Waits until `tenir status` says exactly `line` of a model, and holds the
+    /// Waits until `tenir status` says that a model is [`PROPOSED`], with
+    /// exactly `line` as the reason, and holds the
     /// rest of what it prints to what a team can read.
     async fn status_is(&mut self, name: &str, line: &str) -> anyhow::Result<()> {
+        let expected = (PROPOSED.to_owned(), line.to_owned());
         let (began, limit) = (Instant::now(), minutes(2));
         loop {
             let said = self.state_of(name);
-            if said.as_ref().is_some_and(|(_, because)| because == line) {
+            if said.as_ref() == Some(&expected) {
                 break;
             }
             ensure!(
                 began.elapsed() < limit,
-                "the status of {name} is to say:\n{line}\n\nand after {} s it says:\n{said:?}",
+                "the status of {name} is to say:\n{expected:?}\n\nand after {} s it says:\n{said:?}",
                 limit.as_secs()
             );
             self.tick().await?;
@@ -1437,12 +1483,36 @@ mod tests {
             asked,
             answered,
             wrong: wrong.map(str::to_owned),
+            ..Tally::default()
         };
-        assert_eq!(whole(&tally(10, 10, None)).unwrap(), (10, 10));
-        assert!(whole(&tally(0, 0, None)).is_err());
-        assert!(whole(&tally(10, 9, None)).is_err());
-        let wrong = whole(&tally(10, 10, Some("at 10:00:00: 503"))).unwrap_err();
-        assert!(wrong.to_string().contains("503"), "{wrong}");
+        assert!(tally(10, 10, None).is_whole().is_ok());
+        assert!(tally(0, 0, None).is_whole().is_err());
+        assert!(tally(10, 9, None).is_whole().is_err());
+        let wrong = tally(10, 10, Some("at 10:00:00: 503")).is_whole();
+        let wrong = wrong.unwrap_err().to_string();
+        assert!(wrong.contains("503"), "{wrong}");
+    }
+
+    /// The gap counts from one run of the caller's shell to the next too.
+    #[test]
+    fn an_answer_may_not_come_late() {
+        let answer = |asked, ended| Times {
+            first: 0.2,
+            each: 0.02,
+            asked,
+            ended,
+        };
+        let mut tally = Tally::default();
+        let first = [answer(100.0, 100.6), answer(101.1, 101.7)];
+        assert_eq!(tally.had(&first), None);
+        assert_eq!(tally.had(&[answer(104.0, 104.8)]), None);
+        assert_eq!(tally.answered, 3);
+        assert!((tally.slowest - 0.8).abs() < 0.01, "{tally:?}");
+        assert!((tally.gap - 3.1).abs() < 0.01, "{tally:?}");
+        let gap = tally.had(&[answer(115.0, 115.6)]).expect("a gap");
+        assert!(gap.contains("10.80 s after"), "{gap}");
+        let slow = Tally::default().had(&[answer(1.0, 12.0)]).expect("slow");
+        assert!(slow.contains("took 11.00 s"), "{slow}");
     }
 
     #[test]

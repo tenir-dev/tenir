@@ -15,11 +15,14 @@
 //!
 //! The answers have the form of the real ones: the commit of a revision, the
 //! list of files with the size and the hash of each, a part of a file, and
-//! the headers `x-error-code` and `x-error-message` of a refusal. A file of
+//! the status and the headers `x-error-code` and `x-error-message` of a
+//! refusal. One thing differs: the hub redirects whoever asks for a file, to
+//! another path or host, and the stand-in gives the file at once. A file of
 //! weights has its real header, which says how large the weights are, and
 //! nothing after it: Tenir reads no more of one before the model is accepted.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, bail, ensure};
@@ -51,9 +54,11 @@ pub const NOT_THERE: &str = "made-up/not-there";
 /// The one commit of every repository, which its branch `main` is at.
 pub const COMMIT: &str = "5e1f00d5e1f00d5e1f00d5e1f00d5e1f00d5e1f0";
 
-/// The token of an account that may read the gated repository. The stand-in
-/// takes no other: it answers one as the hub answers a token that expired.
+/// The token of an account that may read the gated repository, and that of one
+/// that may not. The stand-in accepts no other. As the hub, it says so nowhere:
+/// it answers one that it does not accept as if none had been sent.
 pub const TOKEN: &str = "of-an-account-with-access";
+const WITHOUT_ACCESS: &str = "of-an-account-without-access";
 
 /// What stays on its way: this machine, and the networks of its containers.
 const DIRECT: &str = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
@@ -207,10 +212,7 @@ impl Answer {
 /// The answer to a GET of `path`, asked with this token and for this part of
 /// the file.
 fn answer(path: &str, token: Option<&str>, range: Option<&str>) -> Answer {
-    if token.is_some_and(|token| token != TOKEN) {
-        let message = "Invalid credentials in Authorization header";
-        return Answer::refuses(401, None, message);
-    }
+    let account = token.filter(|token| [TOKEN, WITHOUT_ACCESS].contains(token));
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     let (owner, model, asked) = match parts[..] {
         ["api", "models", owner, model, ref asked @ ..] => (owner, model, asked),
@@ -221,7 +223,7 @@ fn answer(path: &str, token: Option<&str>, range: Option<&str>) -> Answer {
     let Some(files) = files(&repository) else {
         // To someone who did not sign in, the hub does not say that a
         // repository is not there.
-        return match token {
+        return match account {
             None => Answer::refuses(401, None, "Invalid username or password."),
             Some(_) => Answer::refuses(404, Some("RepoNotFound"), "Repository not found"),
         };
@@ -235,11 +237,16 @@ fn answer(path: &str, token: Option<&str>, range: Option<&str>) -> Answer {
         ["revision", _] => Answer::json(&json!({ "sha": COMMIT })),
         ["tree", _] => Answer::json(&files.iter().map(File::listed).collect()),
         ["resolve", _, file] => {
-            if repository == GATED && token.is_none() {
-                let message = format!(
-                    "Access to model {repository} is restricted. You must have access to it and be authenticated to access it. Please log in."
-                );
-                return Answer::refuses(401, Some("GatedRepo"), &message);
+            if repository == GATED && account != Some(TOKEN) {
+                let (status, then) = match account {
+                    None => (
+                        401,
+                        "You must have access to it and be authenticated to access it. Please log in.",
+                    ),
+                    Some(_) => (403, "The account is not in its list of those with access."),
+                };
+                let message = format!("Access to model {repository} is restricted. {then}");
+                return Answer::refuses(status, Some("GatedRepo"), &message);
             }
             match files.iter().find(|f| f.path == file) {
                 Some(file) => part(file, range),
@@ -275,13 +282,18 @@ fn part(file: &File, range: Option<&str>) -> Answer {
     }
 }
 
-/// What came to the stand-in, one line for each request. No token is in it.
+/// What came to the stand-in: one line for each request, and for each
+/// connection that was refused or failed. No token is in it.
 #[derive(Debug, Clone, Default)]
-struct Asked(Arc<Mutex<Vec<String>>>);
+struct Asked {
+    lines: Arc<Mutex<Vec<String>>>,
+    /// The requests alone.
+    requests: Arc<AtomicUsize>,
+}
 
 impl Asked {
     fn add(&self, line: String) {
-        let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
         lines.push(format!(
             "{} {line}",
             jiff::Timestamp::now().strftime("%H:%M:%S")
@@ -306,8 +318,10 @@ async fn hub(
     let who = match token {
         None => "without a token",
         Some(TOKEN) => "with the token of an account that has access",
+        Some(WITHOUT_ACCESS) => "with the token of an account without access",
         Some(_) => "with a token that is not accepted",
     };
+    asked.requests.fetch_add(1, Ordering::SeqCst);
     asked.add(format!(
         "{} {method} {} {}, {who}",
         answer.status,
@@ -422,9 +436,15 @@ impl StandIn {
         ])
     }
 
-    /// Every request so far, one on a line.
+    /// How many requests it answered so far.
+    pub fn requests(&self) -> usize {
+        self.asked.requests.load(Ordering::SeqCst)
+    }
+
+    /// Every request so far, and every connection that was refused or failed,
+    /// one on a line.
     pub fn asked(&self) -> Vec<String> {
-        let lines = self.asked.0.lock();
+        let lines = self.asked.lines.lock();
         lines.unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
@@ -504,14 +524,15 @@ pub mod tests {
             }
             let has = |name: &str, value: &str| {
                 let mut headers = answer.headers.iter();
-                headers.any(|(n, v)| *n == name && v.starts_with(value))
+                headers.any(|(n, v)| *n == name && v == value)
             };
-            Err(if has("x-error-code", "GatedRepo") {
+            // A token that is sent and accepted never gets a 401.
+            Err(if answer.status == 401 && self.token.is_some() {
+                SourceError::CredentialRefused
+            } else if has("x-error-code", "GatedRepo") {
                 SourceError::Gated
             } else if has("x-error-code", "RevisionNotFound") {
                 SourceError::NoRevision
-            } else if has("x-error-message", "Invalid credentials") {
-                SourceError::CredentialRefused
             } else if [401, 404].contains(&answer.status) {
                 SourceError::NoRepository
             } else {
@@ -595,14 +616,44 @@ pub mod tests {
         assert_eq!(refused.headers()["x-error-code"], "GatedRepo");
         let signed_in = client.get(&gated).bearer_auth(TOKEN).send().await.unwrap();
         assert_eq!(signed_in.status(), 200);
-        let expired = client.get(&gated).bearer_auth("another").send().await;
-        let expired = expired.unwrap();
-        assert_eq!(expired.status(), 401);
-        let message = expired.headers()["x-error-message"].to_str().unwrap();
-        assert!(message.starts_with("Invalid credentials"), "{message}");
+        let there = at("/api/models/made-up/gated/revision/main");
+        let not_there = at("/api/models/made-up/not-there/revision/main");
+        let open = at("/made-up/small/resolve/main/config.json");
+        // The status, the code and the start of the message, for each token.
+        for (url, token, status, code, message) in [
+            (&there, "another", 200, "", ""),
+            (&gated, "another", 401, "GatedRepo", "Access to model"),
+            (
+                &not_there,
+                "another",
+                401,
+                "",
+                "Invalid username or password.",
+            ),
+            (&open, "another", 200, "", ""),
+            (&there, WITHOUT_ACCESS, 200, "", ""),
+            (&gated, WITHOUT_ACCESS, 403, "GatedRepo", "Access to model"),
+            (
+                &not_there,
+                TOKEN,
+                404,
+                "RepoNotFound",
+                "Repository not found",
+            ),
+        ] {
+            let said = client.get(url).bearer_auth(token).send().await.unwrap();
+            let word = |name| said.headers().get(name).map_or("", |v| v.to_str().unwrap());
+            assert_eq!(said.status(), status, "{url}, {token}");
+            assert_eq!(word("x-error-code"), code, "{url}, {token}");
+            let had = word("x-error-message");
+            assert!(had.starts_with(message), "{url}, {token}: {had}");
+        }
+        let requests = hub.requests();
+        assert_eq!(requests, hub.asked().len());
 
         let elsewhere = client.get("https://cas-server.xethub.hf.co/").send().await;
         assert!(elsewhere.is_err());
+        assert_eq!(hub.requests(), requests);
         let asked = hub.asked().join("\n");
         assert!(asked.contains("nothing is downloaded from there"));
         assert!(asked.contains("a token that is not accepted"), "{asked}");
@@ -643,7 +694,7 @@ pub mod tests {
     async fn tenir_reads_the_stand_in() {
         if std::env::var_os(INSIDE).is_some() {
             for name in [SMALL, TOO_LARGE, PICKLED, OWN_CODE, GATED, NOT_THERE] {
-                for token in [None, Some(TOKEN), Some("another")] {
+                for token in [None, Some(TOKEN), Some(WITHOUT_ACCESS), Some("another")] {
                     let hub = Hub::new(name, token).unwrap();
                     let direct = Direct {
                         name: name.to_owned(),
