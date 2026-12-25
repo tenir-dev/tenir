@@ -1,4 +1,4 @@
-# expect: gpus.nvidia-h100-80gb.memory | 80 is less than 1Gi: write the unit too, such as 80Gi
+# expect: gpus.nvidia-h100-80gb.memory | 80 is less than 1Gi: write the unit too, such as 79Gi
 kind: Charter
 version: v1alpha1
 cluster: lab
