@@ -38,6 +38,8 @@ use tenir_record::charter::{Charter, DRAFT, DatabaseVolume, SnapshotStorage, Wor
 
 use super::snapshot_storage::SnapshotStorageArgs;
 
+mod gpus;
+
 #[derive(Debug, clap::Args)]
 pub struct Preflight {
     /// The kubeconfig to read the cluster through. Without it, the one kubectl would use.
@@ -451,7 +453,7 @@ async fn observe(
         (None, Some(context)) => Reader::from_default_kubeconfig(Some(context)).await?,
         (None, None) => Reader::infer().await?,
     };
-    let mut observed = collect(&reader, registry, storage).await?;
+    let mut observed = collected(&reader, registry, storage, models).await?;
     if models {
         observed.for_models = Some(for_models(&reader).await?);
     }
@@ -480,9 +482,20 @@ pub(crate) async fn collect(
     registry: Option<&RegistryAsk>,
     storage: Option<&SnapshotStorage>,
 ) -> anyhow::Result<Observed> {
+    collected(reader, registry, storage, false).await
+}
+
+/// The same, with what a model asks of the nodes where `models` are allowed.
+async fn collected(
+    reader: &Reader,
+    registry: Option<&RegistryAsk>,
+    storage: Option<&SnapshotStorage>,
+    models: bool,
+) -> anyhow::Result<Observed> {
     let index = super::packs()?;
     let mut ask = Ask {
         pods_in: pack_namespaces(&index).into_keys().collect(),
+        for_models: models,
         ..Ask::default()
     };
     for pack in index.packs() {
@@ -778,6 +791,9 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
     }
     let models = models.map(|mut models| {
         findings.append(&mut models.findings);
+        if let Some(charter) = judging.charter {
+            findings.extend(gpus::judged(charter, &observed.collection));
+        }
         models_line(whole, &models, &findings, judging)
     });
     // What is on the cluster already requests its room there already, in
