@@ -12,7 +12,8 @@
 //! nothing on one hour.
 //!
 //! An hour in which the server went away, or what passes it its calls, says
-//! nothing against the promise: that is for ops, and the status says so. The
+//! nothing against the promise: that is for ops, and the status says so. Two of
+//! them in a row make the model unmet, still for ops ([`Looked::trouble`]). The
 //! numbers behind a line are on the model's card.
 
 use tenir_cluster::gitops::GitOpsEngine;
@@ -25,8 +26,8 @@ use tenir_record::values::Timestamp;
 use tenir_record::{Decision, Id, Name};
 
 use super::super::live::{
-    Against, Asked, Before as OfRecord, Between, Blind, IN_A_ROW, Looked, OfClass, Seen as Hour,
-    Span, Stood, Target, Verdict, WINDOW, Why,
+    Against, Asked, Between, Blind, IN_A_ROW, Looked, OfClass, Seen as Hour, Span, Stood, Target,
+    Trouble, Verdict, WINDOW, Why,
 };
 use super::super::on_cluster::Server;
 use super::super::place::{ASK, Gets, Leads, Next, Seen, Step, of_its_file};
@@ -189,8 +190,11 @@ struct Class<'a> {
     last: Option<(bool, &'a Hour)>,
     /// The same of the hours of the clock that tell, from the last one.
     hours: Vec<(bool, &'a Hour)>,
-    /// The question that says that it was missed, where no hour tells.
+    /// The question that says that it was missed, where no hour tells: one that
+    /// is open, or whose answer holds.
     asked: Option<Question<'a>>,
+    /// What keeps it from being judged, hour after hour.
+    trouble: Option<Trouble>,
 }
 
 impl<'a> Class<'a> {
@@ -256,7 +260,7 @@ impl<'a> Known<'a> {
         promised
             .map(|(name, slo)| {
                 let now = looked.now.as_ref().ok();
-                let hours = looked.hours.iter();
+                let hours = looked.seen();
                 let mut questions = self.questions.iter().rev();
                 let asked = questions.find(|question| question.is_about(name));
                 Class {
@@ -266,8 +270,10 @@ impl<'a> Known<'a> {
                     last: looked.last(name),
                     hours: hours.filter_map(|h| Some((h.says(name)?, h))).collect(),
                     asked: asked
-                        .filter(|question| looked.whole && question.asked.withdrawn.is_none())
+                        .filter(|q| q.asked.is_open() || q.holds(self.now))
+                        .filter(|_| looked.whole)
                         .copied(),
+                    trouble: looked.trouble(name),
                 }
             })
             .collect()
@@ -382,7 +388,7 @@ impl<'a> Known<'a> {
                     None => format!(" missed {its} promise{within}: {why}"),
                 }
             }
-            Verdict::Missed(_) if hour.stood == Stood::No => {
+            Verdict::Missed(_) | Verdict::Unseen(_) if hour.stood == Stood::No => {
                 cannot("a pod of the model went away or started again in that hour".to_owned())
             }
             Verdict::Missed(_) => cannot(
@@ -413,6 +419,27 @@ impl<'a> Known<'a> {
         }
     }
 
+    /// The same of a class in trouble.
+    fn troubled(&self, class: &Class<'_>, many: bool) -> Option<String> {
+        let trouble = class.trouble?;
+        let has = if many { "have" } else { "has" };
+        let since = self.time(&trouble.since);
+        let did = if trouble.failed {
+            format!(" {has} had calls that failed or waited since {since}")
+        } else {
+            format!(" could not be judged since {since}")
+        };
+        let why = match (trouble.went, trouble.failed) {
+            (true, _) => ", because a pod of the model keeps going away",
+            (_, true) => {
+                ", and Prometheus does not read every pod of the model, which would tell why"
+            }
+            _ => ", because Prometheus does not read every pod of the model",
+        };
+        let last = class.last.map(|_| self.before(class, many));
+        Some(format!("{did}{why}{}", last.unwrap_or_default()))
+    }
+
     /// ` in the hour until 14:50 UTC`.
     fn within(&self, hour: &Hour) -> String {
         let of = hour.to.as_jiff().duration_since(hour.from.as_jiff());
@@ -429,6 +456,9 @@ impl<'a> Known<'a> {
         let is_kept = |class: &Class<'_>| hour.and_then(|hour| hour.says(class.name));
         let too = classes.iter().any(|class| is_kept(class) == Some(true));
         let says = |class: &Class<'_>, many| match hour {
+            _ if class.trouble.is_some() && is_kept(class).is_none() => {
+                self.troubled(class, many).unwrap_or_default()
+            }
             Some(hour) => self.did(class, hour, many, too),
             None => {
                 let before = self.before(class, many);
@@ -485,7 +515,18 @@ impl<'a> Known<'a> {
     /// tick says itself what comes next.
     pub fn line(&self, changes: bool) -> String {
         let (team, classes) = (&self.model.team, self.classes());
+        let called = version_name(self.model, self.version);
         let namespace = models_namespace(team);
+        let mut trouble = classes.iter().filter_map(|class| class.trouble);
+        let goes = trouble.clone().any(|trouble| trouble.went);
+        let at_pods = if goes {
+            format!("ops look at why, in the namespace `{namespace}`")
+        } else {
+            format!(
+                "ops look at whether Prometheus reads the pods of `{called}` in the namespace `{namespace}`"
+            )
+        };
+        let in_trouble = trouble.next().is_some();
         let mut says = Vec::new();
         let mut turns = Vec::new();
         match &self.looked.now {
@@ -496,14 +537,24 @@ impl<'a> Known<'a> {
                 says.push(self.got(&classes, Some(hour)));
                 let went = |class: &Class<'_>| {
                     let verdict = class.now.and_then(|of| of.verdict.as_ref());
-                    matches!(verdict, Some(Verdict::Missed(_))) && hour.stood != Stood::Yes
+                    match verdict {
+                        Some(Verdict::Missed(_)) => hour.stood != Stood::Yes,
+                        Some(Verdict::Unseen(_)) => hour.stood == Stood::No,
+                        _ => false,
+                    }
                 };
-                if classes.iter().any(went) {
+                if in_trouble {
+                    turns.push(at_pods);
+                } else if classes.iter().any(went) {
                     turns.push(format!("ops look at why, in the namespace `{namespace}`"));
                 }
             }
+            // That says why there is nothing to see.
+            Err(blind) if goes && matches!(blind.why, Why::NoRouter(_) | Why::RouterFails(_)) => {
+                says.push(self.got(&classes, None));
+                turns.push(at_pods);
+            }
             Err(blind) => {
-                let called = version_name(self.model, self.version);
                 let (why, turn) = unseen(&blind.why, self.model, &called);
                 says.push(blind.since.as_ref().map_or_else(
                     || format!("Tenir cannot see what they get: {why}"),
@@ -516,7 +567,10 @@ impl<'a> Known<'a> {
                 ));
                 says.push(self.got(&classes, None));
                 let is_blind = blind.since.is_some_and(|since| !self.is_recent(since));
-                turns.push(if self.stands() || classes.iter().any(Class::misses) {
+                let whole = self.looked.whole;
+                let is_known = classes.iter().all(|class| whole || class.last.is_some());
+                let is_why = in_trouble || classes.iter().any(Class::misses);
+                turns.push(if is_why || (self.stands() && is_known) {
                     turn
                 } else if is_blind {
                     format!("after an hour without sight the model counts as unmet: {turn}")
@@ -539,7 +593,7 @@ impl<'a> Known<'a> {
             let mut asks = false;
             for class in missed {
                 let answer = self.answer(class);
-                asks |= answer.is_none() && self.looked.now.is_ok();
+                asks |= answer.is_none() && class.trouble.is_none() && self.looked.now.is_ok();
                 let turn = answer.and_then(|a| a.is_to_do(self.model, self.version));
                 let left = answer.and_then(|a| a.is_left(self.model));
                 match turn {
@@ -576,13 +630,12 @@ impl<'a> Known<'a> {
             return true;
         };
         blind.since.is_some_and(|since| self.is_recent(since))
-            && (self.looked.whole || !self.looked.told.is_empty())
     }
 
     /// Whether `at` is less than an hour ago.
     fn is_recent(&self, at: Timestamp) -> bool {
         let ago = self.now.as_jiff().duration_since(at.as_jiff());
-        ago.unsigned_abs() < WINDOW
+        ago.as_millis() < i128::try_from(WINDOW.as_millis()).unwrap_or(i128::MAX)
     }
 
     /// Whether Tenir keeps the model: the last verdict stands for an hour in
@@ -596,7 +649,10 @@ impl<'a> Known<'a> {
             && self.of_its_file.is_none()
             && self.proof.is_some()
             && self.open().is_none()
-            && self.classes().iter().all(is_kept)
+            && self
+                .classes()
+                .iter()
+                .all(|class| is_kept(class) && class.trouble.is_none())
     }
 
     /// The numbers behind the line, each with its hour.
@@ -715,7 +771,8 @@ impl Known<'_> {
             return Ok(Turn::TakesBack(question.id.clone(), asked, why));
         }
         let misses = classes.iter().filter(|class| class.all(false));
-        let misses = misses.filter(|class| self.answer(class).is_none());
+        // What a pod that goes away makes of its calls is for ops.
+        let misses = misses.filter(|class| class.trouble.is_none() && self.answer(class).is_none());
         let misses: Vec<&Class<'_>> = misses.collect();
         if misses.is_empty() {
             return Ok(otherwise);
@@ -768,7 +825,7 @@ where
             seen.lets_in_after(&workload, &says);
             return says;
         }
-        let Some(looked) = self.looks(from, model, version, &questions, now).await else {
+        let Some(looked) = self.looks(from, model, version, &questions).await else {
             self.hold_the_question(model, version, last, seen);
             return serves(record, cluster, model);
         };
@@ -841,7 +898,6 @@ where
         model: &PlacedModel,
         version: &ModelVersion,
         questions: &[Question<'_>],
-        now: Timestamp,
     ) -> Option<Looked> {
         let address = numbers::address(from.charter, from.platform)?;
         let prometheus = match from.on.prometheus(&address)? {
@@ -861,12 +917,9 @@ where
         let since = proven.map(|at| Timestamp::from_jiff(at.as_jiff() + READ_AGAIN));
         let of = Asked::of(model, |_| since)?;
         let workload = model.workload();
-        let before = OfRecord {
-            is_open: questions.iter().any(|question| question.asked.is_open()),
-            asked: promise::asked(model, questions),
-        };
+        let is_open = questions.iter().any(|question| question.asked.is_open());
         let mut watch = self.placing.watch(&workload);
-        let looked = watch.look(&prometheus, &of, &before, &now).await.cloned();
+        let looked = watch.look(&prometheus, &of, is_open).await.cloned();
         self.placing.watches(&workload, watch);
         if let Some(Looked {
             now: Err(blind), ..

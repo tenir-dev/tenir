@@ -191,6 +191,12 @@ kept: serves its callers on lab at `https://door.tenir-models.svc/support/suppor
 
 kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat could not be judged, since calls were late or failed, and Tenir cannot tell whether that was the model or a pod of it that went away; it kept its promise when last judged, 13:00 to 14:00 UTC. Ops look at why, in the namespace `tenir-models-support`
 
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat has had calls that failed or waited since 12:00 UTC, because a pod of the model keeps going away; it kept its promise when last judged, 11:00 to 12:00 UTC. Ops look at why, in the namespace `tenir-models-support`
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat has had calls that failed or waited since 12:00 UTC, and Prometheus does not read every pod of the model, which would tell why; it kept its promise when last judged, 11:00 to 12:00 UTC. Ops look at whether Prometheus reads the pods of `support-assistant-fa78ff25` in the namespace `tenir-models-support`
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat has had calls that failed or waited since 12:00 UTC, because a pod of the model keeps going away; it kept its promise when last judged, 11:00 to 12:00 UTC; documents kept its promise when last judged, 13:50 to 14:50 UTC. Ops look at why, in the namespace `tenir-models-support`
+
 unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat had 12 calls in the hour until 14:50 UTC, too few to tell; it missed its promise when last judged, 13:00 to 14:00 UTC; documents got what it is promised; Tenir asks support what to do once a promise is missed for two full hours in a row
 
 unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat has missed its promise since 12:00 UTC: too few of its calls got the first token in time; documents got what it is promised in the hour until 14:50 UTC. Tenir asks its team what to do about it in #12
@@ -245,6 +251,8 @@ unmet: serves its callers on lab at `https://door.tenir-models.svc/support/suppo
 unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 14:20 UTC: Prometheus at `http://prometheus.monitoring.svc:9090` does not answer: none came within 10 seconds; chat missed its promise when last judged, 13:20 to 14:20 UTC; documents kept its promise then. Ops look at it; support says what to do with `tenir decide promise-support-support-assistant-fa78ff25-1 <option>`: `promise`, `gpus` or `leave`
 
 unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not seen what they get since 14:20 UTC: Prometheus at `http://prometheus.monitoring.svc:9090` does not answer: none came within 10 seconds. The model is unmet until Tenir has seen that it is kept: ops look at it
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir cannot see what they get: Prometheus at `http://prometheus.monitoring.svc:9090` does not answer: none came within 10 seconds. The model is unmet until Tenir has seen that it is kept: ops look at it
 
 
 ## It is retired

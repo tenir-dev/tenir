@@ -36,5 +36,5 @@ Kept: serves its callers on lab at `https://door.tenir-models.svc/growth/answers
   proof: growth/answers@768a7493 keeps what growth/answers promises to the class chat, alone at its lowest load and while all classes are sent
 
 # Tenir cannot see
-Unmet: serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not seen what they get since <time> UTC: Prometheus at `<there>` does not answer: HTTP 503. The model is unmet until Tenir has seen that it is kept: ops look at it
+Unmet: serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir cannot see what they get: Prometheus at `<there>` does not answer: HTTP 503. The model is unmet until Tenir has seen that it is kept: ops look at it
   proof: growth/answers@768a7493 keeps what growth/answers promises to the class chat, alone at its lowest load and while all classes are sent

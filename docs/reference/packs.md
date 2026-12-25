@@ -101,7 +101,7 @@ The routes and clusters are the ConfigMap `door-routes`, which the record holds 
 
 ### The numbers a model is judged by
 
-A model's owner promises each class of its callers a time to the first token and a time for each one after it. The router of each version measures both, on port 9090 of its pod. Prometheus scrapes them: Tenir's own, or the one that the charter names in `mustReuse.prometheus`. No proof is judged by them: the load generator measures the calls itself. The keeper can read them for a model that serves and [judge each class by them](#how-a-class-is-judged), and nothing in this release asks it to.
+A model's owner promises each class of its callers a time to the first token and a time for each one after it. The router of each version measures both, on port 9090 of its pod. Prometheus scrapes them: Tenir's own, or the one that the charter names in `mustReuse.prometheus`. No proof is judged by them: the load generator measures the calls itself. Of a model that serves, the keeper reads them every five minutes and [judges each class by them](#how-a-class-is-judged). Whether Tenir keeps the model comes from that.
 
 A Prometheus that the charter names has to scrape three things itself. Put the namespace of each team that has a model, `tenir-models-<team>`, in the first two jobs.
 

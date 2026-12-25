@@ -21,7 +21,7 @@ use tenir_record::values::Timestamp;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::{Asked, Blind, Judged, Prometheus, Seen, WINDOW, at, judge, time};
+use super::{Asked, Blind, Judged, Pods, Prometheus, Seen, Stood, Verdict, Why, at, judge, time};
 
 /// How long an answer is used before Prometheus is asked again: an hour's
 /// numbers change little in it.
@@ -31,24 +31,15 @@ const BLIND_AGAIN_AFTER: Duration = Duration::from_secs(60);
 
 /// How many hours of the clock are looked at, the last ones.
 const BACK: i64 = 24;
-/// How many where the record has a question about a class that was judged in
-/// none of those: fewer than Prometheus keeps.
-const BACK_TO_A_QUESTION: i64 = 14 * 24;
 /// How many of them that could be judged tell that a promise is not kept, or
-/// is again.
+/// is again, and how many that could not that a model is in trouble.
 pub const IN_A_ROW: usize = 2;
+/// For how long a model is open before its numbers are looked at, in
+/// thousandths of a second.
+const LEAST: i64 = 60_000;
 /// How long after an hour is over Prometheus surely has all of it, in
 /// thousandths of a second.
 const SETTLES: i64 = 60_000;
-
-/// What the record has of a model's promises.
-#[derive(Debug, Clone, Default)]
-pub struct Before {
-    /// Whether a question about them is open.
-    pub is_open: bool,
-    /// When each class was last asked about.
-    pub asked: Vec<(Name, Timestamp)>,
-}
 
 /// What was found of one model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,10 +49,9 @@ pub struct Looked {
     /// The last such hour that told of a class, for each that one told of. It
     /// stands while Tenir cannot see.
     pub told: Vec<(Name, Seen)>,
-    /// The hours of the clock before it that were judged, from the last one, as
-    /// far back as was needed. One that is left out between two was looked at,
-    /// and could not be judged.
-    pub hours: Vec<Seen>,
+    /// The hours of the clock before it, from the last one, each with its end,
+    /// as far back as was needed. Of one that could not be judged it is why.
+    pub hours: Vec<(Timestamp, Judged)>,
     /// Whether all of those that were needed were looked at, when Prometheus
     /// last answered for them.
     pub whole: bool,
@@ -76,21 +66,84 @@ impl Looked {
             return Some((kept, now));
         }
         let told = self.told.iter().filter(|(of, _)| of == class);
-        let told = told.map(|(_, hour)| hour).chain(&self.hours);
+        let told = told.map(|(_, hour)| hour).chain(self.seen());
         let told = told.filter_map(|hour| Some((of(hour)?, hour)));
         told.max_by_key(|(_, hour)| at(&hour.to))
     }
+
+    /// The hours of the clock that could be judged, from the last one.
+    pub fn seen(&self) -> impl Iterator<Item = &Seen> {
+        self.hours.iter().filter_map(|(_, hour)| hour.as_ref().ok())
+    }
+
+    /// Whether `class` could not be judged in two hours of the clock, one after
+    /// the other, for a pod of the model that went away or was not read, and
+    /// kept its promise in none since. That is no matter of the promise, and
+    /// still no model that is kept.
+    pub fn trouble(&self, class: &Name) -> Option<Trouble> {
+        let mut all: Vec<(&Timestamp, bool, bool)> = Vec::new();
+        for (to, hour) in &self.hours {
+            if hour.as_ref().is_ok_and(|hour| hour.says(class).is_some()) {
+                break;
+            }
+            all.extend(hindered(hour, class).map(|(went, failed)| (to, went, failed)));
+        }
+        let ((last, ..), (first, ..)) = (all.first()?, all.last()?);
+        let is_over = self.last(class);
+        let is_over = is_over.is_some_and(|(kept, hour)| kept && at(&hour.to) >= at(last));
+        (all.len() >= IN_A_ROW && !is_over).then(|| Trouble {
+            since: time(at(first) - HOUR),
+            went: all.iter().any(|(_, went, _)| *went),
+            failed: all.iter().any(|(.., failed)| *failed),
+        })
+    }
 }
 
-/// The hours of the clock that were judged, by their ends.
-type Hours = BTreeMap<i64, Option<Seen>>;
+/// What keeps a class from being judged, hour after hour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Trouble {
+    pub since: Timestamp,
+    /// A pod of the model went away or started again. If not, Prometheus does
+    /// not read one.
+    pub went: bool,
+    /// More calls were late or failed than the promise lets.
+    pub failed: bool,
+}
+
+/// Whether `hour` does not tell of `class` for a pod that went away, or else for
+/// one that was not read, and whether its promise was missed then.
+fn hindered(hour: &Judged, class: &Name) -> Option<(bool, bool)> {
+    let seen = match hour {
+        Ok(seen) => seen,
+        // One that answered in that hour and no longer at its end went away.
+        Err(Blind { since, why }) => match why {
+            Why::RouterFails(_) => return Some((since.is_some(), false)),
+            Why::NoRouter(_) => return since.map(|_| (true, false)),
+            _ => return None,
+        },
+    };
+    let (went, stood) = (seen.stood == Stood::No, seen.stood == Stood::Yes);
+    let (is, failed) = match seen.of(class)?.verdict.as_ref()? {
+        Verdict::Kept | Verdict::TooFew => (false, false),
+        Verdict::Missed(_) => (!stood, true),
+        Verdict::Unseen(hole) => (went || hole.of != Pods::Door, false),
+        _ => (went, false),
+    };
+    is.then_some((went, failed))
+}
+
+/// An hour, in thousandths of a second.
+const HOUR: i64 = 3_600_000;
+
+/// The hours of the clock that were looked at, by their ends.
+type Hours = BTreeMap<i64, Judged>;
 
 /// What Prometheus said: the hour until now, and the hours of the clock with
 /// whether all that were needed are there.
 #[derive(Debug)]
 struct Said {
     now: Judged,
-    hours: Vec<Seen>,
+    hours: Vec<(Timestamp, Judged)>,
     whole: bool,
 }
 
@@ -99,27 +152,26 @@ struct Said {
 #[derive(Debug, Default)]
 pub struct Watch {
     asked: Option<Asked>,
-    asking: Option<JoinHandle<(Said, Hours)>>,
+    asking: Option<JoinHandle<Option<(Said, Hours)>>>,
     began: Option<Instant>,
     looked: Option<Looked>,
     /// Whether Prometheus had all of the last answer.
     sees: bool,
     hours: Hours,
-    /// The last time Tenir could see, or else the first time it could not.
-    blind: Option<Timestamp>,
+    /// The end of the last hour that Tenir saw, if it ever saw one.
+    saw: Option<Timestamp>,
 }
 
 impl Watch {
     /// The last answer about `asked`, or nothing before the first. It never
     /// waits for one: when the last is old, it starts the next and gives the
-    /// old one. `now` is the keeper's time. `before` says how far back the
-    /// hours are needed.
+    /// old one, and nothing while the model is only just open. `is_open` says
+    /// whether a question about its promises is, which two hours can take back.
     pub async fn look(
         &mut self,
         prometheus: &Prometheus,
         asked: &Asked,
-        before: &Before,
-        now: &Timestamp,
+        is_open: bool,
     ) -> Option<&Looked> {
         if self.asked.as_ref() != Some(asked) {
             // What is asked of the other one ends with it.
@@ -129,10 +181,15 @@ impl Watch {
         if self.asking.as_ref().is_some_and(JoinHandle::is_finished)
             && let Some(asking) = self.asking.take()
         {
-            // One that broke off is asked again when the next is due.
-            if let Ok((said, hours)) = asking.await {
-                self.hours = hours;
-                self.take(asked, said, now);
+            match asking.await {
+                Ok(Some((said, hours))) => {
+                    self.hours = hours;
+                    self.take(asked, said);
+                }
+                // The model is only just open, so the next tick asks again.
+                Ok(None) => self.began = None,
+                // One that broke off is asked again when the next is due.
+                Err(_) => {}
             }
         }
         let wait = if self.sees {
@@ -144,18 +201,18 @@ impl Watch {
         if self.asking.is_none() && due {
             self.began = Some(Instant::now());
             let (prometheus, asked) = (prometheus.clone(), asked.clone());
-            let (before, hours) = (before.clone(), self.hours.clone());
+            let hours = self.hours.clone();
             self.asking = Some(tokio::spawn(async move {
-                look(&prometheus, &asked, &before, hours).await
+                look(&prometheus, &asked, is_open, hours).await
             }));
         }
         self.looked.as_ref()
     }
 
     /// Keeps an answer beside what the ones before it told, which stands where
-    /// this one does not tell. One that does not say since when Tenir is blind
-    /// has the last time that it was not, or that of the first such answer.
-    fn take(&mut self, asked: &Asked, said: Said, now: &Timestamp) {
+    /// this one does not tell. Since when Tenir is blind is said only where it
+    /// could see before.
+    fn take(&mut self, asked: &Asked, said: Said) {
         let Said {
             now: mut judged,
             hours,
@@ -166,36 +223,43 @@ impl Watch {
         // Without one, nobody has looked at any hour yet.
         let last = last.map(|last| (last.told, last.hours, last.whole));
         let (mut told, before, was_whole) = last.unwrap_or_default();
+        // Hours that were read are newer than those of the answers before.
+        let (hours, whole) = if !whole && hours.is_empty() {
+            (before, was_whole)
+        } else {
+            (hours, whole)
+        };
         match &mut judged {
             Ok(seen) => {
-                self.blind = Some(*now);
+                self.saw = Some(seen.to);
                 for class in asked.promised().filter(|class| seen.says(class).is_some()) {
                     told.retain(|(of, _)| of != class);
                     told.push((class.clone(), seen.clone()));
                 }
             }
             Err(blind) => {
-                let first = self.blind.get_or_insert(*now);
-                blind.since.get_or_insert(*first);
+                let seen = hours.iter().filter(|(_, hour)| hour.is_ok());
+                let saw = seen.map(|(to, _)| *to).chain(self.saw);
+                blind.since = saw.max_by_key(at);
             }
         }
-        let stands = !whole && (was_whole || hours.is_empty());
         self.looked = Some(Looked {
             now: judged,
             told,
-            hours: if stands { before } else { hours },
-            whole: whole || was_whole,
+            hours,
+            whole,
         });
     }
 }
 
 /// Judges the last hour, and of those before it as many as [`is_enough`] says.
+/// Nothing while there is no time yet that counts.
 async fn look(
     prometheus: &Prometheus,
     asked: &Asked,
-    before: &Before,
+    is_open: bool,
     mut known: Hours,
-) -> (Said, Hours) {
+) -> Option<(Said, Hours)> {
     let clock = match prometheus.now().await {
         Ok(clock) => clock,
         Err(why) => {
@@ -204,61 +268,57 @@ async fn look(
                 hours: Vec::new(),
                 whole: false,
             };
-            return (said, known);
+            return Some((said, known));
         }
     };
+    let least = at(&clock) - LEAST;
+    if asked.open_from(least) > least {
+        return None;
+    }
     let now = judge(prometheus, asked, Some(clock)).await;
     let clock = at(&clock);
-    let hour = i64::try_from(WINDOW.as_millis()).unwrap_or(i64::MAX);
-    let last = (clock - SETTLES).div_euclid(hour) * hour;
-    known.retain(|end, _| *end > last - BACK_TO_A_QUESTION * hour);
+    let last = (clock - SETTLES).div_euclid(HOUR) * HOUR;
+    known.retain(|end, _| *end > last - BACK * HOUR);
     let (mut hours, mut whole) = (Vec::new(), true);
-    for n in 0..BACK_TO_A_QUESTION {
-        let end = last - n * hour;
+    for n in 0..BACK {
+        let end = last - n * HOUR;
         // One that began before the model was open is no whole hour of it.
-        let is_open = asked.open_from(end - hour) == end - hour;
-        if !is_open || is_enough(asked, before, now.as_ref().ok(), &hours, (n, end)) {
+        let is_whole = asked.open_from(end - HOUR) == end - HOUR;
+        if !is_whole || is_enough(asked, is_open, now.as_ref().ok(), &hours) {
             break;
         }
-        let seen = match known.get(&end) {
-            Some(seen) => seen.clone(),
-            None => match judge(prometheus, asked, Some(time(end))).await {
-                Ok(seen) => Some(seen),
-                // What Prometheus did not read then, it never will have.
-                Err(blind) if blind.why.is_of_the_model() => None,
-                Err(_) => {
-                    whole = false;
-                    break;
-                }
-            },
+        let judged = match known.get(&end) {
+            Some(judged) => judged.clone(),
+            None => judge(prometheus, asked, Some(time(end))).await,
         };
-        known.insert(end, seen.clone());
-        hours.extend(seen);
+        // What Prometheus did not read then, it never will have.
+        if matches!(&judged, Err(blind) if !blind.why.is_of_the_numbers()) {
+            whole = false;
+            break;
+        }
+        known.insert(end, judged.clone());
+        hours.push((time(end), judged));
     }
-    (Said { now, hours, whole }, known)
+    Some((Said { now, hours, whole }, known))
 }
 
 /// Whether `now` and the `hours` before it tell of each class what there is to
-/// know, when `n` hours were looked at and the next one ends at `end`: how it
-/// does, since when a promise is not kept, and whether one is again that was
-/// asked about.
+/// know: how it does, since when a promise is not kept, and whether one is again
+/// that a question is open about.
 fn is_enough(
     asked: &Asked,
-    before: &Before,
+    is_open: bool,
     now: Option<&Seen>,
-    hours: &[Seen],
-    (n, end): (i64, i64),
+    hours: &[(Timestamp, Judged)],
 ) -> bool {
     asked.promised().all(|class| {
-        let says: Vec<bool> = hours.iter().filter_map(|seen| seen.says(class)).collect();
+        let hours = hours.iter().filter_map(|(_, hour)| hour.as_ref().ok());
+        let says: Vec<bool> = hours.filter_map(|seen| seen.says(class)).collect();
         let last = now.and_then(|now| now.says(class));
         match last.or(says.first().copied()) {
-            Some(true) => !before.is_open || says.len() >= IN_A_ROW || n >= BACK,
-            Some(false) => says.contains(&true) || n >= BACK,
-            None => {
-                let mut all = before.asked.iter().filter(|(of, _)| of == class);
-                n >= BACK && all.all(|(_, asked)| end <= at(asked))
-            }
+            Some(true) => !is_open || says.len() >= IN_A_ROW,
+            Some(false) => says.contains(&true),
+            None => false,
         }
     })
 }

@@ -299,7 +299,10 @@ fn the_life_of_a_model() {
         Looked {
             told: told.map(|class| (class.clone(), now.clone())).collect(),
             now: Ok(now),
-            hours: hours.to_vec(),
+            hours: hours
+                .iter()
+                .map(|hour| (hour.to, Ok(hour.clone())))
+                .collect(),
             whole: true,
         }
     };
@@ -354,6 +357,27 @@ fn the_life_of_a_model() {
         };
         life.says(&says(went));
     }
+    // Hour after hour.
+    let again = |stood| {
+        let of = |hour: &Hour| Hour {
+            stood,
+            ..hour.clone()
+        };
+        let mut hours: Vec<Hour> = slow.iter().map(of).collect();
+        hours.push(kept("11:00", "12:00"));
+        looked(of(&missed("13:50", "14:50")), &hours)
+    };
+    for stood in [Stood::No, Stood::Unknown] {
+        life.says(&line(&again(stood), &[], false));
+    }
+    let gone = Looked {
+        now: Err(Blind {
+            since: Some(time("14:20")),
+            why: Why::NoRouter("support-assistant-fa78ff25".to_owned()),
+        }),
+        ..again(Stood::No)
+    };
+    life.says(&line(&gone, &[], false));
     life.says(&line(
         &looked(few(), &[slow[0].clone(), before[1].clone()]),
         &[],
@@ -423,7 +447,15 @@ fn the_life_of_a_model() {
         whole: false,
         ..last()
     };
-    life.says(&line(&blind(nothing(), none, "14:20"), &[], false));
+    life.says(&line(&blind(nothing(), none.clone(), "14:20"), &[], false));
+    let never = Looked {
+        now: Err(Blind {
+            since: None,
+            why: nothing(),
+        }),
+        ..none
+    };
+    life.says(&line(&never, &[], false));
 
     life.part("It is retired");
     life.step(Step::TakesOff);

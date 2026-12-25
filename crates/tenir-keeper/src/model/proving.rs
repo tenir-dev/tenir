@@ -1172,17 +1172,18 @@ where
                     lags = Some(self.door_lags(from).await);
                 }
                 if let Some(Some(why)) = &lags {
-                    let until = self.door_takes(&workload, why);
+                    let mut until = self.door_takes(&workload, why);
                     let says = if self.placing.was_on_trial(&workload) {
                         seen.on_its_way.get_or_insert_with(|| workload.clone());
                         opened(&self.cluster, model)
                     } else {
-                        // It was open when this keeper began.
-                        self.keeps(from, model, version, dir, seen).await;
-                        format!(
-                            "{}, and a pod of the door in front of models is behind the others",
-                            open_at(&self.cluster, model)
-                        )
+                        // It was open when this keeper began, so its line may
+                        // say that it is somebody's turn.
+                        if until == A_MOMENT {
+                            until = "That takes a moment".to_owned();
+                        }
+                        let says = self.keeps(from, model, version, dir, seen).await;
+                        format!("{says}. A pod of the door in front of models is behind the others")
                     };
                     seen.says(workload, format!("{says}. {until}"));
                     continue;

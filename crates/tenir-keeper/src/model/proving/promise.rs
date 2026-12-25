@@ -74,18 +74,6 @@ pub(super) fn last(questions: &[Question<'_>]) -> u32 {
     questions.last().map_or(0, |question| question.number)
 }
 
-/// When each class of `model` was last asked about, where that still says
-/// something of its promise.
-pub(super) fn asked(model: &PlacedModel, questions: &[Question<'_>]) -> Vec<(Name, Timestamp)> {
-    let classes = model.classes.iter().map(|class| &class.name);
-    let last = classes.filter_map(|class| {
-        let last = questions.iter().rev().find(|q| q.is_about(class))?;
-        let stands = last.asked.withdrawn.is_none();
-        stands.then(|| (class.clone(), last.asked.opened_at))
-    });
-    last.collect()
-}
-
 /// The day of `at`.
 fn day(at: jiff::Timestamp) -> String {
     at.strftime("%Y-%m-%d").to_string()
