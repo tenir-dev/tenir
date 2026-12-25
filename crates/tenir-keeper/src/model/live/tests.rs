@@ -1386,9 +1386,10 @@ async fn why(answer: ResponseTemplate) -> Why {
     assert_eq!(blind.since, None);
     match blind.why {
         // Its port is another one each time.
-        Why::NoAnswer { why, .. } => Why::NoAnswer {
+        Why::NoAnswer { why, detail, .. } => Why::NoAnswer {
             address: "it".into(),
             why,
+            detail,
         },
         Why::LetsNobodyIn { status, .. } => Why::LetsNobodyIn {
             address: "it".into(),
@@ -1422,13 +1423,27 @@ async fn why_tenir_cannot_see() {
     all.push(Why::NotKept(queries::IN_FLIGHT).to_string());
     insta::assert_snapshot!(all.join("\n"));
 
-    // Nobody listens there.
-    let nobody = Prometheus::at("http://127.0.0.1:1").unwrap();
-    let blind = judge(&nobody, &asked(), None).await.unwrap_err();
-    assert!(
-        matches!(&blind.why, Why::NoAnswer { why, .. } if why.contains("refused")),
-        "{blind:?}"
-    );
+    // No answer at all: the status has Tenir's words, and the log the rest.
+    let breaks = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let there = breaks.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for connection in breaks.incoming() {
+            let mut asked = [0; 1_024];
+            let _ = std::io::Read::read(&mut connection.unwrap(), &mut asked);
+        }
+    });
+    for (address, says) in [
+        ("http://127.0.0.1:1", "it refused the connection"),
+        ("http://prometheus.invalid", "its name is not known"),
+        (&format!("http://{there}"), "the connection broke off"),
+    ] {
+        let prometheus = Prometheus::at(address).unwrap();
+        let blind = judge(&prometheus, &asked(), None).await.unwrap_err();
+        let said = blind.why.to_string();
+        let all = format!("Prometheus at {address} does not answer: {says}");
+        assert_eq!(said, all);
+        assert!(blind.why.in_full().len() > all.len(), "{blind:?}");
+    }
 }
 
 /// A Prometheus with the real answers, under a path.

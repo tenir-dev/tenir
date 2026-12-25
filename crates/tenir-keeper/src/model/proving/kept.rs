@@ -26,8 +26,8 @@ use tenir_record::values::Timestamp;
 use tenir_record::{Decision, Id, Name};
 
 use super::super::live::{
-    Against, Asked, Between, Blind, IN_A_ROW, Looked, OfClass, Seen as Hour, Span, Stood, Target,
-    Trouble, Verdict, WINDOW, Why,
+    Against, Answered, Asked, Between, Blind, IN_A_ROW, Looked, OfClass, Seen as Hour, Span, Stood,
+    Target, Trouble, Verdict, WINDOW, Why,
 };
 use super::super::on_cluster::Server;
 use super::super::place::{ASK, Gets, Leads, Next, Seen, Step, of_its_file};
@@ -146,7 +146,7 @@ fn unseen(why: &Why, model: &PlacedModel, called: &str) -> (String, String) {
     );
     let look = "ops look at it".to_owned();
     match why {
-        Why::NoAnswer { address, why } => (
+        Why::NoAnswer { address, why, .. } => (
             format!("Prometheus at `{address}` does not answer: {why}"),
             look,
         ),
@@ -510,6 +510,25 @@ impl<'a> Known<'a> {
         }
     }
 
+    /// Whether nobody called the model in any class since it opened. That is
+    /// known for as long as `hour` reaches back to then.
+    fn nobody_called(&self, classes: &[Class<'_>], hour: &Hour) -> bool {
+        let of = hour.to.as_jiff().duration_since(hour.from.as_jiff());
+        let none = |class: &Class<'_>| {
+            let verdict = class.now.and_then(|of| of.verdict.as_ref());
+            matches!(verdict, Some(Verdict::TooFew))
+                && class.last.is_none()
+                && class.asked.is_none()
+                && class.trouble.is_none()
+        };
+        of.unsigned_abs() < WINDOW
+            && self.proof.is_some()
+            && !classes.is_empty()
+            && classes.iter().all(none)
+            && hour.classes.iter().all(|class| class.gets.calls.most == 0)
+            && hour.door.is_none_or(|door| door == Answered::default())
+    }
+
     /// The line of the status: where its callers come in, what they got, and
     /// whose turn it is, when it is somebody's. With `changes`, a change of this
     /// tick says itself what comes next.
@@ -534,7 +553,11 @@ impl<'a> Known<'a> {
                 if classes.is_empty() {
                     says.push("none of them is promised anything".to_owned());
                 }
-                says.push(self.got(&classes, Some(hour)));
+                says.push(if self.nobody_called(&classes, hour) {
+                    "Nobody has called it since it opened; its proof stands".to_owned()
+                } else {
+                    self.got(&classes, Some(hour))
+                });
                 let went = |class: &Class<'_>| {
                     let verdict = class.now.and_then(|of| of.verdict.as_ref());
                     match verdict {
@@ -927,7 +950,7 @@ where
         {
             self.say_once(format!(
                 "Tenir cannot see how {workload} does: {}",
-                blind.why
+                blind.why.in_full()
             ));
         }
         looked

@@ -327,6 +327,23 @@ fn the_life_of_a_model() {
     ] {
         life.says(&says(now(calls, verdict)));
     }
+    // It has just opened.
+    let opened = Hour {
+        classes: vec![
+            class("chat", 0, [just(0); 2], Some(Verdict::TooFew)),
+            class("documents", 0, [just(0); 2], Some(Verdict::TooFew)),
+            class("batch", 0, [just(0); 2], None),
+        ],
+        door: None,
+        ..now(0, Verdict::TooFew)
+    };
+    let opened = |from| Hour {
+        from: time(from),
+        ..opened.clone()
+    };
+    life.says(&line(&looked(opened("14:29"), &[]), &[], false));
+    // Whether somebody called in its first minutes is not known any more.
+    life.says(&line(&looked(opened("13:50"), &[]), &[], false));
     let few = || now(12, Verdict::TooFew);
     life.says(&line(&looked(few(), &[]), &[], false));
     let first = Looked {
@@ -418,6 +435,7 @@ fn the_life_of_a_model() {
     let nothing = || Why::NoAnswer {
         address: address.clone(),
         why: "none came within 10 seconds".into(),
+        detail: String::new(),
     };
     for why in [
         nothing(),

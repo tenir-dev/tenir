@@ -138,7 +138,7 @@ it keeps what it promises, and its callers come in on lab, at `https://door.teni
 
 ## It serves
 
-serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not looked yet at what they get, and does so by itself
+serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file no longer lets in growth/triage, pod:helpdesk/portal, which the door still admits until the change is merged; it also asks for other classes or promises by now: this build of Tenir proves no new version beside one that serves, so the model serves as before, and support takes that back or declares the model again under another name
 
 kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat and documents got what they are promised in the hour until 14:50 UTC
 
@@ -166,11 +166,17 @@ kept: serves its callers on lab at `https://door.tenir-models.svc/support/suppor
 
 kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat could not be judged, since Prometheus lacks some of the numbers from 14:10 to 14:25 UTC; it kept its promise when last judged, 13:00 to 14:00 UTC
 
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. Nobody has called it since it opened; its proof stands
+
+kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat and documents had no calls in the hour until 14:50 UTC; no hour of the last day could be judged, so their proof stands
+
 kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat had 12 calls, too few to tell; no hour of the last day could be judged, so its proof stands
 
 unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. documents got what it is promised in the hour until 14:50 UTC; chat had 12 calls, too few to tell; Tenir has not read the hours before yet, and does so by itself
 
-unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat and documents got what they are promised in the hour until 14:50 UTC. The model's file has changed since, and Tenir cannot change a model that serves yet: support takes that back, or declares the model again under another name
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat and documents got what they are promised in the hour until 14:50 UTC. Its file asks for other classes or promises by now: this build of Tenir proves no new version beside one that serves, so the model serves as before, and support takes that back or declares the model again under another name
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat and documents got what they are promised in the hour until 14:50 UTC. Its file now lets in pod:elsewhere/web, and no longer growth/triage, pod:support-apps/assistant, pod:helpdesk/portal, which the door still admits until the change is merged; it also asks for other classes or promises by now: this build of Tenir proves no new version beside one that serves, so the model serves as before, and support takes that back or declares the model again under another name
 
 
 ## A promise is not kept

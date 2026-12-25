@@ -79,7 +79,13 @@ const WITHIN: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Why {
     #[error("Prometheus at {address} does not answer: {why}")]
-    NoAnswer { address: String, why: String },
+    NoAnswer {
+        address: String,
+        why: String,
+        /// What the keeper's log has of it besides, which no person has to
+        /// read: the words of a library. Often nothing.
+        detail: String,
+    },
     /// Something in front of it asks for a sign-in, or refuses the keeper.
     #[error(
         "Prometheus at {address} answers HTTP {status}, and Tenir has no credential to give it"
@@ -104,6 +110,14 @@ pub enum Why {
 }
 
 impl Why {
+    /// The same for the keeper's log.
+    pub fn in_full(&self) -> String {
+        match self {
+            Self::NoAnswer { detail, .. } if !detail.is_empty() => format!("{self} ({detail})"),
+            _ => self.to_string(),
+        }
+    }
+
     /// Whether Prometheus answers, and what it has tells nothing: to ask again
     /// for the same time changes that no more.
     fn is_of_the_numbers(&self) -> bool {

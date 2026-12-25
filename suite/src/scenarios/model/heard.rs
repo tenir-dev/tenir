@@ -299,6 +299,7 @@ impl<T: OnCluster> OnCluster for Through<T> {
             Ok(here) => self.asks.prometheus(&here),
             Err(why) => Some(Err(Why::NoAnswer {
                 address: address.to_owned(),
+                detail: String::new(),
                 why: format!("{why:#}"),
             })),
         }
