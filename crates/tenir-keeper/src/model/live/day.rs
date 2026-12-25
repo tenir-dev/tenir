@@ -7,9 +7,10 @@
 //! The door counts by model what a server answered, and by whether the call
 //! named its class. No number of its says who called: that is in its log alone,
 //! which nobody keeps. A call that the model's router refused, or the door
-//! itself, is counted for the whole door alone. The router has a number of its
-//! own for those, which is not asked for: it has the refusals of the model's
-//! proof under the same name, and it goes with its version.
+//! itself, is counted for the whole door alone, and so is one for a model's
+//! `/v1/models`. One whose caller left before a status is counted nowhere. The
+//! router has a number of its own, which is not asked for: it has the calls of
+//! the model's proof under the same name, and it goes with its version.
 
 use std::time::Duration;
 
@@ -78,18 +79,14 @@ fn count(pages: Vec<(String, Page)>, to: &Timestamp) -> Calls {
     let class = |series: &Series, class: &str| series.label("envoy_response_code_class") == class;
     let door_has = |of: &str| has(&|s| s.name() == queries::ALL_ANSWERS && class(s, of));
     let (well, all) = (door_has("2"), has(&|s| s.name() == queries::ALL_ANSWERS));
-    if !has(&|s| s.name().is_empty()) {
-        // The door shows a number from the first call on that it counts there,
-        // and only a server answers one well.
-        if well {
-            return Calls::Unseen(format!("Prometheus does not keep `{}`", queries::ANSWERS));
-        }
-        if !all {
-            return Calls::Unseen(format!(
-                "Prometheus has no answer of the door's. Nobody called any model since the door started, or Prometheus does not keep `{}`",
-                queries::ANSWERS
-            ));
-        }
+    // The door shows a number from the first call on that it counts there. It
+    // counts one of `/v1/models`, which a server answers well, by no model: so
+    // it may have none by model yet, or Prometheus does not keep it.
+    if !has(&|s| s.name().is_empty()) && (well || !all) {
+        return Calls::Unseen(format!(
+            "Prometheus has no count of the calls of any model. The door counted none since it started, or Prometheus does not keep `{}`",
+            queries::ANSWERS
+        ));
     }
     let until = until(pages.iter(), &looks, end);
     let rose = |page: &Page, is: &dyn Fn(&Series) -> bool| -> u64 {
@@ -98,12 +95,13 @@ fn count(pages: Vec<(String, Page)>, to: &Timestamp) -> Calls {
         rises.filter(|(s, _)| is(s)).map(|(_, rose)| rose).sum()
     };
     let of_it = |series: &Series| series.name() == queries::ANSWERS;
-    let (mut answered, mut refused, mut last) = (0, 0, None);
+    let (mut answered, mut failed, mut others, mut last) = (0, 0, 0, None);
     for page in &pages {
         answered += rose(page, &of_it);
-        for of in ["4", "5"] {
+        failed += rose(page, &|s| of_it(s) && class(s, "5"));
+        for of in ["2", "4", "5"] {
             let all = rose(page, &|s| s.name() == queries::ALL_ANSWERS && class(s, of));
-            refused += all.saturating_sub(rose(page, &|s| s.name().is_empty() && class(s, of)));
+            others += all.saturating_sub(rose(page, &|s| s.name().is_empty() && class(s, of)));
         }
         let Some((from, to)) = page.window(start, end) else {
             continue;
@@ -124,8 +122,9 @@ fn count(pages: Vec<(String, Page)>, to: &Timestamp) -> Calls {
     let gaps = |page: &Page| !page.lapses(start, until, &looks).is_empty();
     Calls::Seen {
         answered,
+        failed,
         last: last.map(time),
-        refused,
+        others,
         since: began.map(time),
         to: *to,
         more: !all || pages.iter().any(|page| late(page) || gaps(page)),
@@ -201,11 +200,12 @@ mod tests {
         count(pages(series).unwrap(), &time(NOW))
     }
 
-    fn seen(answered: u64, last: Option<i64>, refused: u64) -> Calls {
+    fn seen(answered: u64, last: Option<i64>, others: u64) -> Calls {
         Calls::Seen {
             answered,
+            failed: 0,
             last: last.map(ago),
-            refused,
+            others,
             since: None,
             to: time(NOW),
             more: false,
@@ -227,7 +227,7 @@ mod tests {
             pod("door-b", (25, 0), one, none),
         ];
         assert_eq!(counted(both.concat()), seen(21, Some(2), 0));
-        // Nobody called.
+        // No call got an answer.
         let quiet = pod("door-a", (25, 0), |_| 100.0, |_| 7.0);
         assert_eq!(counted(quiet), seen(0, None, 0));
     }
@@ -245,6 +245,53 @@ mod tests {
         assert_eq!(counted(never), seen(0, None, 240));
     }
 
+    /// `/v1/models` is a route of the model's that has no count of its own, so
+    /// what a server answers there is in the door's alone.
+    #[test]
+    fn a_caller_that_only_asks_for_the_list_is_no_quiet_day() {
+        let asked = |ago: f64| if ago > 24.0 { 1.0 } else { 241.0 - 10.0 * ago };
+        let mut page = pod("door-a", (25, 0), |_| 100.0, none);
+        let more = pod("door-a", (25, 0), asked, none);
+        let of_the_door = |s: &Series| {
+            s.name() == queries::ALL_ANSWERS && s.label("envoy_response_code_class") == "2"
+        };
+        page.retain(|s| !of_the_door(s));
+        page.extend(more.into_iter().filter(of_the_door));
+        assert_eq!(counted(page.clone()), seen(0, None, 240));
+        // Nobody has asked a model anything else since the door started, and
+        // that is not said of Prometheus.
+        page.retain(|s| !["", queries::ANSWERS].contains(&s.name()));
+        let Calls::Unseen(why) = counted(page) else {
+            panic!("no number is there by model")
+        };
+        assert!(
+            why.contains("The door counted none since it started, or "),
+            "{why}"
+        );
+    }
+
+    /// What a server answers with an error is no answer that anyone can use.
+    #[test]
+    fn a_day_of_errors_says_so() {
+        let level = |ago: f64| 240.0 - 10.0 * ago;
+        let mut page = pod("door-a", (24, 0), level, none);
+        for series in &mut page {
+            if let Some(class) = series.labels.get_mut("envoy_response_code_class") {
+                "5".clone_into(class);
+            }
+        }
+        let Calls::Seen {
+            answered,
+            failed,
+            others,
+            ..
+        } = counted(page)
+        else {
+            panic!("it was counted")
+        };
+        assert_eq!((answered, failed, others), (240, 240, 0));
+    }
+
     /// A Prometheus of the cluster may drop a number, which is not nobody's
     /// calls.
     #[test]
@@ -255,27 +302,21 @@ mod tests {
             counted(page)
         };
         let routes = [queries::ANSWERS, ""];
-        let not_kept = "Prometheus does not keep `envoy_vhost_route_upstream_rq_xx`";
-        assert_eq!(without(&routes), Calls::Unseen(not_kept.into()));
-        // Neither: either it keeps none, or the door is as new.
-        let Calls::Unseen(why) = without(&[queries::ANSWERS, "", queries::ALL_ANSWERS]) else {
-            panic!("it is not known")
-        };
-        assert!(
-            why.starts_with("Prometheus has no answer of the door's. "),
-            "{why}"
-        );
-        // What was refused is not known.
+        let not_known = "Prometheus has no count of the calls of any model. The door counted none since it started, or Prometheus does not keep `envoy_vhost_route_upstream_rq_xx`";
+        assert_eq!(without(&routes), Calls::Unseen(not_known.into()));
+        let neither = [queries::ANSWERS, "", queries::ALL_ANSWERS];
+        assert_eq!(without(&neither), Calls::Unseen(not_known.into()));
+        // What the door refused is not known.
         let Calls::Seen {
             answered,
-            refused,
+            others,
             more,
             ..
         } = without(&[queries::ALL_ANSWERS])
         else {
             panic!("the answers are known")
         };
-        assert_eq!((answered, refused, more), (24, 0, true));
+        assert_eq!((answered, others, more), (24, 0, true));
     }
 
     /// The card as the keeper gives it, from what a Prometheus has, and

@@ -11,25 +11,31 @@ What they read then: for 30 days, that it was retired, and to ask growth which m
 == serves, numbers of a part of the day
 What goes: version 5e4673b0, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the files that each copy downloaded.
 What comes back: 1 × nvidia-h100-80gb, which it holds. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
-Who still calls it: at least 1 call was answered from 08:10 UTC on 2026-12-25, when the numbers begin, to 14:20 UTC on 2026-12-25, the last one at 09:00 UTC on 2026-12-25. The numbers do not say whose they were. Besides, 1 call was refused at the door, and no number says for which model. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
+Who still calls it: at least 1 call was answered, 1 with a server error, from 08:10 UTC on 2026-12-25, when the numbers begin, to 14:20 UTC on 2026-12-25, the last one at 09:00 UTC on 2026-12-25. The numbers do not say whose they were. The door answered or refused at least 1 more call, and no number says for which model. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
 What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.
 
-== serves, and nobody calls
+== serves, and some calls fail
 What goes: version 5e4673b0, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the files that each copy downloaded.
 What comes back: 1 × nvidia-h100-80gb, which it holds. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
-Who still calls it: nobody did in the 24 hours up to 14:20 UTC on 2026-12-25. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
+Who still calls it: 12,480 calls were answered, 240 with a server error, in the 24 hours up to 14:20 UTC on 2026-12-25, the last one at 14:05 UTC on 2026-12-25. The numbers do not say whose they were. The door answered or refused 2,310 more calls, and no number says for which model. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
+What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.
+
+== serves, and no call is counted
+What goes: version 5e4673b0, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the files that each copy downloaded.
+What comes back: 1 × nvidia-h100-80gb, which it holds. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
+Who still calls it: no call was answered or refused in the 24 hours up to 14:20 UTC on 2026-12-25. A call whose caller left before an answer is not counted. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
 What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.
 
 == serves, and calls may be missing
 What goes: version 5e4673b0, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the files that each copy downloaded.
 What comes back: 1 × nvidia-h100-80gb, which it holds. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
-Who still calls it: no call was counted as answered in the 24 hours up to 14:20 UTC on 2026-12-25, and some may be missing. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
+Who still calls it: no call was counted for it in the 24 hours up to 14:20 UTC on 2026-12-25, and some may be missing. A call whose caller left before an answer is not counted. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
 What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.
 
-== serves, and every call is refused
+== serves, and the door counts calls of no model
 What goes: version 5e4673b0, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the files that each copy downloaded.
 What comes back: 1 × nvidia-h100-80gb, which it holds. With it, the 2 × nvidia-h100-80gb that its file may take of growth's share are free.
-Who still calls it: no call was answered in the 24 hours up to 14:20 UTC on 2026-12-25. Besides, 2,310 calls were refused at the door, and no number says for which model. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
+Who still calls it: no call was counted for it in the 24 hours up to 14:20 UTC on 2026-12-25. The door answered or refused 2,310 calls, and no number says for which model. A call whose caller left before an answer is not counted. These may call it: growth/answers-eval, support/triage, pod:helpdesk/web.
 What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.
 
 == serves, no Prometheus

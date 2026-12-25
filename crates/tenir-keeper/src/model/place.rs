@@ -33,6 +33,7 @@ use tenir_packs::needs::MODEL_DOOR;
 use tenir_packs::render::model;
 use tenir_packs::render::model_door::{models_namespace, version_name};
 use tenir_packs::render::model_proof::load::{proven, unprovable};
+use tenir_record::agent::Caller;
 use tenir_record::charter::{Charter, WorkloadType};
 use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, RETIRED_DAYS, Router};
 use tenir_record::platform::{Phase, Platform};
@@ -170,12 +171,32 @@ pub(super) fn not_served(model: &PlacedModel, file: &Workload) -> Option<String>
     if asks.is_empty() && !holds(model, file) {
         asks.push("other GPUs or a longer call");
     }
+    let named = if asks.contains(&"another name") {
+        format!(". Calls still have to name it `{}`", model.served_name)
+    } else {
+        String::new()
+    };
     (!asks.is_empty()).then(|| {
         format!(
-            "Its file asks for {} by now, and it serves as before: this build of Tenir proves no new version beside one that serves",
+            "Its file asks for {} by now, and it serves as before: this build of Tenir proves no new version beside one that serves{named}",
             asks.join(", ")
         )
     })
+}
+
+/// Which callers `file` adds to `model`, which serves, or takes from it.
+fn other_callers(model: &PlacedModel, file: &[Caller]) -> String {
+    let not_in = |of: &[Caller], those: &[Caller]| {
+        let left = of.iter().filter(|c| !those.contains(c));
+        left.map(ToString::to_string).collect::<Vec<_>>().join(", ")
+    };
+    let (added, dropped) = (not_in(file, &model.callers), not_in(&model.callers, file));
+    let until = "which the door still admits until the change is merged";
+    match (added.as_str(), dropped.as_str()) {
+        (added, "") => format!("Its file now lets in {added}"),
+        ("", dropped) => format!("Its file no longer lets in {dropped}, {until}"),
+        _ => format!("Its file now lets in {added}, and no longer {dropped}, {until}"),
+    }
 }
 
 /// What a proof of `version` is of, with the name and the classes that `file`
@@ -339,7 +360,8 @@ pub(super) struct Leads {
     pub body: String,
     pub next: Next,
     pub step: Step,
-    /// Why, where the status says that beside the step.
+    /// Why, where the status says that beside the step, or what it does of
+    /// which callers.
     pub why: Option<String>,
     /// The decisions that it opens or withdraws.
     pub decisions: Vec<(Id, Decision)>,
@@ -360,6 +382,8 @@ pub(super) enum Step {
     Follows {
         stopped: bool,
     },
+    /// The callers of one that serves change, and nothing else of it.
+    LetsIn,
     TakesOff,
     Proof(proving::Does),
 }
@@ -379,6 +403,7 @@ impl Step {
             Self::Follows { stopped: false } => {
                 format!("placed on {cluster}: its server stays as it is, and ")
             }
+            Self::LetsIn => format!("it serves its callers on {cluster}, and "),
             Self::TakesOff => "no longer accepted: ".to_owned(),
             Self::Proof(does) => format!("placed on {cluster}: {}", does.before()),
         }
@@ -393,6 +418,7 @@ impl Step {
             Self::Stops => "takes it down and asks its team".to_owned(),
             Self::StartsAgain => "starts it again".to_owned(),
             Self::Follows { .. } => "writes what changed in its file into the platform".to_owned(),
+            Self::LetsIn => "writes its callers alone into the platform".to_owned(),
             Self::TakesOff => format!("takes it off {cluster}"),
             Self::Proof(does) => does.does().to_owned(),
         }
@@ -407,6 +433,7 @@ impl Step {
             | Self::Stops
             | Self::StartsAgain
             | Self::Follows { .. }
+            | Self::LetsIn
             | Self::Proof(_) => self.does(cluster),
             Self::TakesOff => format!("is taking it off {cluster}"),
         };
@@ -1043,6 +1070,7 @@ where
     fn lets_in(&self, platform: &Platform, model: &PlacedModel, file: &Workload) -> Option<Leads> {
         let (workload, cluster) = (model.workload(), &self.cluster);
         let callers = &file.model.as_ref()?.callers;
+        let changes = other_callers(model, callers);
         let mut next = platform.clone();
         let mut models = next.models.iter_mut();
         models
@@ -1056,8 +1084,11 @@ where
                 "The file of `{workload}` names other callers now, and this writes them into its entry, and nothing else of the file. It changes nothing of its server, which goes on serving."
             ),
             next: Next::Now(Box::new(next)),
-            step: Step::Follows { stopped: false },
-            why: None,
+            step: Step::LetsIn,
+            why: Some(match not_served(model, file) {
+                Some(asks) => format!("{changes}. {asks}"),
+                None => changes,
+            }),
             decisions: Vec::new(),
             entry: None,
             workload,
@@ -1715,7 +1746,12 @@ impl Leads {
         let before = self.step.before(cluster);
         let does = says.strip_prefix(&before).unwrap_or(&says);
         let before = before.strip_suffix(", and ").unwrap_or(&before);
-        format!("{before}. What went wrong: {why}. {does}")
+        let wrong = if self.step == Step::LetsIn {
+            ""
+        } else {
+            "What went wrong: "
+        };
+        format!("{before}. {wrong}{why}. {does}")
     }
 
     pub(super) fn now(&self, cluster: &Name, at: Option<&str>) -> String {

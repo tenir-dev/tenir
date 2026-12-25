@@ -29,12 +29,14 @@ pub enum Calls {
     Seen {
         /// Those that a server of the model answered.
         answered: u64,
+        /// Those of them that failed.
+        failed: u64,
         /// When the last one of them was.
         last: Option<Timestamp>,
-        /// The calls that callers read a refusal to and that no server saw: of
-        /// the door itself, or of a model's router, which had no server or no
-        /// room for it. No number says for which model.
-        refused: u64,
+        /// The calls of all models that the door counts for none: what the door
+        /// itself or a model's router refused, and those for the list at
+        /// `/v1/models`.
+        others: u64,
         /// From when on they are known, when that is less than the day.
         since: Option<Timestamp>,
         /// The end of the day.
@@ -225,8 +227,9 @@ fn still_calls(calls: &Calls, callers: &str) -> String {
         }
         Calls::Seen {
             answered,
+            failed,
             last,
-            refused,
+            others,
             since,
             to,
             more,
@@ -236,32 +239,45 @@ fn still_calls(calls: &Calls, callers: &str) -> String {
                 || format!("in the 24 hours up to {to}"),
                 |since| format!("from {}, when the numbers begin, to {to}", at(since)),
             );
-            let count = |n: u64, one: &str| match n {
-                1 => format!("1 {one} was"),
-                n => format!("{} {one}s were", grouped(n)),
+            let calls = |n: u64, more: &str| match n {
+                1 => format!("1 {more}call"),
+                n => format!("{} {more}calls", grouped(n)),
             };
-            let mut said = match (answered, refused, more) {
-                (0, 0, false) => format!("nobody did {within}"),
-                (0, _, false) => format!("no call was answered {within}"),
-                (0, _, true) => {
-                    format!("no call was counted as answered {within}, and some may be missing")
-                }
-                (n, _, more) => {
-                    let least = if *more { "at least " } else { "" };
-                    let last = last.as_ref();
-                    let last = last.map(|last| format!(", the last one at {}", at(last)));
-                    format!(
-                        "{least}{} answered {within}{}. The numbers do not say whose they were",
-                        count(*n, "call"),
-                        last.unwrap_or_default()
-                    )
-                }
+            let least = if *more { "at least " } else { "" };
+            let mut said = if *answered > 0 {
+                let were = if *answered == 1 { "was" } else { "were" };
+                let failed = match failed {
+                    0 => String::new(),
+                    n => format!(", {} with a server error,", grouped(*n)),
+                };
+                let last = last.as_ref();
+                let last = last.map(|last| format!(", the last one at {}", at(last)));
+                format!(
+                    "{least}{} {were} answered{failed} {within}{}. The numbers do not say whose they were",
+                    calls(*answered, ""),
+                    last.unwrap_or_default()
+                )
+            } else {
+                let what = match (others, more) {
+                    (0, false) => "answered or refused",
+                    _ => "counted for it",
+                };
+                let missing = if *more {
+                    ", and some may be missing"
+                } else {
+                    ""
+                };
+                format!("no call was {what} {within}{missing}")
             };
-            if *refused > 0 {
-                let refused = count(*refused, "call");
+            if *others > 0 {
+                let more = if *answered > 0 { "more " } else { "" };
                 said += &format!(
-                    ". Besides, {refused} refused at the door, and no number says for which model"
+                    ". The door answered or refused {least}{}, and no number says for which model",
+                    calls(*others, more)
                 );
+            }
+            if *answered == 0 {
+                said += ". A call whose caller left before an answer is not counted";
             }
             format!("{said}. These may call it: {callers}")
         }
@@ -301,10 +317,11 @@ mod tests {
     #[test]
     fn the_card_of_a_model_that_is_retired() {
         let answers = WorkloadRef::parse("growth/answers").unwrap();
-        let day = |answered, refused, more| Calls::Seen {
+        let day = |answered, others, more| Calls::Seen {
             answered,
+            failed: 0,
             last: (answered > 0).then(|| at("2026-12-25T14:05:12Z")),
-            refused,
+            others,
             since: None,
             to: at("2026-12-25T14:20:00Z"),
             more,
@@ -334,24 +351,40 @@ mod tests {
         };
         let few = Calls::Seen {
             answered: 1,
+            failed: 1,
             last: Some(at("2026-12-25T09:00:00Z")),
-            refused: 1,
+            others: 1,
             since: Some(at("2026-12-25T08:10:00Z")),
             to: at("2026-12-25T14:20:00Z"),
             more: true,
+        };
+        let failing = Calls::Seen {
+            answered: 12_480,
+            failed: 240,
+            last: Some(at("2026-12-25T14:05:12Z")),
+            others: 2_310,
+            since: None,
+            to: at("2026-12-25T14:20:00Z"),
+            more: false,
         };
         let unseen = Calls::Unseen("the cluster has no Prometheus that Tenir reads".into());
         let cases = [
             ("serves", &serving, &seen),
             ("serves, numbers of a part of the day", &serving, &few),
-            ("serves, and nobody calls", &serving, &day(0, 0, false)),
+            ("serves, and some calls fail", &serving, &failing),
+            // Nobody called, or its server hangs: no number tells which.
+            (
+                "serves, and no call is counted",
+                &serving,
+                &day(0, 0, false),
+            ),
             (
                 "serves, and calls may be missing",
                 &serving,
                 &day(0, 0, true),
             ),
             (
-                "serves, and every call is refused",
+                "serves, and the door counts calls of no model",
                 &serving,
                 &day(0, 2_310, false),
             ),
@@ -378,6 +411,7 @@ mod tests {
                 .expect(state);
             all += &format!("== {state}\n{}\n\n", card(record, of, calls).join("\n"));
         }
+        assert!(!all.contains("nobody did"), "{all}");
         insta::assert_snapshot!(all);
     }
 

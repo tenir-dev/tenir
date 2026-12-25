@@ -703,7 +703,7 @@ For an agent that serves its callers, it opens the same pull request, and nothin
 
 An agent still tried before it serves comes off as a task does: once its files are gone, Tenir opens a pull request of its own that takes its entry off, which the gate allows. An agent accepted and not placed has nothing placed to take off.
 
-For a model, it says first what goes, what comes back and who still calls it, and the pull request's description says the same. The keeper counts the calls of 24 hours from Prometheus. Its numbers know which calls a model answered and not which caller made them, so the callers that may call it are named beside the count. A call that was refused before a server saw it, for lack of room or by the door itself, is known for all models together alone, and is named apart. Where there is no Prometheus, or it does not keep the door's numbers, or the keeper does not answer, it says that nobody can tell.
+For a model, it says first what goes, what comes back and who still calls it, and the pull request's description says the same. The keeper counts the calls of 24 hours from Prometheus. Its numbers know which calls a model answered, and how many of those failed, and not which caller made them, so the callers that may call it are named beside the count. A call that was refused before a server saw it, for lack of room or by the door itself, is known for all models together alone, as is one for the list at `/v1/models`, and those are named apart. A call whose caller left before an answer is counted nowhere. Where there is no Prometheus, or it has no count of calls by model, or the keeper does not answer, it says that nobody can tell.
 
 | Argument or flag | Meaning |
 | --- | --- |
@@ -723,7 +723,7 @@ Until then it stays as it is. Merge #45 yourself once the gate has passed.
 $ tenir retire growth/answers
 What goes: version 5e4673b0, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the volume of 160Gi with its files.
 What comes back: 1 × nvidia-h100-80gb, to growth's share.
-Who still calls it: 12,480 calls were answered in the 24 hours up to 14:20 UTC on 2026-12-25, the last one at 14:05 UTC on 2026-12-25. The numbers do not say whose they were. These may call it: support/triage, pod:helpdesk/web.
+Who still calls it: 12,480 calls were answered, 240 with a server error, in the 24 hours up to 14:20 UTC on 2026-12-25, the last one at 14:05 UTC on 2026-12-25. The numbers do not say whose they were. The door answered or refused 2,310 more calls, and no number says for which model. These may call it: support/triage, pod:helpdesk/web.
 What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.
 
 growth/answers is not retired yet. To retire it, merge #46: https://github.com/acme/record/pull/46

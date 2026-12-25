@@ -613,6 +613,52 @@ async fn a_caller_that_is_dropped_leaves_a_note() {
     assert!(callers.contains("metadata.name: helpdesk"), "{callers}");
 }
 
+/// While the change of its callers waits, is refused or is closed, the status
+/// says who still gets in, and what else the file asks for.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_says_who_gets_in_until_the_callers_change() {
+    let world = World::of(&record(true, Vec::new()));
+    let served = world.platform().await.models[0].served_name.clone();
+    let told = format!(
+        "it serves its callers on lab. Its file now lets in pod:elsewhere/web, and no longer pod:helpdesk/web, which the door still admits until the change is merged. Its file asks for another name by now, and it serves as before: this build of Tenir proves no new version beside one that serves. Calls still have to name it `{served}`. "
+    );
+    world.slow(true);
+    world
+        .edit(&[OTHER_CALLER, ("name: answers", "name: replies")])
+        .await;
+    world.tick().await;
+    let open = world.open().await;
+    let [change] = open.as_slice() else {
+        panic!("{open:#?}")
+    };
+    let writes = "Tenir writes its callers alone into the platform in #";
+    let waits = world.says();
+    assert!(waits.starts_with(&format!("{told}{writes}")), "{waits}");
+    // Somebody has it let in others than the file, which the gate refuses.
+    let head = world.at(&change.head.0);
+    let mut platform = head.platforms[&lab()].clone();
+    platform.models[0].callers.truncate(1);
+    let packs = Index::builtin().unwrap();
+    let files = platform_files(&head, &lab(), &packs, &platform).unwrap();
+    world.commit(&change.change.branch, &files);
+    world.slow(false);
+    world.tick().await;
+    let refused = world.says();
+    assert!(refused.starts_with(&format!("{told}{writes}")), "{refused}");
+    let gate = &world.open().await[0].gate;
+    assert!(matches!(gate, Gate::Failed { .. }), "{gate:?}");
+    world.keeper.host.close(&change.change).unwrap();
+    world.tick().await;
+    let closed = world.says();
+    assert!(closed.starts_with(&told), "{closed}");
+    assert!(
+        closed.contains(
+            ", which writes its callers alone into the platform, was closed without a merge."
+        ),
+        "{closed}"
+    );
+}
+
 /// Who may call a model that serves does not wait for what else its file asks
 /// for by now, in the same commit or in one before: nothing proves that yet.
 #[tokio::test(flavor = "multi_thread")]
