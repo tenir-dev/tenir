@@ -66,3 +66,6 @@ retiredModels:
     name: drafts
     callers: [support/triage, "pod:drafts-apps/writer"]
     retired: 2026-12-20
+formerCallers:
+  - { team: support, name: support-assistant, caller: "pod:batch-apps/nightly", dropped: 2026-12-18 }
+  - { team: support, name: triage, caller: "pod:batch-apps/nightly", dropped: 2026-12-18 }

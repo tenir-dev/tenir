@@ -423,6 +423,14 @@ func (w *world) asRendered(e *envoy, f *files) {
 	w.atTheDoor("the same account of another namespace", call{path: chatPath, token: w.pod("helpdesk", "assistant")}, 403, "caller_not_allowed")
 	w.atTheDoor("the same, for the list of models", call{path: assistant + "/v1/models", token: w.pod("elsewhere", "batch-job"), method: http.MethodGet}, 403, "caller_not_allowed")
 
+	// One that the model dropped reads the same, and nothing of the model's,
+	// at a model that serves nobody yet and on a path that is not there too.
+	nightly := w.pod("batch-apps", "nightly")
+	for _, path := range []string{chatPath, assistant + "/v1/embeddings", "/support/triage/v1/chat/completions"} {
+		w.atTheDoor("a former caller, "+path, call{path: path, token: nightly}, 403, "caller_not_allowed",
+			"system:serviceaccount:batch-apps:nightly", "Ask the team support to add you")
+	}
+
 	// Models and paths that are not there.
 	w.atTheDoor("a model nobody knows", call{path: "/support/nothing/v1/chat/completions", token: caller}, 404, "model_not_found", "the name is wrong, or the model was retired")
 	writer := w.pod("drafts-apps", "writer")

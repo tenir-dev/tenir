@@ -45,6 +45,8 @@ mod parts;
 mod promise;
 mod week;
 
+pub(crate) use numbers::address as prometheus;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use k8s_openapi::api::batch::v1::Job;
@@ -67,7 +69,9 @@ use tenir_record::{Decision, Id, Name, RecordPath, Snapshot};
 
 use super::fetching::{has_run, holds, only};
 use super::on_cluster::{Fetches, OnCluster};
-use super::place::{ASK, Leads, Next, PROVE, START, Seen, Step, as_accepted, proven_of};
+use super::place::{
+    ASK, Leads, Next, PROVE, START, Seen, Step, as_accepted, of_its_file, proven_of,
+};
 use super::proof::{Failed, Proof, Ran, Verdict, entry, entry_id, given_up, held, verdict};
 use crate::checks::platform::behind;
 use crate::checks::waits::quote;
@@ -165,8 +169,11 @@ pub(super) fn serves(record: &Snapshot, cluster: &Name, model: &PlacedModel) -> 
     let questions = version.map(|v| promise::questions(record, cluster, model, v));
     let open = questions.into_iter().flatten().find(|q| q.asked.is_open());
     let open = open.map_or_else(String::new, |q| format!(". {}", q.turn(model)));
+    let file = record.workloads.get(&model.workload());
+    let file = file.and_then(|dir| of_its_file(model, &dir.workload));
+    let file = file.map_or_else(String::new, |file| format!(". {file}"));
     format!(
-        "{}. Tenir has not looked yet at what they get, and does so by itself{open}",
+        "{}. Tenir has not looked yet at what they get, and does so by itself{open}{file}",
         open_at(cluster, model)
     )
 }

@@ -43,6 +43,17 @@
 //!     callers: [growth/triage, "pod:support-apps/assistant"]
 //!     retired: 2026-12-24
 //! ```
+//!
+//! A caller that a model has no more leaves one under `formerCallers`, by
+//! which it reads at the door that it may not call it, and whom to ask:
+//!
+//! ```yaml
+//! formerCallers:
+//!   - team: support
+//!     name: support-assistant
+//!     caller: "pod:support-apps/assistant"
+//!     dropped: 2026-12-24
+//! ```
 
 use std::collections::BTreeSet;
 
@@ -185,8 +196,19 @@ pub struct PlacedModel {
     pub versions: Vec<ModelVersion>,
 }
 
-/// For how many days the callers of a model that was retired read that it is.
+/// For how many days the callers of a model that was retired read that it is,
+/// and one that a model dropped that it was.
 pub const RETIRED_DAYS: i64 = 30;
+
+/// Whether `date` is more than [`RETIRED_DAYS`] before `today`.
+fn is_over(date: &Date, today: &Date) -> bool {
+    let day = |date: &Date| date.as_str().parse::<jiff::civil::Date>();
+    let (Ok(date), Ok(today)) = (day(date), day(today)) else {
+        return false;
+    };
+    date.checked_add(jiff::Span::new().days(RETIRED_DAYS))
+        .is_ok_and(|last| last < today)
+}
 
 /// What is left of a model that Tenir took off the platform: enough for the
 /// door to tell its callers so. It holds nothing on the cluster, and nobody
@@ -217,17 +239,50 @@ impl RetiredModel {
 
     /// Whether the model left more than [`RETIRED_DAYS`] before `today`.
     pub fn is_over(&self, today: &Date) -> bool {
-        let day = |date: &Date| date.as_str().parse::<jiff::civil::Date>();
-        let (Ok(retired), Ok(today)) = (day(&self.retired), day(today)) else {
-            return false;
-        };
-        retired
-            .checked_add(jiff::Span::new().days(RETIRED_DAYS))
-            .is_ok_and(|last| last < today)
+        is_over(&self.retired, today)
     }
 
     pub(crate) fn validate(&self, errors: &mut Errors, field: &str) {
         callers_once(errors, &format!("{field}.callers"), &self.callers);
+    }
+}
+
+/// A pod that could call a model and may no more: its team took it off the
+/// model's callers, or the model was retired and its name was placed again
+/// with others. The door lets its namespace in, to tell it so. Nobody can call
+/// a model by it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct FormerCaller {
+    /// The team that owns the model.
+    pub team: Name,
+    /// The model's name in the team's folder.
+    pub name: Name,
+    /// Who could call it.
+    pub caller: Caller,
+    /// The day Tenir made the change that dropped it, or that retired the
+    /// model it could call, in UTC. Once that is more than 30 days ago, the
+    /// note goes with Tenir's next change of a model.
+    pub dropped: Date,
+}
+
+impl FormerCaller {
+    /// The model by team and name.
+    pub fn workload(&self) -> WorkloadRef {
+        WorkloadRef {
+            team: self.team.clone(),
+            name: self.name.clone(),
+        }
+    }
+
+    /// Whether it was dropped more than [`RETIRED_DAYS`] before `today`.
+    pub fn is_over(&self, today: &Date) -> bool {
+        is_over(&self.dropped, today)
+    }
+
+    /// Whether it tells of the same caller of the same model.
+    pub fn is_of(&self, other: &Self) -> bool {
+        (&self.team, &self.name, &self.caller) == (&other.team, &other.name, &other.caller)
     }
 }
 

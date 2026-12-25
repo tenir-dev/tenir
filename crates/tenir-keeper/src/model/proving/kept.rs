@@ -29,7 +29,7 @@ use super::super::live::{
     Span, Stood, Target, Verdict, WINDOW, Why,
 };
 use super::super::on_cluster::Server;
-use super::super::place::{ASK, Gets, Leads, Next, Seen, Step, as_accepted};
+use super::super::place::{ASK, Gets, Leads, Next, Seen, Step, of_its_file};
 use super::super::server::{At, Before, Of};
 use super::promise::{self, Question};
 use super::{From, asked, asks, numbers, open_at, serves};
@@ -222,8 +222,8 @@ pub(super) struct Known<'a> {
     pub questions: Vec<Question<'a>>,
     /// What its last proof says, once that let its callers in.
     pub proof: Option<String>,
-    /// It is what its team accepted.
-    pub as_accepted: bool,
+    /// What the status says of its file, while it is not as that asks.
+    pub of_its_file: Option<String>,
     pub now: Timestamp,
 }
 
@@ -525,11 +525,6 @@ impl<'a> Known<'a> {
                 });
             }
         }
-        if !self.as_accepted {
-            turns.push(format!(
-                "the model's file has changed since, and Tenir cannot change a model that serves yet: {team} takes that back, or declares the model again under another name"
-            ));
-        }
         let missed: Vec<&Class<'_>> = classes.iter().filter(|class| class.misses()).collect();
         if let Some(open) = self.open().filter(|_| !changes) {
             turns.push(if missed.iter().any(|class| open.is_about(class.name)) {
@@ -566,7 +561,8 @@ impl<'a> Known<'a> {
             turns = begun(&turns);
         }
         let mut line = open_at(self.cluster, self.model);
-        for part in [says.join("; "), turns] {
+        let file = self.of_its_file.clone().unwrap_or_default();
+        for part in [says.join("; "), turns, file] {
             if !part.is_empty() {
                 line.push_str(&format!(". {part}"));
             }
@@ -597,7 +593,7 @@ impl<'a> Known<'a> {
             None => self.looked.whole && class.asked.is_none(),
         };
         self.stands()
-            && self.as_accepted
+            && self.of_its_file.is_none()
             && self.proof.is_some()
             && self.open().is_none()
             && self.classes().iter().all(is_kept)
@@ -767,6 +763,9 @@ where
         let last = promise::last(&questions);
         if let Some(says) = self.is_away(from, model, version).await {
             self.hold_the_question(model, version, last, seen);
+            let file = of_its_file(model, &dir.workload);
+            let says = file.map_or_else(|| says.clone(), |file| format!("{says}. {file}"));
+            seen.lets_in_after(&workload, &says);
             return says;
         }
         let Some(looked) = self.looks(from, model, version, &questions, now).await else {
@@ -780,7 +779,7 @@ where
             looked: &looked,
             questions,
             proof: asked::proven_by(record, cluster, model, version),
-            as_accepted: as_accepted(model, &dir.workload),
+            of_its_file: of_its_file(model, &dir.workload),
             now,
         };
         let turn = known.turn(record);
@@ -797,6 +796,7 @@ where
         };
         seen.gets.insert(workload.clone(), gets);
         let line = known.line(matches!(turn, Turn::Asks(..) | Turn::TakesBack(..)));
+        seen.lets_in_after(&workload, &line);
         let lead = |step, id, asked, title, body| Leads {
             workload: workload.clone(),
             branch: self.asks_on(model, version, last, step),

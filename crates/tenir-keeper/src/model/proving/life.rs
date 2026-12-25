@@ -11,6 +11,7 @@
 
 use std::path::Path;
 
+use tenir_record::agent::Caller;
 use tenir_record::decision::{Answer, Decision};
 use tenir_record::model::{ModelPhase, PlacedModel};
 use tenir_record::values::{Login, Timestamp};
@@ -20,7 +21,7 @@ use super::super::live::{
     Answered, Between, Blind, Gets, Hole, Looked, OfClass, Pods, Seen as Hour, Span, Stood, Target,
     Took, Verdict, Why,
 };
-use super::super::place::{Step, by_the_record};
+use super::super::place::{Step, by_the_record, of_its_file};
 use super::kept::Known;
 use super::{Does, asked, just_opened, promise, ready};
 use crate::state::{OpenWorkload, WorkloadState, workload_views};
@@ -173,7 +174,7 @@ impl Life {
 
 /// The line of a model that serves, by what was looked at and asked.
 fn line(looked: &Looked, questions: &[(Id, Decision)], changes: bool) -> String {
-    shown(looked, questions, changes, true).0
+    shown(looked, questions, changes, None).0
 }
 
 /// The same, and the numbers behind it.
@@ -181,7 +182,7 @@ fn shown(
     looked: &Looked,
     questions: &[(Id, Decision)],
     changes: bool,
-    as_accepted: bool,
+    of_its_file: Option<String>,
 ) -> (String, String) {
     let mut record = record(ModelPhase::Serving);
     let lab = Name::new("lab").unwrap();
@@ -195,7 +196,7 @@ fn shown(
         looked,
         questions: promise::questions(&record, &lab, model, version),
         proof: Some("support/support-assistant@fa78ff25 keeps what support/support-assistant promises to the classes chat and documents, alone at its lowest load".to_owned()),
-        as_accepted,
+        of_its_file,
         now: Timestamp::parse(NOW).unwrap(),
     };
     let state = if known.is_kept() { "kept" } else { "unmet" };
@@ -306,7 +307,7 @@ fn the_life_of_a_model() {
     let says = |now| line(&looked(now, &before), &[], false);
     let well = looked(kept("13:50", "14:50"), &before);
     life.says(&line(&well, &[], false));
-    life.says(&shown(&well, &[], false, true).1);
+    life.says(&shown(&well, &[], false, None).1);
     let hole = Hole {
         of: Pods::Routers,
         from: time("14:10"),
@@ -330,13 +331,22 @@ fn the_life_of_a_model() {
         ..looked(few(), &[])
     };
     life.says(&line(&first, &[], false));
-    life.says(&shown(&well, &[], false, false).0);
+    // Its file asks for something else by now, and then for another caller too.
+    let record = record(ModelPhase::Serving);
+    let model = &record.platforms[&Name::new("lab").unwrap()].models[0];
+    let mut file = record.workloads[&model.workload()].workload.clone();
+    let other = Caller::parse("pod:elsewhere/web").unwrap();
+    for callers in [model.callers.clone(), vec![other]] {
+        file.model.as_mut().unwrap().callers = callers;
+        let asks = of_its_file(model, &file);
+        life.says(&shown(&well, &[], false, asks).0);
+    }
 
     life.part("A promise is not kept");
     let slow = [missed("13:00", "14:00"), missed("12:00", "13:00")];
     let once = looked(missed("13:50", "14:50"), &before);
     life.says(&line(&once, &[], false));
-    life.says(&shown(&once, &[], false, true).1);
+    life.says(&shown(&once, &[], false, None).1);
     for stood in [Stood::No, Stood::Unknown] {
         let went = Hour {
             stood,

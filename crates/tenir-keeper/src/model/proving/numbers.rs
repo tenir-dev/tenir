@@ -25,7 +25,7 @@ const OWN: &str = "http://prometheus.tenir-prometheus.svc:9090";
 
 /// The Prometheus that has the numbers of the servers: the one that the charter
 /// names, or Tenir's own.
-pub(super) fn address(charter: &Charter, platform: &Platform) -> Option<String> {
+pub(crate) fn address(charter: &Charter, platform: &Platform) -> Option<String> {
     let named = charter.must_reuse.prometheus.as_ref();
     let own = || platform.component(PROMETHEUS).map(|_| OWN.to_owned());
     named.map(|at| at.as_str().to_owned()).or_else(own)
