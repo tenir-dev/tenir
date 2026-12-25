@@ -101,9 +101,9 @@ const WORDS: [(State, &str, &[&str]); 13] = [
             "placed on lab: its server is starting, and fetches its files first*",
             "placed on lab: its server fetches its files now, and starts once they are there. *",
             // It is up, and what is around it is not.
-            "placed on lab: its server is ready, and the router in front of it, which passes it each call, is not*",
+            "placed on lab: its server is ready, and the part of it that passes it each call is not*",
             "placed on lab: its server is ready, and the door in front of all models is not, so nothing can call it yet*",
-            "placed on lab: its server and its router are ready, and KServe, which runs the server, has not said so yet*",
+            "placed on lab: all of its server is ready, and KServe, which runs it, has not said so yet*",
         ],
     ),
     (

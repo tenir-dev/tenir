@@ -56,6 +56,7 @@ use crate::execute::{self, Checker};
 use crate::for_models::acted;
 use crate::in_turn::{May, Unpassed};
 use crate::plan::{self, Part};
+use crate::state::CardLine;
 use crate::{Error, Keeper, RecordSource, Status};
 
 /// The kinds of these changes, which their branches begin with. No task's and
@@ -179,6 +180,17 @@ pub(crate) struct Said {
     /// the words are old.
     pub by_record: String,
     pub words: String,
+    pub gets: Gets,
+}
+
+/// What a tick found of what the callers of a model get.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Gets {
+    /// It is what its team accepted, and every promise was kept in the last hour
+    /// that could be judged.
+    pub kept: bool,
+    /// The numbers behind that, each with its hour.
+    pub card: Vec<CardLine>,
 }
 
 /// What the record alone tells of the model `workload`, for its status:
@@ -305,6 +317,11 @@ pub(super) enum Step {
     },
     TakesOff,
     Proof(proving::Does),
+    /// It asks the team about a promise that is not kept. Nothing that serves
+    /// is touched.
+    AsksTeam,
+    /// It takes that question back.
+    TakesBack,
 }
 
 impl Step {
@@ -324,6 +341,8 @@ impl Step {
             }
             Self::TakesOff => "no longer accepted: ".to_owned(),
             Self::Proof(does) => format!("placed on {cluster}: {}", does.before()),
+            // The lead says all of it itself.
+            Self::AsksTeam | Self::TakesBack => String::new(),
         }
     }
 
@@ -338,6 +357,10 @@ impl Step {
             Self::Follows { .. } => "writes what changed in its file into the platform".to_owned(),
             Self::TakesOff => format!("takes it off {cluster}"),
             Self::Proof(does) => does.does().to_owned(),
+            Self::AsksTeam => "asks its team what to do about it".to_owned(),
+            Self::TakesBack => {
+                "takes back what it asked the team, since the promise is kept again".to_owned()
+            }
         }
     }
 
@@ -350,11 +373,18 @@ impl Step {
             | Self::Stops
             | Self::StartsAgain
             | Self::Follows { .. }
-            | Self::Proof(_) => self.does(cluster),
+            | Self::Proof(_)
+            | Self::AsksTeam
+            | Self::TakesBack => self.does(cluster),
             Self::TakesOff => format!("is taking it off {cluster}"),
         };
         let at = at.map_or_else(String::new, |at| format!(" in {at}"));
         format!("{}Tenir {does}{at}", self.before(cluster))
+    }
+
+    /// Whether it is about a model that serves, and changes a question alone.
+    fn is_of_a_promise(self) -> bool {
+        matches!(self, Self::AsksTeam | Self::TakesBack)
     }
 
     /// The step that comes only once something else is over, which `then`
@@ -391,6 +421,8 @@ pub(super) struct Seen {
     pub on_its_way: Option<WorkloadRef>,
     /// The models whose server is ready, and answers nobody yet.
     pub ready: BTreeSet<WorkloadRef>,
+    /// What the callers of those that serve get.
+    pub gets: BTreeMap<WorkloadRef, Gets>,
 }
 
 impl Seen {
@@ -480,7 +512,7 @@ where
             .await;
         let on_its_way = seen.on_its_way.take();
         let why = on_its_way.as_ref().and_then(|w| seen.said.get(w)).cloned();
-        self.say_models(record, seen.said);
+        self.say_models(record, seen.said, seen.gets);
         Ok(done?.or_else(|| {
             Some(Status::Materialising {
                 workload: on_its_way?.to_string(),
@@ -1548,8 +1580,13 @@ where
         next: &Platform,
         open: Option<&ChangeStatus>,
     ) -> Result<Result<tenir_githost::Files, String>, Error> {
-        let made = execute::platform_files(record, &self.cluster, &self.packs, next)
-            .and_then(|files| Ok((files, stopped::files(&lead.decisions)?)));
+        // A question about a model that serves changes nothing that serves.
+        let platform = if lead.step.is_of_a_promise() {
+            Ok(tenir_githost::Files::new())
+        } else {
+            execute::platform_files(record, &self.cluster, &self.packs, next)
+        };
+        let made = platform.and_then(|files| Ok((files, stopped::files(&lead.decisions)?)));
         let (mut files, mut decisions) = match made {
             Ok(made) => made,
             Err(why) => return Ok(Err(why)),
@@ -1579,12 +1616,23 @@ where
 
     /// Has the status say `said` of the models from now on: its views were
     /// made before this part of the tick.
-    fn say_models(&self, record: &Snapshot, said: BTreeMap<WorkloadRef, String>) {
+    fn say_models(
+        &self,
+        record: &Snapshot,
+        said: BTreeMap<WorkloadRef, String>,
+        mut gets: BTreeMap<WorkloadRef, Gets>,
+    ) {
         let said: BTreeMap<WorkloadRef, Said> = said
             .into_iter()
             .filter_map(|(workload, words)| {
                 let by_record = by_the_record(record, &self.cluster, &workload)?;
-                Some((workload, Said { by_record, words }))
+                let gets = gets.remove(&workload).unwrap_or_default();
+                let said = Said {
+                    by_record,
+                    words,
+                    gets,
+                };
+                Some((workload, said))
             })
             .collect();
         if let Ok(mut views) = self.views.lock()
@@ -1615,6 +1663,9 @@ impl Leads {
         let Some(why) = &self.why else {
             return says;
         };
+        if self.step.is_of_a_promise() {
+            return format!("{why}. {says}");
+        }
         let before = self.step.before(cluster);
         let does = says.strip_prefix(&before).unwrap_or(&says);
         let before = before.strip_suffix(", and ").unwrap_or(&before);

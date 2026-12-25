@@ -29,11 +29,13 @@ use tenir_keeper::adopt::Found as OnTheCluster;
 use tenir_keeper::declare::Declaration;
 use tenir_keeper::execute::{Checker, platform_files};
 use tenir_keeper::for_models::ReadForModels;
-use tenir_keeper::model::on_cluster::{Answer, Fetches, OnCluster, Server};
+use tenir_keeper::model::live::{Prometheus, Why};
+use tenir_keeper::model::on_cluster::{Answer, Fetches, OnCluster, Server, Shown};
 use tenir_keeper::model::proof::{Done, Ended, Failed, Kind, Said as Says, Sent, report};
 use tenir_keeper::model::reads::{Found, Reading, Reads, Wanted};
 use tenir_keeper::model::{CacheType, Checkpoint, Kept, KvCache};
 use tenir_keeper::plan::{ForModels, Inputs, plan};
+use tenir_keeper::state::{WorkloadState, WorkloadView};
 use tenir_keeper::trial::{Progress as TrialProgress, Trials, Wrap};
 use tenir_keeper::{GitDir, Keeper, Status, now};
 use tenir_packs::gate::Said;
@@ -46,6 +48,10 @@ use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, Route
 use tenir_record::platform::Component;
 use tenir_record::values::{Login, Timestamp, WorkloadRef};
 use tenir_record::{Decision, Name, Snapshot};
+
+mod numbers;
+
+use numbers::Numbers;
 
 const MODEL: &str = "workloads/growth/answers/workload.yaml";
 const CHARTER: &str = "charter/lab.yaml";
@@ -210,6 +216,10 @@ struct OnIt {
     unread: bool,
     /// The one pod of each server is there since then, in place of another.
     replaced: Option<Timestamp>,
+    /// The server of each model is not ready now, and this is what there is.
+    away: Option<Shown>,
+    /// Where the Prometheus is that has what the callers get.
+    prometheus: Option<String>,
     /// The container of each router started again then.
     restarted: Option<Timestamp>,
     /// What the keeper wrote down, which outlives everything but the cluster.
@@ -422,6 +432,12 @@ impl OnCluster for OnLab {
         Box::pin(async { Ok(door_ca) })
     }
 
+    fn prometheus(&self, address: &str) -> Option<Result<Prometheus, Why>> {
+        assert_eq!(address, "http://prometheus.tenir-prometheus.svc:9090");
+        let there = self.has().prometheus.clone();
+        there.map(|there| Prometheus::at(&there))
+    }
+
     fn number<'a>(
         &'a self,
         address: &'a str,
@@ -485,10 +501,11 @@ impl OnCluster for OnLab {
 
     fn server<'a>(&'a self, _: &'a Name, name: &'a str, _: u32) -> Answer<'a, Server> {
         let gone = self.has().gone.iter().any(|m| name.starts_with(m.as_str()));
-        let found = if gone {
-            Server::Starting(Box::default())
-        } else {
-            Server::Ready
+        let away = self.has().away.clone();
+        let found = match away {
+            Some(shown) => Server::Starting(Box::new(shown)),
+            None if gone => Server::Starting(Box::default()),
+            None => Server::Ready,
         };
         Box::pin(async { Ok(found) })
     }
@@ -1663,4 +1680,273 @@ async fn a_model_serves_once_every_pod_of_the_door_knows_it() {
     world.door_lags(false);
     assert_eq!(world.says().await, serves);
     insta::assert_snapshot!(said.join("\n\n"));
+}
+
+// What the callers get.
+
+/// `n` hours after the last full hour.
+fn hour(n: i64) -> jiff::Timestamp {
+    static LAST: OnceLock<jiff::Timestamp> = OnceLock::new();
+    let last = LAST.get_or_init(|| {
+        let now = jiff::Timestamp::now().as_second();
+        jiff::Timestamp::from_second(now - now % 3_600).unwrap()
+    });
+    *last + jiff::SignedDuration::from_hours(n)
+}
+
+/// `said` without what differs from one run to the next, the hours too.
+fn timeless(said: &str) -> String {
+    let mut out = String::new();
+    let mut rest = said;
+    while let Some(at) = rest.find(" UTC") {
+        let (before, after) = rest.split_at(at);
+        out.push_str(before.trim_end_matches(|c: char| c.is_ascii_digit() || c == ':'));
+        out.push_str("<time> UTC");
+        rest = &after[4..];
+        if let Some(day) = rest.strip_prefix(" on ") {
+            rest = &day[10..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A model that is open, and a Prometheus with what its callers get.
+struct Serving {
+    world: World,
+    numbers: Numbers,
+    server: wiremock::MockServer,
+}
+
+impl Serving {
+    async fn new() -> Self {
+        let classes = format!("{CHAT}{BATCH}");
+        let models = [("answers", classes.as_str())];
+        let world = World::of(&starting(&models, |charter| charter));
+        for _ in 0..3 {
+            world.says().await;
+            world.on.measures(100);
+        }
+        world.goes_on_alone(3).await;
+        let numbers = Numbers::default();
+        let placed = world.placed("answers").await.unwrap();
+        assert_eq!(placed.versions[0].phase, ModelPhase::Serving);
+        numbers.says().version.clone_from(&placed.versions[0].id);
+        let server = numbers.serve().await;
+        // It opened long before the hours that the tests are about.
+        numbers.says().clock = Some(hour(5) + jiff::SignedDuration::from_mins(30));
+        Self {
+            world,
+            numbers,
+            server,
+        }
+    }
+
+    /// The keeper starts again, and has looked.
+    async fn looks(&mut self) -> WorkloadView {
+        self.world.starts_again();
+        self.world.on.has().prometheus = Some(self.server.uri());
+        for _ in 0..500 {
+            let says = self.world.says().await;
+            if !says.contains("has not looked yet") {
+                return self.view();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the keeper never looked");
+    }
+
+    fn view(&self) -> WorkloadView {
+        let views = self.world.keeper.last_views().unwrap().workloads;
+        let mut views = views.into_iter();
+        views.find(|v| v.workload == "growth/answers").unwrap()
+    }
+}
+
+/// A view as `tenir status` has it, with the numbers behind it.
+fn shown(view: &WorkloadView) -> String {
+    let mut said = format!("{:?}: {}", view.state, view.because);
+    for line in &view.card {
+        said.push_str(&format!("\n  {}: {}", line.label, line.value));
+    }
+    timeless(&said)
+}
+
+/// Whether a model is kept comes from the numbers of its callers, and never
+/// before the keeper has looked. What says nothing of the promise takes nothing
+/// from it, and raises no alarm.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_is_kept_by_what_its_callers_get() {
+    let mut serving = Serving::new().await;
+    let mut said = Vec::new();
+    serving.world.says().await;
+    said.push(("not looked yet", shown(&serving.view())));
+
+    let kept = serving.looks().await;
+    assert_eq!(kept.state, WorkloadState::Kept);
+    said.push(("kept", shown(&kept)));
+
+    // The callers of one in twenty calls leave: an ordinary hour of a chat.
+    serving.numbers.says().left = Some((hour(4), hour(6)));
+    let left = serving.looks().await;
+    assert_eq!(left.state, WorkloadState::Kept);
+    said.push(("callers left", shown(&left)));
+    serving.numbers.says().left = None;
+
+    serving.numbers.says().quiet = Some((hour(4), hour(6)));
+    let quiet = serving.looks().await;
+    assert_eq!(quiet.state, WorkloadState::Kept);
+    said.push(("few calls", shown(&quiet)));
+    serving.numbers.says().quiet = Some((hour(-30), hour(6)));
+    let quiet = serving.looks().await;
+    assert_eq!(quiet.state, WorkloadState::Kept);
+    said.push(("few calls all day", shown(&quiet)));
+    serving.numbers.says().quiet = None;
+
+    // A keeper that starts again and cannot see does not say that it is kept.
+    serving.numbers.says().silent = true;
+    let blind = serving.looks().await;
+    assert_eq!(blind.state, WorkloadState::Unmet);
+    let there = serving.server.uri();
+    said.push(("Tenir cannot see", shown(&blind).replace(&there, "<there>")));
+
+    assert!(serving.world.decisions().await.is_empty());
+    assert!(serving.world.open().await.is_empty());
+    let said = said.iter().map(|(of, said)| format!("# {of}\n{said}"));
+    insta::assert_snapshot!(said.collect::<Vec<_>>().join("\n\n"));
+}
+
+/// A promise that is not kept in two hours one after the other is one question
+/// for the team, though the keeper starts again at each point. It changes
+/// nothing that serves, is taken back once the promise is kept for as long, and
+/// is not asked again right after an answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promise_that_is_not_kept_is_asked_about_once() {
+    let mut serving = Serving::new().await;
+    let mut said = Vec::new();
+    let version = serving.numbers.says().version.clone();
+    let id = |n: u32| format!("promise-growth-answers-{version}-{n}");
+    let steady = |text: String| timeless(&text).replace(&version, "<version>");
+    let serves = serving.world.main().await.files;
+
+    // One hour is not two.
+    serving.numbers.says().slow = Some((hour(4), hour(8)));
+    let once = serving.looks().await;
+    assert_eq!(once.state, WorkloadState::Unmet);
+    said.push(("one hour", steady(shown(&once))));
+    serving.world.goes_on_alone(2).await;
+    assert!(serving.world.open().await.is_empty());
+
+    serving.numbers.says().slow = Some((hour(3), hour(8)));
+    serving.world.hold("decisions/promise-", Gate::Pending);
+    let twice = serving.looks().await;
+    said.push(("two hours", steady(shown(&twice))));
+    let open = serving.world.open().await;
+    assert_eq!(open.len(), 1);
+    // The keeper that starts again leaves it as it is, before it has looked too.
+    serving.world.starts_again();
+    serving.world.goes_on_alone(2).await;
+    serving.looks().await;
+    let still = serving.world.open().await;
+    assert_eq!((still.len(), &still[0].change), (1, &open[0].change));
+    serving.world.lets_go();
+    serving.world.goes_on_alone(2).await;
+
+    let decisions = serving.world.decisions().await;
+    let asked = &decisions[&id(1)];
+    assert_eq!(decisions.len(), 1);
+    assert!(asked.is_open());
+    let mut text = asked.question.clone();
+    for option in &asked.options {
+        text.push_str(&format!(
+            "\n{}: {} {}",
+            option.id, option.summary, option.cost
+        ));
+    }
+    said.push((
+        "what is asked",
+        steady(format!("{text}\n{}", asked.fallback)),
+    ));
+    // Nothing that serves was touched.
+    let mut now = serving.world.main().await.files;
+    now.remove(&format!("decisions/{}.yaml", id(1)));
+    assert_eq!(now, serves);
+    let view = serving.looks().await;
+    said.push(("the question is open", steady(shown(&view))));
+    serving.world.starts_again();
+    serving.world.says().await;
+    said.push(("the keeper starts again", steady(shown(&serving.view()))));
+    serving.looks().await;
+    serving.world.goes_on_alone(2).await;
+    assert_eq!(serving.world.decisions().await.len(), 1);
+    assert!(serving.world.open().await.is_empty());
+
+    // One hour that is kept takes nothing back, and two do.
+    let half = jiff::SignedDuration::from_mins(30);
+    serving.numbers.says().slow = Some((hour(3), hour(5)));
+    serving.numbers.says().clock = Some(hour(6) + half);
+    let better = serving.looks().await;
+    assert_eq!(better.state, WorkloadState::Unmet);
+    said.push(("one hour is kept again", steady(shown(&better))));
+    assert!(serving.world.open().await.is_empty());
+    serving.numbers.says().clock = Some(hour(7) + half);
+    let view = serving.looks().await;
+    said.push(("two hours are kept again", steady(view.because)));
+    serving.world.goes_on_alone(3).await;
+    let withdrawn = serving.world.decisions().await[&id(1)].withdrawn.clone();
+    said.push(("why it is withdrawn", steady(withdrawn.unwrap().why)));
+    assert_eq!(serving.looks().await.state, WorkloadState::Kept);
+
+    // The next time is another question, and an answer holds.
+    serving.numbers.says().slow = Some((hour(8), hour(20)));
+    serving.numbers.says().clock = Some(hour(10) + half);
+    serving.looks().await;
+    serving.world.goes_on_alone(3).await;
+    serving.world.answers(&id(2), "leave").await;
+    let left = serving.looks().await;
+    let today = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
+    let then = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(30 * 24);
+    let then = then.strftime("%Y-%m-%d").to_string();
+    let left = shown(&left)
+        .replace(&today, "<today>")
+        .replace(&then, "<then>");
+    said.push(("it is left as it is", steady(left)));
+    serving.world.goes_on_alone(3).await;
+    assert_eq!(serving.world.decisions().await.len(), 2);
+    assert!(serving.world.open().await.is_empty());
+
+    let said = said.iter().map(|(of, said)| format!("# {of}\n{said}"));
+    insta::assert_snapshot!(said.collect::<Vec<_>>().join("\n\n"));
+}
+
+/// A server that is away is that, for ops, and never a promise that the team
+/// did not keep: neither while it is away nor by the hours in which it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_is_away_is_no_promise_that_was_missed() {
+    let mut serving = Serving::new().await;
+    let version = serving.numbers.says().version.clone();
+    let mut said = Vec::new();
+    serving.numbers.says().slow = Some((hour(3), hour(8)));
+    serving.world.on.has().replaced = Some(Timestamp::from_jiff(hour(5)));
+    serving.world.on.has().restarted = Some(Timestamp::from_jiff(hour(4)));
+    let back = serving.looks().await;
+    assert_eq!(back.state, WorkloadState::Kept);
+    said.push(("it was away in both hours", shown(&back)));
+    serving.world.on.has().away = Some(Shown::default());
+    serving.world.says().await;
+    let gone = serving.view();
+    assert_eq!(gone.state, WorkloadState::Unmet);
+    said.push(("it is gone", shown(&gone)));
+    let starting = Shown {
+        kserve: Some(Vec::new()),
+        ..Shown::default()
+    };
+    serving.world.on.has().away = Some(starting);
+    serving.world.says().await;
+    said.push(("it starts", shown(&serving.view())));
+    assert!(serving.world.decisions().await.is_empty());
+    assert!(serving.world.open().await.is_empty());
+    let said = said.iter().map(|(of, said)| format!("# {of}\n{said}"));
+    let said = said.collect::<Vec<_>>().join("\n\n");
+    insta::assert_snapshot!(said.replace(&version, "<version>"));
 }

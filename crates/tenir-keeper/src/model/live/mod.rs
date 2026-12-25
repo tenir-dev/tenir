@@ -50,7 +50,7 @@ use hour::Hour;
 pub use prometheus::Prometheus;
 use prometheus::Series;
 pub use verdict::{Against, Between, Gets, Span, Target, Took, Verdict};
-pub use watch::Watch;
+pub use watch::{IN_A_ROW, Looked, Watch};
 
 /// The time that a class is judged over.
 pub const WINDOW: Duration = Duration::from_secs(3_600);
@@ -98,6 +98,16 @@ pub enum Why {
     /// The rest of what the routers count is there and this is not.
     #[error("Prometheus does not keep `{0}`, and without it no class can be judged")]
     NotKept(&'static str),
+}
+
+impl Why {
+    /// Whether Prometheus answers, and has no numbers of this model.
+    fn is_of_the_model(&self) -> bool {
+        matches!(
+            self,
+            Self::NoRouter(_) | Self::RouterFails(_) | Self::NotCounted(_) | Self::NotKept(_)
+        )
+    }
 }
 
 /// Tenir cannot see what the callers get. The last verdict stands.
@@ -211,6 +221,20 @@ impl Asked {
     }
 }
 
+impl Asked {
+    /// The classes with a promise.
+    fn promised(&self) -> impl Iterator<Item = &Name> {
+        let promised = self.classes.iter().filter(|(_, slo, _)| slo.is_some());
+        promised.map(|(name, ..)| name)
+    }
+
+    /// Whether a version of it answered callers before `end`.
+    fn serves_before(&self, end: i64) -> bool {
+        let mut versions = self.versions.iter();
+        versions.any(|v| v.since.as_ref().is_none_or(|since| at(since) < end))
+    }
+}
+
 /// What the callers of one class got.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfClass {
@@ -267,6 +291,16 @@ pub struct Seen {
     /// For the door as a whole. Nothing then either, or when Prometheus does
     /// not keep the number.
     pub door_itself: Option<OfDoor>,
+}
+
+impl Seen {
+    /// Whether the promise of `class` was kept, or nothing when this hour does
+    /// not tell.
+    pub fn says(&self, class: &Name) -> Option<bool> {
+        let mut classes = self.classes.iter();
+        let of = classes.find(|of| of.class == *class)?;
+        of.verdict.as_ref()?.says()
+    }
 }
 
 /// What the callers of a model got, or why Tenir cannot see it.

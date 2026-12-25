@@ -37,8 +37,10 @@
 //! for ops, gives its place to the team's next model.
 
 mod asked;
+mod kept;
 mod numbers;
 mod parts;
+mod promise;
 mod week;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -145,16 +147,28 @@ pub(super) fn just_opened(cluster: &Name, model: &PlacedModel) -> String {
     format!("{}. {A_MOMENT}", opened(cluster, model))
 }
 
-/// What the status says of a model whose callers the door lets in. What its
-/// proof left out stands in the words of its entry.
+/// Where the callers of a model that is open come in: the start of all that the
+/// status says of one.
+fn open_at(cluster: &Name, model: &PlacedModel) -> String {
+    format!(
+        "it serves its callers on {cluster}, at `{}`",
+        address(model)
+    )
+}
+
+/// What the status says of a model whose callers the door lets in, by the record
+/// alone. What its proof left out stands in the words of its entry.
 pub(super) fn serves(record: &Snapshot, cluster: &Name, model: &PlacedModel) -> String {
     let serving = |v: &&ModelVersion| v.phase == ModelPhase::Serving;
-    let proof = model.versions.iter().find(serving);
-    let proof = proof.and_then(|v| asked::proven_by(record, cluster, model, v));
+    let version = model.versions.iter().find(serving);
+    let proof = version.and_then(|v| asked::proven_by(record, cluster, model, v));
     let proof = proof.map_or_else(String::new, |said| format!(". By its proof, {said}"));
+    let question = version.and_then(|v| promise::last(record, cluster, model, v));
+    let question = question.filter(|q| q.asked.is_open());
+    let question = question.map_or_else(String::new, |q| format!(". {}", q.turn(model)));
     format!(
-        "it serves its callers on {cluster}, at `{}`, and Tenir keeps it{proof}",
-        address(model)
+        "{}. Tenir has not looked yet at what they get, and does so by itself{proof}{question}",
+        open_at(cluster, model)
     )
 }
 
@@ -1144,9 +1158,9 @@ where
                 self.placing.is_on_trial(&workload);
                 continue;
             };
-            if !accepted.contains_key(&workload) {
+            let Some(dir) = accepted.get(&workload) else {
                 continue;
-            }
+            };
             if !self.placing.is_let_in(&workload, &version.id) {
                 if lags.is_none() {
                     lags = Some(self.door_lags(from).await);
@@ -1158,7 +1172,7 @@ where
                         opened(&self.cluster, model)
                     } else {
                         // It was open when this keeper began.
-                        let serves = serves(from.record, &self.cluster, model);
+                        let serves = self.keeps(from, model, version, dir, seen).await;
                         format!(
                             "{serves}. A pod of the door in front of models is behind the others"
                         )
@@ -1169,7 +1183,8 @@ where
                 self.placing.door_has_come(&workload);
                 self.placing.lets_in(&workload, &version.id);
             }
-            seen.says(workload, serves(from.record, &self.cluster, model));
+            let says = self.keeps(from, model, version, dir, seen).await;
+            seen.says(workload, says);
         }
     }
 

@@ -1357,13 +1357,23 @@ pub(crate) fn name_models(
         let Some(by_record) = crate::model::place::by_the_record(record, cluster, &w) else {
             continue;
         };
+        let found = said.get(&w).filter(|said| said.by_record == by_record);
         if let Some(dir) = record.workloads.get(&w) {
             let complete = dir.workload.completeness(dir.scenarios.len());
+            let is_asked = record
+                .decisions
+                .values()
+                .any(|d| d.cluster == *cluster && d.about.as_ref() == Some(&w) && d.is_open());
             view.state = if complete == Completeness::Declared {
                 WorkloadState::Proposed
+            } else if !is_asked && found.is_some_and(|said| said.gets.kept) {
+                WorkloadState::Kept
             } else {
                 WorkloadState::Unmet
             };
+        }
+        if let Some(found) = found.filter(|said| !said.gets.card.is_empty()) {
+            view.card.clone_from(&found.gets.card);
         }
         view.because = match said.get(&w) {
             Some(said) if said.by_record == by_record => said.words.clone(),

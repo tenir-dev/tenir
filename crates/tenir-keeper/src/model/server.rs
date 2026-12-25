@@ -569,6 +569,22 @@ impl Of<'_> {
         }
     }
 
+    /// Whether every copy of the server answers by its pods, with what passes it
+    /// its calls and the door: KServe may not have said so yet.
+    pub fn answers(&self) -> bool {
+        let router = router_of(&self.name());
+        let (key, value) = SERVER_POD_LABEL;
+        let ready = |called: &str| {
+            let pods = self.shown.there.pods.iter().filter(|p| is_ready(p));
+            pods.filter(|p| label(p, POD_NAME_LABEL) == Some(called))
+                .filter(|p| called == router || label(p, key) == Some(value))
+                .count()
+        };
+        self.shown.door.is_none()
+            && ready(&self.name()) >= self.version.replicas.max(1) as usize
+            && ready(&router) > 0
+    }
+
     pub fn read(&self) -> At {
         let shown = self.shown;
         if let Some(door) = &shown.door {
@@ -1125,7 +1141,7 @@ impl Of<'_> {
             let there = self.only(routers, &format!("{}-", router_of(&self.name())));
             let why = self.of_tenirs(&there, &self.namespace());
             return format!(
-                "its server is ready, and the router in front of it, which passes it each call, is not{why}"
+                "its server is ready, and the part of it that passes it each call is not{why}"
             );
         }
         let mut conditions = self.shown.kserve.iter().flatten();
@@ -1151,7 +1167,7 @@ impl Of<'_> {
             None => format!(". It takes a moment. {NOBODY}"),
         };
         format!(
-            "its server and its router are ready, and KServe, which runs the server, has not said so yet{ops}{}",
+            "all of its server is ready, and KServe, which runs it, has not said so yet{ops}{}",
             says("KServe", said.unwrap_or_default())
         )
     }

@@ -14,15 +14,10 @@ use std::time::Duration;
 
 use reqwest::{StatusCode, Url};
 use serde::Deserialize;
-use tenir_record::Charter;
 use tenir_record::values::Timestamp;
 
 use super::{Blind, Why};
 use crate::draft::shown;
-
-/// Where Tenir's own Prometheus answers. Its policy lets the keeper's pods in,
-/// by their label, and nobody else.
-const OWN: &str = "http://prometheus.tenir-prometheus.svc:9090";
 
 /// How long one question may take, its answer included.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
@@ -67,12 +62,6 @@ pub struct Prometheus {
 }
 
 impl Prometheus {
-    /// The one that the charter names, or else Tenir's own.
-    pub fn of(charter: &Charter) -> Result<Self, Why> {
-        let named = charter.must_reuse.prometheus.as_ref();
-        Self::at(named.map_or(OWN, |address| address.as_str()))
-    }
-
     /// The one at `address`, without a slash at its end.
     pub fn at(address: &str) -> Result<Self, Why> {
         let no_client = |why: String| Why::NoAnswer {
