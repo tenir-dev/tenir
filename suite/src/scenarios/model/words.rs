@@ -6,7 +6,7 @@
 //!
 //! The words are the product's, as its own tests keep them
 //! (`crates/tenir-keeper/tests/snapshots/place_model__*.snap` and
-//! `model_server__*.snap`), so a sentence that changes there changes here too.
+//! `model_server__*.snap` and `prove_model__*.snap`), so a sentence that changes there changes here too.
 
 use std::time::{Duration, Instant};
 
@@ -31,9 +31,8 @@ pub enum State {
     Gone,
 }
 
-/// The states that a model reaches only by how it does, so that nobody has to
-/// be told of them on every way.
-const BY_HOW_IT_DOES: [State; 3] = [State::Opens, State::Serves, State::Stopped];
+/// The state that no model comes to that goes its whole way.
+const OFF_THE_WAY: State = State::Stopped;
 
 /// The model waits for another change of Tenir's, while what models run on is
 /// put in place or once it is there.
@@ -199,6 +198,18 @@ pub fn is_of(state: State, any: bool, line: &str) -> bool {
         .any(|(_, own, others)| fits(own, line) || (any && others.iter().any(|o| fits(o, line))))
 }
 
+/// What has to be read while the `n`th of `all` parts of a proof runs: the one
+/// that sends the calls of `class` alone, or those of all classes.
+pub fn part_of_the_proof(class: Option<&str>, n: usize, all: usize) -> String {
+    let calls = class.map_or_else(
+        || "the calls of all its classes at the same time".to_owned(),
+        |class| format!("the calls of its class {class} alone"),
+    );
+    format!(
+        "placed on lab: it is being proven, and nobody may call it before that is over. Tenir sends it {calls}, part {n} of {all}. *"
+    )
+}
+
 /// Whether `line` is `words`, with anything at all but nothing where they
 /// have a `*`.
 pub fn fits(words: &str, line: &str) -> bool {
@@ -288,13 +299,13 @@ impl Words {
             .iter()
             .find(|(state, ..)| self.now.is_none_or(|now| *state >= now));
         match (next, known.last()) {
-            // Its proof may stop a server. One that was not proven yet never
-            // came up, and no model that goes its way comes to that.
-            (Some((State::Stopped, ..)), _)
-                if self.now.is_none_or(|now| now < State::BeingProven) =>
-            {
-                self.wrong
-                    .push(format!("its server did not come up: \"{line}\""));
+            (Some((OFF_THE_WAY, ..)), _) => {
+                let why = if self.now.is_none_or(|now| now < State::BeingProven) {
+                    "its server did not come up"
+                } else {
+                    "it was to be opened after its proof, and was stopped"
+                };
+                self.wrong.push(format!("{why}: \"{line}\""));
                 return Some(Told::Wrong);
             }
             (Some((state, own, _)), _) => {
@@ -337,6 +348,11 @@ impl Words {
         self.said.iter().any(|said| *said >= state)
     }
 
+    /// Whether a sentence that is `words` was read, at any time.
+    pub fn was_read(&self, words: &str) -> bool {
+        self.heard.iter().any(|heard| fits(words, &heard.line))
+    }
+
     /// The sentence that was read last.
     pub fn now(&self) -> &str {
         self.heard.last().map_or("nothing yet", |h| &h.line)
@@ -360,7 +376,7 @@ impl Words {
     pub fn wrong(&self) -> Vec<String> {
         let missing = WORDS
             .iter()
-            .filter(|(state, ..)| !self.said.contains(state) && !BY_HOW_IT_DOES.contains(state))
+            .filter(|(state, ..)| !self.said.contains(state) && *state != OFF_THE_WAY)
             .map(|(state, own, _)| format!("nobody was told of {state:?}: \"{own}\""));
         self.wrong.iter().cloned().chain(missing).collect()
     }
@@ -523,9 +539,53 @@ mod tests {
                 assert_eq!(words.hear(&line, false), Some(Told::Wrong), "{line}");
                 let wrong = words.wrong();
                 assert!(wrong[0].contains("did not come up"), "{}", wrong[0]);
-                let mut words = read(&WHOLE_WAY[..17]);
-                assert_eq!(words.hear(&line, false), Some(Told::OfItsState), "{line}");
             }
+        }
+    }
+
+    /// The sentences that the keeper's own tests keep of a proof, one after
+    /// the other as a team reads them.
+    fn kept_of_a_proof(of: &str) -> Vec<String> {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../crates/tenir-keeper/tests/snapshots/prove_model__"
+        );
+        let file = std::fs::read_to_string(format!("{dir}{of}.snap")).expect("the snapshot");
+        let told = |line: &&str| {
+            ["placed on ", "it serves "]
+                .iter()
+                .any(|s| line.starts_with(s))
+        };
+        file.lines().filter(told).map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_proof_is_read_part_by_part_and_then_the_model_serves() {
+        let mut words = read(&WHOLE_WAY[..15]);
+        for line in kept_of_a_proof("a_model_is_proven_and_opened_once") {
+            assert_eq!(words.hear(&line, false), Some(Told::OfItsState), "{line}");
+        }
+        assert!(words.reached(State::Serves) && !words.reached(State::Leaving));
+        let parts = [Some("chat"), Some("batch"), None];
+        for (n, class) in parts.into_iter().enumerate() {
+            assert!(words.was_read(&part_of_the_proof(class, n + 1, 3)), "{n}");
+        }
+        assert!(!words.was_read(&part_of_the_proof(Some("batch"), 1, 3)));
+    }
+
+    #[test]
+    fn a_model_that_is_stopped_after_its_proof_went_wrong() {
+        let lines =
+            kept_of_a_proof("a_model_that_misses_its_promise_is_stopped_and_its_team_asked_once");
+        let [misses, stopped, ..] = &lines[..] else {
+            panic!("{lines:?}");
+        };
+        for line in [misses, stopped] {
+            let mut words = read(&WHOLE_WAY[..17]);
+            assert_eq!(words.hear(line, false), Some(Told::Wrong), "{line}");
+            assert!(!words.reached(State::Opens));
+            let wrong = words.wrong();
+            assert!(wrong[0].contains("was stopped"), "{}", wrong[0]);
         }
     }
 
