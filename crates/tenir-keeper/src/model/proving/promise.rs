@@ -182,7 +182,7 @@ pub(super) fn asks(
         cause,
         about: Some(model.workload()),
         question: format!(
-            "{name} serves its callers, and does not keep what it promises them, in two hours one after the other. {misses}. What should be done about it?"
+            "{name} serves its callers, and has not kept what it promises them for two full hours in a row. {misses}. What should be done about it?"
         ),
         options,
         fallback: format!("{name} serves on as it is."),

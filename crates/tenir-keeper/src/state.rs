@@ -1372,9 +1372,9 @@ pub(crate) fn name_models(
                 WorkloadState::Unmet
             };
         }
-        if let Some(found) = found.filter(|said| !said.gets.card.is_empty()) {
-            view.card.clone_from(&found.gets.card);
-        }
+        // A model has no scenarios and no runs. What it has is what its callers
+        // get.
+        view.card = found.map_or_else(Vec::new, |said| said.gets.card.clone());
         view.because = match said.get(&w) {
             Some(said) if said.by_record == by_record => said.words.clone(),
             Some(_) => crate::model::place::since_then(record, cluster, &w).unwrap_or(by_record),

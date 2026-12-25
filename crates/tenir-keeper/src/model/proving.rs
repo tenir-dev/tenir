@@ -38,6 +38,8 @@
 
 mod asked;
 mod kept;
+#[cfg(test)]
+mod life;
 mod numbers;
 mod parts;
 mod promise;
@@ -104,7 +106,9 @@ impl Does {
             Self::Misses => "it misses what it promises, and ",
             Self::Untold => "it is not proven, and ",
             Self::Never => "it can never be proven, and ",
-            Self::Counts => "what is to be proven has changed, and ",
+            Self::Counts => {
+                "what is to be proven has changed, so it is proven again. Before that, "
+            }
             Self::Renews => {
                 "it is not proven yet. The charter or a release of Tenir gives its server other settings by now, and "
             }
@@ -118,7 +122,7 @@ impl Does {
             Self::Opens => "opens it to its callers",
             Self::Misses | Self::Never => "takes its server down and asks its team",
             Self::Untold => "takes its server down and asks ops",
-            Self::Counts => "writes down what its last proof took, before it proves it again",
+            Self::Counts => "writes down what its last proof took",
             Self::Renews => "writes them first",
         }
     }
@@ -688,7 +692,7 @@ where
                 self.leave_as_it_is(from, model, seen);
                 seen.on_its_way.get_or_insert_with(|| workload.clone());
                 let says = format!(
-                    "placed on {cluster}: {}Tenir stops the part of its last proof that runs, before it proves it again",
+                    "placed on {cluster}: {}Tenir stops the part of its last proof that runs",
                     Does::Counts.before()
                 );
                 seen.says(workload, says);

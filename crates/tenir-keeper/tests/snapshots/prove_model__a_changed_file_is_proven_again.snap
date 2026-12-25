@@ -2,7 +2,7 @@
 source: crates/tenir-keeper/tests/prove_model.rs
 expression: "steady(&said.join(\"\\n\\n\"))"
 ---
-placed on lab: what is to be proven has changed, and Tenir writes down what its last proof took, before it proves it again in #1
+placed on lab: what is to be proven has changed, so it is proven again. Before that, Tenir writes down what its last proof took in #1
 
 prove-growth-answers-6e814d75-1
 The proof of growth/answers@6e814d75 is given up without a verdict: the record says something else by now than what was to be proven

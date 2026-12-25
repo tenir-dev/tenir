@@ -71,6 +71,15 @@ fn named(classes: &[&Name]) -> String {
     }
 }
 
+/// That these classes got what they are promised.
+fn got_it(classes: &[&Name]) -> String {
+    let what = match classes.len() {
+        1 => "it is",
+        _ => "they are",
+    };
+    format!("{} got what {what} promised", named(classes))
+}
+
 /// The class `name` of an hour.
 fn of_class<'a>(hour: &'a Hour, name: &Name) -> Option<&'a OfClass> {
     hour.classes.iter().find(|of| of.class == *name)
@@ -293,7 +302,7 @@ impl<'a> Known<'a> {
             // The server went away in it.
             Some(Verdict::Missed(_)) => {
                 return format!(
-                    "the server of the model went away and came back, and calls of {name} failed or waited meanwhile. That says nothing of its promise. Ops look at why, in the namespace `{}`",
+                    "{name} had calls that failed or waited, since the server of the model went away and came back. That says nothing against its promise. Ops look at why, in the namespace `{}`",
                     models_namespace(&self.model.team)
                 );
             }
@@ -316,20 +325,20 @@ impl<'a> Known<'a> {
                 numbers()
             ),
             Some(Verdict::Past(calls)) => format!(
-                "nothing tells of {name}, since up to {calls} calls were not counted, of all models on {} together",
+                "{name} cannot be judged, since up to {calls} calls were not counted, of all models on {} together",
                 self.cluster
             ),
             Some(Verdict::Unseen(hole)) => format!(
-                "nothing tells of {name}, since Prometheus lacks some of its numbers from {}",
+                "{name} cannot be judged, since Prometheus lacks some of its numbers from {}",
                 self.hours(&hole.from, &hole.to)
             ),
         };
         let last = match class.last {
             Some((_, last)) if last.to.as_jiff() != hour.to.as_jiff() => format!(
-                "The last hour that tells is {}, and it got what it is promised",
+                "It got what it is promised in the last hour that could be judged, {}",
                 self.hour(last)
             ),
-            _ => "No other hour of the last day tells, and its proof stands".to_owned(),
+            _ => "No hour of the last day could be judged, so its proof stands".to_owned(),
         };
         format!("{why}. {last}")
     }
@@ -347,12 +356,7 @@ impl<'a> Known<'a> {
         let mut said = Vec::new();
         if !kept.is_empty() {
             let names: Vec<&Name> = kept.iter().map(|class| class.name).collect();
-            let what = if names.len() == 1 {
-                "it is"
-            } else {
-                "they are"
-            };
-            said.push(format!("{} got what {what} promised", named(&names)));
+            said.push(got_it(&names));
         }
         for class in unsure {
             let of = of_class(hour, class.name);
@@ -368,36 +372,47 @@ impl<'a> Known<'a> {
         if said.is_empty() {
             return String::new();
         }
-        format!(". From {}, {}", self.hour(hour), said.join(". "))
+        let said = said.join(". ");
+        // Said already, with the numbers of a class that misses.
+        let misses = classes.iter().filter(|class| self.misses(class));
+        let mut last = misses.filter_map(|class| Some(class.last?.1));
+        if last.next_back().is_some_and(|last| last == hour) {
+            return format!(". {said}");
+        }
+        format!(". From {}, {said}", self.hour(hour))
     }
 
     /// What was known of the classes that do not miss before Tenir could no
     /// longer see.
     fn until_then(&self, classes: &[Class<'_>]) -> String {
-        let kept = classes.iter().filter_map(|class| {
-            let (_, hour) = class.last.filter(|(kept, _)| *kept)?;
-            Some(format!(
-                "The last that Tenir saw of {} is that it got what it is promised, from {}",
-                class.name,
-                self.hour(hour)
-            ))
-        });
-        let kept: Vec<String> = kept.collect();
-        if kept.is_empty() {
-            return String::new();
+        let mut by_hour: Vec<(&Hour, Vec<&Name>)> = Vec::new();
+        for class in classes {
+            if let Some((true, hour)) = class.last {
+                match by_hour.iter_mut().find(|(of, _)| *of == hour) {
+                    Some((_, names)) => names.push(class.name),
+                    None => by_hour.push((hour, vec![class.name])),
+                }
+            }
         }
-        format!(". {}", kept.join(". "))
+        let said = by_hour.iter().map(|(hour, names)| {
+            format!(
+                ". The last that it saw, from {}, is that {}",
+                self.hour(hour),
+                got_it(names)
+            )
+        });
+        said.collect()
     }
 
     /// Since when Tenir cannot see, why and whose turn it is.
     fn blind(&self, blind: &Blind) -> String {
         let called = version_name(self.model, self.version);
         let (why, turn) = unseen(&blind.why, self.model, &called);
-        let since = blind.since.as_ref();
-        let since = since.map_or_else(String::new, |at| format!(" since {}", self.time(at)));
-        format!(
-            "Tenir cannot see what they get{since}: {why}. {turn}, and Tenir asks again by itself"
-        )
+        let since = blind.since.as_ref().map_or_else(
+            || "Tenir cannot see what they get".to_owned(),
+            |at| format!("Tenir has not seen what they get since {}", self.time(at)),
+        );
+        format!("{since}: {why}. {turn}, and Tenir asks again by itself")
     }
 
     /// What comes next where a promise is not kept.
@@ -412,16 +427,23 @@ impl<'a> Known<'a> {
             {
                 question.answered(model).unwrap_or_default()
             }
-            _ => format!(
-                "Nobody has to do anything yet: Tenir asks {} once two hours of the clock that tell, one after the other, are like that",
-                model.team
-            ),
+            _ => {
+                // While Tenir cannot see, it is the turn of ops.
+                let rests = match &self.looked.now {
+                    Ok(_) => "Nobody has to do anything yet. ",
+                    Err(_) => "",
+                };
+                format!(
+                    "{rests}Tenir asks {} what to do about it once that is so for two full hours in a row",
+                    model.team
+                )
+            }
         }
     }
 
-    /// The line of the status. It has no word on what a change of this tick
-    /// does.
-    pub fn line(&self, asks: bool) -> String {
+    /// The line of the status. With `changes`, a change of this tick says itself
+    /// what comes next.
+    pub fn line(&self, changes: bool) -> String {
         let classes = self.classes();
         let open_at = open_at(self.cluster, self.model);
         let missed: Vec<&Class<'_>> = classes.iter().filter(|c| self.misses(c)).collect();
@@ -460,21 +482,17 @@ impl<'a> Known<'a> {
             if let Some(since) =
                 since.filter(|since| hour.is_none_or(|from| since.as_jiff() < from.as_jiff()))
             {
-                line.push_str(&format!(
-                    ". {} has been so since {}",
-                    class.name,
-                    self.time(&since)
-                ));
+                line.push_str(&format!(". That has been so since {}", self.time(&since)));
             }
         }
         line.push_str(&self.how(&classes));
         if !missed.is_empty() {
-            if !asks {
+            if !changes {
                 line.push_str(&format!(". {}", self.next(&missed)));
             }
-        } else if let Some(question) = self.question.filter(|_| is_asked) {
+        } else if let Some(question) = self.question.filter(|_| is_asked && !changes) {
             line.push_str(&format!(
-                ". {}. Tenir takes that question back once two hours of the clock that tell, one after the other, kept the promise",
+                ". {}. Tenir takes its question back once the promise is kept for two full hours in a row",
                 question.turn(self.model)
             ));
         }
@@ -596,7 +614,7 @@ impl Known<'_> {
             let mut about = classes.iter().filter(|c| question.is_about(c.name));
             if about.all(|class| class.all(true)) {
                 let why = format!(
-                    "Its callers got what they are promised in two hours one after the other: {}.",
+                    "Its callers got what they are promised for two full hours in a row: {}.",
                     classes
                         .iter()
                         .filter(|c| question.is_about(c.name))
@@ -742,7 +760,7 @@ where
             card: known.card(),
         };
         seen.gets.insert(workload.clone(), gets);
-        let line = known.line(matches!(turn, Turn::Asks(..)));
+        let line = known.line(matches!(turn, Turn::Asks(..) | Turn::TakesBack(..)));
         let lead = |step, id, asked, title, body| Leads {
             workload: workload.clone(),
             branch: self.asks_on(model, version, question.as_ref(), step),

@@ -873,8 +873,8 @@ impl World {
         self.keeper = Self::keeper(host.unwrap(), packs, &self.bare, &self.on);
     }
 
-    /// One tick, and what the status says of `growth/<name>` after it.
-    async fn tick(&self, name: &str) -> (Status, String) {
+    /// One tick, and what the status shows of `growth/<name>` after it.
+    async fn view(&self, name: &str) -> (Status, Option<WorkloadView>) {
         let status = self.keeper.tick().await;
         assert!(
             !matches!(status, Status::Invalid { .. } | Status::Failed { .. }),
@@ -883,6 +883,12 @@ impl World {
         let views = self.keeper.last_views().expect("the tick's views");
         let mut views = views.workloads.into_iter();
         let view = views.find(|v| v.workload == format!("growth/{name}"));
+        (status, view)
+    }
+
+    /// The same, and what the status says of it.
+    async fn tick(&self, name: &str) -> (Status, String) {
+        let (status, view) = self.view(name).await;
         (status, view.map_or_else(String::new, |v| v.because))
     }
 
@@ -1696,18 +1702,29 @@ fn hour(n: i64) -> jiff::Timestamp {
 
 /// `said` without what differs from one run to the next, the hours too.
 fn timeless(said: &str) -> String {
-    let mut out = String::new();
-    let mut rest = said;
-    while let Some(at) = rest.find(" UTC") {
-        let (before, after) = rest.split_at(at);
-        out.push_str(before.trim_end_matches(|c: char| c.is_ascii_digit() || c == ':'));
-        out.push_str("<time> UTC");
-        rest = &after[4..];
-        if let Some(day) = rest.strip_prefix(" on ") {
-            rest = &day[10..];
+    let is_time = |at: &str| {
+        let digits = at.bytes().enumerate().all(|(n, c)| match n {
+            2 => c == b':',
+            _ => c.is_ascii_digit(),
+        });
+        at.len() == 5 && digits
+    };
+    let words = said.split(' ').map(|word| {
+        let time = word.trim_start_matches('(');
+        if is_time(time) {
+            word.replace(time, "<time>")
+        } else {
+            word.to_owned()
         }
+    });
+    let said = words.collect::<Vec<_>>().join(" ");
+    let mut parts = said.split(" UTC on ");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        // The day is another than today's near midnight alone.
+        out.push_str(" UTC");
+        out.push_str(&part[10..]);
     }
-    out.push_str(rest);
     out
 }
 
@@ -1747,19 +1764,18 @@ impl Serving {
         self.world.starts_again();
         self.world.on.has().prometheus = Some(self.server.uri());
         for _ in 0..500 {
-            let says = self.world.says().await;
-            if !says.contains("has not looked yet") {
-                return self.view();
+            let view = self.view().await;
+            if !view.because.contains("has not looked yet") {
+                return view;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("the keeper never looked");
     }
 
-    fn view(&self) -> WorkloadView {
-        let views = self.world.keeper.last_views().unwrap().workloads;
-        let mut views = views.into_iter();
-        views.find(|v| v.workload == "growth/answers").unwrap()
+    async fn view(&self) -> WorkloadView {
+        let (_, view) = self.world.view("answers").await;
+        view.expect("the model is there")
     }
 }
 
@@ -1779,8 +1795,7 @@ fn shown(view: &WorkloadView) -> String {
 async fn a_model_is_kept_by_what_its_callers_get() {
     let mut serving = Serving::new().await;
     let mut said = Vec::new();
-    serving.world.says().await;
-    said.push(("not looked yet", shown(&serving.view())));
+    said.push(("not looked yet", shown(&serving.view().await)));
 
     let kept = serving.looks().await;
     assert_eq!(kept.state, WorkloadState::Kept);
@@ -1874,8 +1889,10 @@ async fn a_promise_that_is_not_kept_is_asked_about_once() {
     let view = serving.looks().await;
     said.push(("the question is open", steady(shown(&view))));
     serving.world.starts_again();
-    serving.world.says().await;
-    said.push(("the keeper starts again", steady(shown(&serving.view()))));
+    said.push((
+        "the keeper starts again",
+        steady(shown(&serving.view().await)),
+    ));
     serving.looks().await;
     serving.world.goes_on_alone(2).await;
     assert_eq!(serving.world.decisions().await.len(), 1);
@@ -1933,8 +1950,7 @@ async fn a_server_that_is_away_is_no_promise_that_was_missed() {
     assert_eq!(back.state, WorkloadState::Kept);
     said.push(("it was away in both hours", shown(&back)));
     serving.world.on.has().away = Some(Shown::default());
-    serving.world.says().await;
-    let gone = serving.view();
+    let gone = serving.view().await;
     assert_eq!(gone.state, WorkloadState::Unmet);
     said.push(("it is gone", shown(&gone)));
     let starting = Shown {
@@ -1942,8 +1958,7 @@ async fn a_server_that_is_away_is_no_promise_that_was_missed() {
         ..Shown::default()
     };
     serving.world.on.has().away = Some(starting);
-    serving.world.says().await;
-    said.push(("it starts", shown(&serving.view())));
+    said.push(("it starts", shown(&serving.view().await)));
     assert!(serving.world.decisions().await.is_empty());
     assert!(serving.world.open().await.is_empty());
     let said = said.iter().map(|(of, said)| format!("# {of}\n{said}"));

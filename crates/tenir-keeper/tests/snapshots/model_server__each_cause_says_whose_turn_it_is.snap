@@ -46,10 +46,10 @@ placed on lab: its files are there, and its server is starting. It waits: the se
 
 placed on lab: its files are there, and its server is starting. It waits: the server has read the model, and is about to answer. Nobody has to do anything
 
-placed on lab: its server is ready, and the router in front of it, which passes it each call, is not. It is starting. If that lasts, ops look at the namespace `tenir-models-growth`
+placed on lab: its server is ready, and the part of it that passes it each call is not. It is starting. If that lasts, ops look at the namespace `tenir-models-growth`
 
 placed on lab: its server is ready, and the door in front of all models is not, so nothing can call it yet. It is starting. If that lasts, ops look at the namespace `tenir-models`
 
-placed on lab: its server and its router are ready, and KServe, which runs the server, has not said so yet. It takes a moment. Nobody has to do anything. KServe says: `waiting`
+placed on lab: all of its server is ready, and KServe, which runs it, has not said so yet. It takes a moment. Nobody has to do anything. KServe says: `waiting`
 
-placed on lab: its server and its router are ready, and KServe, which runs the server, has not said so yet after 20 minutes. Ops look at the LLMInferenceService `answers-6e814d75` in the namespace `tenir-models-growth`. KServe says: `waiting`
+placed on lab: all of its server is ready, and KServe, which runs it, has not said so yet after 20 minutes. Ops look at the LLMInferenceService `answers-6e814d75` in the namespace `tenir-models-growth`. KServe says: `waiting`

@@ -358,9 +358,7 @@ impl Step {
             Self::TakesOff => format!("takes it off {cluster}"),
             Self::Proof(does) => does.does().to_owned(),
             Self::AsksTeam => "asks its team what to do about it".to_owned(),
-            Self::TakesBack => {
-                "takes back what it asked the team, since the promise is kept again".to_owned()
-            }
+            Self::TakesBack => "takes its question back".to_owned(),
         }
     }
 
@@ -396,7 +394,7 @@ impl Step {
     }
 
     /// The step in a pull request that a person closed.
-    fn closed(self, cluster: &Name, number: u64) -> String {
+    pub(super) fn closed(self, cluster: &Name, number: u64) -> String {
         let (before, does) = (self.before(cluster), self.does(cluster));
         format!(
             "{before}#{number}, which {does}, was closed without a merge. Tenir goes on once someone opens it again"

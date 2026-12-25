@@ -7,7 +7,8 @@
 //! each name, each label and how fast each count grew, from the pages that a
 //! router, a model server and a door had on a cluster. Here they go on for as
 //! long as a test asks for, under the names of this model. The class whose calls
-//! the router refused there is left out.
+//! the router refused there is left out, with its calls at the door and at the
+//! server.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -73,6 +74,14 @@ impl Says {
         }
         let mut grew = (count(values.last().unwrap()) - count(&values[0])) * 6.0;
         let (name, chat) = (of("__name__"), of("priority") == "100");
+        // The routers counted 240 calls, 40 of them of the class that is left
+        // out. The door had 20 beside them, of one version by its name.
+        grew *= match of("envoy_route") {
+            route if route.contains('@') => 0.0,
+            "" if name.starts_with("envoy_") => 200.0 / 260.0,
+            "" if !name.starts_with("vllm:") => 1.0,
+            _ => 200.0 / 240.0,
+        };
         let in_time = of("le").parse::<f64>().is_ok_and(|le| le <= 1.0);
         if name.contains("ttft") && chat && in_time && during(self.slow, at) {
             grew *= 0.9;
@@ -105,7 +114,7 @@ impl Says {
             let samples = (0..=65).rev().map(|minute| {
                 let at = end - jiff::SignedDuration::from_mins(minute);
                 count += self.grew(series, at);
-                let value = if level { first } else { count.floor() };
+                let value = if level { first } else { (count + 1e-6).floor() };
                 json!([at.as_second(), value.to_string()])
             });
             series["values"] = samples.collect();

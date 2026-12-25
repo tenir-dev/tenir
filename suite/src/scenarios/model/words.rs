@@ -5,8 +5,9 @@
 //! team should read: each state in its own words, in order, none left out.
 //!
 //! The words are the product's, as its own tests keep them
-//! (`crates/tenir-keeper/tests/snapshots/place_model__*.snap` and
-//! `model_server__*.snap` and `prove_model__*.snap`), so a sentence that changes there changes here too.
+//! (`crates/tenir-keeper/tests/snapshots/place_model__*.snap`,
+//! `model_server__*.snap` and `prove_model__*.snap`), so a sentence that changes
+//! there changes here too.
 
 use std::time::{Duration, Instant};
 
@@ -123,8 +124,8 @@ const WORDS: [(State, &str, &[&str]); 13] = [
             // For room in the week's GPU time.
             "placed on lab: its server is ready, and Tenir asks ops for the GPU time to prove it*",
             "placed on lab: its server is ready, and nobody may call it before it is proven. Its proof has waited for *",
-            "placed on lab: what is to be proven has changed, and Tenir writes down what its last proof took, before it proves it again*",
-            "placed on lab: what is to be proven has changed, and Tenir stops the part of its last proof that runs, before it proves it again",
+            "placed on lab: what is to be proven has changed, so it is proven again. Before that, Tenir writes down what its last proof took*",
+            "placed on lab: what is to be proven has changed, so it is proven again. Before that, Tenir stops the part of its last proof that runs",
             "placed on lab: it is not proven yet. The charter or a release of Tenir gives its server other settings by now, and Tenir writes them first*",
             "placed on lab: its server stays as it is, and Tenir writes what changed in its file into the platform*",
         ],
@@ -141,7 +142,12 @@ const WORDS: [(State, &str, &[&str]); 13] = [
     (
         State::Serves,
         "it serves its callers on lab, at `https://door.tenir-models.svc/*/v1`, and Tenir keeps it*",
-        &[],
+        &[
+            // What the record alone tells, before the keeper has looked.
+            "it serves its callers on lab, at `https://door.tenir-models.svc/*/v1`. Tenir has not looked yet at what they get*",
+            "it serves its callers on lab, at `https://door.tenir-models.svc/*/v1`, and * does not get what it is promised*",
+            "it serves its callers on lab, at `https://door.tenir-models.svc/*/v1`. Tenir has not seen what they get since *",
+        ],
     ),
     (
         State::Stopped,
@@ -421,7 +427,7 @@ mod tests {
         "placed on lab: it is being proven, and nobody may call it before that is over. Tenir sends it the calls of its class chat alone, part 1 of 1. From now on it takes 3 hours and 5 minutes at most, when no part has to run again",
         "placed on lab: it keeps what it promises, and Tenir opens it to its callers in #8",
         "it keeps what it promises, and its callers come in on lab, at `https://door.tenir-models.svc/growth/answers/v1`, once the door in front of models knows its address. That takes a moment, and nobody has to do anything",
-        "it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and Tenir keeps it. By its proof, growth/answers@6e814d75 keeps what growth/answers promises to the class chat, alone at its lowest load",
+        "it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and Tenir keeps it. From 13:05 to 14:05 UTC, chat had no calls. No other hour of the last day tells, and its proof stands",
         "no longer accepted: Tenir is taking it off lab in #8",
         "its file is gone from the record",
     ];
@@ -585,12 +591,19 @@ mod tests {
             "/../crates/tenir-keeper/tests/snapshots/prove_model__"
         );
         let file = std::fs::read_to_string(format!("{dir}{of}.snap")).expect("the snapshot");
-        let told = |line: &&str| {
-            ["placed on ", "it serves "]
+        // Where the numbers are kept too, a line starts with the state.
+        let said = |line: &str| {
+            let states = ["Kept: ", "Unmet: "];
+            let line = states
                 .iter()
+                .find_map(|s| line.strip_prefix(s))
+                .unwrap_or(line);
+            let told = ["placed on ", "it serves "];
+            told.iter()
                 .any(|s| line.starts_with(s))
+                .then(|| line.to_owned())
         };
-        file.lines().filter(told).map(str::to_owned).collect()
+        file.lines().filter_map(said).collect()
     }
 
     #[test]
@@ -598,6 +611,11 @@ mod tests {
         let mut words = read(&WHOLE_WAY[..15]);
         for line in kept_of_a_proof("a_model_is_proven_and_opened_once") {
             assert_eq!(words.hear(&line, false), Some(Told::OfItsState), "{line}");
+        }
+        assert!(!words.reached(State::Serves), "nobody has looked yet");
+        for line in kept_of_a_proof("a_model_is_kept_by_what_its_callers_get") {
+            assert!(is_of(State::Serves, true, &line), "{line}");
+            words.hear(&line, false);
         }
         assert!(words.reached(State::Serves) && !words.reached(State::Leaving));
         let parts = [Some("chat"), Some("batch"), None];

@@ -1,0 +1,40 @@
+---
+source: crates/tenir-keeper/tests/prove_model.rs
+expression: "said.collect::<Vec<_>>().join(\"\\n\\n\")"
+---
+# not looked yet
+Unmet: it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. By its proof, growth/answers@768a7493 keeps what growth/answers promises to the class chat, alone at its lowest load and while all classes are sent
+
+# kept
+Kept: it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and Tenir keeps it. From <time> to <time> UTC, chat got what it is promised. batch is promised nothing, and 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each
+  chat: 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
+  batch: 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each; nothing is promised (<time> to <time> UTC)
+  all classes: 72000 calls answered, 0 refused for what the caller sent, 0 failed (<time> to <time> UTC)
+  proof: growth/answers@768a7493 keeps what growth/answers promises to the class chat, alone at its lowest load and while all classes are sent
+
+# callers left
+Kept: it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and Tenir keeps it. From <time> to <time> UTC, chat did well by the answers that ended: 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each. Beside those, 2880 callers left before their answer ended, which counts neither way. It got what it is promised in the last hour that could be judged, <time> to <time> UTC. batch is promised nothing, and 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each
+  chat: 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised; 2880 callers left before their answer ended (<time> to <time> UTC)
+  batch: 95% of its 14400 calls got the first token within 400ms, and the next ones within 40ms each; nothing is promised (<time> to <time> UTC)
+  chat, before: 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
+  all classes: 72000 calls answered, 0 refused for what the caller sent, 0 failed (<time> to <time> UTC)
+  proof: growth/answers@768a7493 keeps what growth/answers promises to the class chat, alone at its lowest load and while all classes are sent
+
+# few calls
+Kept: it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and Tenir keeps it. From <time> to <time> UTC, chat had 28 calls, too few to tell. It got what it is promised in the last hour that could be judged, <time> to <time> UTC. batch is promised nothing, and 95% of its 6 calls got the first token within 400ms, and the next ones within 40ms each
+  chat: 100% of its 28 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
+  batch: 95% of its 6 calls got the first token within 400ms, and the next ones within 40ms each; nothing is promised (<time> to <time> UTC)
+  chat, before: 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
+  all classes: 36 calls answered, 0 refused for what the caller sent, 0 failed (<time> to <time> UTC)
+  proof: growth/answers@768a7493 keeps what growth/answers promises to the class chat, alone at its lowest load and while all classes are sent
+
+# few calls all day
+Kept: it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and Tenir keeps it. From <time> to <time> UTC, chat had 28 calls, too few to tell. No hour of the last day could be judged, so its proof stands. batch is promised nothing, and 95% of its 6 calls got the first token within 400ms, and the next ones within 40ms each
+  chat: 100% of its 28 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (<time> to <time> UTC)
+  batch: 95% of its 6 calls got the first token within 400ms, and the next ones within 40ms each; nothing is promised (<time> to <time> UTC)
+  all classes: 36 calls answered, 0 refused for what the caller sent, 0 failed (<time> to <time> UTC)
+  proof: growth/answers@768a7493 keeps what growth/answers promises to the class chat, alone at its lowest load and while all classes are sent
+
+# Tenir cannot see
+Unmet: it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not seen what they get since <time> UTC: Prometheus at `<there>`, which has the numbers, does not answer: HTTP 503. Ops look at it, and Tenir asks again by itself
+  proof: growth/answers@768a7493 keeps what growth/answers promises to the class chat, alone at its lowest load and while all classes are sent
