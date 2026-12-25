@@ -1674,7 +1674,7 @@ async fn a_model_serves_once_every_pod_of_the_door_knows_it() {
     said.push(world.says().await);
     world.door_lags(false);
     let serves = world.says().await;
-    assert!(serves.starts_with("it serves its callers on lab, at `"));
+    assert!(serves.starts_with("serves its callers on lab at `"));
     world.door_lags(true);
     assert_eq!(world.says().await, serves);
     world.starts_again();
@@ -1682,7 +1682,8 @@ async fn a_model_serves_once_every_pod_of_the_door_knows_it() {
     said.push(world.says().await);
     it_lasts(&mut world, true);
     said.push(world.says().await);
-    assert!(said[4..].iter().all(|says| says.starts_with(&serves)));
+    let still = "serves its callers on lab at `";
+    assert!(said[4..].iter().all(|says| says.starts_with(still)));
     world.door_lags(false);
     assert_eq!(world.says().await, serves);
     insta::assert_snapshot!(said.join("\n\n"));
@@ -1698,6 +1699,11 @@ fn hour(n: i64) -> jiff::Timestamp {
         jiff::Timestamp::from_second(now - now % 3_600).unwrap()
     });
     *last + jiff::SignedDuration::from_hours(n)
+}
+
+/// `13:00`, that long after.
+fn clock(n: i64) -> String {
+    hour(n).strftime("%H:%M").to_string()
 }
 
 /// `said` without what differs from one run to the next, the hours too.
@@ -1773,9 +1779,44 @@ impl Serving {
         panic!("the keeper never looked");
     }
 
+    /// The same keeper asks again some minutes later, and says something else.
+    async fn asks_again(&mut self) -> WorkloadView {
+        let before = self.view().await.because;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(360)).await;
+        tokio::time::resume();
+        for _ in 0..500 {
+            let view = self.view().await;
+            if view.because != before {
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("it says the same: {before}");
+    }
+
     async fn view(&self) -> WorkloadView {
         let (_, view) = self.world.view("answers").await;
         view.expect("the model is there")
+    }
+
+    /// When its proof was over.
+    async fn proven_at(&self) -> jiff::Timestamp {
+        let entries = self.world.main().await.changelog.into_values();
+        let steps = entries.flat_map(|entry| entry.steps);
+        let over = steps.filter_map(|step| {
+            let is_proof = step.checks.iter().any(|check| check.name.contains("chat"));
+            step.finished_at.filter(|_| is_proof)
+        });
+        over.map(|at| at.as_jiff()).max().unwrap()
+    }
+
+    /// Nobody is asked anything, however long it goes on.
+    async fn asks_nobody(&self) {
+        self.world.goes_on_alone(3).await;
+        let decisions = self.world.decisions().await;
+        assert!(decisions.is_empty(), "{decisions:#?}");
+        assert!(self.world.open().await.is_empty());
     }
 }
 
@@ -1802,21 +1843,21 @@ async fn a_model_is_kept_by_what_its_callers_get() {
     said.push(("kept", shown(&kept)));
 
     // The callers of one in twenty calls leave: an ordinary hour of a chat.
-    serving.numbers.says().left = Some((hour(4), hour(6)));
+    serving.numbers.says().left = vec![(hour(4), hour(6))];
     let left = serving.looks().await;
     assert_eq!(left.state, WorkloadState::Kept);
     said.push(("callers left", shown(&left)));
-    serving.numbers.says().left = None;
+    serving.numbers.says().left = Vec::new();
 
-    serving.numbers.says().quiet = Some((hour(4), hour(6)));
+    serving.numbers.says().quiet = vec![(hour(4), hour(6))];
     let quiet = serving.looks().await;
     assert_eq!(quiet.state, WorkloadState::Kept);
     said.push(("few calls", shown(&quiet)));
-    serving.numbers.says().quiet = Some((hour(-30), hour(6)));
+    serving.numbers.says().quiet = vec![(hour(-30), hour(6))];
     let quiet = serving.looks().await;
     assert_eq!(quiet.state, WorkloadState::Kept);
     said.push(("few calls all day", shown(&quiet)));
-    serving.numbers.says().quiet = None;
+    serving.numbers.says().quiet = Vec::new();
 
     // A keeper that starts again and cannot see does not say that it is kept.
     serving.numbers.says().silent = true;
@@ -1845,14 +1886,14 @@ async fn a_promise_that_is_not_kept_is_asked_about_once() {
     let serves = serving.world.main().await.files;
 
     // One hour is not two.
-    serving.numbers.says().slow = Some((hour(4), hour(8)));
+    serving.numbers.says().slow = vec![(hour(4), hour(8))];
     let once = serving.looks().await;
     assert_eq!(once.state, WorkloadState::Unmet);
     said.push(("one hour", steady(shown(&once))));
     serving.world.goes_on_alone(2).await;
     assert!(serving.world.open().await.is_empty());
 
-    serving.numbers.says().slow = Some((hour(3), hour(8)));
+    serving.numbers.says().slow = vec![(hour(3), hour(8))];
     serving.world.hold("decisions/promise-", Gate::Pending);
     let twice = serving.looks().await;
     said.push(("two hours", steady(shown(&twice))));
@@ -1900,7 +1941,7 @@ async fn a_promise_that_is_not_kept_is_asked_about_once() {
 
     // One hour that is kept takes nothing back, and two do.
     let half = jiff::SignedDuration::from_mins(30);
-    serving.numbers.says().slow = Some((hour(3), hour(5)));
+    serving.numbers.says().slow = vec![(hour(3), hour(5))];
     serving.numbers.says().clock = Some(hour(6) + half);
     let better = serving.looks().await;
     assert_eq!(better.state, WorkloadState::Unmet);
@@ -1915,7 +1956,7 @@ async fn a_promise_that_is_not_kept_is_asked_about_once() {
     assert_eq!(serving.looks().await.state, WorkloadState::Kept);
 
     // The next time is another question, and an answer holds.
-    serving.numbers.says().slow = Some((hour(8), hour(20)));
+    serving.numbers.says().slow = vec![(hour(8), hour(20))];
     serving.numbers.says().clock = Some(hour(10) + half);
     serving.looks().await;
     serving.world.goes_on_alone(3).await;
@@ -1932,6 +1973,36 @@ async fn a_promise_that_is_not_kept_is_asked_about_once() {
     assert_eq!(serving.world.decisions().await.len(), 2);
     assert!(serving.world.open().await.is_empty());
 
+    // What is asked about another class later takes no answer from this one.
+    let mut other = serving.world.decisions().await[&id(1)].clone();
+    other.cause = other.cause.replace("/1/", "/3/");
+    other.cause = other.cause.replace("/chat", "/documents");
+    let file = serde_saphyr::to_string(&other).unwrap();
+    let path = format!("decisions/{}.yaml", id(3));
+    let file = Files::from([(path, Some(file.into_bytes()))]);
+    serving.world.commit(&file, "Another class");
+    let left = serving.looks().await;
+    serving.world.goes_on_alone(3).await;
+    assert_eq!(serving.world.decisions().await.len(), 3);
+    assert!(serving.world.open().await.is_empty());
+    assert!(left.because.contains("growth left it so on"), "{left:?}");
+
+    // What was asked says nothing of later hours: neither since when a promise
+    // is missed, nor that it still is once it was kept.
+    serving.numbers.says().slow = vec![(hour(8), hour(12)), (hour(14), hour(20))];
+    serving.numbers.says().clock = Some(hour(15) + half);
+    let again = serving.looks().await;
+    assert_eq!(again.state, WorkloadState::Unmet);
+    let since = format!("since {} UTC", clock(14));
+    assert!(again.because.contains(&since), "{again:?}");
+    serving.numbers.says().slow = vec![(hour(8), hour(12))];
+    serving.numbers.says().quiet = vec![(hour(13), hour(50))];
+    serving.numbers.says().clock = Some(hour(40) + half);
+    let quiet = serving.looks().await;
+    assert_eq!(quiet.state, WorkloadState::Kept, "{quiet:?}");
+    let kept = format!("last judged, {} to {} UTC", clock(12), clock(13));
+    assert!(quiet.because.contains(&kept), "{quiet:?}");
+
     let said = said.iter().map(|(of, said)| format!("# {of}\n{said}"));
     insta::assert_snapshot!(said.collect::<Vec<_>>().join("\n\n"));
 }
@@ -1943,11 +2014,14 @@ async fn a_server_that_is_away_is_no_promise_that_was_missed() {
     let mut serving = Serving::new().await;
     let version = serving.numbers.says().version.clone();
     let mut said = Vec::new();
-    serving.numbers.says().slow = Some((hour(3), hour(8)));
-    serving.world.on.has().replaced = Some(Timestamp::from_jiff(hour(5)));
-    serving.world.on.has().restarted = Some(Timestamp::from_jiff(hour(4)));
+    serving.numbers.says().slow = vec![(hour(3), hour(8))];
+    // The pod that went is gone since, and the keeper never saw it.
+    let half = jiff::SignedDuration::from_mins(30);
+    serving.numbers.says().restarted = vec![hour(3) + half];
+    serving.numbers.says().replaced = Some(hour(4) + half);
     let back = serving.looks().await;
-    assert_eq!(back.state, WorkloadState::Kept);
+    assert_eq!(back.state, WorkloadState::Kept, "{back:?}");
+    serving.asks_nobody().await;
     said.push(("it was away in both hours", shown(&back)));
     serving.world.on.has().away = Some(Shown::default());
     let gone = serving.view().await;
@@ -1964,4 +2038,106 @@ async fn a_server_that_is_away_is_no_promise_that_was_missed() {
     let said = said.iter().map(|(of, said)| format!("# {of}\n{said}"));
     let said = said.collect::<Vec<_>>().join("\n\n");
     insta::assert_snapshot!(said.replace(&version, "<version>"));
+}
+
+/// While Prometheus does not answer, what the last hour said stands, the one
+/// until then too, and with it the state: in a keeper that saw it, without a
+/// start in between.
+#[tokio::test]
+async fn what_the_last_hour_said_stands_while_tenir_cannot_see() {
+    let mut serving = Serving::new().await;
+    let half = jiff::SignedDuration::from_mins(30);
+    let until = |n: i64| {
+        format!(
+            "last judged, {0}:30 to {1}:30 UTC",
+            &clock(n)[..2],
+            &clock(n + 1)[..2]
+        )
+    };
+    assert_eq!(serving.looks().await.state, WorkloadState::Kept);
+    serving.numbers.says().silent = true;
+    let blind = serving.asks_again().await;
+    assert_eq!(blind.state, WorkloadState::Kept, "{blind:?}");
+    assert!(blind.because.contains("Tenir has not seen"), "{blind:?}");
+    assert!(blind.because.contains(&until(4)), "{blind:?}");
+
+    // The last full hour was kept, and the one until now is not.
+    serving.numbers.says().silent = false;
+    serving.numbers.says().slow = vec![(hour(5), hour(9))];
+    serving.numbers.says().clock = Some(hour(5) + half);
+    let slow = serving.asks_again().await;
+    assert_eq!(slow.state, WorkloadState::Unmet, "{slow:?}");
+    serving.numbers.says().silent = true;
+    let blind = serving.asks_again().await;
+    assert_eq!(blind.state, WorkloadState::Unmet, "{blind:?}");
+    let missed = format!("chat missed its promise when {}", until(4));
+    assert!(blind.because.contains(&missed), "{blind:?}");
+}
+
+/// Hours in which the server went away do not hide the one before them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missed_hour_stands_behind_those_that_tell_nothing() {
+    let mut serving = Serving::new().await;
+    serving.numbers.says().slow = vec![(hour(3), hour(8))];
+    let minutes = jiff::SignedDuration::from_mins;
+    serving.numbers.says().restarted = vec![hour(4) + minutes(30), hour(5) + minutes(10)];
+    serving.numbers.says().clock = Some(hour(6) + minutes(5));
+    let view = serving.looks().await;
+    assert_eq!(view.state, WorkloadState::Unmet, "{view:?}");
+    let missed = format!(
+        "missed its promise when last judged, {} to {} UTC",
+        clock(3),
+        clock(4)
+    );
+    assert!(view.because.contains(&missed), "{view:?}");
+    serving.asks_nobody().await;
+}
+
+/// An hour that nobody looked at is neither kept nor the middle of two that
+/// were missed one after the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_hour_that_nobody_looked_at_says_nothing() {
+    let mut serving = Serving::new().await;
+    serving.numbers.says().quiet = vec![(hour(4), hour(8))];
+    serving.numbers.says().fails_for = Some(hour(5));
+    let view = serving.looks().await;
+    assert_eq!(view.state, WorkloadState::Unmet, "{view:?}");
+    assert!(view.because.contains("has not read"), "{view:?}");
+
+    serving.numbers.says().quiet = Vec::new();
+    serving.numbers.says().slow = vec![(hour(-30), hour(8))];
+    serving.numbers.says().fails_for = Some(hour(4));
+    assert_eq!(serving.looks().await.state, WorkloadState::Unmet);
+    serving.asks_nobody().await;
+}
+
+/// The hour in which a model was opened is no full one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_hour_that_began_before_a_model_was_open_does_not_count() {
+    let mut serving = Serving::new().await;
+    let minutes = jiff::SignedDuration::from_mins;
+    serving.numbers.says().slow = vec![(hour(-30), hour(30))];
+    // The first hour that began with it open, a minute after its proof.
+    let open = serving.proven_at().await + minutes(1);
+    let first = (-20..5).map(hour).find(|begins| *begins >= open).unwrap();
+    serving.numbers.says().clock = Some(first + minutes(65));
+    assert_eq!(serving.looks().await.state, WorkloadState::Unmet);
+    serving.asks_nobody().await;
+    serving.numbers.says().clock = Some(first + minutes(125));
+    serving.looks().await;
+    serving.world.goes_on_alone(3).await;
+    assert_eq!(serving.world.decisions().await.len(), 1);
+}
+
+/// The last calls of its proof are none of its callers', though Prometheus reads
+/// them after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_calls_of_a_proof_are_not_its_callers() {
+    let mut serving = Serving::new().await;
+    let over = serving.proven_at().await;
+    let minutes = jiff::SignedDuration::from_mins;
+    serving.numbers.says().quiet = vec![(over + minutes(1), over + minutes(600))];
+    serving.numbers.says().clock = Some(over + minutes(30));
+    let view = serving.looks().await;
+    assert!(view.because.contains("too few to tell"), "{view:?}");
 }

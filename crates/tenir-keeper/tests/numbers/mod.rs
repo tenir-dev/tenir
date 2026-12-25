@@ -23,7 +23,7 @@ const SERVERS: &str = include_str!("../../src/model/live/answers/servers.json");
 /// The priority of the class that is left out.
 const REFUSED: &str = "90";
 
-type Time = Option<(jiff::Timestamp, jiff::Timestamp)>;
+type Time = Vec<(jiff::Timestamp, jiff::Timestamp)>;
 
 /// What it says, and when.
 #[derive(Default)]
@@ -38,8 +38,15 @@ pub struct Says {
     pub quiet: Time,
     /// One in twenty callers of the class chat leaves.
     pub left: Time,
+    /// When the process of the server started again: what it counts begins
+    /// with nothing.
+    pub restarted: Vec<jiff::Timestamp>,
+    /// When another pod took the place of the server's.
+    pub replaced: Option<jiff::Timestamp>,
     /// It answers nobody.
     pub silent: bool,
+    /// It does not answer for the hour that ended then.
+    pub fails_for: Option<jiff::Timestamp>,
 }
 
 #[derive(Clone, Default)]
@@ -58,8 +65,8 @@ impl Numbers {
     }
 }
 
-fn during(time: Time, at: jiff::Timestamp) -> bool {
-    time.is_some_and(|(from, to)| from < at && at <= to)
+fn during(times: &Time, at: jiff::Timestamp) -> bool {
+    times.iter().any(|(from, to)| *from < at && at <= *to)
 }
 
 impl Says {
@@ -83,13 +90,13 @@ impl Says {
             _ => 200.0 / 240.0,
         };
         let in_time = of("le").parse::<f64>().is_ok_and(|le| le <= 1.0);
-        if name.contains("ttft") && chat && in_time && during(self.slow, at) {
+        if name.contains("ttft") && chat && in_time && during(&self.slow, at) {
             grew *= 0.9;
         }
-        if name == "llm_d_epp_request_total" && chat && during(self.left, at) {
+        if name == "llm_d_epp_request_total" && chat && during(&self.left, at) {
             grew *= 1.05;
         }
-        if during(self.quiet, at) {
+        if during(&self.quiet, at) {
             grew *= 0.0005;
         }
         grew
@@ -105,20 +112,43 @@ impl Says {
         let mut answer: Value = serde_json::from_str(&answer).unwrap();
         let all = answer["data"]["result"].as_array_mut().unwrap();
         all.retain(|series| series["metric"]["priority"] != REFUSED);
-        for series in all {
+        let is_server = |series: &Value| series["metric"]["job"] == "tenir-servers";
+        let mut other: Vec<Value> = Vec::new();
+        if self.replaced.is_some() {
+            other.extend(all.iter().filter(|series| is_server(series)).cloned());
+            for series in &mut other {
+                series["metric"]["pod"] = json!("another");
+            }
+        }
+        all.extend(other);
+        for series in all.iter_mut() {
+            let is_other = series["metric"]["pod"] == "another";
+            let is_there = |at: jiff::Timestamp| {
+                let replaced = self.replaced.filter(|_| is_server(series));
+                replaced.is_none_or(|replaced| (at > replaced) == is_other)
+            };
+            let restarted = |at: jiff::Timestamp| {
+                let mut all = self.restarted.iter().filter(|_| is_server(series));
+                all.any(|again| *again <= at && at.duration_since(*again).as_secs() < 60)
+            };
             // One that goes up and down, or says whether a pod was read, stays.
             let mut count = 1_000.0;
             let first: f64 = series["values"][0][1].as_str().unwrap().parse().unwrap();
             let name = series["metric"]["__name__"].as_str().unwrap();
             let level = name == "up" || name.ends_with("_running");
-            let samples = (0..=65).rev().map(|minute| {
+            let samples = (0..=65).rev().filter_map(|minute| {
                 let at = end - jiff::SignedDuration::from_mins(minute);
+                if restarted(at) {
+                    count = 0.0;
+                }
                 count += self.grew(series, at);
                 let value = if level { first } else { (count + 1e-6).floor() };
-                json!([at.as_second(), value.to_string()])
+                is_there(at).then(|| json!([at.as_second(), value.to_string()]))
             });
-            series["values"] = samples.collect();
+            let samples: Vec<Value> = samples.collect();
+            series["values"] = samples.into();
         }
+        all.retain(|series| !series["values"].as_array().unwrap().is_empty());
         answer
     }
 }
@@ -143,6 +173,9 @@ impl Respond for Numbers {
             }));
         }
         let end = Timestamp::parse(&of("time").unwrap()).unwrap().as_jiff();
+        if says.fails_for == Some(end) {
+            return ResponseTemplate::new(503);
+        }
         let answer = if query.contains("ttft") {
             ROUTERS
         } else if query.contains("envoy_http") {

@@ -17,8 +17,8 @@ use tenir_record::values::{Login, Timestamp};
 use tenir_record::{Id, Name, Snapshot};
 
 use super::super::live::{
-    Answered, Between, Blind, Gets, Hole, Looked, OfClass, Pods, Seen as Hour, Span, Target, Took,
-    Verdict, Why,
+    Answered, Between, Blind, Gets, Hole, Looked, OfClass, Pods, Seen as Hour, Span, Stood, Target,
+    Took, Verdict, Why,
 };
 use super::super::place::{Step, by_the_record};
 use super::kept::Known;
@@ -98,6 +98,7 @@ fn hour(from: &str, to: &str, chat: OfClass) -> Hour {
         from: time(from),
         to: time(to),
         hole: None,
+        stood: Stood::Yes,
         classes: vec![
             chat,
             class("documents", 412, well, Some(Verdict::Kept)),
@@ -171,23 +172,20 @@ impl Life {
 }
 
 /// The line of a model that serves, by what was looked at and asked.
-fn line(looked: &Looked, question: Option<(&Id, &Decision)>, changes: bool, away: bool) -> String {
-    shown(looked, question, changes, away).0
+fn line(looked: &Looked, questions: &[(Id, Decision)], changes: bool) -> String {
+    shown(looked, questions, changes, true).0
 }
 
 /// The same, and the numbers behind it.
 fn shown(
     looked: &Looked,
-    question: Option<(&Id, &Decision)>,
+    questions: &[(Id, Decision)],
     changes: bool,
-    away: bool,
+    as_accepted: bool,
 ) -> (String, String) {
     let mut record = record(ModelPhase::Serving);
     let lab = Name::new("lab").unwrap();
-    record.decisions.clear();
-    if let Some((id, asked)) = question {
-        record.decisions.insert(id.clone(), asked.clone());
-    }
+    record.decisions = questions.iter().cloned().collect();
     let model = &record.platforms[&lab].models[0];
     let version = &model.versions[0];
     let known = Known {
@@ -195,10 +193,9 @@ fn shown(
         model,
         version,
         looked,
-        question: promise::last(&record, &lab, model, version),
+        questions: promise::questions(&record, &lab, model, version),
         proof: Some("support/support-assistant@fa78ff25 keeps what support/support-assistant promises to the classes chat and documents, alone at its lowest load".to_owned()),
-        as_accepted: true,
-        away: &|_, _| away,
+        as_accepted,
         now: Timestamp::parse(NOW).unwrap(),
     };
     let state = if known.is_kept() { "kept" } else { "unmet" };
@@ -208,12 +205,18 @@ fn shown(
     (format!("{state}: {}", known.line(changes)), numbers)
 }
 
-fn question(model: &PlacedModel) -> (Id, Decision) {
+fn question(model: &PlacedModel, option: Option<&str>) -> (Id, Decision) {
     let record = Snapshot::default();
     let (lab, chat) = (Name::new("lab").unwrap(), Name::new("chat").unwrap());
     let of = (model, &model.versions[0]);
-    let asked = promise::asks(&record, &lab, of, 1, time("12:00"), &[&chat], "…");
-    asked.unwrap()
+    let (id, mut asked) = promise::asks(&record, &lab, of, 1, &[&chat], "…").unwrap();
+    asked.opened_at = time("14:20");
+    asked.answer = option.map(|option| Answer {
+        option: Name::new(option).unwrap(),
+        by: Login::parse("alice").unwrap(),
+        at: time("14:30"),
+    });
+    (id, asked)
 }
 
 #[test]
@@ -288,16 +291,22 @@ fn the_life_of_a_model() {
 
     life.part("It serves");
     life.says(&by_record(&serving));
-    let looked = |now, hours: &[Hour]| Looked {
-        now: Ok(now),
-        hours: hours.to_vec(),
-        whole: true,
+    // What a keeper holds that looked at all of it.
+    let looked = |now: Hour, hours: &[Hour]| {
+        let classes = now.classes.iter().map(|of| &of.class);
+        let told = classes.filter(|class| now.says(class).is_some());
+        Looked {
+            told: told.map(|class| (class.clone(), now.clone())).collect(),
+            now: Ok(now),
+            hours: hours.to_vec(),
+            whole: true,
+        }
     };
     let before = [kept("13:00", "14:00"), kept("12:00", "13:00")];
-    let says = |now| line(&looked(now, &before), None, false, false);
+    let says = |now| line(&looked(now, &before), &[], false);
     let well = looked(kept("13:50", "14:50"), &before);
-    life.says(&line(&well, None, false, false));
-    life.says(&shown(&well, None, false, false).1);
+    life.says(&line(&well, &[], false));
+    life.says(&shown(&well, &[], false, true).1);
     let hole = Hole {
         of: Pods::Routers,
         from: time("14:10"),
@@ -314,66 +323,72 @@ fn the_life_of_a_model() {
     ] {
         life.says(&says(now(calls, verdict)));
     }
-    life.says(&line(
-        &looked(now(12, Verdict::TooFew), &[]),
-        None,
-        false,
-        false,
-    ));
+    let few = || now(12, Verdict::TooFew);
+    life.says(&line(&looked(few(), &[]), &[], false));
+    let first = Looked {
+        whole: false,
+        ..looked(few(), &[])
+    };
+    life.says(&line(&first, &[], false));
+    life.says(&shown(&well, &[], false, false).0);
 
     life.part("A promise is not kept");
     let slow = [missed("13:00", "14:00"), missed("12:00", "13:00")];
     let once = looked(missed("13:50", "14:50"), &before);
-    life.says(&line(&once, None, false, false));
-    life.says(&shown(&once, None, false, false).1);
-    life.says(&line(&once, None, false, true));
-    let twice = looked(missed("13:50", "14:50"), &slow);
-    let (id, asked) = question(model);
+    life.says(&line(&once, &[], false));
+    life.says(&shown(&once, &[], false, true).1);
+    for stood in [Stood::No, Stood::Unknown] {
+        let went = Hour {
+            stood,
+            ..missed("13:50", "14:50")
+        };
+        life.says(&says(went));
+    }
+    life.says(&line(
+        &looked(few(), &[slow[0].clone(), before[1].clone()]),
+        &[],
+        false,
+    ));
+    let since = [slow[0].clone(), slow[1].clone(), kept("11:00", "12:00")];
+    let twice = looked(missed("13:50", "14:50"), &since);
+    let asked = [question(model, None)];
     for (step, line) in [
-        (Step::AsksTeam, line(&twice, None, true, false)),
-        (
-            Step::TakesBack,
-            line(&well, Some((&id, &asked)), true, false),
-        ),
+        (Step::AsksTeam, line(&twice, &[], true)),
+        (Step::TakesBack, line(&well, &asked, true)),
     ] {
         life.says(&format!("{line}. {}", step.now(&lab, Some("#12"))));
         life.says(&format!("{line}. {}", step.closed(&lab, 12)));
     }
-    life.says(&line(&twice, Some((&id, &asked)), false, false));
-    life.says(&line(
-        &looked(now(12, Verdict::TooFew), &[]),
-        Some((&id, &asked)),
-        false,
-        false,
-    ));
-    life.says(&line(&well, Some((&id, &asked)), false, false));
-    for option in &asked.options {
+    life.says(&line(&twice, &asked, false));
+    life.says(&line(&looked(few(), &[]), &asked, false));
+    life.says(&line(&well, &asked, false));
+    for option in &asked[0].1.options {
         life.says(&format!(
             "{}: {} {}",
             option.id, option.summary, option.cost
         ));
-        let answer = Answer {
-            option: option.id.clone(),
-            by: Login::parse("alice").unwrap(),
-            at: time("14:30"),
-        };
-        let answered = Decision {
-            answer: Some(answer),
-            ..asked.clone()
-        };
-        life.says(&line(&twice, Some((&id, &answered)), false, false));
+        let answered = [question(model, Some(option.id.as_str()))];
+        life.says(&line(&twice, &answered, false));
     }
 
     life.part("Tenir cannot see");
     let address = "http://prometheus.monitoring.svc:9090".to_owned();
     let model_of = "support-assistant-fa78ff25".to_owned();
+    let blind = |why: Why, last: Looked, since| Looked {
+        now: Err(Blind {
+            since: Some(time(since)),
+            why,
+        }),
+        ..last
+    };
+    let nothing = || Why::NoAnswer {
+        address: address.clone(),
+        why: "none came within 10 seconds".into(),
+    };
     for why in [
-        Why::NoAnswer {
-            address: address.clone(),
-            why: "none came within 10 seconds".into(),
-        },
+        nothing(),
         Why::LetsNobodyIn {
-            address,
+            address: address.clone(),
             status: 401,
         },
         Why::Error("too many samples".into()),
@@ -384,22 +399,21 @@ fn the_life_of_a_model() {
         Why::NotCounted(300),
         Why::NotKept("llm_d_epp_request_running"),
     ] {
-        let blind = |hours: &[Hour], since| Looked {
-            now: Err(Blind {
-                since: Some(time(since)),
-                why: why.clone(),
-            }),
-            hours: hours.to_vec(),
-            whole: true,
-        };
-        life.says(&line(&blind(&before, "14:20"), None, false, false));
-        if matches!(why, Why::NoRouter(_)) {
-            life.says(&line(&blind(&before[1..], "13:20"), None, false, false));
-            let one = [slow[0].clone(), before[1].clone()];
-            life.says(&line(&blind(&one, "14:20"), None, false, false));
-            life.says(&line(&blind(&[], "14:20"), None, false, false));
-        }
+        let last = looked(kept("13:20", "14:20"), &before);
+        life.says(&line(&blind(why, last, "14:20"), &[], false));
     }
+    let long = looked(kept("12:20", "13:20"), &before[1..]);
+    life.says(&line(&blind(nothing(), long, "13:20"), &[], false));
+    let last = || looked(missed("13:20", "14:20"), &slow);
+    life.says(&line(&blind(nothing(), last(), "14:20"), &[], false));
+    life.says(&line(&blind(nothing(), last(), "14:20"), &asked, false));
+    let none = Looked {
+        told: Vec::new(),
+        hours: Vec::new(),
+        whole: false,
+        ..last()
+    };
+    life.says(&line(&blind(nothing(), none, "14:20"), &[], false));
 
     life.part("It is retired");
     life.step(Step::TakesOff);
