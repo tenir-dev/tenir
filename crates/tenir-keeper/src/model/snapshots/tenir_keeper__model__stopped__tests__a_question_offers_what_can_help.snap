@@ -1,0 +1,87 @@
+---
+source: crates/tenir-keeper/src/model/stopped.rs
+expression: "said.join(\"\\n\\n\")"
+---
+Architecture: The server of triage does not come up: why. To go on otherwise, change `workloads/support/triage/workload.yaml`: another model in `model.source`. To give the model up, remove `workloads/support/triage/`.
+wait: Start its server once Tenir brings another model server. Nobody can call the model until then, and Tenir does not know when that is. The same model server would end the same way.
+
+GpuMemory: The server of triage does not come up: why. To go on otherwise, change `workloads/support/triage/workload.yaml`: the GPU `nvidia-h100-80gb` instead, in `allocation.gpus`, or another model in `model.source`. To give the model up, remove `workloads/support/triage/`.
+retry: Start its server again with the same settings. It takes 1 `nvidia-l4` again, and most likely ends the same way.
+
+Files: The server of triage does not come up: why. To go on otherwise, change `workloads/support/triage/workload.yaml`: another commit of the model, or another model, in `model.source`. To give the model up, remove `workloads/support/triage/`.
+retry: Start its server again with the same settings. It takes 1 `nvidia-l4` again until it is ready or ends the same way.
+
+Emptied: The server of triage does not come up: why. Ops put them back, and `retry` starts it after that. To go on otherwise, change `workloads/support/triage/workload.yaml`: another commit of the model, or another model, in `model.source`. To give the model up, remove `workloads/support/triage/`.
+retry: Start its server again, once ops have done their part. It takes 1 `nvidia-l4` again, and ends the same way before that.
+
+Memory: The server of triage does not come up: why. To go on otherwise, change `workloads/support/triage/workload.yaml`: the GPU `nvidia-h100-80gb` instead, in `allocation.gpus`, or another model in `model.source`. To give the model up, remove `workloads/support/triage/`. Or ops give it more memory, and `retry` starts it after that.
+retry: Start its server again with the same settings. It takes 1 `nvidia-l4` again, and most likely ends the same way.
+
+Slow: The server of triage does not come up: why. Ops make that faster, and `retry` starts it after that. To go on otherwise, change `workloads/support/triage/workload.yaml`: a smaller model in `model.source`. To give the model up, remove `workloads/support/triage/`.
+retry: Start its server again, once ops have done their part. It takes 1 `nvidia-l4` again, and ends the same way before that.
+
+Driver: The server of triage does not come up: why. Ops look at the driver, and `retry` starts it after that. To go on otherwise, change `workloads/support/triage/workload.yaml`: the GPU `nvidia-h100-80gb` instead, in `allocation.gpus`. To give the model up, remove `workloads/support/triage/`.
+retry: Start its server again, once ops have done their part. It takes 1 `nvidia-l4` again, and ends the same way before that.
+
+PutAway: The server of triage does not come up: why. Ops look at the node, and `retry` starts it after that. To go on otherwise, change `workloads/support/triage/workload.yaml`: the GPU `nvidia-h100-80gb` instead, in `allocation.gpus`. To give the model up, remove `workloads/support/triage/`.
+retry: Start its server again, once ops have done their part. It takes 1 `nvidia-l4` again, and ends the same way before that.
+
+Fetch(Access): The server of triage does not come up: why. Ops put the token there, and `retry` starts it after that. To go on otherwise, change `workloads/support/triage/workload.yaml`: another model in `model.source`. To give the model up, remove `workloads/support/triage/`.
+retry: Start its server again, once ops have done their part. It takes 1 `nvidia-l4` again, and ends the same way before that.
+
+Fetch(Memory): The server of triage does not come up: why. Ops give it more memory, and `retry` starts it after that. To go on otherwise, change `workloads/support/triage/workload.yaml`: the GPU `nvidia-h100-80gb` instead, in `allocation.gpus`, or another model in `model.source`. To give the model up, remove `workloads/support/triage/`.
+retry: Start its server again, once ops have done their part. It takes 1 `nvidia-l4` again, and ends the same way before that.
+
+Fetch(Revision): The server of triage does not come up: why. To go on otherwise, change `workloads/support/triage/workload.yaml`: another commit of the model, or another model, in `model.source`. To give the model up, remove `workloads/support/triage/`.
+retry: Start its server again, once Hugging Face has the model again. It takes 1 `nvidia-l4` again, and ends the same way before that.
+
+Fetch(Passes): The server of triage does not come up: why. To go on otherwise, change `workloads/support/triage/workload.yaml`: another model in `model.source`. To give the model up, remove `workloads/support/triage/`.
+retry: Start its server again, once Hugging Face can be reached. It takes 1 `nvidia-l4` again. If that fails for another hour, support is asked again.
+
+Unknown: The server of triage does not come up: why. To go on otherwise, change `workloads/support/triage/workload.yaml`: the GPU `nvidia-h100-80gb` instead, in `allocation.gpus`, or another model in `model.source`. To give the model up, remove `workloads/support/triage/`.
+retry: Start its server again with the same settings. It takes 1 `nvidia-l4` again until it is ready or ends the same way.
+
+GpuMemory: The server of triage does not come up: why. To go on otherwise, change `workloads/support/triage/workload.yaml`: a shorter prompt or answer in `traffic`, of 2048 tokens at most together, the GPU `nvidia-h100-80gb` instead, in `allocation.gpus`, or another model in `model.source`. To give the model up, remove `workloads/support/triage/`.
+retry: Start its server again with the same settings. It takes 1 `nvidia-l4` again, and most likely ends the same way.
+
+Architecture: The server of support-assistant does not come up: why. To go on otherwise, change `workloads/support/support-assistant/workload.yaml`: another model in `model.source`. To give the model up, remove `workloads/support/support-assistant/`.
+wait: Start its server once Tenir brings another model server. Nobody can call the model until then, and Tenir does not know when that is. The same model server would end the same way.
+
+GpuMemory: The server of support-assistant does not come up: why. To go on otherwise, change `workloads/support/support-assistant/workload.yaml`: another model in `model.source`. To give the model up, remove `workloads/support/support-assistant/`.
+retry: Start its server again with the same settings. It takes 1 `nvidia-h100-80gb` again, and most likely ends the same way.
+
+Files: The server of support-assistant does not come up: why. To go on otherwise, change `workloads/support/support-assistant/workload.yaml`: another commit of the model, or another model, in `model.source`. To give the model up, remove `workloads/support/support-assistant/`.
+retry: Start its server again with the same settings. It takes 1 `nvidia-h100-80gb` again until it is ready or ends the same way.
+
+Emptied: The server of support-assistant does not come up: why. Ops put them back, and `retry` starts it after that. To go on otherwise, change `workloads/support/support-assistant/workload.yaml`: another commit of the model, or another model, in `model.source`. To give the model up, remove `workloads/support/support-assistant/`.
+retry: Start its server again, once ops have done their part. It takes 1 `nvidia-h100-80gb` again, and ends the same way before that.
+
+Memory: The server of support-assistant does not come up: why. To go on otherwise, change `workloads/support/support-assistant/workload.yaml`: another model in `model.source`. To give the model up, remove `workloads/support/support-assistant/`. Or ops give it more memory, and `retry` starts it after that.
+retry: Start its server again with the same settings. It takes 1 `nvidia-h100-80gb` again, and most likely ends the same way.
+
+Slow: The server of support-assistant does not come up: why. Ops make that faster, and `retry` starts it after that. To go on otherwise, change `workloads/support/support-assistant/workload.yaml`: a smaller model in `model.source`. To give the model up, remove `workloads/support/support-assistant/`.
+retry: Start its server again, once ops have done their part. It takes 1 `nvidia-h100-80gb` again, and ends the same way before that.
+
+Driver: The server of support-assistant does not come up: why. Ops look at the driver, and `retry` starts it after that. To give the model up, remove `workloads/support/support-assistant/`.
+retry: Start its server again, once ops have done their part. It takes 1 `nvidia-h100-80gb` again, and ends the same way before that.
+
+PutAway: The server of support-assistant does not come up: why. Ops look at the node, and `retry` starts it after that. To give the model up, remove `workloads/support/support-assistant/`.
+retry: Start its server again, once ops have done their part. It takes 1 `nvidia-h100-80gb` again, and ends the same way before that.
+
+Fetch(Access): The server of support-assistant does not come up: why. Ops put the token there, and `retry` starts it after that. To go on otherwise, change `workloads/support/support-assistant/workload.yaml`: another model in `model.source`. To give the model up, remove `workloads/support/support-assistant/`.
+retry: Start its server again, once ops have done their part. It takes 1 `nvidia-h100-80gb` again, and ends the same way before that.
+
+Fetch(Memory): The server of support-assistant does not come up: why. Ops give it more memory, and `retry` starts it after that. To go on otherwise, change `workloads/support/support-assistant/workload.yaml`: another model in `model.source`. To give the model up, remove `workloads/support/support-assistant/`.
+retry: Start its server again, once ops have done their part. It takes 1 `nvidia-h100-80gb` again, and ends the same way before that.
+
+Fetch(Revision): The server of support-assistant does not come up: why. To go on otherwise, change `workloads/support/support-assistant/workload.yaml`: another commit of the model, or another model, in `model.source`. To give the model up, remove `workloads/support/support-assistant/`.
+retry: Start its server again, once Hugging Face has the model again. It takes 1 `nvidia-h100-80gb` again, and ends the same way before that.
+
+Fetch(Passes): The server of support-assistant does not come up: why. To go on otherwise, change `workloads/support/support-assistant/workload.yaml`: another model in `model.source`. To give the model up, remove `workloads/support/support-assistant/`.
+retry: Start its server again, once Hugging Face can be reached. It takes 1 `nvidia-h100-80gb` again. If that fails for another hour, support is asked again.
+
+Unknown: The server of support-assistant does not come up: why. To go on otherwise, change `workloads/support/support-assistant/workload.yaml`: another model in `model.source`. To give the model up, remove `workloads/support/support-assistant/`.
+retry: Start its server again with the same settings. It takes 1 `nvidia-h100-80gb` again until it is ready or ends the same way.
+
+GpuMemory: The server of support-assistant does not come up: why. To go on otherwise, change `workloads/support/support-assistant/workload.yaml`: a shorter prompt or answer in `traffic`, of 2048 tokens at most together, or another model in `model.source`. To give the model up, remove `workloads/support/support-assistant/`.
+retry: Start its server again with the same settings. It takes 1 `nvidia-h100-80gb` again, and most likely ends the same way.

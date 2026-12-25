@@ -50,6 +50,7 @@ use super::on_cluster::{Fetches, OnCluster};
 use super::place::Said;
 use super::reading::{FRESH_FOR, Read, Reading};
 use super::reads::{Reads, Wanted};
+use super::server::{self, Before, Last};
 use crate::checks::platform::{PullWait, judge, kubelet_cause};
 use crate::checks::waits::{self, Cause, Seen, quote};
 use crate::execute::Checker;
@@ -83,6 +84,20 @@ struct Memory {
     /// seen, by pod. The cluster has none of this once such a pod is deleted
     /// by force, so a keeper that starts again does not know it.
     nodes: BTreeMap<String, String>,
+    /// How its server ended while it started.
+    ends: Ends,
+}
+
+/// What the keeper saw of a server's ends, of which the cluster keeps the last
+/// alone.
+#[derive(Default)]
+struct Ends {
+    /// The pod and the container that they are of.
+    of: Option<(String, String)>,
+    /// What each was, by its number.
+    kinds: BTreeMap<u32, server::Kind>,
+    /// Since when the fetch in the server's pod fails.
+    fetch_fails_since: Option<jiff::Timestamp>,
 }
 
 /// How long a fetch may take to start its container before it gives its place
@@ -274,7 +289,7 @@ fn has_no_claim(there: &Seen, claim: &str) -> bool {
 }
 
 /// The Secret, or the key of it, that `message` says is missing.
-fn lacks_a_key(
+pub(super) fn lacks_a_key(
     message: &str,
     secret: &str,
     namespace: &str,
@@ -361,6 +376,32 @@ impl Placing {
     pub(super) fn has_come(&self, workload: &WorkloadRef) {
         if let Some(memory) = self.memory().get_mut(workload) {
             memory.misses = None;
+        }
+    }
+
+    /// What was seen of the server of `workload` before its `last` end, which is
+    /// remembered too. Without one, what was seen is over.
+    pub(super) fn before(&self, workload: &WorkloadRef, last: Option<&Last>) -> Before {
+        let mut memory = self.memory();
+        let ends = &mut memory.entry(workload.clone()).or_default().ends;
+        let Some(last) = last else {
+            *ends = Ends::default();
+            return Before::default();
+        };
+        let of = (last.pod.clone(), last.container.clone());
+        if ends.of.as_ref() != Some(&of) {
+            ends.kinds.clear();
+            ends.of = Some(of);
+        }
+        ends.kinds.insert(last.times, last.kind);
+        ends.fetch_fails_since = last.fetch.map(|(since, got_on)| {
+            let before = ends.fetch_fails_since.filter(|_| !got_on);
+            before.map_or(since, |before| before.min(since))
+        });
+        let others = ends.kinds.values().filter(|kind| **kind != last.kind);
+        Before {
+            others: u32::try_from(others.count()).unwrap_or(0),
+            fetch_fails_since: ends.fetch_fails_since,
         }
     }
 

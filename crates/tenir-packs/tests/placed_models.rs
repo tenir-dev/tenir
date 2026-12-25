@@ -553,6 +553,27 @@ fn the_wait_for_a_checkpoint_ends() {
     assert!(run().wait().unwrap().success());
 }
 
+/// The keeper reads the logs of a team's models wherever their files come
+/// from, since it says why a server did not come up, and does nothing else by
+/// that right.
+#[test]
+fn the_keeper_may_read_why_a_server_did_not_come_up() {
+    for class in [true, false] {
+        let tree = rendered(|_, charter| {
+            if !class {
+                charter.checkpoints.as_mut().unwrap().storage_class = None;
+            }
+        });
+        let role = object(&tree, "Role", "tenir-keeper-logs");
+        let logs = json!([{ "apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"] }]);
+        assert_eq!(role["rules"], logs);
+        let binding = object(&tree, "RoleBinding", "tenir-keeper-logs");
+        assert_eq!(binding["roleRef"]["name"], "tenir-keeper-logs");
+        let keeper = json!([{ "kind": "ServiceAccount", "name": "tenir-keeper", "namespace": "tenir-system" }]);
+        assert_eq!(binding["subjects"], keeper);
+    }
+}
+
 /// Without one, KServe fetches the files into each pod, and only those that
 /// are data.
 #[test]

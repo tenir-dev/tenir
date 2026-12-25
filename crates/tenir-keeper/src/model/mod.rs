@@ -16,8 +16,11 @@
 //!
 //! Once it is accepted, [`place`] puts it on the platform and [`fetching`]
 //! runs the Job that brings its files into a volume, by the command
-//! [`fetch`]. [`on_cluster`] is what both see of the cluster. [`proof`] is
-//! what says whether a version keeps the model's promises.
+//! [`fetch`]. [`on_cluster`] is what both see of the cluster. While its server
+//! is not ready, `server` says what that waits for, in the words of
+//! `last_words` once it ended, and `stopped` takes one down that does not
+//! come up and asks its team. [`proof`] is what says
+//! whether a version keeps the model's promises.
 
 pub mod blanks;
 mod cache;
@@ -32,14 +35,17 @@ pub mod hub;
 mod in_memory;
 pub mod inspect;
 mod known;
+mod last_words;
 pub mod on_cluster;
 pub mod place;
 pub mod proof;
 mod reading;
 pub mod reads;
 pub mod refusal;
+mod server;
 pub mod size;
 pub mod source;
+mod stopped;
 #[cfg(test)]
 mod tests;
 mod tokenizer;

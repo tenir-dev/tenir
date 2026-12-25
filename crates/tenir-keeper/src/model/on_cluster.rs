@@ -11,12 +11,14 @@ use std::pin::Pin;
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{Event, Node, PersistentVolumeClaim, Pod};
 use kube::api::{ApiResource, GroupVersionKind, ListParams, LogParams};
+use serde_json::Value;
 use tenir_cluster::{Reader, Writer};
 use tenir_packs::render::model::SERVER_POD_LABEL;
-use tenir_packs::render::model_door::{models_namespace, router_of};
+use tenir_packs::render::model_door::{self, models_namespace, router_of};
 use tenir_packs::render::model_fetch::FETCH_JOB_LABEL;
 use tenir_record::Name;
 
+use super::server::{ended, is_ready, unplaced};
 use crate::checks::waits::Seen;
 
 pub type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
@@ -30,14 +32,42 @@ pub struct Fetches {
 }
 
 /// What the cluster says of the server of one version.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Server {
     /// Every copy that the entry asks for answers, and so does the router.
     Ready,
-    /// Not yet, and what it waits for, where that is known.
-    Starting(Option<String>),
+    /// Not yet, and what there is of it, which tells what it waits for.
+    Starting(Box<Shown>),
     /// The cluster does not let the keeper look, and what it says of that.
     Refused(String),
+}
+
+/// What there is of a server that is not ready.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Shown {
+    /// The conditions of its `LLMInferenceService`, as KServe writes them, or
+    /// nothing while that object is not there.
+    pub kserve: Option<Vec<Value>>,
+    /// The pods of its server and of its router, and what their namespace says
+    /// of them.
+    pub there: Seen,
+    /// The pods of the door in front of all models, read only once the server
+    /// and its router are ready.
+    pub door: Option<Vec<Pod>>,
+    /// The cluster's nodes, read only while a pod of the server has none.
+    pub nodes: Option<Vec<Node>>,
+    /// The end of the log of the container that ended, where one did.
+    pub log: Option<String>,
+    /// The events or the log could not be read now, so it may look better than
+    /// it is.
+    pub unread: bool,
+}
+
+impl Shown {
+    /// Whether nothing of the server and of its router is on the cluster.
+    pub fn is_gone(&self) -> bool {
+        self.kserve.is_none() && self.there.pods.is_empty() && self.door.is_none()
+    }
 }
 
 /// The cluster, as far as models need it.
@@ -68,8 +98,13 @@ pub struct Cluster {
 /// seconds, and why it failed at the end.
 const LINES: i64 = 20;
 
+/// How much of the log of a server that ended is read. The reason comes before
+/// the tracebacks of two processes, which take up to two hundred lines, and may
+/// come before what the server says as it stops.
+const LAST_LINES: i64 = 400;
+
 /// The label with the name of the version, or of its router, on their pods.
-const POD_NAME_LABEL: &str = "app.kubernetes.io/name";
+pub(super) const POD_NAME_LABEL: &str = "app.kubernetes.io/name";
 
 /// Whether a pod runs now. One that has ended says nothing of the next.
 fn runs(pod: &Pod) -> bool {
@@ -77,17 +112,7 @@ fn runs(pod: &Pod) -> bool {
     phase == Some("Running")
 }
 
-/// Whether a pod answers, and is not on its way out.
-fn is_ready(pod: &Pod) -> bool {
-    let conditions = pod
-        .status
-        .iter()
-        .flat_map(|s| s.conditions.iter().flatten());
-    let mut ready = conditions.filter(|c| c.type_ == "Ready" && c.status == "True");
-    pod.metadata.deletion_timestamp.is_none() && ready.next().is_some()
-}
-
-fn label<'a>(pod: &'a Pod, key: &str) -> Option<&'a str> {
+pub(super) fn label<'a>(pod: &'a Pod, key: &str) -> Option<&'a str> {
     let labels = pod.metadata.labels.as_ref()?;
     labels.get(key).map(String::as_str)
 }
@@ -176,16 +201,10 @@ impl OnCluster for Cluster {
                 Err(why) if why.refused() => return Ok(Server::Refused(why.to_string())),
                 Err(why) => return Err(why.to_string()),
             };
-            let kserve_says_so = found.is_some_and(|server| {
+            let kserve = found.map(|server| {
                 let conditions = server.data["status"]["conditions"].as_array().cloned();
-                conditions
-                    .iter()
-                    .flatten()
-                    .any(|c| c["type"] == "Ready" && c["status"] == "True")
+                conditions.unwrap_or_default()
             });
-            if !kserve_says_so {
-                return Ok(Server::Starting(None));
-            }
             let router = router_of(name);
             let both = format!("{POD_NAME_LABEL} in ({name},{router})");
             let both = ListParams::default().labels(&both);
@@ -200,13 +219,67 @@ impl OnCluster for Cluster {
                     .filter(|p| also.is_none_or(|(key, value)| label(p, key) == Some(value)))
                     .count()
             };
-            let ready = answer(name, Some(SERVER_POD_LABEL)) >= copies.max(1) as usize
+            let kserve_says_so = kserve.iter().flatten();
+            let kserve_says_so = kserve_says_so
+                .filter(|c| c["type"] == "Ready" && c["status"] == "True")
+                .count()
+                > 0;
+            let ready = kserve_says_so
+                && answer(name, Some(SERVER_POD_LABEL)) >= copies.max(1) as usize
                 && answer(&router, None) > 0;
-            Ok(if ready {
-                Server::Ready
+            let mut shown = Shown {
+                kserve,
+                there: Seen {
+                    pods,
+                    ..Seen::default()
+                },
+                ..Shown::default()
+            };
+            let namespace = if ready {
+                model_door::NAMESPACE
             } else {
-                Server::Starting(None)
-            })
+                &namespace
+            };
+            if ready {
+                let door = format!("{POD_NAME_LABEL}={}", model_door::SERVICE);
+                let door = ListParams::default().labels(&door);
+                // Nothing can call it before the door is there too. Without an
+                // answer, what is known of the server itself stands.
+                match self.reader.list_in::<Pod>(namespace, &door).await {
+                    Ok(door) if !door.items.iter().any(is_ready) => shown.door = Some(door.items),
+                    _ => return Ok(Server::Ready),
+                }
+            }
+            // What follows only says why, and that is worth saying without all
+            // of it.
+            let all = ListParams::default();
+            let events = self.reader.list_in::<Event>(namespace, &all).await;
+            shown.unread = events.is_err();
+            shown.there.events = events.map(|l| l.items).unwrap_or_default();
+            if ready {
+                return Ok(Server::Starting(Box::new(shown)));
+            }
+            let claims = self
+                .reader
+                .list_in::<PersistentVolumeClaim>(namespace, &all)
+                .await;
+            shown.there.claims = claims.map(|l| l.items).unwrap_or_default();
+            if shown.there.pods.iter().any(unplaced) {
+                let nodes = self.reader.list::<Node>(&all).await;
+                shown.nodes = nodes.ok().map(|l| l.items);
+            }
+            if let Some(ended) = ended(&shown.there.pods, name) {
+                let last = LogParams {
+                    container: Some(ended.container),
+                    previous: ended.runs_again,
+                    tail_lines: Some(LAST_LINES),
+                    ..LogParams::default()
+                };
+                let log = self.reader.logs(namespace, &ended.pod, &last).await;
+                shown.unread |= log.is_err();
+                shown.log = log.ok();
+            }
+            Ok(Server::Starting(Box::new(shown)))
         })
     }
 }

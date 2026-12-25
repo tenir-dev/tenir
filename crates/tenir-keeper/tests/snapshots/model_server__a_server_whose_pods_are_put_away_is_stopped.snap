@@ -1,0 +1,15 @@
+---
+source: crates/tenir-keeper/tests/model_server.rs
+expression: "said.join(\"\\n\\n\")"
+---
+The server of answers does not come up: 3 copies of it did not last, one after the other, the last because the node `gpu-1` ran low on disk and put it out. The cluster says: `The node was low on resource: ephemeral-storage. Threshold quantity: 10Gi, available: 8Gi. Container storage-initializer was using 131Gi, request is 0, has larger consumption of ephemeral-storage`. Ops look at what fills the node `gpu-1`, and `retry` starts it after that. To give the model up, remove `workloads/growth/answers/`.
+retry: Start its server again, once ops have done their part. It takes 1 `nvidia-h100-80gb` again, and ends the same way before that.
+leave: Leave its server stopped. Nobody can call the model. Its file stays accepted, and what was fetched of it stays.
+
+The server of answers does not come up: 3 copies of it did not last, one after the other, the last because the node `gpu-1` ran low on disk and put it out. The cluster says: `The node was low on resource: ephemeral-storage. Threshold quantity: 10Gi, available: 8Gi. Container storage-initializer was using 131Gi, request is 0, has larger consumption of ephemeral-storage`. Ops look at what fills the node `gpu-1`, and `retry` starts it after that. To give the model up, remove `workloads/growth/answers/`.
+retry: Start its server again, once ops have done their part. It takes 1 `nvidia-h100-80gb` again, and ends the same way before that.
+leave: Leave its server stopped. Nobody can call the model. Its file stays accepted, and what was fetched of it stays.
+
+The server of answers does not come up: 3 copies of it did not last, one after the other, the last because the node `gpu-1` had no GPU to give it, though the cluster had counted on one. The cluster says: `Pod was rejected: Allocate failed due to requested number of devices unavailable for nvidia.com/gpu. Requested: 1, Available: 0, which is unexpected`. Ops look at the plugin that shows GPUs to Kubernetes on the node `gpu-1`, and `retry` starts it after that. To give the model up, remove `workloads/growth/answers/`.
+retry: Start its server again, once ops have done their part. It takes 1 `nvidia-h100-80gb` again, and ends the same way before that.
+leave: Leave its server stopped. Nobody can call the model. Its file stays accepted, and what was fetched of it stays.
