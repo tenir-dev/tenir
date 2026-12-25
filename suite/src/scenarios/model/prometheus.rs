@@ -4,12 +4,14 @@
 //! Whether Prometheus reads what serves a model, and holds the numbers that
 //! Tenir judges the model by.
 
+use std::sync::{Mutex, PoisonError};
+
 use anyhow::ensure;
 use serde_json::Value;
 
 use super::watch::Trace;
 use super::{Served, glance, minutes};
-use crate::cluster::{Cluster, wait_until};
+use crate::cluster::{Cluster, PortForward, wait_until};
 
 /// Where Prometheus answers.
 const NAMESPACE: &str = "tenir-prometheus";
@@ -26,6 +28,47 @@ const OF_ROUTERS: [&str; 2] = [
 /// the version that answered.
 const OF_SERVERS: &str = "vllm:request_generation_tokens_count";
 const OF_DOOR: &str = "envoy_cluster_upstream_rq_xx";
+
+/// The way to Prometheus for a keeper that runs outside the cluster: a
+/// port-forward, begun with the first question and kept for the next ones.
+pub struct FromOutside {
+    cluster: Cluster,
+    forward: Mutex<Option<PortForward>>,
+}
+
+impl FromOutside {
+    pub fn to(cluster: &Cluster) -> Self {
+        Self {
+            cluster: Cluster {
+                work: cluster.work.clone(),
+                kubeconfig: cluster.kubeconfig.clone(),
+                context: cluster.context.clone(),
+            },
+            forward: Mutex::default(),
+        }
+    }
+
+    /// Where the Prometheus answers here that the keeper asks at `address`,
+    /// which has to be the address of Tenir's own in the cluster.
+    pub fn address(&self, address: &str) -> anyhow::Result<String> {
+        ensure!(
+            address == in_the_cluster(),
+            "the keeper asks Prometheus at {address}, and it answers at {}",
+            in_the_cluster()
+        );
+        let mut forward = self.forward.lock().unwrap_or_else(PoisonError::into_inner);
+        if forward.is_none() {
+            *forward = Some(self.cluster.port_forward(NAMESPACE, SERVICE, PORT)?);
+        }
+        let port = forward.as_ref().map_or(0, |forward| forward.port);
+        Ok(format!("http://127.0.0.1:{port}"))
+    }
+}
+
+fn in_the_cluster() -> String {
+    let service = SERVICE.trim_start_matches("svc/");
+    format!("http://{service}.{NAMESPACE}.svc:{PORT}")
+}
 
 /// Targets that the record says are there: the job, the version unless the
 /// job is the door's, and how many.
