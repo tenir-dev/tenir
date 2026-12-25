@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use tenir_githost::drafted::{MODEL, UNTYPED};
 use tenir_packs::needs::{MODEL_DOOR, PROMETHEUS};
 use tenir_packs::render::model_door::AUDIENCE as DOOR;
+use tenir_packs::render::model_proof::load::Unsendable;
 use tenir_record::Name;
 use tenir_record::agent::Caller;
 use tenir_record::charter::{Authority, AuthorityClass, Charter};
@@ -290,6 +291,15 @@ impl Cannot {
                 "the charter of {cluster} lets no model run: ask ops to add `{{ type: model, sandbox: none }}` under `mayRun` in `charter/{cluster}.yaml`"
             ),
             Cure::Elsewhere,
+        )
+    }
+
+    /// No proof can send the calls that the file describes, so nobody could
+    /// ever call the model.
+    pub fn never_proven(why: &Unsendable) -> Self {
+        Self::new(
+            format!("it could never be proven, since {why}"),
+            Cure::TheFile,
         )
     }
 

@@ -1639,7 +1639,7 @@ async fn a_model_that_serves_is_never_stopped() {
         .shows("answers", ended(5, "Error", &log(UNKNOWN_ARCHITECTURE)));
     let says = world.says().await;
     world.goes_on(2).await;
-    assert_eq!(says, "it serves its callers on lab");
+    assert!(says.starts_with("it serves its callers on lab"), "{says}");
     assert!(world.titles().await.is_empty());
     // Nor can the record say so.
     serves.stopped = true;
@@ -1674,7 +1674,8 @@ async fn a_version_that_serves_keeps_the_one_beside_it_from_being_stopped() {
     world
         .on
         .shows("answers", ended(5, "Error", &log(UNKNOWN_ARCHITECTURE)));
-    assert_eq!(world.says().await, "it serves its callers on lab");
+    let says = world.says().await;
+    assert!(says.starts_with("it serves its callers on lab"), "{says}");
     world.goes_on(2).await;
     assert!(world.titles().await.is_empty());
     assert!(!world.is_stopped().await);

@@ -12,7 +12,7 @@ use super::prometheus::{Sample, Series, series_of};
 use super::verdict::{Against, Counted, Histogram, Lost, Most, NO_END, Unread, judged};
 use super::{
     Answered, Answers, Asked, Between, Blind, Hole, Judged, OfDoor, Pods, Prometheus, Seen, Span,
-    Target, Verdict, Watch, Why, at, judge, queries, read, servers, time,
+    Target, Verdict, Watch, Why, at, judge, queries, read, time,
 };
 
 /// The answers of a Prometheus v3.17.0, with the rules of the pack
@@ -1365,54 +1365,6 @@ fn only_versions_that_serve_are_asked_about() {
     assert_eq!(Asked::of(&model, since).unwrap().versions.len(), 1);
     model.versions.remove(0);
     assert_eq!(Asked::of(&model, since), None);
-}
-
-// The servers' numbers.
-
-#[test]
-fn what_the_servers_said_over_a_stretch() {
-    // Eight seconds of a real answer. This server has no cache of prompts.
-    let said = servers::said_of(
-        series_of(SERVERS).unwrap(),
-        ANSWERED_AT - 10_000,
-        ANSWERED_AT,
-    );
-    let said = said.unwrap();
-    assert_eq!(said.copies, 1);
-    assert_eq!(said.cache_used.map(|level| level.most), Some(0.0));
-    assert_eq!((said.put_back, said.found), (Some(0), None));
-
-    let of = |pod, name, samples| {
-        series(
-            &[("__name__", name), ("version", VERSION), ("pod", pod)],
-            samples,
-        )
-    };
-    let t = |minute: i64| START + minute * MINUTE;
-    let answer = || {
-        vec![
-            of("a", queries::UP, up(t(0), t(4))),
-            of("b", queries::UP, up(t(0), t(4))),
-            of(
-                "a",
-                queries::CACHE_USED,
-                vec![(t(1), 0.9), (t(2), 0.5), (t(3), 0.7)],
-            ),
-            of("b", queries::CACHE_USED, vec![(t(2), 0.2), (t(3), 0.2)]),
-            of("a", queries::LOOKED_UP, calls(t(0), t(4), 100.0, 100.0)),
-            of("a", queries::FOUND, calls(t(0), t(4), 100.0, 25.0)),
-            of("b", queries::PUT_BACK, calls(t(0), t(4), 7.0, 1.0)),
-        ]
-    };
-    let said = servers::said_of(answer(), t(1), t(3)).unwrap();
-    assert_eq!(said.copies, 2);
-    let used = said.cache_used.unwrap();
-    assert!((used.mean - 0.4).abs() < 1e-9 && (used.most - 0.7).abs() < 1e-9);
-    assert_eq!((said.found, said.put_back), (Some(0.25), Some(2)));
-    assert_eq!((said.found_beside, said.waiting), (None, None));
-    // Between two scrapes there is none, and nothing is made up.
-    let none = servers::said_of(answer(), t(1) + 1, t(2) - 1).unwrap();
-    assert_eq!(none, servers::Said::default());
 }
 
 // Prometheus itself.

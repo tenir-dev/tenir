@@ -14,6 +14,7 @@ use tenir_record::values::{ImageRef, RegistryPath};
 
 use crate::Index;
 use crate::needs::{KSERVE, MODEL_DOOR, only_for_models};
+use crate::render::model_proof::GENERATOR_IMAGE;
 
 /// One image to copy, by digest, into the charter's registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,9 +93,9 @@ pub fn release_copies(packs: &Index, registry: &RegistryPath, models: bool) -> V
     copies
 }
 
-/// The images of the `kserve` pack that Tenir renders with a model itself, so
-/// that they run on a KServe of the cluster's too.
-const WITH_A_MODEL: &[&str] = &["router", "storageInitializer"];
+/// The images of the `kserve` pack that Tenir runs with a model itself, also on
+/// a KServe of the cluster's: the last is in the Jobs of a proof.
+const WITH_A_MODEL: &[&str] = &["router", "storageInitializer", GENERATOR_IMAGE];
 
 /// The copies the platform's components need in `registry`, in order.
 pub fn copies(packs: &Index, platform: &Platform, registry: &RegistryPath) -> Vec<Copy> {
@@ -146,6 +147,29 @@ mod tests {
             format!("localhost:5001/tenir/ax-server:c6299c34b8fc@{digest}")
         );
         assert_eq!(pulled(&image, None), image.to_string());
+    }
+
+    /// On a KServe of the cluster's own, a model still runs by images of the
+    /// `kserve` pack: its router, what fetches its files, and the load
+    /// generator of its proof.
+    #[test]
+    fn a_model_on_the_cluster_s_own_kserve_has_its_images_copied() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (record, _) =
+            tenir_record::Snapshot::from_dir(&root.join("fixtures/packs/models")).unwrap();
+        let mut platform = record.platforms.into_values().next().unwrap();
+        platform.components.retain(|c| c.pack.as_str() != KSERVE);
+        let packs = Index::builtin().expect("the packs");
+        let registry = RegistryPath::parse("localhost:5001/tenir").unwrap();
+        let copies = copies(&packs, &platform, &registry);
+        let has = |name: &str| {
+            let image = packs.get(KSERVE).unwrap().images[name].to_string();
+            copies.iter().any(|copy| copy.from == image)
+        };
+        for name in ["router", "storageInitializer", "loadGenerator"] {
+            assert!(has(name), "{name}");
+        }
+        assert!(!has("server") && !has("controller"));
     }
 
     #[test]

@@ -39,6 +39,7 @@ use tenir_packs::render::model_fetch::{
     FETCH_DEADLINE_SECONDS, Fetch, fetch_guard, fetch_job, keys_needed,
 };
 use tenir_record::Name;
+use tenir_record::changelog::CheckRecord;
 use tenir_record::charter::Charter;
 use tenir_record::model::{ModelPhase, ModelVersion, PlacedModel};
 use tenir_record::platform::Platform;
@@ -65,6 +66,9 @@ pub struct Placing {
     /// What the status says of each, as the last tick found it.
     pub(super) said: Mutex<BTreeMap<WorkloadRef, Said>>,
     memory: Mutex<BTreeMap<WorkloadRef, Memory>>,
+    /// What Prometheus said of a proof's Jobs that ended, by their names, so
+    /// that it is asked once while their entry waits for its merge.
+    numbers: Mutex<BTreeMap<String, Vec<CheckRecord>>>,
 }
 
 /// What the keeper remembers of one model. It spares a question or words a
@@ -86,6 +90,12 @@ struct Memory {
     nodes: BTreeMap<String, String>,
     /// How its server ended while it started.
     ends: Ends,
+    /// The version whose callers every pod of the door was seen to let in.
+    let_in: Option<String>,
+    /// This keeper saw it before it was open.
+    on_trial: bool,
+    /// Since when it waits for the door to have its routes.
+    door: Option<Instant>,
 }
 
 /// What the keeper saw of a server's ends, of which the cluster keeps the last
@@ -117,7 +127,7 @@ pub(super) struct Files {
 
 /// How a Job is over.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum End {
+pub(super) enum End {
     Done,
     Failed {
         /// The Job's own, such as `DeadlineExceeded`.
@@ -128,7 +138,7 @@ enum End {
 
 /// How `job` is over, if it is. One whose tries are over says so with
 /// `FailureTarget`, and with `Failed` only once no pod of it is left.
-fn end(job: &Job) -> Option<End> {
+pub(super) fn end(job: &Job) -> Option<End> {
     let status = job.status.as_ref()?;
     if status.succeeded.unwrap_or(0) > 0 {
         return Some(End::Done);
@@ -146,12 +156,12 @@ fn end(job: &Job) -> Option<End> {
         })
 }
 
-fn label<'a>(meta: &'a ObjectMeta, key: &str) -> &'a str {
+pub(super) fn label<'a>(meta: &'a ObjectMeta, key: &str) -> &'a str {
     let labels = meta.labels.as_ref();
     labels.and_then(|l| l.get(key)).map_or("", String::as_str)
 }
 
-fn name(meta: &ObjectMeta) -> &str {
+pub(super) fn name(meta: &ObjectMeta) -> &str {
     meta.name.as_deref().unwrap_or_default()
 }
 
@@ -159,7 +169,7 @@ fn of_model(meta: &ObjectMeta) -> &str {
     label(meta, "tenir.dev/model")
 }
 
-fn has_ended(pod: &Pod) -> bool {
+pub(super) fn has_ended(pod: &Pod) -> bool {
     let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
     matches!(phase, Some("Failed" | "Succeeded"))
 }
@@ -169,7 +179,7 @@ fn node(pod: &Pod) -> Option<&str> {
 }
 
 /// Whether a container of `pod` ever ran.
-fn has_run(pod: &Pod) -> bool {
+pub(super) fn has_run(pod: &Pod) -> bool {
     let Some(status) = &pod.status else {
         return false;
     };
@@ -239,7 +249,12 @@ fn minutes(of: Duration) -> String {
 
 /// Why a fetch's pod has not started, where the cluster says it, and what ops
 /// do about it.
-fn holds(namespace: &str, charter: &Charter, source: &ModelSource, there: &Seen) -> Option<String> {
+pub(super) fn holds(
+    namespace: &str,
+    charter: &Charter,
+    source: &ModelSource,
+    there: &Seen,
+) -> Option<String> {
     let read_secret = charter.checkpoints.as_ref();
     let read_secret = read_secret.and_then(|c| c.read_secret.as_ref());
     if let (Some(secret), Some(message)) = (read_secret, config_error(there))
@@ -316,7 +331,7 @@ pub(super) fn lacks_a_key(
 
 /// The pods of `job` alone, with what the namespace says of them, of it and
 /// of the volume that it fetches into.
-fn only(there: &Seen, job: &str, claim: &str) -> Seen {
+pub(super) fn only(there: &Seen, job: &str, claim: &str) -> Seen {
     let of_job = |pod: &&Pod| label(&pod.metadata, "job-name") == job;
     let pods: Vec<Pod> = there.pods.iter().filter(of_job).cloned().collect();
     let about = |event: &&Event| {
@@ -360,6 +375,10 @@ impl Stuck {
 }
 
 impl Placing {
+    pub(super) fn numbers(&self) -> MutexGuard<'_, BTreeMap<String, Vec<CheckRecord>>> {
+        self.numbers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn memory(&self) -> MutexGuard<'_, BTreeMap<WorkloadRef, Memory>> {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -377,6 +396,45 @@ impl Placing {
         if let Some(memory) = self.memory().get_mut(workload) {
             memory.misses = None;
         }
+    }
+
+    /// Whether every pod of the door was seen to let the callers of `version`
+    /// in.
+    pub(super) fn is_let_in(&self, workload: &WorkloadRef, version: &str) -> bool {
+        let memory = self.memory();
+        let of = memory.get(workload).and_then(|of| of.let_in.as_deref());
+        of == Some(version)
+    }
+
+    /// For how long `workload` has waited for the door, now included.
+    pub(super) fn door_misses(&self, workload: &WorkloadRef) -> Duration {
+        let mut memory = self.memory();
+        let memory = memory.entry(workload.clone()).or_default();
+        memory.door.get_or_insert_with(Instant::now).elapsed()
+    }
+
+    /// The door has its routes.
+    pub(super) fn door_has_come(&self, workload: &WorkloadRef) {
+        if let Some(memory) = self.memory().get_mut(workload) {
+            memory.door = None;
+        }
+    }
+
+    /// It answers nobody yet.
+    pub(super) fn is_on_trial(&self, workload: &WorkloadRef) {
+        let mut memory = self.memory();
+        memory.entry(workload.clone()).or_default().on_trial = true;
+    }
+
+    /// Whether this keeper saw it before it was open.
+    pub(super) fn was_on_trial(&self, workload: &WorkloadRef) -> bool {
+        self.memory().get(workload).is_some_and(|of| of.on_trial)
+    }
+
+    /// Every pod of the door does now.
+    pub(super) fn lets_in(&self, workload: &WorkloadRef, version: &str) {
+        let mut memory = self.memory();
+        memory.entry(workload.clone()).or_default().let_in = Some(version.to_owned());
     }
 
     /// What was seen of the server of `workload` before its `last` end, which is

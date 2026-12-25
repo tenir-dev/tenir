@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tenir_packs::render::model_proof::load::{
     ANSWERS_LONG, CLASSES_MOST, Here, JOB_SECONDS_MOST, MEMORY, RATE_MOST, REQUESTS_ENOUGH,
     REQUESTS_LEAST, REQUESTS_MOST, STAGE_SECONDS_LEAST, STAGE_SECONDS_MOST, STAGES,
-    TALKS_IN_FLIGHT, configuration, left_out, micros, proven,
+    TALKS_IN_FLIGHT, configuration, left_out, micros, proven, unprovable,
 };
 use tenir_packs::render::model_proof::{Plan, TOGETHER};
 use tenir_record::model::{ModelPhase, ModelVersion, PlacedModel};
@@ -401,7 +401,14 @@ fn a_conversation_that_does_not_fit_is_not_sent() {
 /// What cannot be proven says why, and what somebody can do about it.
 #[test]
 fn a_class_that_takes_hours_has_no_proof() {
-    let why = |classes: &str| plans(classes).unwrap_err();
+    let why = |classes: &str| {
+        let traffic: Traffic = serde_saphyr::from_str(classes).unwrap();
+        let why = plans(classes).unwrap_err();
+        // The card, the gate and the keeper say the same before a proof.
+        assert_eq!(unprovable(&traffic).unwrap().why, why);
+        why
+    };
+    assert_eq!(unprovable(&serde_saphyr::from_str(THREE).unwrap()), None);
     assert_eq!(
         why(
             "{ essay: { shape: { prompt: 500, output: 100000 }, slo: { ttft: 1s, tpot: 100ms, goodput: 99% } } }"

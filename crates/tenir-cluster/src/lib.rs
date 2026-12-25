@@ -7,6 +7,7 @@
 
 pub mod client;
 pub mod collect;
+pub mod config_map;
 pub mod events;
 pub mod for_models;
 pub mod gitops;

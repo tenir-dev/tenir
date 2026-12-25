@@ -12,7 +12,7 @@
 //! the record says now: the version's GPUs were held for it all the same, and
 //! the week's limit counts it ([`gpu_seconds_of`]).
 
-use tenir_packs::render::model_proof::load::{LeftOut, gpu_seconds, left_out, proven};
+use tenir_packs::render::model_proof::load::{LeftOut, gpu_seconds, left_out};
 use tenir_packs::render::model_proof::{TOGETHER, called};
 use tenir_record::changelog::{
     ChangelogKind, CheckRecord, CheckResult, Outcome, Rule, Step, StepResult,
@@ -63,6 +63,11 @@ pub struct Proof<'a> {
     pub version: &'a ModelVersion,
     /// The model's classes, as its accepted file has them.
     pub traffic: &'a Traffic,
+    /// What a Job's plan is of ([`Plan::of`]) that proves what the record says
+    /// now, by what runs it now. A result of anything else counts for nothing.
+    ///
+    /// [`Plan::of`]: tenir_packs::render::model_proof::Plan
+    pub of: &'a str,
     pub charter: &'a Charter,
     /// Which proof of the version it is.
     pub number: u32,
@@ -128,7 +133,8 @@ pub fn entry(proof: &Proof<'_>) -> Result<ChangelogEntry, String> {
         }
         Verdict::Open => return Err("the proof is not over".to_owned()),
     };
-    written(proof, &jobs, outcome, reason)
+    let unproven = unproven(proof, &results)?;
+    written(proof, &jobs, outcome, format!("{reason}{unproven}"))
 }
 
 /// The entry of a proof that is given up without a verdict, such as after as
@@ -142,7 +148,9 @@ pub fn given_up(proof: &Proof<'_>, why: &str) -> Result<ChangelogEntry, String> 
         return Err("the proof has a verdict".to_owned());
     }
     let called = called(proof.model, proof.version);
-    let reason = format!("The proof of {called} is given up without a verdict: {why}");
+    // Of what the model promises by now, there may be nothing left to send.
+    let unproven = unproven(proof, &results(&jobs)).unwrap_or_default();
+    let reason = format!("The proof of {called} is given up without a verdict: {why}{unproven}");
     written(proof, &jobs, Outcome::Failed, reason)
 }
 
@@ -159,7 +167,7 @@ enum Counts<'a> {
 
 /// What each Job of a proof counts for.
 fn jobs<'a>(proof: &Proof<'a>) -> Result<Vec<(&'a Ran, Counts<'a>)>, String> {
-    let of = proven(proof.model, proof.version, proof.traffic)?;
+    let of = proof.of;
     let mut jobs: Vec<(&Ran, Counts<'_>)> = Vec::new();
     for ran in proof.ran {
         let sent = |class: &Option<Name>| {
@@ -286,7 +294,7 @@ fn written(
         kind: ChangelogKind::ChangelogEntry,
         version: Version::V1alpha1,
         summary: format!("Prove {}", model.workload()),
-        reason: format!("{reason}{}", unproven(proof, &results(jobs))?),
+        reason,
         class,
         undo: UndoKind::None,
         rule: Rule {
@@ -520,9 +528,10 @@ fn none_may(m: &Measured, slo: &Slo) -> String {
     )
 }
 
-/// What a stage measured, in words: `4.5 a minute, 1 in flight at most: 100
-/// sent, 100 answered, 99 within its times (99%); first token after 210, 480
-/// and 950 ms, each next after 21, 30 and 44 ms, at p50, p90 and p99`.
+/// What a stage measured, in words: `4.5 a minute, reckoned as 1 in
+/// flight at most: 100 sent, 100 answered, 99 within its times (99%); first
+/// token after 210, 480 and 950 ms, each next after 21, 30 and 44 ms, at p50,
+/// p90 and p99`.
 fn said(m: &Measured) -> String {
     let mut text = format!("{}: {} sent", load(m), m.sent);
     if let Some(enough) = m.enough {
@@ -572,7 +581,7 @@ fn load(m: &Measured) -> String {
         decimal(sent, seconds)
     };
     format!(
-        "{rate} a minute, {} in flight at most",
+        "{rate} a minute, reckoned as {} in flight at most",
         hundredths(m.flight)
     )
 }

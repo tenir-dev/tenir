@@ -1367,7 +1367,8 @@ pub(crate) fn name_models(
         }
         view.because = match said.get(&w) {
             Some(said) if said.by_record == by_record => said.words.clone(),
-            _ => by_record,
+            Some(_) => crate::model::place::since_then(record, cluster, &w).unwrap_or(by_record),
+            None => by_record,
         };
     }
 }

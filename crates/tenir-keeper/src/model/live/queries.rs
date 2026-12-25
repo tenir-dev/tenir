@@ -54,18 +54,8 @@ pub const LENGTHS: &str = "vllm:request_generation_tokens_bucket";
 /// left.
 pub const FAILED: &str = "vllm:request_success_total";
 
-/// The servers' numbers that say why a class waits.
-pub const WAITING: &str = "vllm:num_requests_waiting";
-pub const RUNNING: &str = "vllm:num_requests_running";
-pub const CACHE_USED: &str = "vllm:kv_cache_usage_perc";
-pub const PUT_BACK: &str = "vllm:num_preemptions_total";
-pub const LOOKED_UP: &str = "vllm:prefix_cache_queries_total";
-pub const FOUND: &str = "vllm:prefix_cache_hits_total";
-pub const LOOKED_UP_BESIDE: &str = "vllm:external_prefix_cache_queries_total";
-pub const FOUND_BESIDE: &str = "vllm:external_prefix_cache_hits_total";
-
 /// Those that go up and down. The rest are counters, which only start again.
-pub const LEVELS: &[&str] = &[WAITING, RUNNING, CACHE_USED, IN_FLIGHT];
+pub const LEVELS: &[&str] = &[IN_FLIGHT];
 
 /// Whether Prometheus could read a pod. It writes one for every scrape.
 pub const UP: &str = "up";

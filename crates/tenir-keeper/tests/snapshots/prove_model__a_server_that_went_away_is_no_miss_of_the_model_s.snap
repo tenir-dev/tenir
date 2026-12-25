@@ -1,0 +1,21 @@
+---
+source: crates/tenir-keeper/tests/prove_model.rs
+expression: "steady(&said.join(\"\\n\\n\"))"
+---
+placed on lab: it is being proven, and nobody may call it before that is over. Tenir sends it the calls of its class chat alone, part 1 of 1. From now on it takes 1 hour and 56 minutes at most, when no part has to run again. This part runs again, since it had no result: the model's server went away while this part ran: its pod `answers-6e814d75-0` runs only since <time>
+
+placed on lab: it is being proven, and nobody may call it before that is over. Tenir sends it the calls of its class chat alone, part 1 of 1. From now on it takes 1 hour and 56 minutes at most, when no part has to run again. This part runs again, since it had no result: the model's router went away while this part ran: its pod `answers-6e814d75-router-0` runs only since <time>
+
+prove-growth-answers-6e814d75-1
+growth/answers@6e814d75 misses what growth/answers promises to the class chat, alone at its lowest load
+- Failed chat: a Job without a result, which says nothing of the model
+  - Unknown result: the model's server went away while this part ran: its pod `answers-6e814d75-0` runs only since <time>
+  - Passed gpu-time: 540 GPU-seconds, 0.15 GPU-hours
+- Failed chat: a Job without a result, which says nothing of the model
+  - Unknown result: the model's router went away while this part ran: its pod `answers-6e814d75-router-0` runs only since <time>
+  - Passed gpu-time: 540 GPU-seconds, 0.15 GPU-hours
+- Failed chat: 98% within its times at its lowest load, 99% promised
+  - Failed stage 1: 3.7 a minute, reckoned as 1 in flight at most: 100 sent, 100 answered, 98 within its times (98%); first token after 205.5, 207.9 and 239 ms, each next after 21.7, 21.8 and 22.1 ms, at p50, p90 and p99; 99% promised
+  - Passed raw-reports: sha256:<digest>
+  - Passed gpu-time: 540 GPU-seconds, 0.15 GPU-hours
+  - Passed server at stage 1: 41.2% of its cache in use at most, 75.0% of the prompts' tokens found there, 0 times a request gave its place to another; Prometheus has no number for the queue

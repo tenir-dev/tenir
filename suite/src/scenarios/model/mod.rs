@@ -11,12 +11,14 @@
 //! the ways around the door. [`argo`] says when Argo CD applied the record,
 //! [`watch`] keeps what a run saw, [`words`] holds what a team is told of its
 //! model to what it should read, [`heard`] keeps what the cluster refused the
-//! keeper, and [`caller`] is a pod that calls.
+//! keeper, [`proof`] reads the proof that the keeper runs, and [`caller`] is a
+//! pod that calls.
 
 pub mod argo;
 pub mod caller;
 pub mod heard;
-mod prometheus;
+pub mod prometheus;
+pub mod proof;
 pub mod watch;
 pub mod words;
 

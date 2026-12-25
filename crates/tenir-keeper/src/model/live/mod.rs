@@ -7,8 +7,7 @@
 //! [`Asked`] says of a model what to ask, [`judge`] asks it (`queries`) of
 //! the [`Prometheus`] that the charter names or of Tenir's own, counts
 //! (`counted`) and judges ([`mod@verdict`]). [`Watch`] does so beside the
-//! keeper's ticks, so that none waits for an answer. [`servers`] reads what the
-//! servers of one version say of themselves over any stretch of time.
+//! keeper's ticks, so that none waits for an answer.
 //!
 //! When Tenir cannot see, that is an answer of its own, [`Blind`], and never a
 //! verdict or too little traffic.
@@ -41,7 +40,6 @@ mod days;
 mod hour;
 mod prometheus;
 mod queries;
-pub mod servers;
 #[cfg(test)]
 mod tests;
 pub mod verdict;

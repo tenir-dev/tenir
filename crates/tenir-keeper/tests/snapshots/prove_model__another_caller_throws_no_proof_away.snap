@@ -1,0 +1,7 @@
+---
+source: crates/tenir-keeper/tests/prove_model.rs
+expression: "steady(&said.join(\"\\n\\n\"))"
+---
+placed on lab: its server stays as it is, and Tenir writes what changed in its file into the platform in #1
+
+1

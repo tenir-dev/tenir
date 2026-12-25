@@ -7,9 +7,8 @@
 //! What a proof sends is made in [`tenir_packs::render::model_proof`], and so
 //! is the Job that sends it. Here is the rest: what the Job does ([`mod@run`]),
 //! what it says to the keeper ([`report`]), what that says of the version
-//! ([`mod@verdict`]), and what the record keeps of it ([`evidence`]).
-//!
-//! Nothing starts a proof yet.
+//! ([`mod@verdict`]), and what the record keeps of it ([`evidence`]). The keeper
+//! starts the Jobs, and acts on what they say, in `super::proving`.
 
 pub mod evidence;
 pub mod report;
