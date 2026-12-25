@@ -637,6 +637,21 @@ fn a_gpu_that_cuda_13_does_not_run_on_is_not_met() {
         let (found, reason) = one(&plain(l4(&[])), vec![node], "nvidia-l4/gpu-driver");
         assert_eq!(found, status, "{major}.{minor}: {reason}");
     }
+    // GKE names the GPU, and says of a V100 that its driver is new enough.
+    for (gpu, status) in [
+        ("nvidia-tesla-v100", Status::NotMet),
+        ("nvidia-tesla-p4", Status::NotMet),
+        ("nvidia-tesla-t4", Status::Met),
+    ] {
+        let mut node = l4_node("gpu-1");
+        node["forModels"]["labels"] = json!({ L4: gpu });
+        node["forModels"]["annotations"] =
+            json!({ "cloud.google.com/cuda.driver-version.full": "580.126.20" });
+        let mut entry = l4(&[]);
+        entry["nvidia-l4"]["nodes"] = json!({ L4: gpu });
+        let (found, reason) = one(&plain(entry), vec![node], "nvidia-l4/gpu-driver");
+        assert_eq!(found, status, "{gpu}: {reason}");
+    }
 }
 
 /// Only its provisioner says whether many nodes can mount a class's volumes.

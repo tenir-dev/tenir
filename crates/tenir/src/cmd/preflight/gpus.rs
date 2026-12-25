@@ -644,9 +644,10 @@ fn driver(nodes: &[Seen<'_>]) -> (&'static str, Status, String) {
         (
             Status::Unknown,
             format!(
-                "{} not say which driver runs, and a model's server needs {DRIVER} or newer. This \
-                 shows it, and leaves a pod to delete: kubectl debug node/{first} -it \
-                 --image=busybox -- cat /proc/driver/nvidia/version",
+                "{} not say which driver runs. A model's server needs {DRIVER} or newer, on a GPU \
+                 of compute capability {COMPUTE} or newer. This shows the driver, and leaves a pod to \
+                 delete: kubectl debug node/{first} -it --image=busybox -- cat \
+                 /proc/driver/nvidia/version",
                 many(&silent, "does", "do")
             ),
         )
@@ -660,10 +661,22 @@ fn driver(nodes: &[Seen<'_>]) -> (&'static str, Status, String) {
     (DRIVER_SOURCE, status, reason)
 }
 
-/// The compute capability of a node's GPUs, such as `8.9`.
+/// The compute capability of a node's GPUs, such as `8.9`: as GPU feature
+/// discovery says it, or by GKE's name of a GPU that is too old. GKE still
+/// offers those with a driver that is new enough.
 fn compute(labels: &BTreeMap<String, String>) -> Option<String> {
     let part = |part: &str| labels.get(&format!("nvidia.com/gpu.compute.{part}"));
-    Some(format!("{}.{}", part("major")?, part("minor")?))
+    if let (Some(major), Some(minor)) = (part("major"), part("minor")) {
+        return Some(format!("{major}.{minor}"));
+    }
+    let old = match labels.get(TELLING[0])?.as_str() {
+        "nvidia-tesla-k80" => "3.7",
+        "nvidia-tesla-p100" => "6.0",
+        "nvidia-tesla-p4" => "6.1",
+        "nvidia-tesla-v100" => "7.0",
+        _ => return None,
+    };
+    Some(old.to_owned())
 }
 
 /// The driver's version: from the label that holds all of it or from its
