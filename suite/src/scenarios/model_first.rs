@@ -29,7 +29,7 @@
 //!    status says that they are too few to tell. Then the caller that the file
 //!    names asks for more streamed answers than a judgment needs, at a load far
 //!    under the one that the proof found, and the status counts them as the
-//!    caller does, and says kept. The keeper stops and starts again: it does not
+//!    caller does, with none of the proof's, and says kept. The keeper stops and starts again: it does not
 //!    say kept before it has looked, and says it again after a look or two.
 //! 7. Declarations that Tenir cannot serve, and one that finds no GPU free,
 //!    each get one comment that says why and what to do next. Nothing opens on
@@ -37,8 +37,8 @@
 //!    still answered, and it is still kept.
 //! 8. Prometheus goes away. The model answers all the time, and the status says
 //!    since when Tenir cannot see and that ops look at it, and nothing against
-//!    the model. Prometheus comes back, and the model is kept, with the calls of
-//!    the time between counted too.
+//!    the model: it stays kept, since the last verdict stands for an hour.
+//!    Prometheus comes back, and the calls of the time between are counted too.
 //! 9. The model's file is taken out, and everything of it leaves, with the
 //!    namespace of the team's models. The volume keeps its files, since its
 //!    class says so, and what models run on is still there: Tenir opens a pull
@@ -84,9 +84,8 @@
 //! shorten them. `crates/tenir-keeper/tests/prove_model.rs` tests it, with a
 //! Prometheus of its own (`a_promise_that_is_not_kept_is_asked_about_once`,
 //! `a_server_that_is_away_is_no_promise_that_was_missed`), and so do the tests of
-//! `crates/tenir-keeper/src/model/live/`, which judge days of calls. Nor is the
-//! state shown that a model has while Tenir cannot see: the scenario writes down
-//! which it was.
+//! `crates/tenir-keeper/src/model/live/`, which judge days of calls. Nor is it
+//! shown that a model is unmet once Tenir could not see for a whole hour.
 //!
 //! Tenir ships with models off, and no setting of it turns them on. So the
 //! scenario needs a checkout that `suite/cluster/models-on.sh` has changed.
@@ -125,7 +124,7 @@ use super::model::heard::{IN_A_ROW, Refusals, Through, is_forbidden};
 use super::model::prometheus::{self, FromOutside};
 use super::model::watch::{Load, Trace, pods, watched};
 use super::model::words::{
-    State, Told, Words, as_told, asks_again, is_of, part_of_the_proof, passes,
+    State, Told, Words, as_told, asks_again, fails, is_of, part_of_the_proof, passes,
 };
 use super::model::{self, Callers, Served, minutes, proof};
 use super::task::{endpoints, run as command, tenir};
@@ -242,6 +241,10 @@ const TIMES: usize = 6;
 const LOOKS_EACH: u64 = 5;
 const LOOKS_AGAIN: Duration = Duration::from_secs(60);
 const A_LOOK: Duration = Duration::from_secs(45);
+
+/// How long after the end of the proof Tenir begins to count the calls of a
+/// model, so that none of the proof's is among them, and a little more.
+const COUNTS_AFTER: Duration = Duration::from_secs(65);
 
 /// The longest that the whole proof may take here: three times what its Jobs
 /// are reckoned to take.
@@ -512,6 +515,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
         "the team reads that the model is at {told:?}, and it is at {called}"
     );
     world.applied(&APPLICATIONS, minutes(5)).await?;
+    world.calls_count(&entry).await?;
     model::serves(cluster, trace, &serving, &callers).await?;
     trace.say(format!(
         "CHECKED: at {told}, as the status gives it, {CALLER} is answered, and an account that the file does not name is refused"
@@ -740,26 +744,41 @@ impl Asks<'_> {
 
 /// Whether a sentence says that a class has too few calls to be judged.
 fn says_too_few(line: &str) -> bool {
-    ["no calls", "too few", "too little"]
+    [" had no calls", "too few to tell"]
         .iter()
         .any(|words| line.contains(words))
 }
 
 /// What is wrong with what the status says while Prometheus is away, which has
 /// to tell since when, what does not answer and whose turn it is, and nothing
-/// against the model. `since` is the end of the last hour that Tenir saw.
-fn wrong_while_blind(line: &str, since: &str) -> Vec<String> {
-    let since = format!("since {since}");
-    let missing = [since.as_str(), "Prometheus", "Ops "]
+/// against the model. `last` is the end of the last hour that Tenir saw: it
+/// takes that answer in a moment later, which is what it says.
+fn wrong_while_blind(line: &str, last: &str) -> Vec<String> {
+    let since = line.split_once(" what they get since ");
+    let since = since.and_then(|(_, after)| minute_of(after));
+    let is_then = since.zip(minute_of(last)).is_some_and(|(since, last)| {
+        // The day has 1,440 minutes, and may end in between.
+        (since + 1_440 - last) % 1_440 <= 2
+    });
+    let since = (!is_then).then(|| format!("it does not say since when, which is {last}"));
+    let missing = ["Prometheus", "ops look at"]
         .into_iter()
-        .filter(|words| !line.contains(words))
+        .filter(|words| !line.to_lowercase().contains(&words.to_lowercase()))
         .map(|words| format!("it does not say \"{words}\""));
-    let against = ["not get what", "missed"]
-        .into_iter()
-        .filter(|words| line.contains(words))
-        .map(|words| format!("it says \"{words}\""));
-    let few = says_too_few(line).then(|| "it says that there are too few calls".to_owned());
-    missing.chain(against).chain(few).collect()
+    let against = [
+        (line.contains("missed"), "that a promise was missed"),
+        (says_too_few(line), "that there are too few calls"),
+        (line.contains("unmet"), "that the model is unmet"),
+    ];
+    let against = against.into_iter().filter(|(is, _)| *is);
+    let against = against.map(|(_, what)| format!("it says {what}"));
+    since.into_iter().chain(missing).chain(against).collect()
+}
+
+/// The minute of the day that `text` begins with, as `08:11 UTC` does.
+fn minute_of(text: &str) -> Option<u32> {
+    let (hour, minute) = text.get(..5)?.split_once(':')?;
+    Some(hour.parse::<u32>().ok()? * 60 + minute.parse::<u32>().ok()?)
 }
 
 /// The keeper on the record of the scenario, and what was seen of it.
@@ -932,8 +951,8 @@ impl<'c> World<'c> {
 
     /// Ticks until the model is kept and its card counts every answer that the
     /// caller has had, and holds the card against them. With `fresh`, the keeper
-    /// just started, and may not say kept without the numbers of a look: one that
-    /// saw them before may, for as long as it cannot see.
+    /// just started, and may not say kept without the numbers of a look. Else the
+    /// model is kept already, and has to stay so all the time.
     async fn kept_with_all_calls(
         &mut self,
         asks: &Asks<'_>,
@@ -945,11 +964,15 @@ impl<'c> World<'c> {
         let (card, got) = self
             .until_the_card(what, limit, |card| {
                 let got = card.got(PROMISED)?;
-                ensure!(
-                    !fresh || !card.is_kept() || got.is_some(),
-                    "the model is said to be kept, without a number of what {PROMISED} got: {}",
-                    card.told()
-                );
+                if fresh {
+                    ensure!(
+                        !card.is_kept() || got.is_some(),
+                        "the model is said to be kept, without a number of what {PROMISED} got: {}",
+                        card.told()
+                    );
+                } else {
+                    ensure!(card.is_kept(), "the model was kept, and is {}", card.told());
+                }
                 Ok(got.filter(|got| card.is_kept() && got.counts(had.len())))
             })
             .await?;
@@ -964,21 +987,40 @@ impl<'c> World<'c> {
         Ok((card, got))
     }
 
+    /// Waits until the calls of the model's callers count, which is a while after
+    /// the proof that `entry` tells of. Until then nobody but the proof has called.
+    async fn calls_count(&self, entry: &str) -> anyhow::Result<()> {
+        let record = common::head_record(&self.bare)?;
+        let id = (lab(), entry.parse::<Id>().map_err(anyhow::Error::msg)?);
+        let proof = record
+            .changelog
+            .get(&id)
+            .context("the entry of the proof")?;
+        let ended = proof.steps.iter().filter_map(|step| step.finished_at);
+        let ended = ended.max_by_key(|at| at.as_jiff());
+        let ended = ended.context("no step of the proof says when it was over")?;
+        let since = jiff::Timestamp::now().duration_since(ended.as_jiff());
+        // One that lies ahead is of a clock that is not this one's.
+        let since = Duration::try_from(since).unwrap_or_default();
+        tokio::time::sleep(COUNTS_AFTER.saturating_sub(since)).await;
+        Ok(())
+    }
+
     /// The caller asks for more than Tenir needs to judge, and the status goes
-    /// from too few calls to what the caller had.
+    /// from no calls to what the caller had.
     async fn kept_by_its_callers(&mut self, asks: &Asks<'_>) -> anyhow::Result<()> {
+        // As Tenir saw it before anybody called.
         let card = self.card()?;
         let few = card.got(PROMISED)?;
         ensure!(
             card.is_kept()
-                && few.as_ref().is_some_and(|got| got.calls.1 < ENOUGH)
+                && few.as_ref().is_some_and(|got| got.calls == (0, 0))
                 && says_too_few(&card.because),
-            "with {} answers for its caller the status is to say that they are too few to judge by, and it says {}",
-            asks.had(),
+            "before its caller called, the status is to say that {PROMISED} had no calls, with none of the proof's among them, and it says {}",
             card.told()
         );
         self.trace
-            .say(format!("TOO FEW TO JUDGE BY: {}", card.told()));
+            .say(format!("NOBODY CALLED YET: {}", card.told()));
 
         let began = Instant::now();
         for _ in 0..TIMES {
@@ -1069,6 +1111,11 @@ impl<'c> World<'c> {
                         .context("while Prometheus is away, the model does not answer")?;
                     asked = Some(Instant::now());
                 }
+                ensure!(
+                    card.is_kept(),
+                    "Prometheus is away for a few minutes, the last verdict stands for an hour, and the model is {}",
+                    card.told()
+                );
                 Ok(match card.got(PROMISED)? {
                     // What was asked before Prometheus went may still come in.
                     Some(got) => {
@@ -1087,10 +1134,9 @@ impl<'c> World<'c> {
             card.told()
         );
         self.trace.say(format!(
-            "CHECKED: {} s after Prometheus went away the status says since when Tenir cannot see and that ops look at it, and the model answered {} calls meanwhile. Its state is then \"{}\": {}",
+            "CHECKED: {} s after Prometheus went away the status says since when Tenir cannot see and that ops look at it, and the model answered {} calls meanwhile and stayed kept: {}",
             began.elapsed().as_secs(),
             asks.had() - had,
-            card.state,
             card.because
         ));
         Ok(last)
@@ -1121,7 +1167,7 @@ impl<'c> World<'c> {
             card.told()
         );
         self.trace.say(format!(
-            "CHECKED: {} s after Prometheus was given back the model is kept, with the calls of the time between: {}",
+            "CHECKED: {} s after Prometheus was given back Tenir sees again, the model was kept all the time, and its card has the calls of the time between: {}",
             began.elapsed().as_secs(),
             card.row(PROMISED).unwrap_or_default()
         ));
@@ -1158,6 +1204,9 @@ impl<'c> World<'c> {
             };
             self.trace.say(format!("{what}: {line}"));
             ensure!(!is_forbidden(&line), "the team reads: {line}");
+            if let Some(why) = fails(&line) {
+                bail!("{why}. The status says \"{line}\"");
+            }
             if told == Told::Wrong && is_of(State::Stopped, true, &line) {
                 return Err(self.stopped(&line).await);
             }
@@ -1834,7 +1883,7 @@ fn question(record: &Snapshot) -> Option<String> {
 
 /// The address in the sentence that a model serves.
 fn address_in(line: &str) -> Option<&str> {
-    let (_, after) = line.split_once("it serves its callers on lab, at `")?;
+    let (_, after) = line.split_once("serves its callers on lab at `")?;
     Some(after.split_once('`')?.0)
 }
 
@@ -2451,12 +2500,12 @@ mod tests {
 
     #[test]
     fn the_address_is_read_from_the_status() {
-        let line = "it serves its callers on lab, at `https://door.tenir-models.svc/support/qwen3/v1`, and Tenir keeps it. By its proof, `x`";
+        let line = "kept: serves its callers on lab at `https://door.tenir-models.svc/support/qwen3/v1`. chat had no calls in the hour until 14:05 UTC; no hour of the last day could be judged, so its proof stands";
         assert_eq!(
             address_in(line),
             Some("https://door.tenir-models.svc/support/qwen3/v1")
         );
-        assert!(is_of(State::Serves, false, line));
+        assert!(is_of(State::Kept, false, line) && says_too_few(line));
         assert_eq!(address_in("placed on lab: `x`"), None);
     }
 
@@ -2479,19 +2528,29 @@ mod tests {
     /// The sentence that the keeper's own test keeps.
     #[test]
     fn a_status_without_prometheus_blames_nobody_s_model() {
-        let file = include_str!(
-            "../../../crates/tenir-keeper/tests/snapshots/prove_model__a_model_is_kept_by_what_its_callers_get.snap"
+        let life = include_str!(
+            "../../../crates/tenir-keeper/src/model/proving/snapshots/tenir_keeper__model__proving__life__the_life_of_a_model.snap"
         );
-        let file = file.replace("<time>", "13:05");
-        let after = |title: &str| {
-            let (_, after) = file.split_once(title).expect("the title");
-            after.lines().nth(1).expect("a line").to_owned()
+        let with = |words: &[&str]| {
+            let mut lines = life.lines();
+            let line = lines.find(|line| words.iter().all(|words| line.contains(words)));
+            line.unwrap_or_else(|| panic!("no line with {words:?}"))
         };
-        let blind = after("# Tenir cannot see");
-        assert!(wrong_while_blind(&blind, "13:05 UTC").is_empty(), "{blind}");
-        assert_eq!(wrong_while_blind(&blind, "14:05 UTC").len(), 1);
-        assert_eq!(wrong_while_blind("chat missed it: too few", "x").len(), 5);
-        assert!(says_too_few(&after("# few calls")) && !says_too_few(&after("# kept")));
+        let blind = with(&["kept: ", "does not answer: none came"]);
+        // Tenir takes the answer in up to a minute or two after it was given.
+        for last in ["14:20 UTC", "14:19 UTC", "14:18 UTC"] {
+            assert!(wrong_while_blind(blind, last).is_empty(), "{blind}");
+        }
+        for last in ["14:17 UTC", "14:21 UTC"] {
+            assert_eq!(wrong_while_blind(blind, last).len(), 1, "{last}");
+        }
+        let unmet = with(&["does not answer: none came", "The model is unmet"]);
+        assert_eq!(wrong_while_blind(unmet, "14:20 UTC").len(), 1);
+        let missed = with(&["chat has missed its promise"]);
+        assert_eq!(wrong_while_blind(missed, "14:20 UTC").len(), 5);
+        assert!(says_too_few(with(&["had 12 calls"])) && says_too_few(with(&["had no calls"])));
+        // Too few of them were in time, which is a miss.
+        assert!(!says_too_few(missed));
     }
 
     #[test]

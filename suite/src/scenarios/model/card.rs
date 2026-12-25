@@ -14,12 +14,6 @@ use tenir_keeper::state::{CardLine, WorkloadView};
 
 use super::caller::Times;
 
-/// How many calls of a class the card may count beyond the caller's. The last
-/// ones of the proof, one every two seconds, can end after Prometheus read the
-/// router last before the callers were let in, and count as theirs then. It
-/// reads each 15 seconds, and this is what comes in twice that.
-const OF_THE_PROOF: u64 = 16;
-
 /// How exactly the card gives a share, in percent.
 const EXACT: f64 = 0.01;
 
@@ -136,8 +130,8 @@ impl Got {
         self.calls.1 >= had as u64
     }
 
-    /// Holds what the card says against the caller's own answers: as many, but
-    /// for the last of the proof, and no smaller share in time. A token reaches
+    /// Holds what the card says against the caller's own answers: as many, with
+    /// none of the proof's, and no smaller share in time. A token reaches
     /// the caller after the router has seen it, so what was in time for the
     /// caller was in time for the router. `first` and `each` are the times that
     /// are promised, in seconds.
@@ -145,7 +139,7 @@ impl Got {
         let (least, most) = self.calls;
         let mine = had.len() as u64;
         ensure!(
-            most >= mine && least <= mine + OF_THE_PROOF,
+            most >= mine && least <= mine,
             "the caller had {mine} answers, and the status counts {least} to {most}"
         );
         let Some(shares) = self.shares else {
@@ -153,8 +147,7 @@ impl Got {
         };
         let in_time = |is: &dyn Fn(&Times) -> bool| {
             let count = had.iter().filter(|times| is(times)).count();
-            // The proof's last calls count for nothing here.
-            100.0 * count as f64 / (mine + OF_THE_PROOF).min(most) as f64
+            100.0 * count as f64 / most.max(1) as f64
         };
         for (what, says, was) in [
             (
@@ -270,9 +263,9 @@ mod tests {
         let is_what = |got: &Got| got.is_what(&had, 1.0, 0.05);
         // The router had the slow one in time, or it had not.
         is_what(&says((120, 120), 100.0)).expect("the same");
-        is_what(&says((128, 128), 99.2)).expect("with some of the proof's");
+        is_what(&says((119, 121), 99.2)).expect("between two numbers");
         assert!(is_what(&says((119, 119), 100.0)).is_err(), "one is missing");
-        assert!(is_what(&says((150, 150), 100.0)).is_err(), "far too many");
+        assert!(is_what(&says((121, 121), 100.0)).is_err(), "one too many");
         assert!(is_what(&says((120, 120), 90.0)).is_err(), "far worse");
         assert!(says((119, 120), 100.0).counts(had.len()));
         assert!(!says((119, 119), 100.0).counts(had.len()));
