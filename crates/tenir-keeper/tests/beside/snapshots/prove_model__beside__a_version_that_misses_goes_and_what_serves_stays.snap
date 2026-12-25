@@ -1,0 +1,40 @@
+---
+source: crates/tenir-keeper/tests/beside/mod.rs
+expression: way.told(&newer.id)
+---
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for another version by now. Tenir places that beside the one that serves in #2
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer>: the fetch of its files is starting
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer>: its files are there, and Tenir starts its server in #3
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer>: it is being proven, and nobody may call it before that is over. Tenir sends it the calls of its class chat alone, part 1 of 1. From now on it takes 1 hour and 55 minutes at most, when no part has to run again
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer>: it misses what it promises. What went wrong: chat: 91% within its times at its lowest load, 99% promised. Tenir takes its server down and asks its team in #4
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. The new version <newer> of answers misses what it promises, so its version <older> serves on: chat: 91% within its times at its lowest load, 99% promised. That was at 3.7 a minute, reckoned as 1 in flight at most: 100 sent, 100 answered, 91 within its times (91%); first token after 205.5, 207.9 and 239 ms, each next after 21.7, 21.8 and 22.1 ms, at p50, p90 and p99; 99% promised. growth chooses how it goes on. It changes the promise of a class or the shape of its calls in `workloads/growth/answers/workload.yaml`, or it asks ops for a larger GPU than `nvidia-h100-80gb`, and names that one in `allocation.gpus` instead. Either way Tenir tries that beside the one that serves, by itself. To keep the version that serves as it is, take the change of `workloads/growth/answers/workload.yaml` back. Or growth answers with `tenir decide proof-growth-answers-<newer>-1 retry`, which tries it again as it is, or `tenir decide proof-growth-answers-<newer>-1 leave`
+
+The new version <newer> of answers misses what it promises, so its version <older> serves on: chat: 91% within its times at its lowest load, 99% promised. That was at 3.7 a minute, reckoned as 1 in flight at most: 100 sent, 100 answered, 91 within its times (91%); first token after 205.5, 207.9 and 239 ms, each next after 21.7, 21.8 and 22.1 ms, at p50, p90 and p99; 99% promised. growth chooses how it goes on. It changes the promise of a class or the shape of its calls in `workloads/growth/answers/workload.yaml`, or it asks ops for a larger GPU than `nvidia-h100-80gb`, and names that one in `allocation.gpus` instead. Either way Tenir tries that beside the one that serves, by itself. To keep the version that serves as it is, take the change of `workloads/growth/answers/workload.yaml` back.
+
+retry: Try it beside the one that serves again, with the same promise. It takes 1 `nvidia-h100-80gb` again for as long as that takes, and most likely ends the same way.
+
+leave: Leave the new version out. The version that serves goes on as it is, with less than the model's file asks for.
+
+Version <older> of answers serves on as it is, and the new one holds no GPU.
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for another version by now. Tenir places that beside the one that serves in #5
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer>: the fetch of its files is starting
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer>: its files are there, and Tenir starts its server in #6
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer>: it is being proven, and nobody may call it before that is over. Tenir sends it the calls of its class chat alone, part 1 of 1. From now on it takes 1 hour and 55 minutes at most, when no part has to run again
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer>: it misses what it promises. What went wrong: chat: 91% within its times at its lowest load, 99% promised. Tenir takes its server down and asks its team in #7
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> is left out, as growth decided. Tenir tries it again once growth changes the source, the classes or the GPUs in `workloads/growth/answers/workload.yaml`, or once someone removes `decisions/proof-growth-answers-<newer>-2.yaml`
+
+# Pull requests
+Try version <newer> of growth/answers on lab
+Start version <newer> of growth/answers on lab, now that its files are there
+Take version <newer> of growth/answers off lab, which misses what it promises, and ask growth

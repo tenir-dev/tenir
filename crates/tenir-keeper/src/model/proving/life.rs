@@ -17,11 +17,12 @@ use tenir_record::model::{ModelPhase, PlacedModel};
 use tenir_record::values::{Login, Timestamp};
 use tenir_record::{Id, Name, Snapshot};
 
+use super::super::beside;
 use super::super::live::{
     Answered, Between, Blind, Gets, Hole, Looked, OfClass, Pods, Seen as Hour, Span, Stood, Target,
     Took, Verdict, Why,
 };
-use super::super::place::{Step, by_the_record, of_its_file};
+use super::super::place::{Step, Words, by_the_record, of_its_file, proven_of};
 use super::kept::Known;
 use super::{Does, asked, just_opened, promise, ready};
 use crate::state::{OpenWorkload, WorkloadState, workload_views};
@@ -174,7 +175,7 @@ impl Life {
 
 /// The line of a model that serves, by what was looked at and asked.
 fn line(looked: &Looked, questions: &[(Id, Decision)], changes: bool) -> String {
-    shown(looked, questions, changes, None).0
+    shown(looked, questions, changes, None, true).0
 }
 
 /// The same, and the numbers behind it.
@@ -183,6 +184,7 @@ fn shown(
     questions: &[(Id, Decision)],
     changes: bool,
     of_its_file: Option<String>,
+    is_as_asked: bool,
 ) -> (String, String) {
     let mut record = record(ModelPhase::Serving);
     let lab = Name::new("lab").unwrap();
@@ -194,6 +196,7 @@ fn shown(
         model,
         version,
         looked,
+        is_as_asked,
         questions: promise::questions(&record, &lab, model, version),
         proof: Some("support/support-assistant@fa78ff25 keeps what support/support-assistant promises to the classes chat and documents, alone at its lowest load".to_owned()),
         of_its_file,
@@ -218,6 +221,108 @@ fn question(model: &PlacedModel, option: Option<&str>) -> (Id, Decision) {
         at: time("14:30"),
     });
     (id, asked)
+}
+
+/// The part of its life in which another version is tried beside the one that
+/// serves, of which the status says `serves`.
+fn another_version(life: &mut Life, serves: &str) {
+    let lab = Name::new("lab").unwrap();
+    let mut record = record(ModelPhase::Serving);
+    let mut model = record.platforms[&lab].models[0].clone();
+    let workload = model.workload();
+    let mut version = model.versions[0].clone();
+    version.max_model_len = 16_384;
+    version.phase = ModelPhase::Fetching;
+    version.weight = 0;
+    version.replicas = 1;
+    version.id = version.computed_id();
+    let id = version.id.clone();
+    model.versions.push(version);
+
+    // One line says both: what serves, and how far the next version is.
+    let both = |words: String| {
+        let mut said = Words::default();
+        said.serves(workload.clone(), serves.to_owned());
+        said.tries(workload.clone(), &id);
+        said.insert(workload.clone(), words);
+        said.get(&workload).unwrap()
+    };
+    let next = |words: String| {
+        let said = both(words);
+        let said = said.strip_prefix(serves).unwrap();
+        said.strip_prefix(". ").unwrap().to_owned()
+    };
+    let mut sayings = beside::sayings(&lab, &model).into_iter();
+    for (title, said) in sayings.by_ref().take(3) {
+        life.part(title);
+        for (n, words) in said.into_iter().enumerate() {
+            life.says(&if n == 0 { both(words) } else { next(words) });
+        }
+    }
+
+    life.part("The new version is fetched, started and proven");
+    for phase in [ModelPhase::Fetching, ModelPhase::Proving] {
+        model.versions[1].phase = phase;
+        life.says(&beside::by_the_record(&record, &model).unwrap());
+    }
+    life.says(&next(Step::Starts.now(&lab, Some("#12"))));
+    life.says(&next(ready(&lab)));
+    for does in [Does::Asks, Does::Renews, Does::Counts, Does::Opens] {
+        life.says(&next(Step::Proof(does).now(&lab, Some("#12"))));
+    }
+
+    life.part("The new version is not proven");
+    for step in [
+        Step::Stops,
+        Step::Proof(Does::Misses),
+        Step::Proof(Does::Unmeasured),
+        Step::Proof(Does::Never),
+    ] {
+        life.says(&next(step.now(&lab, Some("#12"))));
+    }
+    let view = model.only(&id).unwrap();
+    let older = model.versions[0].id.clone();
+    let file = record.workloads[&workload].workload.clone();
+    let proven = proven_of(&view, &view.versions[0], &file).unwrap();
+    let (asked, question) = {
+        let about = asked::About {
+            record: &record,
+            cluster: &lab,
+            charter: &record.charters[&lab],
+            model: &view,
+            version: &view.versions[0],
+            file: &file,
+            number: 1,
+            of: &proven,
+            serves: Some(&older),
+        };
+        let ends = asked::Ends::Untold("the load generator was held up".to_owned());
+        about.after(&ends, None).unwrap()
+    };
+    life.says(&question.question);
+    for option in &question.options {
+        life.says(&format!(
+            "{}: {} {}",
+            option.id, option.summary, option.cost
+        ));
+    }
+    life.says(&question.fallback);
+    let mut left = question.clone();
+    left.answer = Some(Answer {
+        option: Name::new("leave").unwrap(),
+        by: Login::parse("alice").unwrap(),
+        at: time("14:30"),
+    });
+    for question in [question, left] {
+        record.decisions.insert(asked.clone(), question);
+        life.says(&beside::declined(&record, &lab, &view, &file, "image").unwrap());
+    }
+
+    let (title, said) = sayings.next().unwrap();
+    life.part(title);
+    for words in said {
+        life.says(&words);
+    }
 }
 
 #[test]
@@ -310,7 +415,7 @@ fn the_life_of_a_model() {
     let says = |now| line(&looked(now, &before), &[], false);
     let well = looked(kept("13:50", "14:50"), &before);
     life.says(&line(&well, &[], false));
-    life.says(&shown(&well, &[], false, None).1);
+    life.says(&shown(&well, &[], false, None, true).1);
     let hole = Hole {
         of: Pods::Routers,
         from: time("14:10"),
@@ -351,22 +456,27 @@ fn the_life_of_a_model() {
         ..looked(few(), &[])
     };
     life.says(&line(&first, &[], false));
-    // Its file asks for something else by now, and then for another caller too.
+    // Its file asks for another caller by now, and then for another name too.
     let record = record(ModelPhase::Serving);
     let model = &record.platforms[&Name::new("lab").unwrap()].models[0];
     let mut file = record.workloads[&model.workload()].workload.clone();
     let other = Caller::parse("pod:elsewhere/web").unwrap();
-    for callers in [model.callers.clone(), vec![other]] {
-        file.model.as_mut().unwrap().callers = callers;
+    let other_name = Some(Name::new("helper").unwrap());
+    for name in [None, other_name] {
+        let of = file.model.as_mut().unwrap();
+        of.callers = vec![other.clone()];
+        if name.is_some() {
+            of.name = name;
+        }
         let asks = of_its_file(model, &file);
-        life.says(&shown(&well, &[], false, asks).0);
+        life.says(&shown(&well, &[], false, asks, false).0);
     }
 
     life.part("A promise is not kept");
     let slow = [missed("13:00", "14:00"), missed("12:00", "13:00")];
     let once = looked(missed("13:50", "14:50"), &before);
     life.says(&line(&once, &[], false));
-    life.says(&shown(&once, &[], false, None).1);
+    life.says(&shown(&once, &[], false, None, true).1);
     for stood in [Stood::No, Stood::Unknown] {
         let went = Hour {
             stood,
@@ -474,6 +584,8 @@ fn the_life_of_a_model() {
         ..none
     };
     life.says(&line(&never, &[], false));
+
+    another_version(&mut life, &shown(&well, &[], false, None, false).0);
 
     life.part("It is retired");
     life.step(Step::TakesOff);

@@ -1,0 +1,22 @@
+---
+source: crates/tenir-keeper/tests/beside/mod.rs
+expression: said
+---
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for another version by now. Tenir places that beside the one that serves once the proof of the one before it has stopped
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for another version by now. Tenir places that beside the one that serves in #4
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <third>: the fetch of its files is starting
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <third>: its files are there, and Tenir starts its server in #5
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file no longer asks for the new version. Tenir takes the one away that is tried beside it in #6
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself
+
+# Pull requests
+Try version <newer> of growth/answers on lab
+Start version <newer> of growth/answers on lab, now that its files are there
+Try version <third> of growth/answers on lab
+Start version <third> of growth/answers on lab, now that its files are there
+Take version <third> of growth/answers off lab

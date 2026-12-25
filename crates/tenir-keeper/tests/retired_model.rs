@@ -620,7 +620,7 @@ async fn the_status_says_who_gets_in_until_the_callers_change() {
     let world = World::of(&record(true, Vec::new()));
     let served = world.platform().await.models[0].served_name.clone();
     let told = format!(
-        "serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file now lets in pod:elsewhere/web, and no longer pod:helpdesk/web, which the door still admits until the change is merged; it also asks for another name by now, and calls still have to name it `{served}`: this build of Tenir proves no new version beside one that serves, so the model serves as before, and growth takes that back or declares the model again under another name. "
+        "serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file now lets in pod:elsewhere/web, and no longer pod:helpdesk/web, which the door still admits until the change is merged. Its file calls it `replies` by now, and calls still have to name it `{served}`: growth takes that back, or declares the model again under another name. "
     );
     world.slow(true);
     world
@@ -660,7 +660,8 @@ async fn the_status_says_who_gets_in_until_the_callers_change() {
 }
 
 /// Who may call a model that serves does not wait for what else its file asks
-/// for by now, in the same commit or in one before: nothing proves that yet.
+/// for by now, in the same commit or in one before. The server of the version
+/// that is next is still there from before in this cluster, so that one waits.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_caller_goes_whatever_else_the_file_asks_for() {
     let promise = ("ttft: 1s", "ttft: 500ms");
@@ -675,10 +676,10 @@ async fn a_caller_goes_whatever_else_the_file_asks_for() {
         "{ prompt: 200000, sharedPrefix: 1000, output: 10, turns: 100, gap: 1s }",
     );
     for (what, asks) in [
-        (promise, "other classes or promises"),
-        (source, "another source"),
-        (name, "another name"),
-        (unsendable, "other GPUs or a longer call"),
+        (promise, "asks for another version by now"),
+        (source, "asks for another version by now"),
+        (name, "calls it `replies` by now"),
+        (unsendable, "asks for another version by now"),
     ] {
         for at_once in [true, false] {
             let world = World::of(&record(true, Vec::new()));
@@ -699,11 +700,11 @@ async fn a_caller_goes_whatever_else_the_file_asks_for() {
             let callers: Vec<_> = callers.iter().map(ToString::to_string).collect();
             assert!(!callers.contains(&OTHER_CALLER.0.to_owned()), "{callers:?}");
             assert!(callers.contains(&OTHER_CALLER.1.to_owned()), "{callers:?}");
-            // And it is over: the rest is said, and makes no change.
+            // And it is over: the rest is said, and makes no change yet.
             world.tick().await;
             assert!(world.open().await.is_empty(), "{asks}");
             let said = world.says();
-            let not_yet = format!(". Its file asks for {asks} by now");
+            let not_yet = format!(". Its file {asks}");
             assert!(said.contains(&not_yet), "{said}");
         }
     }

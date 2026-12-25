@@ -252,6 +252,10 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// merged. A step whose pull request has no merge the host knows of, as
     /// one put under way on main by hand, has it from the step's start.
     pub apply_within: std::time::Duration,
+    /// How long the version of a model that another one took over from has to
+    /// end the answers that it had begun, from when the door sends it no new
+    /// call: as long as the door itself waits for them.
+    pub ends_answers_within: std::time::Duration,
     /// How long a change of the door waits on Agent Substrate's router to
     /// list exactly the identities the record renders: past it, the door's
     /// change fails and a decision asks ops (`router_failed`).
@@ -516,6 +520,9 @@ impl<H, S> Keeper<H, S> {
                 name: "tenir-serving".into(),
             },
             apply_within: APPLY_WITHIN,
+            ends_answers_within: std::time::Duration::from_secs(
+                tenir_packs::render::model_door::STOP_MOST_SECONDS,
+            ),
             router_within: ROUTER_WITHIN,
             router_since: Mutex::new(BTreeMap::new()),
             drivers_within: DRIVERS_WITHIN,
@@ -699,6 +706,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             proving: self.proving,
             proof_first_pause: self.proof_first_pause,
             proof_pause_cap: self.proof_pause_cap,
+            ends_answers_within: self.ends_answers_within,
             checker,
             inputs,
             ax: self.ax,

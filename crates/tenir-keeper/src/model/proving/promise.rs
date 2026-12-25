@@ -125,8 +125,10 @@ impl Question<'_> {
                 "{team} declares the model again under another name, with a promise that it can keep, as it decided on {on}"
             )),
             GPUS => Some(format!(
-                "Ops give {team} more `{}` in `charter/{}.yaml`, as {team} decided on {on}, and {team} then declares the model again under another name",
-                version.gpu.kind, self.asked.cluster
+                "{team} names a larger GPU than `{}` in `workloads/{}/workload.yaml`, as it decided on {on}, once ops have given it one in `charter/{}.yaml` where it has none",
+                version.gpu.kind,
+                model.workload(),
+                self.asked.cluster
             )),
             _ => None,
         }
@@ -167,14 +169,16 @@ pub(super) fn asks(
             PROMISE,
             "Promise its callers less.",
             format!(
-                "Tenir cannot change the promise of a model that serves yet. So {team} declares it again under another name, with a promise that these numbers bear, and its callers move there. That one holds {gpus} beside this one until {team} retires this one."
+                "Tenir does not prove another promise for a version that serves yet. So {team} declares the model again under another name, with a promise that these numbers bear, and its callers move there. That one holds {gpus} beside this one until {team} retires this one."
             ),
         )?,
         option(
             GPUS,
-            "Give it more GPUs.",
+            "Run it on larger GPUs.",
             format!(
-                "Ops give {team} more of them in `charter/{cluster}.yaml`. Tenir cannot add them to a model that serves yet. So {team} declares it again under another name, on larger GPUs or for a part of its callers."
+                "{team} names a larger one than `{}` in `workloads/{}/workload.yaml`, once ops have given it one in `charter/{cluster}.yaml` where it has none. Tenir proves the model on that beside this version, and its callers move there by themselves once it keeps the promise.",
+                version.gpu.kind,
+                model.workload()
             ),
         )?,
         option(

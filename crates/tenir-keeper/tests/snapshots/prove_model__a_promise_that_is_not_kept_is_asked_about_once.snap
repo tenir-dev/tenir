@@ -22,8 +22,8 @@ Unmet: serves its callers on lab at `https://door.tenir-models.svc/growth/answer
 
 # what is asked
 answers serves its callers, and did not keep what it promises them in the last two full hours that could be judged. chat is promised 99%. From <time> to <time> UTC, 90% of its 57600 calls got the first token within 1s. From <time> to <time> UTC, 90% of its 57600 calls got the first token within 1s. What should be done about it?
-promise: Promise its callers less. Tenir cannot change the promise of a model that serves yet. So growth declares it again under another name, with a promise that these numbers bear, and its callers move there. That one holds 1 `nvidia-h100-80gb` beside this one until growth retires this one.
-gpus: Give it more GPUs. Ops give growth more of them in `charter/lab.yaml`. Tenir cannot add them to a model that serves yet. So growth declares it again under another name, on larger GPUs or for a part of its callers.
+promise: Promise its callers less. Tenir does not prove another promise for a version that serves yet. So growth declares the model again under another name, with a promise that these numbers bear, and its callers move there. That one holds 1 `nvidia-h100-80gb` beside this one until growth retires this one.
+gpus: Run it on larger GPUs. growth names a larger one than `nvidia-h100-80gb` in `workloads/growth/answers/workload.yaml`, once ops have given it one in `charter/lab.yaml` where it has none. Tenir proves the model on that beside this version, and its callers move there by themselves once it keeps the promise.
 leave: Leave it as it is. Its callers go on getting less than they are promised. Tenir asks again in 30 days if it is still so.
 answers serves on as it is.
 

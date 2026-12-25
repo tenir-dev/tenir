@@ -1644,8 +1644,12 @@ fn gpu_faults(
     model: &ModelWorkload,
 ) -> Vec<String> {
     let w = entry.workload();
+    let before = was.map(held_by_entry).unwrap_or_default();
     held_by_entry(entry)
         .into_iter()
+        // What a version that serves holds stays while another one is tried,
+        // whatever the file says of its GPUs by now.
+        .filter(|(gpu, count)| before.get(gpu).is_none_or(|held| count > held))
         .filter_map(|(gpu, count)| match model.gpus.get(gpu) {
             None => Some(format!(
                 "places {w} on {count} {gpu}, a type that its accepted file does not name: as long as a version runs on {gpu}, the file names it under allocation.gpus"
