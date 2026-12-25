@@ -39,8 +39,12 @@
 //!    since when Tenir cannot see and that ops look at it, and nothing against
 //!    the model: it stays kept, since the last verdict stands for an hour.
 //!    Prometheus comes back, and the calls of the time between are counted too.
-//! 9. The model's file is taken out, and everything of it leaves, with the
-//!    namespace of the team's models. The volume keeps its files, since its
+//! 9. The model's file is taken out. Before that `tenir retire` says, with the
+//!    keeper's count, how many calls the model answered and when the last one
+//!    was, which is what its caller had, and none of the proof's is among them;
+//!    and what goes and which GPUs come back, as the cluster has them. Then
+//!    everything of the model leaves, with the namespace of the team's models.
+//!    The volume keeps its files, since its
 //!    class says so, and what models run on is still there: Tenir opens a pull
 //!    request that begins to take it out, with Prometheus, and the scenario
 //!    ends there. Nobody approves it. The model's caller reads at the door
@@ -122,6 +126,7 @@ use super::model::argo::{self, APPLICATIONS, settled};
 use super::model::caller::Caller;
 use super::model::card::{Card, Got, in_time};
 use super::model::heard::{IN_A_ROW, Refusals, Through, is_forbidden};
+use super::model::leaving::{self, Had, Holds};
 use super::model::prometheus::{self, FromOutside};
 use super::model::watch::{Load, Trace, pods, watched};
 use super::model::words::{
@@ -585,7 +590,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
         &callers.beside.name,
         "--wait=true",
     ])?;
-    world.retire().await?;
+    let had = [&callers.named, &callers.stranger, &callers.beside];
+    let had = Had::of(&callers.named, &serving.address, &had)?;
+    world.retire(&had, &told, &serving.namespace).await?;
     world.until(State::Leaving, minutes(5)).await?;
     world.gone(minutes(10)).await?;
     everything_left(cluster, trace, &serving.namespace).await?;
@@ -829,7 +836,7 @@ impl<'c> World<'c> {
         trace.write("traffic.yaml", TRAFFIC);
         let refusals = Refusals::default();
         let keeper = keeper_on(cluster, reader, &writer, host, &refusals)?;
-        let shared = Shared::new("lab");
+        let shared = shared_with(&keeper);
         let url = endpoints(shared.clone(), runs(reader, &writer)).await?;
         Ok(World {
             cluster,
@@ -865,7 +872,7 @@ impl<'c> World<'c> {
             host,
             &self.refusals,
         )?;
-        self.shared = Shared::new("lab");
+        self.shared = shared_with(&self.keeper);
         self.url = endpoints(self.shared.clone(), runs(self.reader, &self.writer)).await?;
         self.trace.say("the keeper stopped and started again");
         Ok(())
@@ -1513,14 +1520,55 @@ impl<'c> World<'c> {
         self.publish().await
     }
 
-    /// `tenir retire` in the person's name.
-    async fn retire(&self) -> anyhow::Result<()> {
+    /// `tenir retire` in the person's name, which asks the keeper who still
+    /// calls the model. `had` is what its callers know, and `address` where the
+    /// status says that it answers.
+    async fn retire(&self, had: &Had, address: &str, namespace: &str) -> anyhow::Result<()> {
         let workload = format!("{TEAM}/{MODEL}");
+        let holds = self.holds(address, namespace)?;
+        let ago = jiff::Timestamp::now().as_second() - had.last.as_second();
+        let left = u64::try_from(leaving::COUNTED_AFTER - ago).unwrap_or(0);
+        tokio::time::sleep(Duration::from_secs(left)).await;
         let local = self.local();
-        let said = tenir(&["retire", &workload, "--local", &local, "--as", PERSON])?;
+        let said = tenir(&[
+            "retire", &workload, "--local", &local, "--as", PERSON, "--keeper", &self.url,
+        ])?;
+        self.trace.seen("retired.md", &said);
+        for line in leaving::is_true(&said, had, &holds)? {
+            self.trace.say(format!("TOLD BEFORE IT GOES: {line}"));
+        }
+        self.trace.say(format!(
+            "CHECKED: `tenir retire` says what goes and which GPUs come back as the cluster has them, and counts the {} calls that {CALLER} had answered at the model's address, the last one at {}, with none of the proof's. The {} calls that the door refused, whoever made them, are among those of no model",
+            had.answered, had.last, had.refused
+        ));
         self.trace.say(format!("RETIRED: {}", one_line(&said)));
         ensure!(!self.is_accepted()?, "main still holds {workload}: {said}");
         self.publish().await
+    }
+
+    /// What there is of the model on the cluster, as the card of its
+    /// retirement has to say.
+    fn holds(&self, address: &str, namespace: &str) -> anyhow::Result<Holds> {
+        let placed = self.placed()?;
+        let [version] = placed.versions.as_slice() else {
+            bail!("the platform has {} versions", placed.versions.len());
+        };
+        let sizes = "jsonpath={.items[*].spec.resources.requests.storage}";
+        let claims = ["-n", namespace, "get", "persistentvolumeclaims", "-o"];
+        let volumes = self.cluster.kubectl(&[&claims[..], &[sizes]].concat())?;
+        let volumes: Vec<&str> = volumes.split_whitespace().collect();
+        let [volume] = volumes[..] else {
+            bail!("the namespace {namespace} claims the volumes {volumes:?}");
+        };
+        let held = gpus_held(&all_pods(self.cluster)?);
+        Ok(Holds {
+            version: version.id.to_string(),
+            copies: version.replicas as usize,
+            address: address.to_owned(),
+            volume: volume.to_owned(),
+            gpus: (held, version.gpu.kind.to_string()),
+            caller: CALLER.to_owned(),
+        })
     }
 
     fn is_accepted(&self) -> anyhow::Result<bool> {
@@ -1779,6 +1827,15 @@ fn keeper_on<'c>(
         }))
         .with_for_models(Arc::new(for_models))
         .with_models_on(Arc::new(on_cluster)))
+}
+
+/// What the keeper's endpoints read. They ask Prometheus as the keeper does.
+fn shared_with(keeper: &SuiteKeeper<'_, '_>) -> Shared {
+    let shared = Shared::new("lab");
+    if let Some(on) = &keeper.placing.on {
+        shared.asks_models_through(on.clone());
+    }
+    shared
 }
 
 /// What `tenir keeper` starts with: it carries Tenir itself, whose rights

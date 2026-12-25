@@ -18,6 +18,7 @@ pub mod argo;
 pub mod caller;
 pub mod card;
 pub mod heard;
+pub mod leaving;
 pub mod prometheus;
 pub mod proof;
 pub mod watch;

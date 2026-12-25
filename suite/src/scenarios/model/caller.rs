@@ -72,6 +72,14 @@ pub struct Times {
     pub each: f64,
 }
 
+/// What the door said to one caller.
+#[derive(Debug, Default)]
+struct Tally {
+    /// How many times a model answered at each address, and when last.
+    answered: BTreeMap<String, (u64, jiff::Timestamp)>,
+    refused: u64,
+}
+
 /// A pod that calls the door as one service account.
 pub struct Caller<'a> {
     cluster: &'a Cluster,
@@ -81,6 +89,7 @@ pub struct Caller<'a> {
     pub name: String,
     /// The times of every answer that came to its end, by the class.
     answers: Mutex<BTreeMap<String, Vec<Times>>>,
+    tally: Mutex<Tally>,
 }
 
 impl<'a> Caller<'a> {
@@ -148,6 +157,7 @@ impl<'a> Caller<'a> {
             namespace: namespace.to_owned(),
             name: name.to_owned(),
             answers: Mutex::default(),
+            tally: Mutex::default(),
         })
     }
 
@@ -173,7 +183,7 @@ impl<'a> Caller<'a> {
     pub fn ask(&self, address: &str, model: &str, class: &str) -> anyhow::Result<Answer> {
         let out = self.runs(ASK, address, model, class, PIECES)?;
         let answer = Answer::of(&out);
-        self.had(class, &answer);
+        self.had(address, class, &answer);
         Ok(answer)
     }
 
@@ -200,7 +210,7 @@ impl<'a> Caller<'a> {
             answers.len()
         );
         for answer in &answers {
-            self.had(class, answer);
+            self.had(address, class, answer);
             answer.times().with_context(|| {
                 format!(
                     "{}/{} at {address}, class {class}",
@@ -217,7 +227,31 @@ impl<'a> Caller<'a> {
         answers.get(class).cloned().unwrap_or_default()
     }
 
-    fn had(&self, class: &str, answer: &Answer) {
+    /// How many answers of a model it had at `address`, and when the last one
+    /// had come.
+    pub fn answered_at(&self, address: &str) -> (u64, Option<jiff::Timestamp>) {
+        let tally = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = tally.answered.get(address);
+        at.map_or((0, None), |(times, last)| (*times, Some(*last)))
+    }
+
+    /// How many times the door refused it.
+    pub fn refused(&self) -> u64 {
+        let tally = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
+        tally.refused
+    }
+
+    fn had(&self, address: &str, class: &str, answer: &Answer) {
+        let mut tally = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
+        // The door counts one by its status, however the rest of it came.
+        if answer.status == 200 {
+            let now = jiff::Timestamp::now();
+            let at = tally.answered.entry(address.to_owned());
+            let (times, last) = at.or_insert((0, now));
+            (*times, *last) = (*times + 1, now);
+        } else if (400..500).contains(&answer.status) {
+            tally.refused += 1;
+        }
         if let Ok(times) = answer.times() {
             let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
             answers.entry(class.to_owned()).or_default().push(times);

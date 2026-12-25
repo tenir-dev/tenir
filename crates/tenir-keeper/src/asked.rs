@@ -206,7 +206,7 @@ where
     };
     let card = match &asked.request {
         Request::Retire { workload } => match WorkloadRef::parse(workload) {
-            Ok(w) => crate::model::live::day::card(&record, &w).await,
+            Ok(w) => crate::model::live::day::card(&desk.shared, &record, &w).await,
             Err(_) => Vec::new(),
         },
         _ => Vec::new(),

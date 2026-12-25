@@ -363,7 +363,7 @@ async fn leaving(
         )
             .into_response();
     };
-    let card = crate::model::live::day::card(&record, &workload).await;
+    let card = crate::model::live::day::card(&shared, &record, &workload).await;
     published(json!(Leaving { card })).into_response()
 }
 
