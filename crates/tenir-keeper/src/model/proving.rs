@@ -21,6 +21,14 @@
 //!   ([`runs_on`]). Once either is another, the entry keeps what the proof
 //!   cost, and the next begins. While what models run on is being changed, no
 //!   Job starts.
+//! - Every change of the platform is rendered whole, by the charter and by the
+//!   images of the day. So where a version's server would come out as another
+//!   than main has, that is written first, in a change of its own: no Job
+//!   starts before it, and the change that opens a version brings no server
+//!   that nobody measured.
+//! - Of a KServe that the cluster brings, the record has no file. The image of
+//!   the model server is the cluster's then, and Tenir does not see that it is
+//!   another one from one part to the next.
 //! - A proof that ends before its last Job does stops that Job first, so that
 //!   its entry has all that was taken.
 //!
@@ -51,14 +59,15 @@ use tenir_record::snapshot::WorkloadDir;
 use tenir_record::traffic::Traffic;
 use tenir_record::values::{Timestamp, WorkloadRef};
 use tenir_record::workload::Workload;
-use tenir_record::{Decision, Id, Name, Snapshot};
+use tenir_record::{Decision, Id, Name, RecordPath, Snapshot};
 
 use super::fetching::{has_run, holds, only};
 use super::on_cluster::{Fetches, OnCluster};
 use super::place::{ASK, Leads, Next, PROVE, START, Seen, Step, as_accepted, proven_of};
 use super::proof::{Failed, Proof, Ran, Verdict, entry, entry_id, given_up, held, verdict};
+use crate::checks::platform::behind;
 use crate::checks::waits::quote;
-use crate::execute::Checker;
+use crate::execute::{Checker, platform_files};
 use crate::{Keeper, RecordSource};
 use asked::{About, Ends, Hours, about_hours, misses, recorded, spends, withdrawn};
 pub(super) use asked::{Left, left};
@@ -80,6 +89,8 @@ pub(super) enum Does {
     Never,
     /// It writes down the cost of a proof whose results no longer count.
     Counts,
+    /// It writes the server as the charter and this release have it by now.
+    Renews,
 }
 
 impl Does {
@@ -92,6 +103,9 @@ impl Does {
             Self::Untold => "it is not proven, and ",
             Self::Never => "it can never be proven, and ",
             Self::Counts => "what is to be proven has changed, and ",
+            Self::Renews => {
+                "it is not proven yet. The charter or a release of Tenir gives its server other settings by now, and "
+            }
         }
     }
 
@@ -103,6 +117,7 @@ impl Does {
             Self::Misses | Self::Never => "takes its server down and asks its team",
             Self::Untold => "takes its server down and asks ops",
             Self::Counts => "writes down what its last proof took, before it proves it again",
+            Self::Renews => "writes them first",
         }
     }
 }
@@ -112,13 +127,22 @@ fn address(model: &PlacedModel) -> String {
     format!("https://{HOST}/{}/{}/v1", model.team, model.name)
 }
 
-/// What the record alone tells of a model that is open to its callers: the door
-/// learns that a moment after the merge.
-pub(super) fn opened(cluster: &Name, model: &PlacedModel) -> String {
+/// What a team reads while a pod of the door does not have the routes yet, as
+/// for a while after each change of them.
+const DOOR_KNOWS: &str = "once the door in front of models knows its address";
+const A_MOMENT: &str = "That takes a moment, and nobody has to do anything";
+
+/// What is true of a model that was just opened to its callers.
+fn opened(cluster: &Name, model: &PlacedModel) -> String {
     format!(
-        "it keeps what it promises, and its callers come in on {cluster}, at `{}`, once every pod of the door in front of models knows that. Until then the door may tell them that it is still being proven",
+        "it keeps what it promises, and its callers come in on {cluster}, at `{}`, {DOOR_KNOWS}",
         address(model)
     )
+}
+
+/// The same, before the keeper has looked at the door.
+pub(super) fn just_opened(cluster: &Name, model: &PlacedModel) -> String {
+    format!("{}. {A_MOMENT}", opened(cluster, model))
 }
 
 /// What the status says of a model whose callers the door lets in. What its
@@ -317,6 +341,30 @@ fn on_trial(model: &PlacedModel) -> Option<&ModelVersion> {
         .filter(|_| model.versions.iter().all(|v| v.phase.on_trial()))
 }
 
+/// Which of `differ`, the generated files that are not what their sources render
+/// by now, the change that writes a server before its proof brings: those of a
+/// model on trial and, with them, its team's namespace and the notes that list
+/// it all. Nobody edited those: the charter or this release says something else
+/// since. No local patch reaches a model's files, so there is nothing to adopt.
+pub(crate) fn renewed(platform: &Platform, cluster: &Name, differ: &[&str]) -> BTreeSet<String> {
+    let mut of = BTreeSet::new();
+    let models = platform.models.iter().filter(|model| !model.stopped);
+    for (model, version) in models.filter_map(|m| Some((m, on_trial(m)?))) {
+        let (team, name) = (&model.team, &model.name);
+        let server = format!("platform/{cluster}/models/{team}/{name}/{}-", version.id);
+        let server = differ.iter().filter(|path| path.starts_with(&server));
+        let server: Vec<String> = server.map(ToString::to_string).collect();
+        if !server.is_empty() {
+            let space = models_namespace(team);
+            of.insert(format!("platform/{cluster}/system/{space}/models.yaml"));
+            let cluster = cluster.clone();
+            of.insert(RecordPath::Rebuild { cluster }.to_string());
+        }
+        of.extend(server);
+    }
+    of
+}
+
 /// What a pull request says of the question that it asks.
 fn asks(id: &Id, asked: &Decision) -> String {
     let options = asked.options.iter();
@@ -328,6 +376,9 @@ fn asks(id: &Id, asked: &Decision) -> String {
         asked.fallback
     )
 }
+
+/// The files of a record, by their paths.
+type Due = BTreeMap<String, Vec<u8>>;
 
 /// What the models of a tick are proven from.
 #[derive(Clone, Copy)]
@@ -378,6 +429,7 @@ where
         };
         self.placing.numbers().retain(|key, _| still(key));
         let teams: BTreeSet<&Name> = platform.models.iter().map(|m| &m.team).collect();
+        let due = self.due(record, platform);
         for team in teams {
             let models = platform.models.iter().filter(|m| m.team == *team);
             let models: Vec<&PlacedModel> = models.collect();
@@ -422,7 +474,7 @@ where
             for job in unknown {
                 self.delete_proof(on, team, job).await;
             }
-            self.prove_team(from, team, &models, there, &jobs, accepted, seen)
+            self.prove_team(from, &due, team, &models, there, &jobs, accepted, seen)
                 .await;
         }
         self.opens_its_door(from, accepted, seen).await;
@@ -447,10 +499,27 @@ where
         }
     }
 
+    /// The record's files as they are once `platform` is written anew: by the
+    /// charter as it is now, which may have changed alone, and by what this
+    /// release renders. Or why it cannot be.
+    fn due(&self, record: &Snapshot, platform: &Platform) -> Result<Due, String> {
+        let mut files = record.files.clone();
+        if platform.models.iter().any(|m| on_trial(m).is_some()) {
+            for (path, bytes) in platform_files(record, &self.cluster, &self.packs, platform)? {
+                match bytes {
+                    Some(bytes) => files.insert(path, bytes),
+                    None => files.remove(&path),
+                };
+            }
+        }
+        Ok(files)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn prove_team(
         &self,
         from: &From<'_>,
+        due: &Result<Due, String>,
         team: &Name,
         models: &[&PlacedModel],
         there: &Fetches,
@@ -503,7 +572,7 @@ where
                 runs.get_or_insert(model);
             }
             let dir = accepted.get(&model.workload()).copied();
-            if let Some(want) = self.prove(from, proving, there, dir, seen).await {
+            if let Some(want) = self.prove(from, due, proving, there, dir, seen).await {
                 wants.push(want);
             }
         }
@@ -523,6 +592,7 @@ where
     async fn prove<'a>(
         &self,
         from: &From<'_>,
+        due: &Result<Due, String>,
         proving: Proving<'a>,
         there: &Fetches,
         dir: Option<&WorkloadDir>,
@@ -545,9 +615,19 @@ where
         let kept = file.filter(|file| follows || as_accepted(model, file));
         let of = file.and_then(|file| proven_of(model, version, file));
         let of = of.unwrap_or_default();
-        let on = runs_on(from.record, cluster, model, version);
+        let on = runs_on(&from.record.files, cluster, model, version);
         let by = run_by(&of, &on);
-        let whole = kept.is_some() && proving.jobs.iter().all(|job| job.plan.of == by);
+        // Any change of the platform would bring that other server along.
+        let is_due = due
+            .as_ref()
+            .is_ok_and(|due| runs_on(due, cluster, model, version) == on);
+        if !is_due {
+            // It says that it changes nothing of the server, so it comes after.
+            let follows = |l: &&mut Leads| matches!(l.step, Step::Follows { .. });
+            let of = seen.leads.iter_mut().filter(|l| l.workload == workload);
+            of.filter(follows).for_each(|l| l.next = Next::Later);
+        }
+        let whole = kept.is_some() && is_due && proving.jobs.iter().all(|job| job.plan.of == by);
         let plans = Plan::all(model, version, traffic, proving.number);
         let plans: Result<Vec<Plan>, String> =
             plans.map(|plans| plans.into_iter().map(|plan| plan.run_by(&on)).collect());
@@ -619,6 +699,10 @@ where
                     entry = Some(made.await?);
                 }
                 self.can_never_be_proven(from, &proving, &about, never, entry, seen);
+                return None;
+            }
+            if !is_due {
+                self.renews(from, due, &proving, traffic, &by, seen).await;
                 return None;
             }
             let why = "the record says something else by now than what was to be proven";
@@ -765,6 +849,45 @@ where
                 None
             }
         }
+    }
+
+    /// Writes the server of a version as it is due by now, before anything is
+    /// proven on it or opens it. What was measured on the last one is given up.
+    async fn renews(
+        &self,
+        from: &From<'_>,
+        due: &Result<Due, String>,
+        proving: &Proving<'_>,
+        traffic: &Traffic,
+        by: &str,
+        seen: &mut Seen,
+    ) {
+        let (workload, cluster) = (proving.workload(), &self.cluster);
+        if let Err(why) = due {
+            self.leave_as_it_is(from, proving.model, seen);
+            let says = format!(
+                "placed on {cluster}: it is not proven yet. The platform cannot be written by the charter as it is now, so Tenir cannot go on, and ops mend that: {why}"
+            );
+            seen.says(workload, says);
+            return;
+        }
+        let mut body = format!(
+            "The charter, or this release of Tenir, gives the server of `{workload}` other settings than it runs by. This writes them, with whatever else of the platform is due the same way, and Tenir proves the model on that server after it."
+        );
+        let mut entry = None;
+        if !proving.jobs.is_empty() {
+            let why = "its server gets other settings than it was measured by";
+            entry = self
+                .evidence(from, proving, traffic, by, false, Some(why))
+                .await;
+            if entry.is_none() {
+                return;
+            }
+            body.push_str(" What was measured until now counts for nothing, and the entry in the changelog has what that took.");
+        }
+        let next = Next::Now(Box::new(from.platform.clone()));
+        let lead = self.lead(proving, Does::Renews, body, next, entry);
+        self.leads(from, lead, seen);
     }
 
     /// Stops the server of a version whose calls no proof can send, and asks its
@@ -929,10 +1052,10 @@ where
             seen.says(workload, says);
             return None;
         }
-        let door_ca = match self.door(from).await {
+        let door_ca = match self.door(from, &workload).await {
             Ok(door_ca) => door_ca,
             Err(why) => {
-                seen.says(workload, format!("{ready}. Tenir proves it once {why}"));
+                seen.says(workload, format!("{ready}. Tenir proves it {why}"));
                 return None;
             }
         };
@@ -989,6 +1112,22 @@ where
         Some(lags.evidence)
     }
 
+    /// How long `workload` waits for the door, for its team, and whose turn it
+    /// is: ops look only once that lasts. They read `why` in the keeper's log.
+    fn door_takes(&self, workload: &WorkloadRef, why: &str) -> String {
+        if self.placing.door_misses(workload) < self.apply_within {
+            return A_MOMENT.to_owned();
+        }
+        self.say_once(format!("the door in front of models is behind: {why}"));
+        let pods: Vec<String> = behind(why).iter().map(|p| format!("`{p}`")).collect();
+        let pods = if pods.is_empty() {
+            String::new()
+        } else {
+            format!(", at {}", pods.join(" and "))
+        };
+        format!("That takes longer than it should, and ops look at the door{pods}")
+    }
+
     /// Says of each model that is open whether its callers come in by now. Once
     /// they did, another model's routes change nothing of that.
     async fn opens_its_door(
@@ -1001,20 +1140,33 @@ where
         for model in &from.platform.models {
             let workload = model.workload();
             let mut versions = model.versions.iter();
-            let serving = versions.find(|v| v.phase == ModelPhase::Serving);
-            let Some(version) = serving.filter(|_| accepted.contains_key(&workload)) else {
+            let Some(version) = versions.find(|v| v.phase == ModelPhase::Serving) else {
+                self.placing.is_on_trial(&workload);
                 continue;
             };
+            if !accepted.contains_key(&workload) {
+                continue;
+            }
             if !self.placing.is_let_in(&workload, &version.id) {
                 if lags.is_none() {
                     lags = Some(self.door_lags(from).await);
                 }
                 if let Some(Some(why)) = &lags {
-                    seen.on_its_way.get_or_insert_with(|| workload.clone());
-                    let says = opened(&self.cluster, model);
-                    seen.says(workload, format!("{says}. What it waits for: {why}"));
+                    let until = self.door_takes(&workload, why);
+                    let says = if self.placing.was_on_trial(&workload) {
+                        seen.on_its_way.get_or_insert_with(|| workload.clone());
+                        opened(&self.cluster, model)
+                    } else {
+                        // It was open when this keeper began.
+                        let serves = serves(from.record, &self.cluster, model);
+                        format!(
+                            "{serves}. A pod of the door in front of models is behind the others"
+                        )
+                    };
+                    seen.says(workload, format!("{says}. {until}"));
                     continue;
                 }
+                self.placing.door_has_come(&workload);
                 self.placing.lets_in(&workload, &version.id);
             }
             seen.says(workload, serves(from.record, &self.cluster, model));
@@ -1023,18 +1175,19 @@ where
 
     /// The certificate of the door's authority, once every pod of the door has
     /// the routes: a door that does not know the version yet would answer its
-    /// proof as if there were none. Or what is missing, after `once `.
-    async fn door(&self, from: &From<'_>) -> Result<String, String> {
-        const DOOR: &str = "the door in front of models";
+    /// proof as if there were none. Or what is missing, with its `once`.
+    async fn door(&self, from: &From<'_>, workload: &WorkloadRef) -> Result<String, String> {
+        const DOOR: &str = "once the door in front of models";
         if let Some(why) = self.door_lags(from).await {
-            return Err(format!("{DOOR} knows its address: {why}"));
+            return Err(format!("{DOOR_KNOWS}. {}", self.door_takes(workload, &why)));
         }
+        self.placing.door_has_come(workload);
         match from.on.door_ca().await {
             Ok(Some(door_ca)) => Ok(door_ca),
             Ok(None) => Err(format!("{DOOR} has its certificate")),
             Err(why) => {
                 self.say_once(format!("the door's certificate could not be read: {why}"));
-                Err(format!("it can read the certificate of {DOOR}"))
+                Err("once it can read the certificate of the door in front of models".to_owned())
             }
         }
     }
@@ -1157,6 +1310,7 @@ where
                 format!("Stop {workload} on {cluster}, which could not be proven, and ask ops")
             }
             Does::Counts => format!("Write down what the last proof of {workload} took"),
+            Does::Renews => format!("Bring the server of {workload} on {cluster} up to date"),
             Does::Asks => format!("Ask ops for the GPU time to prove {workload}"),
         };
         Leads {

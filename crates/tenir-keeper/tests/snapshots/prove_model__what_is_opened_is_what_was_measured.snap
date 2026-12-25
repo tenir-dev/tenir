@@ -1,0 +1,11 @@
+---
+source: crates/tenir-keeper/tests/prove_model.rs
+expression: "steady(&said.join(\"\\n\\n\"))"
+---
+placed on lab: what is to be proven has changed, and Tenir stops the part of its last proof that runs, before it proves it again
+
+placed on lab: it is not proven yet. The charter or a release of Tenir gives its server other settings by now, and Tenir writes them first in #1
+
+Bring the server of growth/answers on lab up to date
+
+The proof of growth/answers@768a7493 is given up without a verdict: its server gets other settings than it was measured by

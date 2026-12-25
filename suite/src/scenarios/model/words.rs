@@ -111,7 +111,12 @@ const WORDS: [(State, &str, &[&str]); 13] = [
         "placed on lab: it is being proven, and nobody may call it before that is over. Tenir sends it *, part * of *. *",
         &[
             "placed on lab: its server is ready, and nobody may call it before it is proven",
-            "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir proves it once *",
+            "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir proves it once the door in front of models knows its address. That takes a moment, and nobody has to do anything",
+            "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir proves it once the door in front of models has its certificate",
+            "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir proves it once it can read the certificate of the door in front of models",
+            "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir proves it once Argo CD has applied `*` as the record has it by now",
+            "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir proves it once the change of what models run on is over",
+            "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir proves it once its last proof has stopped",
             "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir proves it after *",
             // Its right to start a proof comes with a sync of Argo CD's.
             "placed on lab: its server is ready, and nobody may call it before it is proven. The cluster does not let Tenir start its proof yet, *",
@@ -120,6 +125,7 @@ const WORDS: [(State, &str, &[&str]); 13] = [
             "placed on lab: its server is ready, and nobody may call it before it is proven. Its proof has waited for *",
             "placed on lab: what is to be proven has changed, and Tenir writes down what its last proof took, before it proves it again*",
             "placed on lab: what is to be proven has changed, and Tenir stops the part of its last proof that runs, before it proves it again",
+            "placed on lab: it is not proven yet. The charter or a release of Tenir gives its server other settings by now, and Tenir writes them first*",
             "placed on lab: its server stays as it is, and Tenir writes what changed in its file into the platform*",
         ],
     ),
@@ -129,7 +135,7 @@ const WORDS: [(State, &str, &[&str]); 13] = [
         &[
             "placed on lab: it keeps what it promises, and Tenir opens it to its callers*",
             // The door learns that a moment after the merge.
-            "it keeps what it promises, and its callers come in on lab, at `https://door.tenir-models.svc/*/v1`, once every pod of the door in front of models knows that. *",
+            "it keeps what it promises, and its callers come in on lab, at `https://door.tenir-models.svc/*/v1`, once the door in front of models knows its address. That takes a moment, and nobody has to do anything",
         ],
     ),
     (
@@ -411,10 +417,10 @@ mod tests {
         "placed on lab: its files are there, and Tenir starts its server after #6, which has just merged",
         "placed on lab: its files are there, and Tenir starts its server in #7",
         "placed on lab: its files are there, and its server is starting",
-        "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir proves it once the door in front of models has its certificate",
+        "placed on lab: its server is ready, and nobody may call it before it is proven. Tenir proves it once the door in front of models knows its address. That takes a moment, and nobody has to do anything",
         "placed on lab: it is being proven, and nobody may call it before that is over. Tenir sends it the calls of its class chat alone, part 1 of 1. From now on it takes 3 hours and 5 minutes at most, when no part has to run again",
         "placed on lab: it keeps what it promises, and Tenir opens it to its callers in #8",
-        "it keeps what it promises, and its callers come in on lab, at `https://door.tenir-models.svc/growth/answers/v1`, once every pod of the door in front of models knows that. Until then the door may tell them that it is still being proven",
+        "it keeps what it promises, and its callers come in on lab, at `https://door.tenir-models.svc/growth/answers/v1`, once the door in front of models knows its address. That takes a moment, and nobody has to do anything",
         "it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and Tenir keeps it. By its proof, growth/answers@6e814d75 keeps what growth/answers promises to the class chat, alone at its lowest load",
         "no longer accepted: Tenir is taking it off lab in #8",
         "its file is gone from the record",
@@ -484,6 +490,24 @@ mod tests {
         assert!(words.reached(State::Gone));
         assert_eq!(words.told().len(), WHOLE_WAY.len());
         assert_eq!(words.now(), WHOLE_WAY[21]);
+    }
+
+    /// What the door's pods have is for ops, and only once it lasts.
+    #[test]
+    fn a_wait_for_the_door_is_told_in_plain_words() {
+        for (state, line) in [(State::BeingProven, 15), (State::Opens, 18)] {
+            let line = WHOLE_WAY[line];
+            assert!(is_of(state, true, line), "{line}");
+            let (says, _) = line
+                .split_once(". That takes")
+                .expect("the door's sentence");
+            for then in [
+                ": 2 of the 2 pods behind Service tenir-models/door-status's port 8090 do not hold the routes of the record's head, 0b2b8910: door-7cd5-g67q7 (10.244.0.28:8090/routes/0b2b8910) answered 404",
+                ". That takes longer than it should, and ops look at the door, at `door-7cd5-g67q7`",
+            ] {
+                assert!(!is_of(state, true, &format!("{says}{then}")), "{then}");
+            }
+        }
     }
 
     #[test]

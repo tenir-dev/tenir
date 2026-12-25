@@ -219,6 +219,21 @@ pub(crate) fn by_the_record(
     })
 }
 
+/// What the record tells of the model `workload` once it is another than when
+/// `Said` was found, as after the merge that opens it.
+pub(crate) fn since_then(
+    record: &Snapshot,
+    cluster: &Name,
+    workload: &WorkloadRef,
+) -> Option<String> {
+    let mut models = record.platforms.get(cluster)?.models.iter();
+    let placed = models.find(|m| m.workload() == *workload)?;
+    let mut versions = placed.versions.iter();
+    versions
+        .any(|v| v.phase == ModelPhase::Serving)
+        .then(|| proving::just_opened(cluster, placed))
+}
+
 /// What the entry of a model alone tells, for its status.
 fn of_the_entry(record: &Snapshot, placed: &PlacedModel, accepted: bool, cluster: &Name) -> String {
     if !accepted {
@@ -233,7 +248,7 @@ fn of_the_entry(record: &Snapshot, placed: &PlacedModel, accepted: bool, cluster
     }
     let has = |phase| placed.versions.iter().any(|v| v.phase == phase);
     if has(ModelPhase::Serving) {
-        proving::opened(cluster, placed)
+        proving::serves(record, cluster, placed)
     } else if has(ModelPhase::Fetching) {
         format!("placed on {cluster}: its files are being fetched")
     } else {
@@ -1500,7 +1515,8 @@ where
                     continue;
                 }
             };
-            if platform == &**next && lead.entry.is_none() && lead.decisions.is_empty() {
+            let renews = lead.step == Step::Proof(proving::Does::Renews);
+            if platform == &**next && !renews && lead.entry.is_none() && lead.decisions.is_empty() {
                 continue;
             }
             let opened = branch::open(&self.host, lead.change(files)).await?;

@@ -191,14 +191,14 @@ fn was_up_until(pod: &Pod) -> Option<jiff::Timestamp> {
 }
 
 /// How the server of the version `called` so, which has to have `copies`, or its
-/// router went away since `since`, by the `pods` of both that are there now.
-/// Nothing when the same ones stood all the time, and no container of theirs
-/// started again.
+/// router went away between `since` and `until`, by the `pods` of both that are
+/// there now. Nothing when the same ones stood all of that time, and no
+/// container of theirs ended or started in it. What came after it is no matter.
 pub(super) fn went_away(
     pods: &[Pod],
     called: &str,
     copies: u32,
-    since: Timestamp,
+    (since, until): (Timestamp, Timestamp),
 ) -> Option<String> {
     let router = router_of(called);
     let server = |pod: &Pod| label(pod, SERVER_POD_LABEL.0) == Some(SERVER_POD_LABEL.1);
@@ -213,22 +213,32 @@ pub(super) fn went_away(
                 continue;
             }
             let name = pod.metadata.name.as_deref().unwrap_or("?");
-            // What came before its containers has ended, or runs beside them.
             let status = pod.status.as_ref();
-            let main = status.and_then(|s| s.container_statuses.as_ref());
-            let main = main.filter(|all| !all.is_empty() && !leaves(pod));
-            let run = main.is_some_and(|all| all.iter().all(|c| runs_since(c).is_some()));
-            if !run {
-                return Some(format!("{away}: its pod `{name}` does not run"));
-            }
-            let starts = status
-                .into_iter()
-                .flat_map(containers)
-                .filter_map(runs_since);
-            let last = starts.chain(created(pod)).max();
-            if let Some(last) = last.filter(|last| *last > since.as_jiff()) {
+            let all = || status.into_iter().flat_map(containers);
+            let within = |at: &jiff::Timestamp| *at > since.as_jiff() && *at <= until.as_jiff();
+            let starts = all()
+                .filter_map(runs_since)
+                .chain(all().filter_map(ran_since));
+            let starts = starts.chain(created(pod));
+            if let Some(last) = starts.filter(within).max() {
                 let last = Timestamp::from_jiff(last);
                 return Some(format!("{away}: its pod `{name}` runs only since {last}"));
+            }
+            if let Some(last) = all().flat_map(ends_of).filter(within).max() {
+                let last = Timestamp::from_jiff(last);
+                return Some(format!(
+                    "{away}: a container of its pod `{name}` ended at {last}"
+                ));
+            }
+            // What came before its containers has ended, or runs beside them.
+            let main = status.and_then(|s| s.container_statuses.as_ref());
+            let main = main.filter(|all| !all.is_empty() && !leaves(pod));
+            let runs = main.is_some_and(|all| all.iter().all(|c| runs_since(c).is_some()));
+            let after = |at: jiff::Timestamp| at > until.as_jiff();
+            let later = created(pod).into_iter().chain(all().flat_map(ends_of));
+            let later = later.chain(told_to_leave(pod)).any(after);
+            if !runs && !later {
+                return Some(format!("{away}: its pod `{name}` does not run"));
             }
             stood += 1;
         }
@@ -237,6 +247,26 @@ pub(super) fn went_away(
         }
     }
     None
+}
+
+/// When `pod` was deleted: Kubernetes writes when its time to stop is over.
+fn told_to_leave(pod: &Pod) -> Option<jiff::Timestamp> {
+    let over = at(pod.metadata.deletion_timestamp.as_ref()?)?;
+    let has = pod.metadata.deletion_grace_period_seconds.unwrap_or(0);
+    Some(over - jiff::SignedDuration::from_secs(has))
+}
+
+/// Since when `container` ran before it started again last.
+fn ran_since(container: &ContainerStatus) -> Option<jiff::Timestamp> {
+    let before = container.last_state.as_ref()?.terminated.as_ref()?;
+    at(before.started_at.as_ref()?)
+}
+
+/// When `container` ended, the last times that the cluster knows of.
+fn ends_of(container: &ContainerStatus) -> impl Iterator<Item = jiff::Timestamp> {
+    let states = [&container.state, &container.last_state];
+    let ends = states.into_iter().flatten();
+    ends.filter_map(|state| at(state.terminated.as_ref()?.finished_at.as_ref()?))
 }
 
 fn created(pod: &Pod) -> Option<jiff::Timestamp> {

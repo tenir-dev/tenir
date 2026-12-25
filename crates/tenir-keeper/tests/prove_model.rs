@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::Pod;
@@ -110,7 +111,7 @@ impl Checker for Passes {
                 CheckResult::Passed
             },
             at: now(),
-            evidence: "1 of the 2 pods of the door does not hold the routes".into(),
+            evidence: "1 of the 2 pods behind Service tenir-models/door's port 8443 does not hold the routes of the record's head, 5f1c0e: door-7d9f-x2x4q (10.0.3.7:9901/routes/5f1c0e) answered 404".into(),
         })
     }
 }
@@ -831,17 +832,28 @@ impl World {
         work.push("main").unwrap();
     }
 
-    /// Commits the charter with `from` in place of `to`, and what the record
-    /// renders with it.
+    /// Commits the charter with `to` in place of `from`, and nothing else, as
+    /// the gate takes it: what the record renders with it comes with the next
+    /// change of Tenir's.
     async fn charters(&self, from: &str, to: &str) {
-        let main = self.main().await;
-        let charter = String::from_utf8(main.files[CHARTER].clone()).unwrap();
+        let charter = String::from_utf8(self.main().await.files[CHARTER].clone()).unwrap();
         assert!(charter.contains(from));
-        let mut files = text(CHARTER, charter.replace(from, to));
-        let next = with(&main, &files);
-        let platform = &next.platforms[&lab()];
-        files.extend(platform_files(&next, &lab(), &packs(), platform).unwrap());
-        self.commit(&files, "Another charter");
+        self.commit(&text(CHARTER, charter.replace(from, to)), "Another charter");
+    }
+
+    /// The files that the first version of `answers` runs by, as main has them.
+    async fn server(&self) -> String {
+        let files = self.main().await.files.into_iter();
+        let of = files.filter(|(path, _)| path.contains("/models/growth/answers/"));
+        of.map(|(_, bytes)| String::from_utf8(bytes).unwrap())
+            .collect()
+    }
+
+    /// The keeper of a release with `packs` takes over.
+    fn moves_to(&mut self, packs: Index) {
+        let bot = identity("tenir[bot]");
+        let host = LocalHost::open(self.dir.path(), "tenir[bot]", bot, gate(&self.held));
+        self.keeper = Self::keeper(host.unwrap(), packs, &self.bare, &self.on);
     }
 
     /// One tick, and what the status says of `growth/<name>` after it.
@@ -1210,10 +1222,10 @@ async fn a_team_s_models_are_proven_one_after_the_other() {
     assert_eq!(parts(&world), ["answers: chat-1", "drafts: chat-1"]);
 }
 
-/// What the charter gives a server is changed by a commit, so the server that
-/// was measured is no longer the one that would be opened: nothing that was
-/// measured counts, neither while the proof is under way nor once the change
-/// that opens the model is there.
+/// The charter changes alone, and any change of the platform would bring another
+/// server than the one that was measured. So that server is written first, in a
+/// change that says so, and what was measured counts for nothing: neither while
+/// the proof is under way nor once the change that opens the model is there.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_opened_is_what_was_measured() {
     let classes = format!("{CHAT}{BATCH}");
@@ -1222,17 +1234,27 @@ async fn what_is_opened_is_what_was_measured() {
     world.on.measures(100);
     world.says().await;
     assert_eq!(parts(&world), ["answers: chat-1", "answers: batch-1"]);
+    let first = world.server().await;
     world
         .charters("memoryPerGpu: 200Gi", "memoryPerGpu: 180Gi")
         .await;
     // The part that runs is stopped, so that its cost is known.
-    let says = world.says().await;
-    insta::assert_snapshot!(says, @"placed on lab: what is to be proven has changed, and Tenir stops the part of its last proof that runs, before it proves it again");
+    let mut said = vec![world.says().await];
     assert!(world.on.runs().is_none());
+    world.hold("changelog/", Gate::Pending);
+    world.says().await;
+    said.push(world.says().await);
+    let open = world.open().await;
+    assert_eq!(open.len(), 1);
+    said.push(open[0].title.clone());
+    assert_eq!(world.server().await, first);
+    world.lets_go();
     world.goes_on_alone(3).await;
     let (_, entry) = world.proofs().await.remove(0);
     assert_eq!(entry.matches("gpu-time").count(), 2, "{entry}");
-    assert!(!entry.contains("- Passed chat"), "{entry}");
+    said.push(entry.lines().next().unwrap().to_owned());
+    let second = world.server().await;
+    assert_ne!(second, first);
     assert_eq!(world.on.runs().unwrap().1.number, 2);
 
     for _ in 0..3 {
@@ -1250,8 +1272,102 @@ async fn what_is_opened_is_what_was_measured() {
     world.goes_on_alone(4).await;
     let placed = world.placed("answers").await.unwrap();
     assert_eq!(placed.versions[0].phase, ModelPhase::Proving);
+    let third = world.server().await;
+    assert_ne!(third, second);
     assert_eq!(world.proofs().await.len(), 2);
     assert_eq!(world.on.runs().unwrap().1.number, 3);
+
+    // Nothing else changes, and it opens with the server that was measured.
+    for _ in 0..3 {
+        world.on.measures(100);
+        world.says().await;
+    }
+    world.goes_on_alone(2).await;
+    let placed = world.placed("answers").await.unwrap();
+    assert_eq!(placed.versions[0].phase, ModelPhase::Serving);
+    assert_eq!(world.server().await, third);
+    insta::assert_snapshot!(steady(&said.join("\n\n")));
+}
+
+/// The same for a release whose router has another image, and before the first
+/// part: nothing starts on a server that the next change would replace. What
+/// the file says of its callers follows after that, since the change of it says
+/// that it changes nothing of the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_router_is_there_before_a_model_is_proven_on_it() {
+    let mut world = World::of(&alone());
+    world.says().await;
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/kserve/pack.yaml");
+    let pack = std::fs::read_to_string(file).unwrap();
+    let next = pack.replace("2e516fa1310d", "3e516fa1310d");
+    assert_ne!(pack, next);
+    // The gate of this test has this release's packs alone.
+    world.hold("platform/lab/", Gate::Passed);
+    world.moves_to(Index::builtin_with([("kserve/pack.yaml".to_owned(), next)]).unwrap());
+    let caller = model("answers", CHAT).replace("helpdesk/web", "helpdesk/chat");
+    world.commit(&text(MODEL, caller), "Another caller");
+    let mut said = vec![world.says().await];
+    for _ in 0..6 {
+        let router = world.server().await.contains("3e516fa1310d");
+        let follows = world.placed("answers").await.unwrap().callers;
+        let follows = format!("{follows:?}").contains("chat");
+        assert!(router || (!follows && world.on.runs().is_none()));
+        let open = world.open().await;
+        assert!(
+            router || !open.iter().any(|c| c.title.starts_with("Follow the file")),
+            "{open:?}"
+        );
+        let says = world.says().await;
+        if said.last() != Some(&says) {
+            said.push(says);
+        }
+    }
+    assert_eq!(world.on.runs().unwrap().1.number, 2);
+    assert_eq!(world.proofs().await.len(), 1);
+    insta::assert_snapshot!(steady(&said.join("\n\n")));
+}
+
+/// Before the first part there is no cost to write down, and the server comes
+/// first all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_part_starts_on_a_server_that_the_charter_replaces() {
+    let world = World::of(&alone());
+    let first = world.server().await;
+    world
+        .charters("memoryPerGpu: 200Gi", "memoryPerGpu: 180Gi")
+        .await;
+    let says = world.says().await;
+    insta::assert_snapshot!(says, @"placed on lab: it is not proven yet. The charter or a release of Tenir gives its server other settings by now, and Tenir writes them first in #1");
+    assert!(world.on.started().is_empty());
+    world.goes_on_alone(3).await;
+    assert_ne!(world.server().await, first);
+    assert!(world.proofs().await.is_empty());
+    // Nobody edited a file, so ops are asked nothing.
+    assert!(world.main().await.decisions.is_empty());
+    assert_eq!(world.on.runs().unwrap().1.number, 1);
+}
+
+/// The class that promised something has another promise in the same edit that
+/// gives the model another version: what its proof took is written down all the
+/// same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cost_stays_when_the_promise_and_the_version_change_at_once() {
+    let classes = format!("{CHAT}{BATCH}");
+    let world = World::of(&starting(&[("answers", &classes)], |charter| charter));
+    world.says().await;
+    world.on.measures(100);
+    let other = model("answers", &classes)
+        .replace("99%", "98%")
+        .replace("@9c925d64", "@1c925d64");
+    world.commit(&text(MODEL, other), "Another promise of another version");
+    world.goes_on(5).await;
+    let (_, entry) = world.proofs().await.remove(0);
+    let first = entry.lines().next().unwrap();
+    insta::assert_snapshot!(first, @"The proof of growth/answers@768a7493 is given up without a verdict: the model's file has other settings by now");
+    assert!(
+        entry.contains("Passed gpu-time: 540 GPU-seconds, 0.15 GPU-hours"),
+        "{entry}"
+    );
 }
 
 /// No part starts while what models run on is being changed.
@@ -1305,7 +1421,9 @@ async fn a_server_that_went_away_is_no_miss_of_the_model_s() {
     world.on.measures(98);
     world.on.has().restarted = Some(minute(25));
     said.push(world.says().await);
+    // Its server is replaced once the part is over, and its result stands.
     world.on.measures(98);
+    world.on.has().replaced = Some(minute(40));
     world.goes_on_alone(3).await;
     let tries = ["chat-1", "chat-2", "chat-3"].map(|part| format!("answers: {part}"));
     assert_eq!(parts(&world), tries);
@@ -1504,13 +1622,23 @@ async fn a_model_that_can_never_be_proven_is_stopped() {
     insta::assert_snapshot!(steady(&said.join("\n\n")));
 }
 
-/// The status says that a model serves once every pod of the door has its
-/// routes, and not when the change that opens it has merged. A caller is told
-/// until then that it is being proven. Another model's routes, which the door
-/// learns later, take nothing of that back.
+/// A model waits for the door before its first part, and once it is open: both
+/// are told in the same plain words, and ops look only once that lasts. What
+/// the door learns later takes nothing back from a model that serves, and
+/// neither does a keeper that starts again meanwhile.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_serves_once_every_pod_of_the_door_knows_it() {
-    let world = World::of(&alone());
+    let mut world = World::of(&alone());
+    let it_lasts = |world: &mut World, lasts: bool| {
+        world.keeper.apply_within = Duration::from_secs(if lasts { 0 } else { 300 });
+    };
+    world.door_lags(true);
+    let mut said = vec![world.says().await];
+    it_lasts(&mut world, true);
+    said.push(world.says().await);
+    it_lasts(&mut world, false);
+    assert!(world.on.started().is_empty());
+    world.door_lags(false);
     world.says().await;
     world.on.measures(100);
     world.says().await;
@@ -1518,14 +1646,21 @@ async fn a_model_serves_once_every_pod_of_the_door_knows_it() {
     world.goes_on(2).await;
     let placed = world.placed("answers").await.unwrap();
     assert_eq!(placed.versions[0].phase, ModelPhase::Serving);
-    let opens = world.says().await;
-    insta::assert_snapshot!(opens, @"it keeps what it promises, and its callers come in on lab, at `https://door.tenir-models.svc/growth/answers/v1`, once every pod of the door in front of models knows that. Until then the door may tell them that it is still being proven. What it waits for: 1 of the 2 pods of the door does not hold the routes");
+    said.push(world.says().await);
+    it_lasts(&mut world, true);
+    said.push(world.says().await);
     world.door_lags(false);
     let serves = world.says().await;
-    assert!(
-        serves.starts_with("it serves its callers on lab, at `"),
-        "{serves}"
-    );
+    assert!(serves.starts_with("it serves its callers on lab, at `"));
     world.door_lags(true);
     assert_eq!(world.says().await, serves);
+    world.starts_again();
+    world.door_lags(true);
+    said.push(world.says().await);
+    it_lasts(&mut world, true);
+    said.push(world.says().await);
+    assert!(said[4..].iter().all(|says| says.starts_with(&serves)));
+    world.door_lags(false);
+    assert_eq!(world.says().await, serves);
+    insta::assert_snapshot!(said.join("\n\n"));
 }

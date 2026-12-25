@@ -43,7 +43,7 @@ use tenir_record::model::{
 };
 use tenir_record::traffic::PlacedClass;
 use tenir_record::values::{ModelSource, Quantity, RegistryPath};
-use tenir_record::{Name, Platform, RecordPath, RelPath, Snapshot, Tree};
+use tenir_record::{Name, Platform, RecordPath, RelPath, Tree};
 
 use super::argo::SYNC_WAVE;
 use super::model_door::{
@@ -283,12 +283,12 @@ fn profile(router: Router) -> Result<String, String> {
     })))
 }
 
-/// The digest of what the cluster runs `version` by, as the record's generated
-/// files have it: its server and its router, with their images, CPU, memory
+/// The digest of what the cluster runs `version` by, as `files`, those of a
+/// record, have it: its server and its router, with their images, CPU, memory
 /// and nodes, and the pack that runs them, whose preset has the image of the
 /// model server. A proof is of a version run by these.
 pub fn runs_on(
-    record: &Snapshot,
+    files: &BTreeMap<String, Vec<u8>>,
     cluster: &Name,
     model: &PlacedModel,
     version: &ModelVersion,
@@ -302,7 +302,7 @@ pub fn runs_on(
         format!("platform/{cluster}/{}/{PACK}/", Tree::Serving.dir()),
     ];
     let mut digest = Sha256::new();
-    for (path, bytes) in &record.files {
+    for (path, bytes) in files {
         if !of.iter().any(|of| path.starts_with(of.as_str())) {
             continue;
         }

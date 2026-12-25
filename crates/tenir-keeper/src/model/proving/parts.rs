@@ -171,13 +171,13 @@ async fn judged(
     team: &Name,
     seen: &Fetches,
     job: &Job,
-    started: Timestamp,
+    ran: (Timestamp, Timestamp),
     (model, version): (&PlacedModel, &ModelVersion),
 ) -> Result<Said, String> {
     let ended = result(on, team, seen, job).await?;
     let called = version_name(model, version);
     let pods = on.pods_of(team, &called).await?;
-    let away = went_away(&pods, &called, version.replicas, started);
+    let away = went_away(&pods, &called, version.replicas, ran);
     Ok(match (away, ended) {
         (Some(why), _) => Said::Failed(Failed {
             kind: Kind::Gone,
@@ -225,7 +225,7 @@ pub(super) async fn parts<'a, 'm>(
             let kept = known.remove(&key).filter(|kept| kept.started == started);
             let mut ended = kept.and_then(|kept| kept.ended).filter(|_| over.is_some());
             if let (Some(over), None) = (over, &ended) {
-                match judged(on, team, there, job, started, of).await {
+                match judged(on, team, there, job, (started, over), of).await {
                     Ok(said) => ended = Some(Ended { at: over, said }),
                     Err(why) => at = At::Unread(why, over),
                 }

@@ -133,7 +133,8 @@ pub fn entry(proof: &Proof<'_>) -> Result<ChangelogEntry, String> {
         }
         Verdict::Open => return Err("the proof is not over".to_owned()),
     };
-    written(proof, &jobs, outcome, reason)
+    let unproven = unproven(proof, &results)?;
+    written(proof, &jobs, outcome, format!("{reason}{unproven}"))
 }
 
 /// The entry of a proof that is given up without a verdict, such as after as
@@ -147,7 +148,9 @@ pub fn given_up(proof: &Proof<'_>, why: &str) -> Result<ChangelogEntry, String> 
         return Err("the proof has a verdict".to_owned());
     }
     let called = called(proof.model, proof.version);
-    let reason = format!("The proof of {called} is given up without a verdict: {why}");
+    // Of what the model promises by now, there may be nothing left to send.
+    let unproven = unproven(proof, &results(&jobs)).unwrap_or_default();
+    let reason = format!("The proof of {called} is given up without a verdict: {why}{unproven}");
     written(proof, &jobs, Outcome::Failed, reason)
 }
 
@@ -291,7 +294,7 @@ fn written(
         kind: ChangelogKind::ChangelogEntry,
         version: Version::V1alpha1,
         summary: format!("Prove {}", model.workload()),
-        reason: format!("{reason}{}", unproven(proof, &results(jobs))?),
+        reason,
         class,
         undo: UndoKind::None,
         rule: Rule {

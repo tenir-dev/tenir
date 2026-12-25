@@ -92,6 +92,10 @@ struct Memory {
     ends: Ends,
     /// The version whose callers every pod of the door was seen to let in.
     let_in: Option<String>,
+    /// This keeper saw it before it was open.
+    on_trial: bool,
+    /// Since when it waits for the door to have its routes.
+    door: Option<Instant>,
 }
 
 /// What the keeper saw of a server's ends, of which the cluster keeps the last
@@ -400,6 +404,31 @@ impl Placing {
         let memory = self.memory();
         let of = memory.get(workload).and_then(|of| of.let_in.as_deref());
         of == Some(version)
+    }
+
+    /// For how long `workload` has waited for the door, now included.
+    pub(super) fn door_misses(&self, workload: &WorkloadRef) -> Duration {
+        let mut memory = self.memory();
+        let memory = memory.entry(workload.clone()).or_default();
+        memory.door.get_or_insert_with(Instant::now).elapsed()
+    }
+
+    /// The door has its routes.
+    pub(super) fn door_has_come(&self, workload: &WorkloadRef) {
+        if let Some(memory) = self.memory().get_mut(workload) {
+            memory.door = None;
+        }
+    }
+
+    /// It answers nobody yet.
+    pub(super) fn is_on_trial(&self, workload: &WorkloadRef) {
+        let mut memory = self.memory();
+        memory.entry(workload.clone()).or_default().on_trial = true;
+    }
+
+    /// Whether this keeper saw it before it was open.
+    pub(super) fn was_on_trial(&self, workload: &WorkloadRef) -> bool {
+        self.memory().get(workload).is_some_and(|of| of.on_trial)
     }
 
     /// Every pod of the door does now.

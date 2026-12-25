@@ -1447,7 +1447,8 @@ fn what_a_version_runs_by_has_a_digest() {
     let (mut record, _) = Snapshot::from_dir(&fixture("packs/models")).expect("readable");
     let platform = record.platforms[&lab()].clone();
     let model = &platform.models[0];
-    let digest = |record: &Snapshot| model::runs_on(record, &lab(), model, &model.versions[0]);
+    let digest =
+        |record: &Snapshot| model::runs_on(&record.files, &lab(), model, &model.versions[0]);
     let of = |edit: fn(&mut Platform, &mut Charter)| {
         let mut record = record.clone();
         let files = rendered(edit).files.into_iter();

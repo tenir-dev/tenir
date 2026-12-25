@@ -2813,11 +2813,17 @@ where
             return Ok(None);
         }
         let prefix = format!("{}platform/{}/", "", self.cluster);
-        let mismatches: Vec<_> =
+        let mut mismatches: Vec<_> =
             tenir_packs::render::check(record, &self.packs, &tenir_packs::render::ArgoCd)
                 .into_iter()
                 .filter(|m| m.path.starts_with(&prefix) && !m.path.contains("/patches/"))
                 .collect();
+        // What a model on trial is due, its own change writes.
+        if let Some(platform) = record.platforms.get(&self.cluster) {
+            let differ: Vec<&str> = mismatches.iter().map(|m| m.path.as_str()).collect();
+            let renewed = model::renewed(platform, &self.cluster, &differ);
+            mismatches.retain(|m| !renewed.contains(&m.path));
+        }
         let branches = format!("{}repair/bypass-", self.branch_prefix);
         // Answered decisions act once.
         for (id, decision) in record.decisions.iter().filter(|(_, d)| {

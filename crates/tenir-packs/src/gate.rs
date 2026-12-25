@@ -112,7 +112,7 @@ fn unprovable(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
                 path: format!("workloads/{workload}/workload.yaml"),
                 field: "traffic".to_owned(),
                 message: format!(
-                    "Tenir could never prove this model, so nobody could call it. {why}"
+                    "Tenir could never prove this model, so nobody could call it, since {why}"
                 ),
             });
         }
