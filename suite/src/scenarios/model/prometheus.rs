@@ -6,7 +6,7 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use anyhow::ensure;
+use anyhow::{bail, ensure};
 use serde_json::Value;
 
 use super::watch::Trace;
@@ -17,6 +17,8 @@ use crate::cluster::{Cluster, PortForward, wait_until};
 const NAMESPACE: &str = "tenir-prometheus";
 const SERVICE: &str = "svc/prometheus";
 const PORT: u16 = 9090;
+/// The one pod of its StatefulSet.
+const POD: &str = "prometheus-0";
 
 /// What the routers count for each class: its first tokens, and its times
 /// from one token to the next.
@@ -63,6 +65,33 @@ impl FromOutside {
         let port = forward.as_ref().map_or(0, |forward| forward.port);
         Ok(format!("http://127.0.0.1:{port}"))
     }
+}
+
+/// Takes the pod of Prometheus away, and keeps the next one from starting: the
+/// cluster's one node takes no new pod until [`give_back`]. Argo CD would undo
+/// anything that is changed in Prometheus itself. What it counted is in its
+/// volume, and every other pod stays.
+pub fn take_away(cluster: &Cluster) -> anyhow::Result<()> {
+    cluster.kubectl(&["cordon", &one_node(cluster)?])?;
+    let within = ["-n", NAMESPACE, "delete", "pod", POD];
+    cluster.kubectl(&[&within[..], &["--wait=true", "--timeout=2m"]].concat())?;
+    Ok(())
+}
+
+/// Lets the node take pods again, and with them that of Prometheus.
+pub fn give_back(cluster: &Cluster) -> anyhow::Result<()> {
+    cluster.kubectl(&["uncordon", &one_node(cluster)?])?;
+    Ok(())
+}
+
+/// The cluster's one node. On another, a new pod would start.
+fn one_node(cluster: &Cluster) -> anyhow::Result<String> {
+    let nodes = cluster.kubectl(&["get", "nodes", "-o", "name"])?;
+    let nodes: Vec<&str> = nodes.split_whitespace().collect();
+    let [node] = nodes[..] else {
+        bail!("the cluster has the nodes {nodes:?}, and is to have one");
+    };
+    Ok(node.trim_start_matches("node/").to_owned())
 }
 
 fn in_the_cluster() -> String {

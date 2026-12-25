@@ -24,7 +24,9 @@
 //! What the door refuses before it asks a router is in no class's numbers. How
 //! many calls that were is said for the whole door ([`Seen::door_itself`]).
 //!
-//! Nothing asks yet.
+//! A server that went away makes calls fail and wait, and that is no matter of
+//! the promise. Whether one did is read from the same numbers ([`Stood`]), so
+//! it is known of an hour for as long as Prometheus has it.
 
 use std::time::Duration;
 
@@ -51,7 +53,7 @@ use hour::Hour;
 pub use prometheus::Prometheus;
 use prometheus::Series;
 pub use verdict::{Against, Between, Gets, Span, Target, Took, Verdict};
-pub use watch::Watch;
+pub use watch::{IN_A_ROW, Looked, Trouble, Watch};
 
 /// The time that a class is judged over.
 pub const WINDOW: Duration = Duration::from_secs(3_600);
@@ -77,7 +79,13 @@ const WITHIN: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Why {
     #[error("Prometheus at {address} does not answer: {why}")]
-    NoAnswer { address: String, why: String },
+    NoAnswer {
+        address: String,
+        why: String,
+        /// What the keeper's log has of it besides, which no person has to
+        /// read: the words of a library. Often nothing.
+        detail: String,
+    },
     /// Something in front of it asks for a sign-in, or refuses the keeper.
     #[error(
         "Prometheus at {address} answers HTTP {status}, and Tenir has no credential to give it"
@@ -99,6 +107,29 @@ pub enum Why {
     /// The rest of what the routers count is there and this is not.
     #[error("Prometheus does not keep `{0}`, and without it no class can be judged")]
     NotKept(&'static str),
+}
+
+impl Why {
+    /// The same for the keeper's log.
+    pub fn in_full(&self) -> String {
+        match self {
+            Self::NoAnswer { detail, .. } if !detail.is_empty() => format!("{self} ({detail})"),
+            _ => self.to_string(),
+        }
+    }
+
+    /// Whether Prometheus answers, and what it has tells nothing: to ask again
+    /// for the same time changes that no more.
+    fn is_of_the_numbers(&self) -> bool {
+        matches!(
+            self,
+            Self::NoRouter(_)
+                | Self::RouterFails(_)
+                | Self::NotCounted(_)
+                | Self::NotKept(_)
+                | Self::NoSense(_)
+        )
+    }
 }
 
 /// Tenir cannot see what the callers get. The last verdict stands.
@@ -150,6 +181,8 @@ struct Serves {
     /// Its name on the cluster.
     name: String,
     since: Option<Timestamp>,
+    /// How many servers it has.
+    copies: usize,
 }
 
 /// What to ask of one model.
@@ -187,6 +220,7 @@ impl Asked {
             .map(|version| Serves {
                 name: model_door::version_name(model, version),
                 since: since(version),
+                copies: usize::try_from(version.replicas.max(1)).unwrap_or(usize::MAX),
             })
             .collect();
         let namespace = model_door::models_namespace(&model.team);
@@ -209,6 +243,22 @@ impl Asked {
                 .collect(),
             versions,
         })
+    }
+}
+
+impl Asked {
+    /// The classes with a promise.
+    fn promised(&self) -> impl Iterator<Item = &Name> {
+        let promised = self.classes.iter().filter(|(_, slo, _)| slo.is_some());
+        promised.map(|(name, ..)| name)
+    }
+
+    /// Since when a version of it answers callers, or `start` when that is
+    /// later.
+    fn open_from(&self, start: i64) -> i64 {
+        let versions = self.versions.iter();
+        let since = versions.map(|v| v.since.as_ref().map_or(start, at));
+        since.min().map_or(start, |since| since.max(start))
     }
 }
 
@@ -251,15 +301,27 @@ pub struct OfDoor {
     pub failed: u64,
 }
 
+/// Whether the servers and the router of a model were the same ones all of a
+/// time, by what Prometheus read of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stood {
+    Yes,
+    /// The process of one started again, or its pod went or came.
+    No,
+    /// One was not read, or too few were seen, so nobody knows.
+    Unknown,
+}
+
 /// What the callers of a model got.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seen {
-    /// The time that the numbers are of. A version that serves for less has
-    /// its own from then on.
+    /// The time that the numbers are of. It begins no earlier than the model
+    /// was open, and a version that serves for less has its own from then on.
     pub from: Timestamp,
     pub to: Timestamp,
     /// The last part of it in which a router of a version was not read.
     pub hole: Option<Hole>,
+    pub stood: Stood,
     /// In the order of the model's classes.
     pub classes: Vec<OfClass>,
     /// For the model as a whole. Nothing when Prometheus did not read every
@@ -268,6 +330,21 @@ pub struct Seen {
     /// For the door as a whole. Nothing then either, or when Prometheus does
     /// not keep the number.
     pub door_itself: Option<OfDoor>,
+}
+
+impl Seen {
+    /// What the callers of `class` got.
+    pub fn of(&self, class: &Name) -> Option<&OfClass> {
+        self.classes.iter().find(|of| of.class == *class)
+    }
+
+    /// Whether the promise of `class` was kept, or nothing when this hour does
+    /// not tell. A miss counts only when the servers and the router surely
+    /// stood: else they can be why.
+    pub fn says(&self, class: &Name) -> Option<bool> {
+        let kept = self.of(class)?.verdict.as_ref()?.says()?;
+        (kept || self.stood == Stood::Yes).then_some(kept)
+    }
 }
 
 /// What the callers of a model got, or why Tenir cannot see it.
@@ -349,6 +426,7 @@ fn read(asked: &Asked, answers: Answers, to: &Timestamp) -> Judged {
             (until, end),
         )?);
     }
+    let stood = stood(asked, &routers, &servers, &looks, from, end);
     let hour = Hour {
         model: &asked.model,
         classes: &asked.classes,
@@ -362,13 +440,41 @@ fn read(asked: &Asked, answers: Answers, to: &Timestamp) -> Judged {
         until,
     };
     Ok(Seen {
-        from: time(start),
+        from: time(asked.open_from(start)),
         to: *to,
+        stood,
         hole: hour.holes.iter().max_by_key(|hole| at(&hole.to)).copied(),
         classes: hour.classes()?,
         door: hour.door(),
         door_itself: hour.door_itself(),
     })
+}
+
+/// Whether all servers and routers stood from when each version counts to
+/// `end`.
+fn stood(
+    asked: &Asked,
+    routers: &[(String, Page)],
+    servers: &[(String, Page)],
+    looks: &Looks,
+    from: impl Fn(&str) -> i64,
+    end: i64,
+) -> Stood {
+    let mut all = Stood::Yes;
+    for version in &asked.versions {
+        for (pods, copies) in [(routers, 1), (servers, version.copies)] {
+            let of_it = pods.iter().filter(|(of, _)| *of == version.name);
+            let of_it = of_it.filter_map(|(_, page)| page.stood(from(&version.name), end, looks));
+            let of_it: Vec<Stood> = of_it.collect();
+            if of_it.contains(&Stood::No) {
+                return Stood::No;
+            }
+            if of_it.contains(&Stood::Unknown) || of_it.len() < copies {
+                all = Stood::Unknown;
+            }
+        }
+    }
+    all
 }
 
 /// The last moment up to which each of the pods that are still there was read.

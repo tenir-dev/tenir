@@ -22,6 +22,7 @@ use axum::routing::get;
 use serde_json::json;
 use tenir_api::leaving::Leaving;
 use tenir_githost::GitHost;
+use tenir_record::charter::WorkloadType;
 use tenir_record::values::WorkloadRef;
 
 use crate::callers::{Caller, Callers};
@@ -362,7 +363,7 @@ async fn leaving(
         )
             .into_response();
     };
-    let card = crate::model::live::day::card(&record, &workload).await;
+    let card = crate::model::live::day::card(&shared, &record, &workload).await;
     published(json!(Leaving { card })).into_response()
 }
 
@@ -396,7 +397,13 @@ async fn workload(
     {
         body["proof"] = json!(proof);
     }
-    if let Some(runs) = runs {
+    // A model serves callers all the time, and has no run of its own.
+    let record = report.record.as_deref();
+    let file = record.and_then(|record| record.workloads.get(&workload));
+    let is_model = file.is_some_and(|dir| dir.workload.workload_type == WorkloadType::Model);
+    if is_model {
+        body["model"] = json!(true);
+    } else if let Some(runs) = runs {
         match runs.list(&workload).await {
             Ok(list) => body["runs"] = json!(list),
             Err(e) => body["runsError"] = json!(e.to_string()),

@@ -11,8 +11,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::prometheus::{Sample, Series, series_of};
 use super::verdict::{Against, Counted, Histogram, Lost, Most, NO_END, Unread, judged};
 use super::{
-    Answered, Answers, Asked, Between, Blind, Hole, Judged, OfDoor, Pods, Prometheus, Seen, Span,
-    Target, Verdict, Watch, Why, at, judge, queries, read, time,
+    Answered, Answers, Asked, Between, Blind, Hole, Judged, Looked, OfDoor, Pods, Prometheus, Seen,
+    Span, Stood, Target, Verdict, Watch, Why, at, judge, queries, read, time,
 };
 
 /// The answers of a Prometheus v3.17.0, with the rules of the pack
@@ -1386,9 +1386,10 @@ async fn why(answer: ResponseTemplate) -> Why {
     assert_eq!(blind.since, None);
     match blind.why {
         // Its port is another one each time.
-        Why::NoAnswer { why, .. } => Why::NoAnswer {
+        Why::NoAnswer { why, detail, .. } => Why::NoAnswer {
             address: "it".into(),
             why,
+            detail,
         },
         Why::LetsNobodyIn { status, .. } => Why::LetsNobodyIn {
             address: "it".into(),
@@ -1422,13 +1423,27 @@ async fn why_tenir_cannot_see() {
     all.push(Why::NotKept(queries::IN_FLIGHT).to_string());
     insta::assert_snapshot!(all.join("\n"));
 
-    // Nobody listens there.
-    let nobody = Prometheus::at("http://127.0.0.1:1").unwrap();
-    let blind = judge(&nobody, &asked(), None).await.unwrap_err();
-    assert!(
-        matches!(&blind.why, Why::NoAnswer { why, .. } if why.contains("refused")),
-        "{blind:?}"
-    );
+    // No answer at all: the status has Tenir's words, and the log the rest.
+    let breaks = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let there = breaks.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for connection in breaks.incoming() {
+            let mut asked = [0; 1_024];
+            let _ = std::io::Read::read(&mut connection.unwrap(), &mut asked);
+        }
+    });
+    for (address, says) in [
+        ("http://127.0.0.1:1", "it refused the connection"),
+        ("http://prometheus.invalid", "its name is not known"),
+        (&format!("http://{there}"), "the connection broke off"),
+    ] {
+        let prometheus = Prometheus::at(address).unwrap();
+        let blind = judge(&prometheus, &asked(), None).await.unwrap_err();
+        let said = blind.why.to_string();
+        let all = format!("Prometheus at {address} does not answer: {says}");
+        assert_eq!(said, all);
+        assert!(blind.why.in_full().len() > all.len(), "{blind:?}");
+    }
 }
 
 /// A Prometheus with the real answers, under a path.
@@ -1480,25 +1495,92 @@ async fn a_prometheus_that_hangs_holds_up_no_tick() {
     let server = answering(ResponseTemplate::new(200).set_delay(Duration::from_secs(86_400))).await;
     let prometheus = Prometheus::at(&server.uri()).unwrap();
     let mut watch = Watch::default();
-    let now = |minute: i64| time(NOW + minute * MINUTE);
     let before = tokio::time::Instant::now();
-    assert_eq!(watch.look(&prometheus, &asked(), &now(0)).await, None);
-    assert_eq!(watch.look(&prometheus, &asked(), &now(0)).await, None);
+    let of = asked();
+    assert_eq!(watch.look(&prometheus, &of, false).await, None);
+    assert_eq!(watch.look(&prometheus, &of, false).await, None);
     assert!(before.elapsed() < Duration::from_secs(1));
 
-    // It is known to hang within its limit, and since when.
+    // It is known to hang within its limit. Since when Tenir does not see is
+    // told by what it saw before.
     tokio::time::sleep(Duration::from_secs(60)).await;
-    let blind = |judged: Option<&Judged>| judged.unwrap().clone().unwrap_err();
-    let first = blind(watch.look(&prometheus, &asked(), &now(1)).await);
+    let blind = |looked: Option<&Looked>| looked.unwrap().now.clone().unwrap_err();
+    let first = blind(watch.look(&prometheus, &of, false).await);
     assert!(
         matches!(&first.why, Why::NoAnswer { why, .. } if why == "none came within 10 seconds"),
         "{first:?}"
     );
-    assert_eq!(first.since, Some(now(1)));
-    // The next one that hangs does not move it.
+    assert_eq!(first.since, None);
+    // Neither does the next one that hangs say so.
     tokio::time::sleep(Duration::from_secs(60)).await;
-    watch.look(&prometheus, &asked(), &now(2)).await;
+    watch.look(&prometheus, &of, false).await;
     tokio::time::sleep(Duration::from_secs(60)).await;
-    let later = blind(watch.look(&prometheus, &asked(), &now(3)).await);
-    assert_eq!(later.since, Some(now(1)));
+    let later = blind(watch.look(&prometheus, &of, false).await);
+    assert_eq!(later.since, None);
+}
+
+/// Whether a server went away is read from what it counted, and never guessed:
+/// a miss counts only when it surely did not.
+#[test]
+fn a_miss_counts_only_when_the_server_stood() {
+    let calls = in_the_hour(1_000.0);
+    // Each answer is over after the promised time.
+    let slow = |samples: &[Series]| {
+        let slow = |of: &Series| {
+            let mut of = of.clone();
+            if of.name() == queries::FIRST && of.labels["le"] != "+Inf" {
+                of.samples.iter_mut().for_each(|sample| sample.value = 0.0);
+            }
+            of
+        };
+        samples.iter().map(slow).collect::<Vec<_>>()
+    };
+    let judged = |servers: Vec<Series>| {
+        let routers = slow(&router(ROUTER, up(BEFORE, NOW), &calls, "1.0"));
+        let door = door_pod(
+            "door-a",
+            &up(BEFORE, NOW),
+            &[("2", calls.clone())],
+            &still(BEFORE, NOW, 0.0),
+        );
+        let seen = beside(routers, door, servers).unwrap();
+        let chat = seen.classes[0].class.clone();
+        let verdict = seen.classes[0].verdict.clone();
+        assert!(matches!(verdict, Some(Verdict::Missed(_))), "{seen:?}");
+        (seen.stood, seen.says(&chat))
+    };
+    let of = |up: &[(i64, f64)], counts: &[(i64, f64)]| {
+        let none: Vec<_> = counts.iter().map(|(at, _)| (*at, 0.0)).collect();
+        server("server-a", up, &none, counts)
+    };
+    let half = START + 30 * MINUTE;
+    let whole = up(BEFORE, NOW);
+    let stood = (Stood::Yes, Some(false));
+    let went = (Stood::No, None);
+    let unknown = (Stood::Unknown, None);
+    assert_eq!(judged(of(&whole, &calls)), stood);
+    // Its process started again: what it counted begins with nothing.
+    let mut again = calls.clone();
+    let later = again.iter_mut().filter(|(at, _)| *at > half);
+    later.for_each(|(_, count)| *count = 5.0);
+    assert_eq!(judged(of(&whole, &again)), went);
+    // Another pod came for it, and Prometheus no longer looks at the first.
+    let part = |from, to| {
+        let within = calls.iter().filter(|(at, _)| (from..=to).contains(at));
+        within.copied().collect::<Vec<_>>()
+    };
+    let mut both = of(&up(BEFORE, half), &part(BEFORE, half));
+    let mut second = of(&up(half + MINUTE, NOW), &part(half + MINUTE, NOW));
+    for series in &mut second {
+        series.labels.insert("pod".into(), "server-b".into());
+    }
+    both.extend(second);
+    assert_eq!(judged(both), went);
+    // Nobody reads it, or did not until now.
+    assert_eq!(judged(Vec::new()), unknown);
+    let fails: Vec<_> = whole
+        .iter()
+        .map(|(at, _)| (*at, f64::from(u8::from(*at <= half))))
+        .collect();
+    assert_eq!(judged(of(&fails, &part(BEFORE, half))), unknown);
 }

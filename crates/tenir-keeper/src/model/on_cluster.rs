@@ -22,6 +22,7 @@ use tenir_packs::render::model_proof::PROOF_JOB_LABEL;
 use tenir_record::Name;
 use tenir_record::values::Timestamp;
 
+use super::live::{Prometheus, Why};
 use super::server::{ended, is_ready, unplaced};
 use crate::checks::waits::Seen;
 
@@ -115,6 +116,11 @@ pub trait OnCluster: Send + Sync {
     /// while it is not there.
     fn door_ca(&self) -> Answer<'_, Option<String>> {
         Box::pin(async { Ok(None) })
+    }
+    /// The Prometheus at `address`, for what the callers of a model get. Nothing
+    /// where nobody can ask it.
+    fn prometheus(&self, _address: &str) -> Option<Result<Prometheus, Why>> {
+        None
     }
     /// What the Prometheus at `address` answers to `query` for the time `at`.
     /// Nothing when it has no such number.
@@ -264,6 +270,10 @@ impl OnCluster for Cluster {
             let data = found.map_err(|e| e.to_string())?.and_then(|c| c.data);
             Ok(data.and_then(|mut data| data.remove(CA_KEY)))
         })
+    }
+
+    fn prometheus(&self, address: &str) -> Option<Result<Prometheus, Why>> {
+        Some(Prometheus::at(address))
     }
 
     fn number<'a>(

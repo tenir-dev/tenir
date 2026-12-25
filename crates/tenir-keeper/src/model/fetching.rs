@@ -47,6 +47,7 @@ use tenir_record::values::{ModelSource, WorkloadRef};
 use tokio::time::Instant;
 
 use super::fetch::{Failed, Kind, Progress};
+use super::live::Watch;
 use super::on_cluster::{Fetches, OnCluster};
 use super::place::Said;
 use super::reading::{FRESH_FOR, Read, Reading};
@@ -96,6 +97,8 @@ struct Memory {
     on_trial: bool,
     /// Since when it waits for the door to have its routes.
     door: Option<Instant>,
+    /// What its callers get, hour by hour.
+    watch: Watch,
 }
 
 /// What the keeper saw of a server's ends, of which the cluster keeps the last
@@ -429,6 +432,18 @@ impl Placing {
     /// Whether this keeper saw it before it was open.
     pub(super) fn was_on_trial(&self, workload: &WorkloadRef) -> bool {
         self.memory().get(workload).is_some_and(|of| of.on_trial)
+    }
+
+    /// What is known of what its callers get. The keeper's one tick has it until
+    /// it gives it back ([`Self::watches`]).
+    pub(super) fn watch(&self, workload: &WorkloadRef) -> Watch {
+        let mut memory = self.memory();
+        std::mem::take(&mut memory.entry(workload.clone()).or_default().watch)
+    }
+
+    pub(super) fn watches(&self, workload: &WorkloadRef, watch: Watch) {
+        let mut memory = self.memory();
+        memory.entry(workload.clone()).or_default().watch = watch;
     }
 
     /// Every pod of the door does now.

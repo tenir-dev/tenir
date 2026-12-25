@@ -183,7 +183,7 @@ impl OnCluster for Quiet {
     }
 
     fn server<'a>(&'a self, _: &'a Name, _: &'a str, _: u32) -> Answer<'a, Server> {
-        Box::pin(async { Ok(Server::Starting(Box::default())) })
+        Box::pin(async { Ok(Server::Ready) })
     }
 }
 
@@ -620,7 +620,7 @@ async fn the_status_says_who_gets_in_until_the_callers_change() {
     let world = World::of(&record(true, Vec::new()));
     let served = world.platform().await.models[0].served_name.clone();
     let told = format!(
-        "it serves its callers on lab. Its file now lets in pod:elsewhere/web, and no longer pod:helpdesk/web, which the door still admits until the change is merged. Its file asks for another name by now, and it serves as before: this build of Tenir proves no new version beside one that serves. Calls still have to name it `{served}`. "
+        "serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file now lets in pod:elsewhere/web, and no longer pod:helpdesk/web, which the door still admits until the change is merged; it also asks for another name by now, and calls still have to name it `{served}`: this build of Tenir proves no new version beside one that serves, so the model serves as before, and growth takes that back or declares the model again under another name. "
     );
     world.slow(true);
     world
@@ -703,7 +703,7 @@ async fn a_caller_goes_whatever_else_the_file_asks_for() {
             world.tick().await;
             assert!(world.open().await.is_empty(), "{asks}");
             let said = world.says();
-            let not_yet = format!(". Its file asks for {asks} by now, and it serves");
+            let not_yet = format!(". Its file asks for {asks} by now");
             assert!(said.contains(&not_yet), "{said}");
         }
     }

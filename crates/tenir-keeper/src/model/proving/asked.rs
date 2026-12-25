@@ -109,6 +109,18 @@ fn last_proof<'a>(
     })
 }
 
+/// When the proof was over that let the callers of `version` in.
+pub(super) fn proven_at(
+    record: &Snapshot,
+    cluster: &Name,
+    model: &PlacedModel,
+    version: &ModelVersion,
+) -> Option<Timestamp> {
+    let (_, entry) = last_proof(record, cluster, model, version)?;
+    let finished = entry.steps.iter().filter_map(|s| s.finished_at);
+    finished.max_by_key(|at| at.as_jiff())
+}
+
 /// What the entry of the proof says that let the callers of `version` in: which
 /// classes it did not prove, and which it judged by few requests.
 pub(super) fn proven_by(
@@ -242,7 +254,12 @@ fn hash(digest: &str) -> &str {
 
 /// An id that starts with `first` and that no decision about something else
 /// has.
-fn id_of(record: &Snapshot, cluster: &Name, first: &str, cause: &str) -> Result<Id, String> {
+pub(super) fn id_of(
+    record: &Snapshot,
+    cluster: &Name,
+    first: &str,
+    cause: &str,
+) -> Result<Id, String> {
     let id = Id::new(first.to_owned()).map_err(|e| e.to_string())?;
     let mine = |d: &Decision| d.cluster == *cluster && d.cause == cause;
     if record.decisions.get(&id).is_none_or(mine) {
@@ -252,7 +269,7 @@ fn id_of(record: &Snapshot, cluster: &Name, first: &str, cause: &str) -> Result<
     Id::new(format!("{first}-{}", &whose[..8])).map_err(|e| e.to_string())
 }
 
-fn option(id: &str, summary: &str, cost: String) -> Result<DecisionOption, String> {
+pub(super) fn option(id: &str, summary: &str, cost: String) -> Result<DecisionOption, String> {
     Ok(DecisionOption {
         id: Name::new(id).map_err(|e| e.to_string())?,
         summary: summary.to_owned(),
@@ -538,8 +555,8 @@ pub(super) fn spends(id: &Id) -> String {
     format!("`tenir decide {id} {SPEND}`")
 }
 
-/// The open questions about the proofs of `workload`, withdrawn because of
-/// `why`.
+/// The open questions about the proofs and the promises of `workload`, withdrawn
+/// because of `why`.
 pub(super) fn withdrawn(
     record: &Snapshot,
     cluster: &Name,
@@ -550,6 +567,7 @@ pub(super) fn withdrawn(
     let of = [
         format!("proof/{team}/{name}/"),
         format!("proof-hours/{team}/{name}/"),
+        format!("promise/{team}/{name}/"),
     ];
     let open = record.decisions.iter().filter(|(_, d)| {
         let about = of.iter().any(|of| d.cause.starts_with(of));

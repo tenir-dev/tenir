@@ -37,8 +37,12 @@
 //! for ops, gives its place to the team's next model.
 
 mod asked;
+mod kept;
+#[cfg(test)]
+mod life;
 mod numbers;
 mod parts;
+mod promise;
 mod week;
 
 pub(crate) use numbers::address as prometheus;
@@ -65,7 +69,9 @@ use tenir_record::{Decision, Id, Name, RecordPath, Snapshot};
 
 use super::fetching::{has_run, holds, only};
 use super::on_cluster::{Fetches, OnCluster};
-use super::place::{ASK, Leads, Next, PROVE, START, Seen, Step, as_accepted, proven_of};
+use super::place::{
+    ASK, Leads, Next, PROVE, START, Seen, Step, as_accepted, of_its_file, proven_of,
+};
 use super::proof::{Failed, Proof, Ran, Verdict, entry, entry_id, given_up, held, verdict};
 use crate::checks::platform::behind;
 use crate::checks::waits::quote;
@@ -104,7 +110,9 @@ impl Does {
             Self::Misses => "it misses what it promises, and ",
             Self::Untold => "it is not proven, and ",
             Self::Never => "it can never be proven, and ",
-            Self::Counts => "what is to be proven has changed, and ",
+            Self::Counts => {
+                "what is to be proven has changed, so it is proven again. Before that, "
+            }
             Self::Renews => {
                 "it is not proven yet. The charter or a release of Tenir gives its server other settings by now, and "
             }
@@ -118,7 +126,7 @@ impl Does {
             Self::Opens => "opens it to its callers",
             Self::Misses | Self::Never => "takes its server down and asks its team",
             Self::Untold => "takes its server down and asks ops",
-            Self::Counts => "writes down what its last proof took, before it proves it again",
+            Self::Counts => "writes down what its last proof took",
             Self::Renews => "writes them first",
         }
     }
@@ -147,19 +155,26 @@ pub(super) fn just_opened(cluster: &Name, model: &PlacedModel) -> String {
     format!("{}. {A_MOMENT}", opened(cluster, model))
 }
 
-/// What the status says of a model whose callers the door lets in. What its
-/// proof left out stands in the words of its entry.
+/// Where the callers of a model that is open come in: the start of all that the
+/// status says of one.
+fn open_at(cluster: &Name, model: &PlacedModel) -> String {
+    format!("serves its callers on {cluster} at `{}`", address(model))
+}
+
+/// What the status says of a model whose callers the door lets in, by the record
+/// alone.
 pub(super) fn serves(record: &Snapshot, cluster: &Name, model: &PlacedModel) -> String {
-    let serving = |v: &&ModelVersion| v.phase == ModelPhase::Serving;
-    let proof = model.versions.iter().find(serving);
-    let proof = proof.and_then(|v| asked::proven_by(record, cluster, model, v));
-    let proof = proof.map_or_else(String::new, |said| format!(". By its proof, {said}"));
+    let mut versions = model.versions.iter();
+    let version = versions.find(|v| v.phase == ModelPhase::Serving);
+    let questions = version.map(|v| promise::questions(record, cluster, model, v));
+    let open = questions.into_iter().flatten().find(|q| q.asked.is_open());
+    let open = open.map_or_else(String::new, |q| format!(". {}", q.turn(model)));
     let file = record.workloads.get(&model.workload());
-    let asks = file.and_then(|dir| super::place::not_served(model, &dir.workload));
-    let asks = asks.map_or_else(String::new, |asks| format!(". {asks}"));
+    let file = file.and_then(|dir| of_its_file(model, &dir.workload));
+    let file = file.map_or_else(String::new, |file| format!(". {file}"));
     format!(
-        "it serves its callers on {cluster}, at `{}`, and Tenir keeps it{proof}{asks}",
-        address(model)
+        "{}. Tenir has not looked yet at what they get, and does so by itself{open}{file}",
+        open_at(cluster, model)
     )
 }
 
@@ -679,7 +694,7 @@ where
                 self.leave_as_it_is(from, model, seen);
                 seen.on_its_way.get_or_insert_with(|| workload.clone());
                 let says = format!(
-                    "placed on {cluster}: {}Tenir stops the part of its last proof that runs, before it proves it again",
+                    "placed on {cluster}: {}Tenir stops the part of its last proof that runs",
                     Does::Counts.before()
                 );
                 seen.says(workload, says);
@@ -1149,24 +1164,26 @@ where
                 self.placing.is_on_trial(&workload);
                 continue;
             };
-            if !accepted.contains_key(&workload) {
+            let Some(dir) = accepted.get(&workload) else {
                 continue;
-            }
+            };
             if !self.placing.is_let_in(&workload, &version.id) {
                 if lags.is_none() {
                     lags = Some(self.door_lags(from).await);
                 }
                 if let Some(Some(why)) = &lags {
-                    let until = self.door_takes(&workload, why);
+                    let mut until = self.door_takes(&workload, why);
                     let says = if self.placing.was_on_trial(&workload) {
                         seen.on_its_way.get_or_insert_with(|| workload.clone());
                         opened(&self.cluster, model)
                     } else {
-                        // It was open when this keeper began.
-                        let serves = serves(from.record, &self.cluster, model);
-                        format!(
-                            "{serves}. A pod of the door in front of models is behind the others"
-                        )
+                        // It was open when this keeper began, so its line may
+                        // say that it is somebody's turn.
+                        if until == A_MOMENT {
+                            until = "That takes a moment".to_owned();
+                        }
+                        let says = self.keeps(from, model, version, dir, seen).await;
+                        format!("{says}. A pod of the door in front of models is behind the others")
                     };
                     seen.says(workload, format!("{says}. {until}"));
                     continue;
@@ -1174,7 +1191,8 @@ where
                 self.placing.door_has_come(&workload);
                 self.placing.lets_in(&workload, &version.id);
             }
-            seen.says(workload, serves(from.record, &self.cluster, model));
+            let says = self.keeps(from, model, version, dir, seen).await;
+            seen.says(workload, says);
         }
     }
 

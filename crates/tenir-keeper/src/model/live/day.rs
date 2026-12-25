@@ -19,8 +19,9 @@ use tenir_record::Snapshot;
 use tenir_record::values::{Timestamp, WorkloadRef};
 
 use super::counted::{Looks, Page, pages};
-use super::prometheus::{Prometheus, Series};
+use super::prometheus::Series;
 use super::{BLIND_AFTER, at, queries, time, until};
+use crate::state::Shared;
 
 const DAY: Duration = Duration::from_secs(24 * 3_600);
 /// Whoever asks waits for the answer, and gives up after ten seconds.
@@ -28,16 +29,16 @@ const WITHIN: Duration = Duration::from_secs(7);
 
 /// The card of the retirement of `workload`, and none for one that is no
 /// model.
-pub async fn card(record: &Snapshot, workload: &WorkloadRef) -> Vec<String> {
+pub async fn card(shared: &Shared, record: &Snapshot, workload: &WorkloadRef) -> Vec<String> {
     let calls = if leaving::answers(record, workload) {
-        calls(record, workload).await
+        calls(shared, record, workload).await
     } else {
         Calls::Unseen(String::new())
     };
     leaving::card(record, workload, &calls)
 }
 
-async fn calls(record: &Snapshot, workload: &WorkloadRef) -> Calls {
+async fn calls(shared: &Shared, record: &Snapshot, workload: &WorkloadRef) -> Calls {
     let mut platforms = record.platforms.iter();
     let placed = platforms.find(|(_, p)| p.models.iter().any(|m| m.workload() == *workload));
     let address = placed.and_then(|(cluster, platform)| {
@@ -46,7 +47,7 @@ async fn calls(record: &Snapshot, workload: &WorkloadRef) -> Calls {
     let Some(address) = address else {
         return Calls::Unseen("the cluster has no Prometheus that Tenir reads".into());
     };
-    let prometheus = match Prometheus::at(&address) {
+    let prometheus = match shared.prometheus(&address) {
         Ok(prometheus) => prometheus,
         Err(why) => return Calls::Unseen(why.to_string()),
     };
@@ -137,8 +138,13 @@ mod tests {
     use wiremock::matchers::{path, query_param, query_param_contains};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::super::prometheus::Sample;
+    use k8s_openapi::api::batch::v1::Job;
+    use tenir_record::Name;
+
+    use super::super::Why;
+    use super::super::prometheus::{Prometheus, Sample};
     use super::*;
+    use crate::model::on_cluster::{Answer, Fetches, OnCluster, Server};
 
     const NOW: i64 = 1_800_000_000_000;
     const HOUR: i64 = 3_600_000;
@@ -319,6 +325,33 @@ mod tests {
         assert_eq!((answered, others, more), (24, 0, true));
     }
 
+    /// Nothing but a way to a Prometheus, wherever that is said to be.
+    struct Elsewhere(String);
+
+    impl OnCluster for Elsewhere {
+        fn fetches<'a>(&'a self, _: &'a Name) -> Answer<'a, Fetches> {
+            Box::pin(async { Ok(Fetches::default()) })
+        }
+        fn log<'a>(&'a self, _: &'a Name, _: &'a str) -> Answer<'a, String> {
+            Box::pin(async { Ok(String::new()) })
+        }
+        fn start<'a>(&'a self, _: &'a Name, _: &'a Job) -> Answer<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn delete<'a>(&'a self, _: &'a Name, _: &'a str) -> Answer<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn node_answers<'a>(&'a self, _: &'a str) -> Answer<'a, Option<bool>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn server<'a>(&'a self, _: &'a Name, _: &'a str, _: u32) -> Answer<'a, Server> {
+            Box::pin(async { Ok(Server::Ready) })
+        }
+        fn prometheus(&self, _: &str) -> Option<Result<Prometheus, Why>> {
+            Some(Prometheus::at(&self.0))
+        }
+    }
+
     /// The card as the keeper gives it, from what a Prometheus has, and
     /// without one that answers.
     #[tokio::test]
@@ -327,9 +360,10 @@ mod tests {
             .join("../../fixtures/records/trees/models-serving");
         let mut record = Snapshot::from_dir(&tree).unwrap().0;
         let answers = WorkloadRef::parse("growth/answers").unwrap();
+        let shared = Shared::new("lab");
         let who = |card: Vec<String>| card[2].clone();
         let nobody = "Who still calls it: nobody can tell: ";
-        let said = who(card(&record, &answers).await);
+        let said = who(card(&shared, &record, &answers).await);
         let without = "the cluster has no Prometheus that Tenir reads. These may call it: ";
         assert!(said.starts_with(&format!("{nobody}{without}")), "{said}");
 
@@ -339,7 +373,7 @@ mod tests {
             charter.must_reuse.prometheus = Some(at.clone());
         }
         // One that has no answer.
-        let said = who(card(&record, &answers).await);
+        let said = who(card(&shared, &record, &answers).await);
         assert!(said.starts_with(nobody), "{said}");
         assert!(said.contains("HTTP 404"), "{said}");
 
@@ -373,8 +407,18 @@ mod tests {
             .respond_with(answer(json!({ "resultType": "matrix", "result": result })))
             .mount(&server)
             .await;
-        let said = who(card(&record, &answers).await);
+        let said = who(card(&shared, &record, &answers).await);
         let seen = "Who still calls it: 3 calls were answered in the 24 hours up to 08:00 UTC on 2027-01-15, the last one at 06:00 UTC on 2027-01-15. The numbers do not say whose they were. ";
+        assert!(said.starts_with(seen), "{said}");
+
+        // The keeper has a way of its own to the one that the charter names.
+        let named = tenir_record::values::PrometheusAddress::parse("http://prometheus.test:9090");
+        let named = named.unwrap();
+        for charter in record.charters.values_mut() {
+            charter.must_reuse.prometheus = Some(named.clone());
+        }
+        shared.asks_models_through(std::sync::Arc::new(Elsewhere(server.uri())));
+        let said = who(card(&shared, &record, &answers).await);
         assert!(said.starts_with(seen), "{said}");
     }
 

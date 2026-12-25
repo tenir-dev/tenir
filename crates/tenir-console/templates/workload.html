@@ -108,6 +108,7 @@
   <p>Tenir has not drafted its card yet.</p>
   {%- endif %}
 </section>
+{%- if not runs.of_a_model %}
 <section aria-labelledby="runs-title" data-part="runs">
   <h2 id="runs-title">Runs</h2>
   {%- if runs.unread %}
@@ -175,6 +176,7 @@
   {%- endif %}
   {%- endif %}
 </section>
+{%- endif %}
 <section aria-labelledby="proof-title">
   <h2 id="proof-title">Proof</h2>
   {%- if proof %}

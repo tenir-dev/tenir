@@ -4,9 +4,11 @@
 //! A pod that calls the door in front of models as one service account, and
 //! what its answers were.
 
+use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use serde_json::{Value, json};
 use tenir_packs::render::model_door;
 
@@ -53,6 +55,31 @@ cat "$d/lines"
 rm -rf "$d"
 "#;
 
+/// What stands after each answer of [`Caller::keeps_asking`].
+const NEXT: &str = "@@";
+/// How many tokens each of those answers has, as the classes of the traffic
+/// say, and how long the caller waits before it asks again.
+const SHORT: usize = 20;
+const BETWEEN: &str = "0.5";
+
+/// The times of one answer that came to its end, as the caller has them, in
+/// seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Times {
+    /// From the question to the first token.
+    pub first: f64,
+    /// From one token to the next, on average.
+    pub each: f64,
+}
+
+/// What the door said to one caller.
+#[derive(Debug, Default)]
+struct Tally {
+    /// How many times a model answered at each address, and when last.
+    answered: BTreeMap<String, (u64, jiff::Timestamp)>,
+    refused: u64,
+}
+
 /// A pod that calls the door as one service account.
 pub struct Caller<'a> {
     cluster: &'a Cluster,
@@ -60,6 +87,9 @@ pub struct Caller<'a> {
     pub namespace: String,
     /// The pod's name.
     pub name: String,
+    /// The times of every answer that came to its end, by the class.
+    answers: Mutex<BTreeMap<String, Vec<Times>>>,
+    tally: Mutex<Tally>,
 }
 
 impl<'a> Caller<'a> {
@@ -126,6 +156,8 @@ impl<'a> Caller<'a> {
             trace,
             namespace: namespace.to_owned(),
             name: name.to_owned(),
+            answers: Mutex::default(),
+            tally: Mutex::default(),
         })
     }
 
@@ -149,18 +181,105 @@ impl<'a> Caller<'a> {
     /// such as `support/assistant`, in a class. An answer that was cut, or
     /// none at all, comes back too, with curl's word for it.
     pub fn ask(&self, address: &str, model: &str, class: &str) -> anyhow::Result<Answer> {
+        let out = self.runs(ASK, address, model, class, PIECES)?;
+        let answer = Answer::of(&out);
+        self.had(address, class, &answer);
+        Ok(answer)
+    }
+
+    /// Asks `times` times for a short streamed answer, one after the other and
+    /// half a second apart, all in one run of the pod's shell. Each has to come
+    /// to its end.
+    pub fn keeps_asking(
+        &self,
+        address: &str,
+        model: &str,
+        class: &str,
+        times: usize,
+    ) -> anyhow::Result<()> {
+        let script = format!(
+            "n=0\nwhile [ \"$n\" -lt {times} ]; do\n{ASK}echo '{NEXT}'\nn=$((n + 1))\nsleep {BETWEEN}\ndone\n"
+        );
+        let out = self.runs(&script, address, model, class, SHORT)?;
+        let answers = answers_of(&out);
+        ensure!(
+            answers.len() == times,
+            "{}/{} asked {times} times and has {} answers",
+            self.namespace,
+            self.name,
+            answers.len()
+        );
+        for answer in &answers {
+            self.had(address, class, answer);
+            answer.times().with_context(|| {
+                format!(
+                    "{}/{} at {address}, class {class}",
+                    self.namespace, self.name
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The times of every answer that this caller had to its end in a class.
+    pub fn times(&self, class: &str) -> Vec<Times> {
+        let answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+        answers.get(class).cloned().unwrap_or_default()
+    }
+
+    /// How many answers of a model it had at `address`, and when the last one
+    /// had come.
+    pub fn answered_at(&self, address: &str) -> (u64, Option<jiff::Timestamp>) {
+        let tally = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = tally.answered.get(address);
+        at.map_or((0, None), |(times, last)| (*times, Some(*last)))
+    }
+
+    /// How many times the door refused it.
+    pub fn refused(&self) -> u64 {
+        let tally = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
+        tally.refused
+    }
+
+    fn had(&self, address: &str, class: &str, answer: &Answer) {
+        let mut tally = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
+        // The door counts one by its status, however the rest of it came.
+        if answer.status == 200 {
+            let now = jiff::Timestamp::now();
+            let at = tally.answered.entry(address.to_owned());
+            let (times, last) = at.or_insert((0, now));
+            (*times, *last) = (*times + 1, now);
+        } else if (400..500).contains(&answer.status) {
+            tally.refused += 1;
+        }
+        if let Ok(times) = answer.times() {
+            let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+            answers.entry(class.to_owned()).or_default().push(times);
+        }
+    }
+
+    /// What `script` prints that asks, with [`ASK`], for streamed answers of so
+    /// many pieces.
+    fn runs(
+        &self,
+        script: &str,
+        address: &str,
+        model: &str,
+        class: &str,
+        pieces: usize,
+    ) -> anyhow::Result<String> {
         let url = format!("https://{}/{address}/v1/chat/completions", model_door::HOST);
         let class = format!("{}: {class}", model_door::CLASS_HEADER);
         let body = json!({
             "model": model,
             "messages": [{ "role": "user", "content": "Where is my order?" }],
-            "max_tokens": PIECES,
+            "max_tokens": pieces,
             "ignore_eos": true,
             "stream": true,
             "stream_options": { "include_usage": true },
         })
         .to_string();
-        let out = self.sh(ASK, &[&url, &class, &body])?;
+        let out = self.sh(script, &[&url, &class, &body])?;
         self.trace.seen(
             &format!("answers/{:03}-{}.txt", self.trace.next(), self.name),
             &format!(
@@ -168,7 +287,7 @@ impl<'a> Caller<'a> {
                 self.namespace, self.name
             ),
         );
-        Ok(Answer::of(&out))
+        Ok(out)
     }
 
     /// Asks every five seconds until the door answers with `status`: it reads
@@ -284,6 +403,13 @@ pub struct Streamed {
     pub said: String,
 }
 
+/// Each answer that [`Caller::keeps_asking`] had.
+fn answers_of(out: &str) -> Vec<Answer> {
+    let end = format!("\n{NEXT}\n");
+    let answers = out.split_terminator(end.as_str());
+    answers.map(Answer::of).collect()
+}
+
 /// What a request through the door came to.
 #[derive(Debug, Clone, Default)]
 pub struct Answer {
@@ -377,6 +503,37 @@ impl Answer {
         })
     }
 
+    /// When each piece of a streamed answer came; an error when the answer did
+    /// not come to its end.
+    fn pieces(&self) -> anyhow::Result<Vec<f64>> {
+        ensure!(self.code == 0 && self.status == 200, "{}", self.told());
+        ensure!(
+            self.events().last().is_some_and(|(_, e)| e == "[DONE]"),
+            "the answer did not come to its end: {}",
+            self.body()
+        );
+        let pieces = self.events().filter(|(_, event)| {
+            serde_json::from_str::<Value>(event).is_ok_and(|event| {
+                event["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())
+            })
+        });
+        Ok(pieces.map(|(at, _)| at).collect())
+    }
+
+    /// When its first token came, and how far apart the next ones were.
+    fn times(&self) -> anyhow::Result<Times> {
+        let pieces = self.pieces()?;
+        let [first, .., last] = pieces[..] else {
+            bail!("the answer came in {} pieces", pieces.len());
+        };
+        Ok(Times {
+            first,
+            each: (last - first) / (pieces.len() - 1) as f64,
+        })
+    }
+
     /// What the streamed answer was, in words; an error when it did not come
     /// piece by piece to its end.
     ///
@@ -389,27 +546,12 @@ impl Answer {
     /// fourth piece, and pieces in each quarter of the time, since a pause in
     /// the middle would stretch an answer that came in two lumps.
     pub fn streamed(&self) -> anyhow::Result<String> {
-        ensure!(self.code == 0 && self.status == 200, "{}", self.told());
-        let body = self.body();
-        ensure!(
-            self.events().last().is_some_and(|(_, e)| e == "[DONE]"),
-            "the answer did not come to its end: {body}"
-        );
-        let pieces: Vec<f64> = self
-            .events()
-            .filter(|(_, event)| {
-                serde_json::from_str::<Value>(event).is_ok_and(|event| {
-                    event["choices"][0]["delta"]["content"]
-                        .as_str()
-                        .is_some_and(|text| !text.is_empty())
-                })
-            })
-            .map(|(at, _)| at)
-            .collect();
+        let pieces = self.pieces()?;
         let count = pieces.len();
         ensure!(
             count >= PIECES / 2,
-            "the answer came in {count} pieces: {body}"
+            "the answer came in {count} pieces: {}",
+            self.body()
         );
         let (first, last) = (pieces[0], pieces[count - 1]);
         let mut moments = pieces.clone();
@@ -446,7 +588,7 @@ mod tests {
 
     /// What the caller's script prints for an answer whose pieces came at
     /// these times.
-    fn an_answer(at: impl IntoIterator<Item = f64>, end: &str) -> Answer {
+    fn printed(at: impl IntoIterator<Item = f64>, end: &str) -> String {
         let asked = 1000.0;
         let mut out = format!("0 200 0.218922 1.496027 {asked:.2}\n");
         let mut last = asked;
@@ -457,7 +599,31 @@ mod tests {
             ));
         }
         out.push_str(&format!("{last:.2} {end}\n"));
-        Answer::of(&out)
+        out
+    }
+
+    fn an_answer(at: impl IntoIterator<Item = f64>, end: &str) -> Answer {
+        Answer::of(&printed(at, end))
+    }
+
+    /// Several answers of one run are told apart, each with its own times.
+    #[test]
+    fn each_answer_of_a_run_has_its_times() {
+        let run = format!(
+            "{}{NEXT}\n{}{NEXT}\n{}{NEXT}\n",
+            printed(evenly(0.25, 0.02), END),
+            printed(evenly(1.5, 0.05), END),
+            printed(evenly(0.25, 0.02), "")
+        );
+        let answers = answers_of(&run);
+        assert_eq!(answers.len(), 3);
+        for (answer, (first, each)) in answers.iter().zip([(0.25, 0.02), (1.5, 0.05)]) {
+            let times = answer.times().expect("whole");
+            assert!((times.first - first).abs() < 0.01, "{times:?}");
+            assert!((times.each - each).abs() < 0.001, "{times:?}");
+        }
+        assert!(answers[2].times().is_err(), "it did not come to its end");
+        assert!(answers_of("").is_empty());
     }
 
     fn evenly(from: f64, apart: f64) -> impl Iterator<Item = f64> {

@@ -569,6 +569,22 @@ impl Of<'_> {
         }
     }
 
+    /// Whether every copy of the server answers by its pods, with what passes it
+    /// its calls and the door: KServe may not have said so yet.
+    pub fn answers(&self) -> bool {
+        let router = router_of(&self.name());
+        let (key, value) = SERVER_POD_LABEL;
+        let ready = |called: &str| {
+            let pods = self.shown.there.pods.iter().filter(|p| is_ready(p));
+            pods.filter(|p| label(p, POD_NAME_LABEL) == Some(called))
+                .filter(|p| called == router || label(p, key) == Some(value))
+                .count()
+        };
+        self.shown.door.is_none()
+            && ready(&self.name()) >= self.version.replicas.max(1) as usize
+            && ready(&router) > 0
+    }
+
     pub fn read(&self) -> At {
         let shown = self.shown;
         if let Some(door) = &shown.door {
@@ -994,6 +1010,20 @@ impl Of<'_> {
         says("The cluster", raw)
     }
 
+    /// What comes of a server that does not come up again. One that served its
+    /// callers is not taken down.
+    fn gives_up(&self) -> String {
+        if self.version.phase.on_trial() {
+            let team = &self.model.team;
+            return format!("Tenir takes the server down and asks {team} how it goes on");
+        }
+        format!(
+            "ops look at `{}` in the namespace `{}`, since Tenir does not repair a model that serves yet",
+            self.name(),
+            self.namespace()
+        )
+    }
+
     /// The last pod that failed, once the cluster has made another.
     fn of_one_put_away(&self, pod: &Pod, why: &PutAway, count: usize) -> String {
         let count = match count {
@@ -1001,10 +1031,10 @@ impl Of<'_> {
             n => format!(", {} by now", times(n)),
         };
         format!(
-            "Its last copy did not last{count}: {}. The cluster makes the next one by itself, and ops {}. If it goes on so, Tenir takes the server down and asks {} how it goes on{}",
+            "Its last copy did not last{count}: {}. The cluster makes the next one by itself, and ops {}. If it goes on so, {}{}",
             why.what,
             why.ops,
-            self.model.team,
+            self.gives_up(),
             Self::says_of(pod)
         )
     }
@@ -1125,7 +1155,7 @@ impl Of<'_> {
             let there = self.only(routers, &format!("{}-", router_of(&self.name())));
             let why = self.of_tenirs(&there, &self.namespace());
             return format!(
-                "its server is ready, and the router in front of it, which passes it each call, is not{why}"
+                "its server is ready, and the part of it that passes it each call is not{why}"
             );
         }
         let mut conditions = self.shown.kserve.iter().flatten();
@@ -1151,7 +1181,7 @@ impl Of<'_> {
             None => format!(". It takes a moment. {NOBODY}"),
         };
         format!(
-            "its server and its router are ready, and KServe, which runs the server, has not said so yet{ops}{}",
+            "all of its server is ready, and KServe, which runs it, has not said so yet{ops}{}",
             says("KServe", said.unwrap_or_default())
         )
     }
@@ -1342,7 +1372,7 @@ impl Of<'_> {
         let (kind, said) = self.how(ended);
         let said = said.map_or_else(String::new, |said| format!(". It said: `{said}`"));
         let team = &self.model.team;
-        let asks = format!("Tenir takes the server down and asks {team} how it goes on");
+        let asks = self.gives_up();
         if let Kind::Fetch(why) = kind {
             let of = self.of_a_fetch(ended.of, why);
             let names = |names| format!("the team {team} names {names} in `model.source`");

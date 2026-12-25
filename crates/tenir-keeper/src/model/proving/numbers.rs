@@ -19,7 +19,8 @@ use tenir_record::platform::Platform;
 use super::super::on_cluster::OnCluster;
 use super::super::proof::{Done, Ran, Sent};
 
-/// Where the pack `prometheus` answers.
+/// Where the pack `prometheus` answers. Its policy lets the keeper's pods in, by
+/// their label, and nobody else.
 const OWN: &str = "http://prometheus.tenir-prometheus.svc:9090";
 
 /// The Prometheus that has the numbers of the servers: the one that the charter

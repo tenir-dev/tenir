@@ -57,6 +57,7 @@ use crate::execute::{self, Checker};
 use crate::for_models::acted;
 use crate::in_turn::{May, Unpassed};
 use crate::plan::{self, Part};
+use crate::state::CardLine;
 use crate::{Error, Keeper, RecordSource, Status};
 
 /// The kinds of these changes, which their branches begin with. No task's and
@@ -156,9 +157,25 @@ fn answers(model: &PlacedModel) -> bool {
     model.versions.iter().any(|v| !v.phase.on_trial())
 }
 
-/// What `file` asks for that `model`, which serves, does not do: a new version
-/// would, and none comes beside one that serves.
-pub(super) fn not_served(model: &PlacedModel, file: &Workload) -> Option<String> {
+/// What the status says of `file` while `model`, which serves, is not as it
+/// asks: one sentence, however much of it differs. Its callers follow it in a
+/// change of their own. The rest takes a new version, and none comes beside
+/// one that serves.
+pub(super) fn of_its_file(model: &PlacedModel, file: &Workload) -> Option<String> {
+    let callers = &file.model.as_ref()?.callers;
+    let differ = model.differs(file).contains(&"serve.callers");
+    match (
+        differ.then(|| other_callers(model, callers)),
+        not_served(model, file),
+    ) {
+        (Some(callers), Some(asks)) => Some(format!("{callers}; it also {asks}")),
+        (Some(callers), None) => Some(callers),
+        (None, asks) => asks.map(|asks| format!("Its file {asks}")),
+    }
+}
+
+/// What `file` asks for that `model` does not do before a new version does.
+fn not_served(model: &PlacedModel, file: &Workload) -> Option<String> {
     let differs = model.differs(file).into_iter();
     let mut asks: Vec<&str> = differs
         .filter_map(|field| match field {
@@ -172,14 +189,15 @@ pub(super) fn not_served(model: &PlacedModel, file: &Workload) -> Option<String>
         asks.push("other GPUs or a longer call");
     }
     let named = if asks.contains(&"another name") {
-        format!(". Calls still have to name it `{}`", model.served_name)
+        format!(", and calls still have to name it `{}`", model.served_name)
     } else {
         String::new()
     };
     (!asks.is_empty()).then(|| {
         format!(
-            "Its file asks for {} by now, and it serves as before: this build of Tenir proves no new version beside one that serves{named}",
-            asks.join(", ")
+            "asks for {} by now{named}: this build of Tenir proves no new version beside one that serves, so the model serves as before, and {} takes that back or declares the model again under another name",
+            asks.join(", "),
+            model.team
         )
     })
 }
@@ -229,6 +247,17 @@ pub(crate) struct Said {
     /// the words are old.
     pub by_record: String,
     pub words: String,
+    pub gets: Gets,
+}
+
+/// What a tick found of what the callers of a model get.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Gets {
+    /// It is what its team accepted, and every promise was kept in the last hour
+    /// that could be judged.
+    pub kept: bool,
+    /// The numbers behind that, each with its hour.
+    pub card: Vec<CardLine>,
 }
 
 /// What the record alone tells of the model `workload`, for its status:
@@ -386,6 +415,11 @@ pub(super) enum Step {
     LetsIn,
     TakesOff,
     Proof(proving::Does),
+    /// It asks the team about a promise that is not kept. Nothing that serves
+    /// is touched.
+    AsksTeam,
+    /// It takes that question back.
+    TakesBack,
 }
 
 impl Step {
@@ -403,9 +437,10 @@ impl Step {
             Self::Follows { stopped: false } => {
                 format!("placed on {cluster}: its server stays as it is, and ")
             }
-            Self::LetsIn => format!("it serves its callers on {cluster}, and "),
             Self::TakesOff => "no longer accepted: ".to_owned(),
             Self::Proof(does) => format!("placed on {cluster}: {}", does.before()),
+            // The lead says all of it itself.
+            Self::LetsIn | Self::AsksTeam | Self::TakesBack => String::new(),
         }
     }
 
@@ -421,6 +456,8 @@ impl Step {
             Self::LetsIn => "writes its callers alone into the platform".to_owned(),
             Self::TakesOff => format!("takes it off {cluster}"),
             Self::Proof(does) => does.does().to_owned(),
+            Self::AsksTeam => "asks its team what to do about it".to_owned(),
+            Self::TakesBack => "takes its question back".to_owned(),
         }
     }
 
@@ -434,11 +471,24 @@ impl Step {
             | Self::StartsAgain
             | Self::Follows { .. }
             | Self::LetsIn
-            | Self::Proof(_) => self.does(cluster),
+            | Self::Proof(_)
+            | Self::AsksTeam
+            | Self::TakesBack => self.does(cluster),
             Self::TakesOff => format!("is taking it off {cluster}"),
         };
         let at = at.map_or_else(String::new, |at| format!(" in {at}"));
         format!("{}Tenir {does}{at}", self.before(cluster))
+    }
+
+    /// Whether the status says of the model what its callers get, and then
+    /// this step.
+    fn is_beside_what_they_get(self) -> bool {
+        self == Self::LetsIn || self.is_of_a_promise()
+    }
+
+    /// Whether it is about a model that serves, and changes a question alone.
+    fn is_of_a_promise(self) -> bool {
+        matches!(self, Self::AsksTeam | Self::TakesBack)
     }
 
     /// The step that comes only once something else is over, which `then`
@@ -450,7 +500,7 @@ impl Step {
     }
 
     /// The step in a pull request that a person closed.
-    fn closed(self, cluster: &Name, number: u64) -> String {
+    pub(super) fn closed(self, cluster: &Name, number: u64) -> String {
         let (before, does) = (self.before(cluster), self.does(cluster));
         format!(
             "{before}#{number}, which {does}, was closed without a merge. Tenir goes on once someone opens it again"
@@ -475,12 +525,23 @@ pub(super) struct Seen {
     pub on_its_way: Option<WorkloadRef>,
     /// The models whose server is ready, and answers nobody yet.
     pub ready: BTreeSet<WorkloadRef>,
+    /// What the callers of those that serve get.
+    pub gets: BTreeMap<WorkloadRef, Gets>,
 }
 
 impl Seen {
     /// Has the status say `words` of `workload`.
     pub(super) fn says(&mut self, workload: WorkloadRef, words: String) {
         self.said.insert(workload, words);
+    }
+
+    /// Has the change of the callers of `workload`, where it has one, say
+    /// `line` before what it does.
+    pub(super) fn lets_in_after(&mut self, workload: &WorkloadRef, line: &str) {
+        let mut leads = self.leads.iter_mut();
+        if let Some(lead) = leads.find(|l| l.workload == *workload && l.step == Step::LetsIn) {
+            lead.why = Some(line.to_owned());
+        }
     }
 }
 
@@ -564,7 +625,7 @@ where
             .await;
         let on_its_way = seen.on_its_way.take();
         let why = on_its_way.as_ref().and_then(|w| seen.said.get(w)).cloned();
-        self.say_models(record, seen.said);
+        self.say_models(record, seen.said, seen.gets);
         Ok(done?.or_else(|| {
             Some(Status::Materialising {
                 workload: on_its_way?.to_string(),
@@ -756,7 +817,7 @@ where
                     && !leads.any(|lead| lead.workload == workload)
                 {
                     seen.leads
-                        .extend(self.lets_in(platform, model, &dir.workload));
+                        .extend(self.lets_in(record, platform, model, &dir.workload));
                 }
             }
             seen.said.insert(workload.clone(), says);
@@ -1067,10 +1128,15 @@ where
 
     /// The change that writes the callers of `file` alone into the entry of a
     /// model that serves. The rest of its file may ask for what nothing proved.
-    fn lets_in(&self, platform: &Platform, model: &PlacedModel, file: &Workload) -> Option<Leads> {
+    fn lets_in(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        model: &PlacedModel,
+        file: &Workload,
+    ) -> Option<Leads> {
         let (workload, cluster) = (model.workload(), &self.cluster);
         let callers = &file.model.as_ref()?.callers;
-        let changes = other_callers(model, callers);
         let mut next = platform.clone();
         let mut models = next.models.iter_mut();
         models
@@ -1085,10 +1151,7 @@ where
             ),
             next: Next::Now(Box::new(next)),
             step: Step::LetsIn,
-            why: Some(match not_served(model, file) {
-                Some(asks) => format!("{changes}. {asks}"),
-                None => changes,
-            }),
+            why: Some(proving::serves(record, cluster, model)),
             decisions: Vec::new(),
             entry: None,
             workload,
@@ -1676,8 +1739,13 @@ where
         next: &Platform,
         open: Option<&ChangeStatus>,
     ) -> Result<Result<tenir_githost::Files, String>, Error> {
-        let made = execute::platform_files(record, &self.cluster, &self.packs, next)
-            .and_then(|files| Ok((files, stopped::files(&lead.decisions)?)));
+        // A question about a model that serves changes nothing that serves.
+        let platform = if lead.step.is_of_a_promise() {
+            Ok(tenir_githost::Files::new())
+        } else {
+            execute::platform_files(record, &self.cluster, &self.packs, next)
+        };
+        let made = platform.and_then(|files| Ok((files, stopped::files(&lead.decisions)?)));
         let (mut files, mut decisions) = match made {
             Ok(made) => made,
             Err(why) => return Ok(Err(why)),
@@ -1707,12 +1775,23 @@ where
 
     /// Has the status say `said` of the models from now on: its views were
     /// made before this part of the tick.
-    fn say_models(&self, record: &Snapshot, said: BTreeMap<WorkloadRef, String>) {
+    fn say_models(
+        &self,
+        record: &Snapshot,
+        said: BTreeMap<WorkloadRef, String>,
+        mut gets: BTreeMap<WorkloadRef, Gets>,
+    ) {
         let said: BTreeMap<WorkloadRef, Said> = said
             .into_iter()
             .filter_map(|(workload, words)| {
                 let by_record = by_the_record(record, &self.cluster, &workload)?;
-                Some((workload, Said { by_record, words }))
+                let gets = gets.remove(&workload).unwrap_or_default();
+                let said = Said {
+                    by_record,
+                    words,
+                    gets,
+                };
+                Some((workload, said))
             })
             .collect();
         if let Ok(mut views) = self.views.lock()
@@ -1743,15 +1822,13 @@ impl Leads {
         let Some(why) = &self.why else {
             return says;
         };
+        if self.step.is_beside_what_they_get() {
+            return format!("{why}. {says}");
+        }
         let before = self.step.before(cluster);
         let does = says.strip_prefix(&before).unwrap_or(&says);
         let before = before.strip_suffix(", and ").unwrap_or(&before);
-        let wrong = if self.step == Step::LetsIn {
-            ""
-        } else {
-            "What went wrong: "
-        };
-        format!("{before}. {wrong}{why}. {does}")
+        format!("{before}. What went wrong: {why}. {does}")
     }
 
     pub(super) fn now(&self, cluster: &Name, at: Option<&str>) -> String {

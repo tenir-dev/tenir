@@ -14,15 +14,10 @@ use std::time::Duration;
 
 use reqwest::{StatusCode, Url};
 use serde::Deserialize;
-use tenir_record::Charter;
 use tenir_record::values::Timestamp;
 
 use super::{Blind, Why};
 use crate::draft::shown;
-
-/// Where Tenir's own Prometheus answers. Its policy lets the keeper's pods in,
-/// by their label, and nobody else.
-const OWN: &str = "http://prometheus.tenir-prometheus.svc:9090";
 
 /// How long one question may take, its answer included.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
@@ -67,17 +62,12 @@ pub struct Prometheus {
 }
 
 impl Prometheus {
-    /// The one that the charter names, or else Tenir's own.
-    pub fn of(charter: &Charter) -> Result<Self, Why> {
-        let named = charter.must_reuse.prometheus.as_ref();
-        Self::at(named.map_or(OWN, |address| address.as_str()))
-    }
-
     /// The one at `address`, without a slash at its end.
     pub fn at(address: &str) -> Result<Self, Why> {
-        let no_client = |why: String| Why::NoAnswer {
+        let no_client = |why: &str, detail: String| Why::NoAnswer {
             address: address.to_owned(),
-            why,
+            why: why.to_owned(),
+            detail,
         };
         tenir_cluster::tls();
         let mut client = reqwest::Client::builder()
@@ -85,7 +75,8 @@ impl Prometheus {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(ANSWER_WITHIN);
         // A proxy that the cluster gives its pods knows no Service.
-        let host = Url::parse(address).map_err(|e| no_client(e.to_string()))?;
+        let host =
+            Url::parse(address).map_err(|e| no_client("that is no address", e.to_string()))?;
         let host = host.host_str().unwrap_or_default();
         if host.split('.').skip(1).any(|part| part == "svc") {
             client = client.no_proxy();
@@ -93,7 +84,7 @@ impl Prometheus {
         Ok(Self {
             client: client
                 .build()
-                .map_err(|e| no_client(e.without_url().to_string()))?,
+                .map_err(|e| no_client("Tenir cannot ask it", chain(&e.without_url())))?,
             address: address.to_owned(),
         })
     }
@@ -111,6 +102,7 @@ impl Prometheus {
                 Err(Blind::from(Why::NoAnswer {
                     address: self.address.clone(),
                     why: format!("not all of it came within {} seconds", within.as_secs()),
+                    detail: String::new(),
                 }))
             })
     }
@@ -136,11 +128,8 @@ impl Prometheus {
     async fn answer(&self, query: &str, at: Option<&Timestamp>) -> Result<Answer, Why> {
         let no_answer = |e: reqwest::Error| Why::NoAnswer {
             address: self.address.clone(),
-            why: if e.is_timeout() {
-                format!("none came within {} seconds", ANSWER_WITHIN.as_secs())
-            } else {
-                chain(&e.without_url())
-            },
+            why: broke(&e),
+            detail: chain(&e.without_url()),
         };
         let mut url = Url::parse(&format!("{}/api/v1/query", self.address))
             .map_err(|e| Why::NoSense(e.to_string()))?;
@@ -171,9 +160,34 @@ impl Prometheus {
             Why::NoSense(_) if !status.is_success() => Why::NoAnswer {
                 address: self.address.clone(),
                 why: format!("HTTP {}", status.as_u16()),
+                detail: String::new(),
             },
             why => why,
         })
+    }
+}
+
+/// Why no answer came, in words for whoever reads the status.
+fn broke(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        return format!("none came within {} seconds", ANSWER_WITHIN.as_secs());
+    }
+    let mut cause = std::error::Error::source(error);
+    while let Some(e) = cause {
+        let kind = e.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
+        if kind == Some(std::io::ErrorKind::ConnectionRefused) {
+            return "it refused the connection".to_owned();
+        }
+        // The library has no kind for it, and says so first.
+        if e.to_string().starts_with("dns error") {
+            return "its name is not known".to_owned();
+        }
+        cause = e.source();
+    }
+    if error.is_connect() {
+        "no connection to it came about".to_owned()
+    } else {
+        "the connection broke off".to_owned()
     }
 }
 
