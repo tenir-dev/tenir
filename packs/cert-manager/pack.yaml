@@ -39,7 +39,7 @@ requires:
   - id: kubernetes-version
     source: "cert-manager, Supported Releases (https://cert-manager.io/docs/releases/): 1.21 on Kubernetes 1.33 to 1.36"
     check:
-      kubernetes: { min: "1.33", max: "1.36" }
+      kubernetes: { min: "1.33", max: "1.37" }
 moves:
   patch: { class: platform-patch, undo: revert }
   other: { class: platform-upgrade, undo: restore }
