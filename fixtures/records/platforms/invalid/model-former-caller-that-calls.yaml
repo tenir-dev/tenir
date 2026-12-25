@@ -1,0 +1,26 @@
+# expect: formerCallers[0].caller | pod:support-apps/assistant may call support/support-assistant
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.9.0
+models:
+  - team: support
+    name: support-assistant
+    servedName: support-assistant
+    callers: ["pod:support-apps/assistant"]
+    classes:
+      - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
+    versions:
+      - id: 5e4673b0
+        source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+        gpu: { type: nvidia-h100-80gb, count: 1 }
+        maxModelLen: 131072
+        router: blind
+        replicas: 1
+        weight: 100
+        phase: serving
+formerCallers:
+  - team: support
+    name: support-assistant
+    caller: "pod:support-apps/assistant"
+    dropped: 2026-12-24

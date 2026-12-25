@@ -3948,6 +3948,7 @@ name = "tenir-api"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "insta",
  "jiff 1.1.1",
  "reqwest",
  "serde",

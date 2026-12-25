@@ -92,6 +92,7 @@ use tenir_keeper::runs::ClusterRuns;
 use tenir_keeper::state::Shared;
 use tenir_packs::render::model_door::models_namespace;
 use tenir_packs::render::model_fetch::{FETCH_JOB_LABEL, Fetch, fetch_guard, fetch_job};
+use tenir_packs::render::model_proof::proof_guard;
 use tenir_packs::render::{door, model_door};
 use tenir_record::model::{PlacedModel, RetiredModel};
 use tenir_record::values::WorkloadRef;
@@ -1197,14 +1198,18 @@ impl<'c> World<'c> {
 
     /// Asks the cluster, as the keeper, to delete the fetch, and a Job that is
     /// none, without deleting either. That Job is the suite's: it is
-    /// suspended, so it never has a pod.
+    /// suspended, so it never has a pod. It is no proof either, so the guard of
+    /// the proofs refuses it too, and Kubernetes says the word of either one.
     fn guard_deletes_fetches_alone(
         &self,
         trace: &Trace,
         fetch: &Value,
         guard: &str,
     ) -> anyhow::Result<()> {
-        const RULE: &str = "the Job of a fetch alone";
+        let refusals = [
+            (guard.to_owned(), "the Job of a fetch alone"),
+            (proof_guard(&Name::new(TEAM)?), "the Job of a proof alone"),
+        ];
         let word = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         let namespace = word(&fetch["metadata"]["namespace"]);
         let mut none = fetch.clone();
@@ -1222,8 +1227,11 @@ impl<'c> World<'c> {
         let other = delete("suite-no-fetch", &dry);
         delete("suite-no-fetch", &["--wait=true"])?;
         ensure!(
-            other.is_err() && told(&other).contains(guard) && told(&other).contains(RULE),
-            "the guard {guard} does not keep the keeper from deleting a Job that is no fetch: {}",
+            other.is_err()
+                && refusals.iter().any(|(guard, rule)| {
+                    told(&other).contains(guard.as_str()) && told(&other).contains(rule)
+                }),
+            "neither {guard} nor the guard of the proofs keeps the keeper from deleting a Job that is no fetch: {}",
             told(&other)
         );
         trace.say(format!("deleting a Job that is no fetch: {}", told(&other)));

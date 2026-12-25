@@ -3284,6 +3284,7 @@ where
                 agents: Vec::new(),
                 models: Vec::new(),
                 retired_models: Vec::new(),
+                former_callers: Vec::new(),
             })
     }
 
@@ -7531,9 +7532,10 @@ where
             match change.phase {
                 Phase::Remove => {
                     next.components.retain(|c| c.name != component.name);
-                    // Nobody is left to tell the callers of a retired model.
+                    // Nobody is left to tell those who can call no more.
                     if component.pack.as_str() == tenir_packs::needs::MODEL_DOOR {
                         next.retired_models.clear();
+                        next.former_callers.clear();
                     }
                 }
                 Phase::Upgrade => {

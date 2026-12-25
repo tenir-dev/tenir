@@ -162,6 +162,8 @@ impl Desk {
                                 prepared.number, prepared.title
                             )
                         };
+                        let lines = std::iter::once(text).chain(prepared.card);
+                        let text = lines.collect::<Vec<_>>().join("\n");
                         match prepared.url {
                             Some(url) => Reply::to(text, "Open on GitHub", url),
                             None => text.into(),
@@ -847,6 +849,7 @@ mod tests {
             .and(path("/prepare"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "number": 31, "title": "Retire growth/triage", "url": "https://github.com/example/record/pull/31",
+                "card": ["What goes: it."],
             })))
             .mount(&keeper)
             .await;
@@ -878,6 +881,7 @@ mod tests {
                 .starts_with("I opened #31, Retire growth/triage. The gate judges it"),
             "{said:?}"
         );
+        assert!(said.text.ends_with("\nWhat goes: it."), "{said:?}");
         // The pull request opens from a button beside the line.
         assert_eq!(
             said.to,

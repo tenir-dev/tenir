@@ -58,6 +58,6 @@ pub use cache::{CacheType, Kept, KvCache};
 pub use declared::Declared;
 pub use hub::Hub;
 pub use inspect::{Checkpoint, Fit, Node, Traffic, fit, read};
-pub(crate) use proving::renewed;
+pub(crate) use proving::{prometheus, renewed};
 pub use refusal::{Code, Missing, Refusal};
 pub use source::{File, Source, SourceError};

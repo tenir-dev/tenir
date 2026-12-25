@@ -22,6 +22,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use tenir_api::leaving;
 use tenir_api::said::{ACCEPT_IT, MERGE_IT_YOURSELF, Said};
 use tenir_api::signin::{self, SignIn};
 use tenir_chat::{Listing, Request};
@@ -540,6 +541,14 @@ impl People {
         Acted::Connecting
     }
 
+    /// The card of the retirement of a model, and none for anything else.
+    async fn card(&self, record: &Snapshot, workload: &WorkloadRef) -> Vec<String> {
+        if !leaving::is_model(record, workload) {
+            return Vec::new();
+        }
+        leaving::told(record, workload, self.keeper.leaving(workload).await.ok())
+    }
+
     /// Carries a request out as the person. The line for the thread, or why
     /// not, for the person alone.
     async fn carry(&self, sign_in: &SignIn, request: &Request) -> Result<Reply, String> {
@@ -618,6 +627,11 @@ impl People {
                 return Err("That is not done in a person's name.".into());
             }
         };
+        let card = match request {
+            Request::Retire { workload: w } => self.card(&record, &workload(w)?).await,
+            _ => Vec::new(),
+        };
+        let change = leaving::on(change, &card);
         let (number, url) = self.hands.open(token, login.as_str(), &change).await?;
         // Each reply about the pull request opens it from a button.
         let about = |text: String| Reply::to(text, "Open on GitHub", url.as_str());
@@ -629,7 +643,9 @@ impl People {
         };
         let open = format!("{}\n{opened}", said.until(number));
         if !merge {
-            return Ok(about(format!("{open} {MERGE_IT_YOURSELF}")));
+            let mut lines = vec![format!("{open} {MERGE_IT_YOURSELF}")];
+            lines.extend(card);
+            return Ok(about(lines.join("\n")));
         }
         // An answer, a hold and a release are the person's to merge once
         // the gate has passed them.
@@ -1308,6 +1324,28 @@ mod tests {
             2,
             "two pull requests, no more"
         );
+    }
+
+    /// Who asks to retire a model reads what goes with it, as the keeper says
+    /// it, or by the record while the keeper does not answer.
+    #[tokio::test]
+    async fn a_model_is_retired_with_its_card() {
+        let w = world_on("alice", Some("models-serving")).await;
+        let alice = signed_in(&w, "alice");
+        let retire = Request::Retire {
+            workload: "growth/answers".into(),
+        };
+        let said = w.people.carry(&alice, &retire).await.unwrap();
+        let unseen = "\nWho still calls it: nobody can tell: Tenir's keeper";
+        assert!(said.text.contains(unseen), "{}", said.text);
+        Mock::given(path("/workloads/growth/answers/leaving"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "card": ["What goes: it."] })),
+            )
+            .mount(&w.keeper)
+            .await;
+        let said = w.people.carry(&alice, &retire).await.unwrap();
+        assert!(said.text.ends_with("\nWhat goes: it."), "{}", said.text);
     }
 
     fn signed_in(w: &World, login: &str) -> SignIn {

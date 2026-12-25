@@ -12,8 +12,14 @@ use std::process::Command;
 use tenir_githost::local::LocalHost;
 use tenir_githost::repo::Identity;
 use tenir_githost::{Files, Gate, GitHost};
+use wiremock::matchers::path;
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn build_record() -> Files {
+    record_at("build")
+}
+
+fn record_at(name: &str) -> Files {
     fn walk(root: &Path, dir: &Path, out: &mut Files) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -29,7 +35,9 @@ fn build_record() -> Files {
             }
         }
     }
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/build");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/records")
+        .join(name);
     let mut files = BTreeMap::new();
     walk(&root, &root, &mut files);
     files
@@ -374,6 +382,48 @@ async fn a_workload_is_retired_by_its_team() {
             .all(|p| !p.starts_with("workloads/growth/release-notes/")),
         "its scenarios go with it"
     );
+}
+
+/// What goes with a model, and who still calls it, comes first, by the
+/// keeper's answer or without one. The pull request says it too, and stays
+/// open here: this build's gate refuses every record with a model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_is_retired_with_a_card() {
+    let keeper = MockServer::start().await;
+    Mock::given(path("/workloads/growth/answers/leaving"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "card": ["What goes: it."] })),
+        )
+        .mount(&keeper)
+        .await;
+    let nobody = "Who still calls it: nobody can tell: Tenir's keeper, which reads the numbers, did not answer.";
+    for (at, says) in [
+        (keeper.uri(), "What goes: it.\n\n"),
+        ("http://127.0.0.1:1".to_owned(), nobody),
+    ] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let identity = Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        };
+        LocalHost::create(
+            dir.path(),
+            &record_at("trees/models-serving"),
+            "tenir[bot]",
+            identity,
+            Box::new(|_| Gate::Pending),
+        )
+        .unwrap();
+        let root = dir.path().to_str().unwrap();
+        let retire = ["retire", "growth/answers", "--local", root, "--as", "alice"];
+        let out = tenir(&[&retire[..], &["--keeper", &at]].concat());
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.starts_with("What goes: "), "{said}");
+        assert!(said.contains(says), "{said}");
+        let pull = std::fs::read_to_string(dir.path().join("pulls/1.json")).unwrap();
+        assert!(pull.contains("What goes: "), "{pull}");
+    }
 }
 
 /// The workload's file as Tenir drafts it from the trial: complete, and

@@ -19,7 +19,7 @@ use tenir_record::agent::{
 use tenir_record::charter::{Authority, Charter, Sandbox, WorkloadType};
 use tenir_record::decision::Crew;
 use tenir_record::snapshot::{RecordError, Snapshot};
-use tenir_record::values::{ImageRef, Login, WorkloadRef};
+use tenir_record::values::{Date, ImageRef, Login, WorkloadRef};
 use tenir_record::workload::{Completeness, Workload};
 use tenir_record::{ChangeClass, Id, Name, UndoKind};
 
@@ -191,6 +191,15 @@ impl Judge<'_> {
                     "the model was not retired yet on the day that its note gives: with that day, the note would stay longer than the 30 days it is for",
                 )
             }
+            Subject::PlatformNote { .. }
+                if self.tenirs()
+                    && matches!(&c.change, Change::FormerCallerNoted { cluster, workload, caller, .. }
+                        if self.dropped_later(cluster, workload, caller)) =>
+            {
+                refused(
+                    "the caller was not dropped yet on the day that its note gives: with that day, the note would stay longer than the 30 days it is for",
+                )
+            }
             Subject::PlatformNote { .. } if self.tenirs() => {
                 allowed("Tenir's own notes in platform.yaml")
             }
@@ -199,6 +208,13 @@ impl Judge<'_> {
             {
                 refused(
                     "Tenir writes the note of a retired model, by which its former callers read that it is gone, and drops it by itself. Nobody can call a model by it: a caller is added under serve.callers of a model's own file",
+                )
+            }
+            Subject::PlatformNote { .. }
+                if matches!(c.change, Change::FormerCallerNoted { .. }) =>
+            {
+                refused(
+                    "Tenir writes the note of a caller that a model dropped, by which it reads that it may not call the model, and drops it by itself. Nobody can call a model by it: a caller is added under serve.callers of a model's own file",
                 )
             }
             Subject::Platform { .. } | Subject::PlatformNote { .. } | Subject::Build { .. }
@@ -392,17 +408,31 @@ impl Judge<'_> {
     }
 
     /// Whether the head's note of the retired model `w` gives a day that is
-    /// still to come. The clocks of Tenir and of the gate may differ by some
-    /// minutes at midnight, so tomorrow is let through.
+    /// still to come.
     fn retires_later(&self, cluster: &Name, w: &WorkloadRef) -> bool {
-        let tomorrow = self.request.now.as_jiff() + std::time::Duration::from_secs(24 * 60 * 60);
-        let tomorrow = tomorrow.strftime("%Y-%m-%d").to_string();
         self.head
             .platforms
             .get(cluster)
             .into_iter()
             .flat_map(|p| &p.retired_models)
-            .any(|r| &r.workload() == w && r.retired.as_str() > tomorrow.as_str())
+            .any(|r| &r.workload() == w && self.is_to_come(&r.retired))
+    }
+
+    /// The same of its note of `caller`, which the model `w` dropped.
+    fn dropped_later(&self, cluster: &Name, w: &WorkloadRef, caller: &Caller) -> bool {
+        self.head
+            .platforms
+            .get(cluster)
+            .into_iter()
+            .flat_map(|p| &p.former_callers)
+            .any(|f| &f.workload() == w && &f.caller == caller && self.is_to_come(&f.dropped))
+    }
+
+    /// Whether `day` is still to come. The clocks of Tenir and of the gate may
+    /// differ by some minutes at midnight, so tomorrow is let through.
+    fn is_to_come(&self, day: &Date) -> bool {
+        let tomorrow = self.request.now.as_jiff() + std::time::Duration::from_secs(24 * 60 * 60);
+        day.as_str() > tomorrow.strftime("%Y-%m-%d").to_string().as_str()
     }
 
     fn workload(&self, c: &Classified, w: &WorkloadRef) -> Outcome {

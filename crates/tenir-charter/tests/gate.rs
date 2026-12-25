@@ -370,7 +370,7 @@ fn the_note_of_a_retired_model_is_tenir_s() {
         let mut off = platform.clone();
         off.models.clear();
         let day = tenir_record::values::Date::parse("2026-11-20").unwrap();
-        off.note_retired(platform, &day, &[]);
+        off.note_retired(platform, &day, None);
         *platform = off;
     };
     noted.platforms = placed.platforms.clone();
@@ -423,6 +423,92 @@ fn the_note_of_a_retired_model_is_tenir_s() {
     assert_eq!(
         tenir("workload growth/answers placed"),
         ["authority.team is ask"]
+    );
+}
+
+/// So is the note of a caller that a model dropped: it is of one that the model
+/// had, from the day on that it was dropped, and lets nobody else in.
+#[test]
+fn the_note_of_a_former_caller_is_tenir_s() {
+    use tenir_record::agent::Caller;
+    let lab = Name::new("lab").unwrap();
+    let day = |text: &str| tenir_record::values::Date::parse(text).unwrap();
+    let base = models_tree("models-serving");
+    let of = |record: &mut Snapshot, change: &dyn Fn(&mut tenir_record::Platform)| {
+        change(record.platforms.get_mut(&lab).unwrap());
+    };
+    let pod = |c: &Caller| matches!(c, Caller::Pod { .. });
+    let mut noted = base.clone();
+    of(&mut noted, &|platform| {
+        let before = platform.clone();
+        platform.models[0].callers.retain(|c| !pod(c));
+        platform.note_retired(&before, &day("2026-11-20"), None);
+        assert!(!platform.former_callers.is_empty());
+    });
+    let with = |change: &dyn Fn(&mut tenir_record::model::FormerCaller)| {
+        let mut other = noted.clone();
+        of(&mut other, &|p| change(&mut p.former_callers[0]));
+        other
+    };
+    let stranger = with(&|f| f.caller = Caller::parse("pod:elsewhere/batch").unwrap());
+    let moved = with(&|f| f.dropped = day("2026-11-21"));
+    let to_come = with(&|f| f.dropped = day("2099-01-01"));
+    let mut plain = noted.clone();
+    of(&mut plain, &|p| p.former_callers.clear());
+
+    let change = "note of pod:";
+    for (base, head) in [(&base, &noted), (&noted, &moved), (&noted, &plain)] {
+        let told = asked(base, head, "avery", change);
+        assert!(
+            told[0].starts_with("refused: Tenir writes the note of a caller"),
+            "{told:?}"
+        );
+    }
+    assert_eq!(
+        asked(&base, &noted, "tenir[bot]", change),
+        Vec::<String>::new()
+    );
+    let told = asked(&base, &to_come, "tenir[bot]", change);
+    assert!(
+        told[0].contains("was not dropped yet on the day"),
+        "{told:?}"
+    );
+
+    let fault = |base: &Snapshot, head: &Snapshot| -> String {
+        let errors = tenir_charter::placements(base, head).into_iter();
+        let of_notes = errors.filter(|e| e.field.starts_with("formerCallers"));
+        of_notes.map(|e| e.message).collect()
+    };
+    assert_eq!(fault(&base, &noted), "");
+    assert_eq!(fault(&noted, &plain), "");
+    for (base, head, says) in [
+        (
+            &base,
+            &stranger,
+            "pod:elsewhere/batch as a former caller of growth/answers, which it could not call",
+        ),
+        (
+            &noted,
+            &moved,
+            "it stays as Tenir wrote it until Tenir drops it",
+        ),
+    ] {
+        let fault = fault(base, head);
+        assert!(fault.contains(says), "{fault}");
+    }
+
+    // Of a model that was retired, it keeps the day.
+    let mut retired = base.clone();
+    of(&mut retired, &|platform| {
+        let before = platform.clone();
+        platform.models.clear();
+        platform.note_retired(&before, &day("2026-11-20"), None);
+    });
+    assert_eq!(fault(&retired, &noted), "");
+    let fault = fault(&retired, &moved);
+    assert!(
+        fault.contains("on another day than growth/answers was retired on, 2026-11-20"),
+        "{fault}"
     );
 }
 

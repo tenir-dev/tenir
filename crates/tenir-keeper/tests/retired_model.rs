@@ -317,7 +317,7 @@ fn gate(slow: &Arc<Mutex<bool>>) -> Box<GateFn> {
 }
 
 struct World {
-    _dir: TempDir,
+    dir: TempDir,
     bare: PathBuf,
     slow: Arc<Mutex<bool>>,
     keeper: Keeper<LocalHost, GitDir, Applies, Passes>,
@@ -345,7 +345,7 @@ impl World {
             .with_models_on(Arc::new(Quiet));
         keeper.declared.reads = Some(Arc::new(Hub));
         Self {
-            _dir: dir,
+            dir,
             bare,
             slow,
             keeper,
@@ -393,6 +393,26 @@ impl World {
         self.commit("main", &files.map(|path| (path.clone(), None)).collect());
     }
 
+    /// The team changes its model's file.
+    async fn edit(&self, changes: &[(&str, &str)]) {
+        let path = "workloads/growth/answers/workload.yaml";
+        let main = self.main().await;
+        let mut text = String::from_utf8(main.files[path].clone()).unwrap();
+        for (was, is) in changes {
+            assert!(text.contains(was), "{text}");
+            text = text.replace(was, is);
+        }
+        let file = Some(text.into_bytes());
+        self.commit("main", &Files::from([(path.to_owned(), file)]));
+    }
+
+    /// What `tenir status` says of the model.
+    fn says(&self) -> String {
+        let views = self.keeper.last_views().unwrap().workloads;
+        let answers = views.iter().find(|v| v.workload == "growth/answers");
+        answers.unwrap().because.clone()
+    }
+
     async fn tick(&self) -> Status {
         let status = self.keeper.tick().await;
         assert!(
@@ -400,6 +420,14 @@ impl World {
             "{status:?}"
         );
         status
+    }
+
+    /// The text of a pull request.
+    fn body(&self, change: &ChangeStatus) -> String {
+        let file = format!("pulls/{}.json", change.change.number);
+        let pull = std::fs::read(self.dir.path().join(file)).unwrap();
+        let pull: serde_json::Value = serde_json::from_slice(&pull).unwrap();
+        pull["body"].as_str().unwrap().to_owned()
     }
 
     async fn open(&self) -> Vec<ChangeStatus> {
@@ -442,6 +470,14 @@ async fn a_retired_model_leaves_a_note_and_an_old_one_goes() {
 
     let entry = world.platform().await.models[0].clone();
     world.retire().await;
+    world.tick().await;
+    let [change] = &world.open().await[..] else {
+        panic!("one change is open")
+    };
+    let said = format!("- `growth/notes`, retired on {}", day(31).as_str());
+    let body = world.body(change);
+    assert!(body.contains(&said), "{body}");
+    assert!(!body.contains("growth/drafts"), "{body}");
     let platform = world.until(|p| p.models.is_empty()).await;
     let left = RetiredModel {
         team: entry.team.clone(),
@@ -526,4 +562,149 @@ async fn a_model_that_comes_back_takes_its_note_with_it() {
     let platform = world.until(|p| !p.models.is_empty()).await;
     assert_eq!(platform.models[0].name.as_str(), "answers");
     assert_eq!(platform.retired_models, [other]);
+    assert_eq!(platform.former_callers, []);
+}
+
+/// The former callers of a platform, each with the day.
+fn former(platform: &Platform) -> Vec<(String, Date)> {
+    let former = platform.former_callers.iter();
+    former
+        .map(|f| (f.caller.to_string(), f.dropped.clone()))
+        .collect()
+}
+
+/// It comes back with other callers: the one before still reaches the door for
+/// the rest of the note's days, and reads there that it may not call it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_comes_back_without_a_caller_still_tells_it() {
+    let world = World::of(&record(
+        false,
+        vec![note("answers", "pod:drafts-apps/writer", 3)],
+    ));
+    let platform = world.until(|p| !p.models.is_empty()).await;
+    assert!(platform.retired_models.is_empty());
+    let dropped = [("pod:drafts-apps/writer".to_owned(), day(3))];
+    assert_eq!(former(&platform), dropped);
+    let main = world.main().await;
+    let file = |path: &str| String::from_utf8(main.files[path].clone()).unwrap();
+    assert!(file(CALLERS).contains("metadata.name: drafts-apps"));
+    assert!(file(ROUTES).contains("system:serviceaccount:drafts-apps:writer"));
+}
+
+/// The team lets another pod in instead of the one that it had.
+const OTHER_CALLER: (&str, &str) = ("pod:helpdesk/web", "pod:elsewhere/web");
+
+/// A model that goes on serving drops a caller, in a change that its team
+/// alone has to want.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_that_is_dropped_leaves_a_note() {
+    let world = World::of(&record(true, Vec::new()));
+    world.edit(&[OTHER_CALLER]).await;
+    let platform = world.until(|p| !p.former_callers.is_empty()).await;
+    assert_eq!(former(&platform), [("pod:helpdesk/web".to_owned(), day(0))]);
+    let callers = platform.models[0].callers.iter().map(ToString::to_string);
+    assert!(
+        callers
+            .collect::<Vec<_>>()
+            .contains(&"pod:elsewhere/web".to_owned())
+    );
+    let main = world.main().await;
+    let callers = String::from_utf8(main.files[CALLERS].clone()).unwrap();
+    assert!(callers.contains("metadata.name: helpdesk"), "{callers}");
+}
+
+/// While the change of its callers waits, is refused or is closed, the status
+/// says who still gets in, and what else the file asks for.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_says_who_gets_in_until_the_callers_change() {
+    let world = World::of(&record(true, Vec::new()));
+    let served = world.platform().await.models[0].served_name.clone();
+    let told = format!(
+        "it serves its callers on lab. Its file now lets in pod:elsewhere/web, and no longer pod:helpdesk/web, which the door still admits until the change is merged. Its file asks for another name by now, and it serves as before: this build of Tenir proves no new version beside one that serves. Calls still have to name it `{served}`. "
+    );
+    world.slow(true);
+    world
+        .edit(&[OTHER_CALLER, ("name: answers", "name: replies")])
+        .await;
+    world.tick().await;
+    let open = world.open().await;
+    let [change] = open.as_slice() else {
+        panic!("{open:#?}")
+    };
+    let writes = "Tenir writes its callers alone into the platform in #";
+    let waits = world.says();
+    assert!(waits.starts_with(&format!("{told}{writes}")), "{waits}");
+    // Somebody has it let in others than the file, which the gate refuses.
+    let head = world.at(&change.head.0);
+    let mut platform = head.platforms[&lab()].clone();
+    platform.models[0].callers.truncate(1);
+    let packs = Index::builtin().unwrap();
+    let files = platform_files(&head, &lab(), &packs, &platform).unwrap();
+    world.commit(&change.change.branch, &files);
+    world.slow(false);
+    world.tick().await;
+    let refused = world.says();
+    assert!(refused.starts_with(&format!("{told}{writes}")), "{refused}");
+    let gate = &world.open().await[0].gate;
+    assert!(matches!(gate, Gate::Failed { .. }), "{gate:?}");
+    world.keeper.host.close(&change.change).unwrap();
+    world.tick().await;
+    let closed = world.says();
+    assert!(closed.starts_with(&told), "{closed}");
+    assert!(
+        closed.contains(
+            ", which writes its callers alone into the platform, was closed without a merge."
+        ),
+        "{closed}"
+    );
+}
+
+/// Who may call a model that serves does not wait for what else its file asks
+/// for by now, in the same commit or in one before: nothing proves that yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_goes_whatever_else_the_file_asks_for() {
+    let promise = ("ttft: 1s", "ttft: 500ms");
+    let source = (
+        "9c925d64d72725edaf899c6cb9c377fd0709d9c5",
+        "1111111111111111111111111111111111111111",
+    );
+    let name = ("name: answers", "name: replies");
+    // One conversation of it is more than the load generator's memory.
+    let unsendable = (
+        "{ prompt: 2000, sharedPrefix: 1500, output: 300 }",
+        "{ prompt: 200000, sharedPrefix: 1000, output: 10, turns: 100, gap: 1s }",
+    );
+    for (what, asks) in [
+        (promise, "other classes or promises"),
+        (source, "another source"),
+        (name, "another name"),
+        (unsendable, "other GPUs or a longer call"),
+    ] {
+        for at_once in [true, false] {
+            let world = World::of(&record(true, Vec::new()));
+            let before = world.platform().await.models[0].clone();
+            if at_once {
+                world.edit(&[what, OTHER_CALLER]).await;
+            } else {
+                world.edit(&[what]).await;
+                world.tick().await;
+                assert!(world.open().await.is_empty(), "{asks}");
+                world.edit(&[OTHER_CALLER]).await;
+            }
+            let platform = world.until(|p| !p.former_callers.is_empty()).await;
+            assert_eq!(former(&platform), [("pod:helpdesk/web".to_owned(), day(0))]);
+            let mut after = platform.models[0].clone();
+            let callers = std::mem::replace(&mut after.callers, before.callers.clone());
+            assert_eq!(after, before, "nothing else of it changed");
+            let callers: Vec<_> = callers.iter().map(ToString::to_string).collect();
+            assert!(!callers.contains(&OTHER_CALLER.0.to_owned()), "{callers:?}");
+            assert!(callers.contains(&OTHER_CALLER.1.to_owned()), "{callers:?}");
+            // And it is over: the rest is said, and makes no change.
+            world.tick().await;
+            assert!(world.open().await.is_empty(), "{asks}");
+            let said = world.says();
+            let not_yet = format!(". Its file asks for {asks} by now, and it serves");
+            assert!(said.contains(&not_yet), "{said}");
+        }
+    }
 }
