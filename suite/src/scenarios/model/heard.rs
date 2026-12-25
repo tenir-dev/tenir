@@ -11,8 +11,8 @@
 //! scenario at once. A question that found no answer does not, since the
 //! keeper asks again: only the third time in a row.
 //!
-//! One question takes another way than the keeper's own: its numbers of
-//! Prometheus come through a port-forward ([`FromOutside`]), since the suite's
+//! Prometheus is asked on another way than the keeper's own: its numbers come
+//! through a port-forward ([`FromOutside`]), since the suite's
 //! keeper runs outside the cluster, where the name of a Service leads nowhere.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +23,7 @@ use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::Pod;
 use tenir_cluster::for_models::{Seen, Served};
 use tenir_keeper::for_models::ReadForModels;
+use tenir_keeper::model::live::{Prometheus, Why};
 use tenir_keeper::model::on_cluster::{Answer, Fetches, OnCluster, Server};
 use tenir_packs::render::model_proof::PROOF_JOB_LABEL;
 use tenir_record::Name;
@@ -289,6 +290,18 @@ impl<T: OnCluster> OnCluster for Through<T> {
             self.refusals.read("a number of Prometheus", &answer);
             answer
         })
+    }
+
+    /// A Prometheus that does not answer is no refusal: the status says so
+    /// itself, and the scenario takes it away for a while.
+    fn prometheus(&self, address: &str) -> Option<Result<Prometheus, Why>> {
+        match self.prometheus.address(address) {
+            Ok(here) => self.asks.prometheus(&here),
+            Err(why) => Some(Err(Why::NoAnswer {
+                address: address.to_owned(),
+                why: format!("{why:#}"),
+            })),
+        }
     }
 }
 

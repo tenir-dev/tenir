@@ -7,7 +7,10 @@
 //! The words are the product's, as its own tests keep them
 //! (`crates/tenir-keeper/tests/snapshots/place_model__*.snap`,
 //! `model_server__*.snap` and `prove_model__*.snap`), so a sentence that changes
-//! there changes here too.
+//! there changes here too. The sentence of a model that serves is the exception:
+//! it is long and has many forms, so only its beginning is held here, with the
+//! state that `tenir status` gives beside it ([`as_told`]). What it says of the
+//! callers is for the scenario to hold against what they had.
 
 use std::time::{Duration, Instant};
 
@@ -24,7 +27,12 @@ pub enum State {
     BeingProven,
     /// It passed, and one change opens it.
     Opens,
+    /// It answers its callers, and Tenir has not looked yet at what they get.
     Serves,
+    /// Tenir has looked, and the state is `kept`. A keeper that starts again
+    /// has to look again, and one that cannot see says so: both are read of it
+    /// too.
+    Kept,
     /// It missed its promise, or could not be measured or started, and its
     /// server is stopped.
     Stopped,
@@ -35,6 +43,13 @@ pub enum State {
 /// The state that no model comes to that goes its whole way.
 const OFF_THE_WAY: State = State::Stopped;
 
+/// The beginning of every sentence of a model that serves.
+const SERVES: &str = "it serves its callers on lab, at `https://door.tenir-models.svc/*/v1`*";
+/// In every form of the sentence that a class does not get what it is promised.
+const NOT_WHAT_IS_PROMISED: &str = "not get what";
+/// What stands before a sentence that is read with the state `kept`.
+const KEPT: &str = "kept: ";
+
 /// The model waits for another change of Tenir's, while what models run on is
 /// put in place or once it is there.
 const AFTER_ANOTHER: &str = "accepted: Tenir places it on lab after *";
@@ -42,7 +57,7 @@ const AFTER_ANOTHER: &str = "accepted: Tenir places it on lab after *";
 /// Each state with the sentence that has to be read of it, then others that
 /// may be read of it too: a moment before, or for a reason that they give. A
 /// `*` stands for what differs from run to run.
-const WORDS: [(State, &str, &[&str]); 13] = [
+const WORDS: [(State, &str, &[&str]); 14] = [
     (
         State::Declared,
         "Tenir drafted it in #*; nobody has accepted it",
@@ -139,15 +154,11 @@ const WORDS: [(State, &str, &[&str]); 13] = [
             "it keeps what it promises, and its callers come in on lab, at `https://door.tenir-models.svc/*/v1`, once the door in front of models knows its address. That takes a moment, and nobody has to do anything",
         ],
     ),
+    (State::Serves, SERVES, &[]),
     (
-        State::Serves,
-        "it serves its callers on lab, at `https://door.tenir-models.svc/*/v1`, and Tenir keeps it*",
-        &[
-            // What the record alone tells, before the keeper has looked.
-            "it serves its callers on lab, at `https://door.tenir-models.svc/*/v1`. Tenir has not looked yet at what they get*",
-            "it serves its callers on lab, at `https://door.tenir-models.svc/*/v1`, and * does not get what it is promised*",
-            "it serves its callers on lab, at `https://door.tenir-models.svc/*/v1`. Tenir has not seen what they get since *",
-        ],
+        State::Kept,
+        "kept: it serves its callers on lab, at `https://door.tenir-models.svc/*/v1`*",
+        &[SERVES],
     ),
     (
         State::Stopped,
@@ -199,6 +210,16 @@ const NO_FILES_FROM_THE_HUB: &str =
 /// What Tenir comments while Hugging Face gives it no answer about a declared
 /// model. Its answer comes in another comment.
 const NOT_READ_YET: &str = "Tenir could not read the model on Hugging Face, so it cannot say yet whether it fits. It asks again by itself.";
+
+/// A sentence of the status as [`Words`] reads it: with the state before it when
+/// that is `kept`, since the sentence alone does not have to say so.
+pub fn as_told(state: &str, because: &str) -> String {
+    if state == "kept" {
+        format!("{KEPT}{because}")
+    } else {
+        because.to_owned()
+    }
+}
 
 /// Whether a line of the status only says that somebody does not answer now.
 pub fn passes(line: &str) -> bool {
@@ -310,6 +331,12 @@ impl Words {
             self.fetched_again |= of_the_files.iter().any(|words| fits(words, line));
             return Some(Told::Passes);
         }
+        if is_of(State::Kept, true, line) && line.contains(NOT_WHAT_IS_PROMISED) {
+            self.wrong.push(format!(
+                "its callers are said to miss its promise: \"{line}\""
+            ));
+            return Some(Told::Wrong);
+        }
         let known: Vec<_> = WORDS
             .iter()
             .filter(|(_, own, others)| fits(own, line) || others.iter().any(|o| fits(o, line)))
@@ -407,7 +434,7 @@ impl Words {
 mod tests {
     use super::*;
 
-    const WHOLE_WAY: [&str; 22] = [
+    const WHOLE_WAY: [&str; 23] = [
         "Tenir is reading the model's files in #1",
         "Tenir drafted it in #1; nobody has accepted it",
         "accepted: Tenir first puts in place on lab what models run on, of which the door in front of models is still missing",
@@ -427,7 +454,8 @@ mod tests {
         "placed on lab: it is being proven, and nobody may call it before that is over. Tenir sends it the calls of its class chat alone, part 1 of 1. From now on it takes 3 hours and 5 minutes at most, when no part has to run again",
         "placed on lab: it keeps what it promises, and Tenir opens it to its callers in #8",
         "it keeps what it promises, and its callers come in on lab, at `https://door.tenir-models.svc/growth/answers/v1`, once the door in front of models knows its address. That takes a moment, and nobody has to do anything",
-        "it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and Tenir keeps it. From 13:05 to 14:05 UTC, chat had no calls. No other hour of the last day tells, and its proof stands",
+        "it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself",
+        "kept: it serves its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and Tenir keeps it. From 13:05 to 14:05 UTC, chat had no calls. No other hour of the last day tells, and its proof stands",
         "no longer accepted: Tenir is taking it off lab in #8",
         "its file is gone from the record",
     ];
@@ -482,7 +510,7 @@ mod tests {
         let near = "placed on lab: its files are being fetched";
         assert!(is_of(State::Fetching, false, far) && !is_of(State::Fetching, false, near));
         assert!(is_of(State::Fetching, true, near));
-        assert!(!is_of(State::Fetching, true, WHOLE_WAY[21]));
+        assert!(!is_of(State::Fetching, true, WHOLE_WAY[22]));
         for stopped in ["", ", as growth decided"] {
             let line = format!("placed on lab: its server is stopped{stopped}, and holds no GPU");
             assert!(is_of(State::Stopped, false, &line), "{line}");
@@ -495,7 +523,7 @@ mod tests {
         assert!(words.wrong().is_empty(), "{:#?}", words.wrong());
         assert!(words.reached(State::Gone));
         assert_eq!(words.told().len(), WHOLE_WAY.len());
-        assert_eq!(words.now(), WHOLE_WAY[21]);
+        assert_eq!(words.now(), WHOLE_WAY[22]);
     }
 
     /// What the door's pods have is for ops, and only once it lasts.
@@ -593,36 +621,59 @@ mod tests {
         let file = std::fs::read_to_string(format!("{dir}{of}.snap")).expect("the snapshot");
         // Where the numbers are kept too, a line starts with the state.
         let said = |line: &str| {
-            let states = ["Kept: ", "Unmet: "];
-            let line = states
+            let states = [("Kept: ", "kept"), ("Unmet: ", "unmet")];
+            let (state, line) = states
                 .iter()
-                .find_map(|s| line.strip_prefix(s))
-                .unwrap_or(line);
+                .find_map(|(s, state)| Some((*state, line.strip_prefix(s)?)))
+                .unwrap_or(("", line));
             let told = ["placed on ", "it serves "];
             told.iter()
                 .any(|s| line.starts_with(s))
-                .then(|| line.to_owned())
+                .then(|| as_told(state, line))
         };
         file.lines().filter_map(said).collect()
     }
 
     #[test]
-    fn a_proof_is_read_part_by_part_and_then_the_model_serves() {
+    fn a_proof_is_read_part_by_part_and_then_the_model_is_kept() {
         let mut words = read(&WHOLE_WAY[..15]);
         for line in kept_of_a_proof("a_model_is_proven_and_opened_once") {
             assert_eq!(words.hear(&line, false), Some(Told::OfItsState), "{line}");
         }
-        assert!(!words.reached(State::Serves), "nobody has looked yet");
+        assert!(!words.reached(State::Kept), "nobody has looked yet");
         for line in kept_of_a_proof("a_model_is_kept_by_what_its_callers_get") {
-            assert!(is_of(State::Serves, true, &line), "{line}");
-            words.hear(&line, false);
+            assert_ne!(words.hear(&line, false), Some(Told::Wrong), "{line}");
         }
-        assert!(words.reached(State::Serves) && !words.reached(State::Leaving));
+        assert!(words.reached(State::Kept) && !words.reached(State::Leaving));
+        assert!(words.said.contains(&State::Serves));
         let parts = [Some("chat"), Some("batch"), None];
         for (n, class) in parts.into_iter().enumerate() {
             assert!(words.was_read(&part_of_the_proof(class, n + 1, 3)), "{n}");
         }
         assert!(!words.was_read(&part_of_the_proof(Some("batch"), 1, 3)));
+    }
+
+    /// A keeper that starts again has not looked, and one without Prometheus
+    /// cannot see. Neither is a step back, and a promise that is missed is no
+    /// sentence of this way.
+    #[test]
+    fn a_kept_model_may_be_looked_at_again_but_misses_nothing() {
+        let (unlooked, kept) = (WHOLE_WAY[19], WHOLE_WAY[20]);
+        let mut words = read(&WHOLE_WAY[..20]);
+        assert!(words.reached(State::Serves) && !words.reached(State::Kept));
+        for line in [kept, unlooked, kept] {
+            assert_eq!(words.hear(line, false), Some(Told::OfItsState), "{line}");
+        }
+        assert!(words.reached(State::Kept));
+        let missed = kept_of_a_proof("a_promise_that_is_not_kept_is_asked_about_once");
+        let missed: Vec<&String> = missed
+            .iter()
+            .filter(|line| line.contains(NOT_WHAT_IS_PROMISED))
+            .collect();
+        assert!(!missed.is_empty());
+        for line in missed {
+            assert_eq!(words.hear(line, false), Some(Told::Wrong), "{line}");
+        }
     }
 
     #[test]

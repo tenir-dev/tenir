@@ -16,6 +16,7 @@
 
 pub mod argo;
 pub mod caller;
+pub mod card;
 pub mod heard;
 pub mod prometheus;
 pub mod proof;
@@ -630,6 +631,16 @@ pub async fn door_holds(cluster: &Cluster, trace: &Trace, version: &str) -> anyh
         pods.join(", ")
     ));
     Ok(())
+}
+
+/// Waits until Prometheus reads everything of the model again.
+pub async fn read_by_prometheus(
+    cluster: &Cluster,
+    trace: &Trace,
+    served: &Served,
+) -> anyhow::Result<()> {
+    let (doors, _) = door_pods(cluster)?;
+    prometheus::holds(cluster, trace, served, doors.len()).await
 }
 
 /// The door's pods that run and stay, and how many there are to be.
