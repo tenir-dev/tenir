@@ -5,6 +5,7 @@
 //! Job that fetches a model's files (`tenir_packs::render::model_fetch`), and
 //! the Jobs that prove a version (`tenir_packs::render::model_proof`).
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -92,6 +93,24 @@ pub trait OnCluster: Send + Sync {
     fn proofs<'a>(&'a self, _team: &'a Name) -> Answer<'a, Fetches> {
         Box::pin(async { Ok(Fetches::default()) })
     }
+    /// The pods of the server of the version that is called `name` there, and
+    /// of its router.
+    fn pods_of<'a>(&'a self, _team: &'a Name, _name: &'a str) -> Answer<'a, Vec<Pod>> {
+        Box::pin(async { Err("nobody can see them".to_owned()) })
+    }
+    /// What [`Self::keep`] wrote down last of the proofs of `team`'s models.
+    fn kept<'a>(&'a self, _team: &'a Name) -> Answer<'a, BTreeMap<String, String>> {
+        Box::pin(async { Ok(BTreeMap::new()) })
+    }
+    /// Writes down what the keeper read of the proofs of `team`'s models, where
+    /// it outlives their Jobs and pods.
+    fn keep<'a>(
+        &'a self,
+        _team: &'a Name,
+        _proofs: &'a BTreeMap<String, String>,
+    ) -> Answer<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
     /// The certificate of the authority that signs the door's, in PEM. Nothing
     /// while it is not there.
     fn door_ca(&self) -> Answer<'_, Option<String>> {
@@ -119,6 +138,14 @@ pub struct Cluster {
 /// The key of the door's certificate in its ConfigMap.
 const CA_KEY: &str = "ca.crt";
 
+/// Where the keeper runs, and may write ConfigMaps.
+const OWN_NAMESPACE: &str = "tenir-system";
+
+/// The ConfigMap there with what it read of a team's proofs.
+fn proofs_of(team: &Name) -> String {
+    format!("tenir-model-proofs-{team}")
+}
+
 /// How long Prometheus may take for one number.
 const NUMBER_WITHIN: Duration = Duration::from_secs(5);
 
@@ -144,6 +171,12 @@ fn runs(pod: &Pod) -> bool {
 pub(super) fn label<'a>(pod: &'a Pod, key: &str) -> Option<&'a str> {
     let labels = pod.metadata.labels.as_ref()?;
     labels.get(key).map(String::as_str)
+}
+
+/// The pods of the version called `name` and of its router.
+fn of_version(name: &str) -> ListParams {
+    let router = router_of(name);
+    ListParams::default().labels(&format!("{POD_NAME_LABEL} in ({name},{router})"))
 }
 
 impl Cluster {
@@ -196,6 +229,32 @@ impl OnCluster for Cluster {
 
     fn proofs<'a>(&'a self, team: &'a Name) -> Answer<'a, Fetches> {
         self.jobs(team, PROOF_JOB_LABEL)
+    }
+
+    fn pods_of<'a>(&'a self, team: &'a Name, name: &'a str) -> Answer<'a, Vec<Pod>> {
+        Box::pin(async move {
+            let namespace = models_namespace(team);
+            let of = of_version(name);
+            let pods = self.reader.list_in::<Pod>(&namespace, &of);
+            Ok(pods.await.map_err(|e| e.to_string())?.items)
+        })
+    }
+
+    fn kept<'a>(&'a self, team: &'a Name) -> Answer<'a, BTreeMap<String, String>> {
+        Box::pin(async move {
+            let name = proofs_of(team);
+            let found = self.reader.get_in::<ConfigMap>(OWN_NAMESPACE, &name).await;
+            let data = found.map_err(|e| e.to_string())?.and_then(|c| c.data);
+            Ok(data.unwrap_or_default())
+        })
+    }
+
+    fn keep<'a>(&'a self, team: &'a Name, proofs: &'a BTreeMap<String, String>) -> Answer<'a, ()> {
+        Box::pin(async move {
+            let name = proofs_of(team);
+            let written = self.writer.write_config_map(OWN_NAMESPACE, &name, proofs);
+            written.await.map_err(|e| e.to_string())
+        })
     }
 
     fn door_ca(&self) -> Answer<'_, Option<String>> {
@@ -293,8 +352,7 @@ impl OnCluster for Cluster {
                 conditions.unwrap_or_default()
             });
             let router = router_of(name);
-            let both = format!("{POD_NAME_LABEL} in ({name},{router})");
-            let both = ListParams::default().labels(&both);
+            let both = of_version(name);
             let pods = match self.reader.list_in::<Pod>(&namespace, &both).await {
                 Ok(pods) => pods.items,
                 Err(why) if why.refused() => return Ok(Server::Refused(why.to_string())),

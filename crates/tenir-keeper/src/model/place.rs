@@ -15,7 +15,7 @@
 //!    it goes on (`super::stopped`). What it waits for until then is
 //!    `super::server`'s to say.
 //! 4. A version whose server is ready is proven, and what comes of that opens
-//!    it to its callers or stops it ([`super::proving`]).
+//!    it to its callers or stops it (`super::proving`).
 //! 5. A model that the record no longer accepts leaves, once no fetch of it
 //!    is on the cluster. A note of it stays, for its callers to read.
 //!
@@ -32,6 +32,7 @@ use tenir_githost::{ChangeStatus, Gate, GitHost, NewChange, Revision};
 use tenir_packs::needs::MODEL_DOOR;
 use tenir_packs::render::model;
 use tenir_packs::render::model_door::{models_namespace, version_name};
+use tenir_packs::render::model_proof::load::{proven, unprovable};
 use tenir_record::charter::{Charter, WorkloadType};
 use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, RetiredModel, Router};
 use tenir_record::platform::{Phase, Platform};
@@ -133,6 +134,31 @@ fn holds(placed: &PlacedModel, accepted: &Workload) -> bool {
         let may_hold = model.gpus.get(&v.gpu.kind).copied().unwrap_or(0);
         v.source == model.source && v.gpu.count <= may_hold && u64::from(v.max_model_len) >= longest
     })
+}
+
+/// Whether what `file` changes of `placed`, whose version is being proven, is
+/// nothing that its proof is of, as another caller is not.
+fn proves_the_same(placed: &PlacedModel, file: &Workload) -> bool {
+    let (Some(model), [version]) = (&file.model, &placed.versions[..]) else {
+        return false;
+    };
+    let now = proven_of(placed, version, file);
+    version.phase == ModelPhase::Proving
+        && holds(placed, file)
+        && now.is_some()
+        && now == proven(placed, version, &model.traffic).ok()
+}
+
+/// What a proof of `version` is of, with the name and the classes that `file`
+/// gives the model.
+pub(super) fn proven_of(
+    placed: &PlacedModel,
+    version: &ModelVersion,
+    file: &Workload,
+) -> Option<String> {
+    let versions = placed.versions.clone();
+    let as_the_file = PlacedModel::of(&placed.workload(), file, versions, None).ok()?;
+    proven(&as_the_file, version, &file.model.as_ref()?.traffic).ok()
 }
 
 /// What a model's file says that could not be read now, for its status.
@@ -257,8 +283,11 @@ pub(super) enum Step {
     Starts,
     Stops,
     StartsAgain,
-    /// Its server stays stopped, and its callers change.
-    Follows,
+    /// Its callers change, and nothing of its server, which stays stopped or
+    /// is being proven.
+    Follows {
+        stopped: bool,
+    },
     TakesOff,
     Proof(proving::Does),
 }
@@ -272,7 +301,12 @@ impl Step {
             Self::Starts => format!("placed on {cluster}: its files are there, and "),
             Self::Stops => format!("placed on {cluster}: its server does not come up, and "),
             Self::StartsAgain => format!("placed on {cluster}: its server was stopped, and "),
-            Self::Follows => format!("placed on {cluster}: its server stays stopped, and "),
+            Self::Follows { stopped: true } => {
+                format!("placed on {cluster}: its server stays stopped, and ")
+            }
+            Self::Follows { stopped: false } => {
+                format!("placed on {cluster}: its server stays as it is, and ")
+            }
             Self::TakesOff => "no longer accepted: ".to_owned(),
             Self::Proof(does) => format!("placed on {cluster}: {}", does.before()),
         }
@@ -286,7 +320,7 @@ impl Step {
             Self::Starts => "starts its server".to_owned(),
             Self::Stops => "takes it down and asks its team".to_owned(),
             Self::StartsAgain => "starts it again".to_owned(),
-            Self::Follows => "writes what changed in its file into the platform".to_owned(),
+            Self::Follows { .. } => "writes what changed in its file into the platform".to_owned(),
             Self::TakesOff => format!("takes it off {cluster}"),
             Self::Proof(does) => does.does().to_owned(),
         }
@@ -297,9 +331,11 @@ impl Step {
         let does = match self {
             Self::Places => format!("is placing it on {cluster}"),
             Self::PlacesAgain => format!("is placing it on {cluster} again"),
-            Self::Starts | Self::Stops | Self::StartsAgain | Self::Follows | Self::Proof(_) => {
-                self.does(cluster)
-            }
+            Self::Starts
+            | Self::Stops
+            | Self::StartsAgain
+            | Self::Follows { .. }
+            | Self::Proof(_) => self.does(cluster),
             Self::TakesOff => format!("is taking it off {cluster}"),
         };
         let at = at.map_or_else(String::new, |at| format!(" in {at}"));
@@ -400,14 +436,20 @@ where
         let Some(charter) = record.charters.get(&self.cluster) else {
             return Ok(None);
         };
-        let mut seen = self
-            .see_models(on.as_ref(), record, charter, head, platform, &may, runs_on)
-            .await;
-        self.note_retired(platform, &open, &mut seen).await;
         let under_change = platform
             .components
             .iter()
             .any(|c| c.change.is_some() && plan::is_for_models(c.pack.as_str()));
+        let from = proving::From {
+            on: on.as_ref(),
+            record,
+            head,
+            charter,
+            platform,
+            under_change: under_change || runs_on.is_some_and(acted),
+        };
+        let mut seen = self.see_models(&from, &may, runs_on).await;
+        self.note_retired(platform, &open, &mut seen).await;
         let may = match (may, runs_on) {
             (May::Look(after), _) => May::Look(after),
             (_, Some(status)) if under_change || acted(status) => {
@@ -464,17 +506,20 @@ where
     }
 
     /// What each model leads to, with the fetches carried one step on.
-    #[allow(clippy::too_many_arguments)]
     async fn see_models(
         &self,
-        on: &dyn OnCluster,
-        record: &Snapshot,
-        charter: &Charter,
-        head: &Revision,
-        platform: &Platform,
+        from: &proving::From<'_>,
         may: &May,
         runs_on: Option<&Status>,
     ) -> Seen {
+        let proving::From {
+            on,
+            record,
+            head,
+            charter,
+            platform,
+            ..
+        } = *from;
         let cluster = &self.cluster;
         let mut seen = Seen::default();
         let mut left = WAIT;
@@ -585,7 +630,20 @@ where
                     .iter()
                     .any(|l| l.workload == workload && l.step == Step::Stops && l.next.is_now());
                 let shorter = |v| stopped::is_for_shorter(&dir.workload, v);
-                changed |= fails && model.versions.iter().any(shorter);
+                let never = dir.workload.model.as_ref();
+                let never = never.is_some_and(|model| unprovable(&model.traffic).is_some());
+                if never {
+                    // It is stopped, and its team is asked ([`Self::prove_models`]).
+                    changed = false;
+                } else if fails && model.versions.iter().any(shorter) {
+                    changed = true;
+                } else if changed
+                    && proves_the_same(model, &dir.workload)
+                    && let Some(lead) = self.follows(platform, model, &dir.workload)
+                {
+                    seen.leads.push(lead);
+                    changed = false;
+                }
                 says
             };
             seen.said.insert(workload.clone(), says);
@@ -610,15 +668,8 @@ where
                 .await;
             }
         }
-        self.prove_models(
-            on,
-            record,
-            charter,
-            platform,
-            &placed_and_accepted,
-            &mut seen,
-        )
-        .await;
+        self.prove_models(from, &placed_and_accepted, &mut seen)
+            .await;
         seen
     }
 
@@ -820,6 +871,9 @@ where
         let Some(longest) = Longest::of(&model.traffic) else {
             return Err(Stops::Until("its file names no call".into()));
         };
+        if let Some(never) = unprovable(&model.traffic) {
+            return Err(until(Cannot::never_proven(&never)));
+        }
         let team = &workload.team;
         let choice = choose(
             &found.checkpoint,
@@ -862,7 +916,7 @@ where
     }
 
     /// The change that writes what `file` says of the callers of a model into
-    /// its entry, whose server stays stopped.
+    /// its entry, whose server stays stopped, or goes on being proven.
     fn follows(&self, platform: &Platform, model: &PlacedModel, file: &Workload) -> Option<Leads> {
         let (workload, cluster) = (model.workload(), &self.cluster);
         let (versions, size) = (model.versions.clone(), model.volume_size.clone());
@@ -870,18 +924,27 @@ where
         let mut next = platform.clone();
         let mut models = next.models.iter_mut();
         *models.find(|m| m.workload() == workload)? = PlacedModel {
-            stopped: true,
+            stopped: model.stopped,
             ..entry
+        };
+        let stays = if model.stopped {
+            format!(
+                "which stays stopped until {} says how it goes on",
+                model.team
+            )
+        } else {
+            "and the proof that is under way goes on".to_owned()
         };
         Some(Leads {
             branch: branch(&self.branch_prefix, &workload, file),
             title: format!("Follow the file of {workload} on {cluster}"),
             body: format!(
-                "The file of `{workload}` says something else of its callers, its classes or its name now, and this writes it into its entry. It changes nothing of its server, which stays stopped until {} says how it goes on.",
-                model.team
+                "The file of `{workload}` says something else of its callers, its classes or its name now, and this writes it into its entry. It changes nothing of its server, {stays}."
             ),
             next: Next::Now(Box::new(next)),
-            step: Step::Follows,
+            step: Step::Follows {
+                stopped: model.stopped,
+            },
             why: None,
             decisions: Vec::new(),
             entry: None,

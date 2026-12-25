@@ -229,6 +229,9 @@ pub enum Kind {
     /// Its Job ended without a word: its time was over, or its pod was gone.
     /// Only who started the Job can say so.
     Silent,
+    /// The server that it measured, or its router, did not stand from its start
+    /// to its end. Only who started the Job can say so.
+    Gone,
     /// A fault in Tenir itself.
     Tenir,
 }
@@ -247,6 +250,7 @@ impl Kind {
             | Self::Cut
             | Self::Stopped
             | Self::Silent
+            | Self::Gone
             | Self::Tenir => true,
             Self::Arguments | Self::Refused => false,
         }

@@ -70,6 +70,7 @@ use tenir_packs::render::model_fetch::FETCH_DEADLINE_SECONDS;
 use tenir_record::Name;
 use tenir_record::charter::{Charter, GpuType};
 use tenir_record::model::{ModelVersion, PlacedModel};
+use tenir_record::values::Timestamp;
 
 use super::fetching::lacks_a_key;
 use super::last_words::{self, End, Fetch};
@@ -187,6 +188,55 @@ fn was_up_until(pod: &Pod) -> Option<jiff::Timestamp> {
     let changed = at(ready.last_transition_time.as_ref()?)?;
     let began = at(status.start_time.as_ref()?)?;
     (changed.duration_since(began).as_secs() > 60).then_some(changed)
+}
+
+/// How the server of the version `called` so, which has to have `copies`, or its
+/// router went away since `since`, by the `pods` of both that are there now.
+/// Nothing when the same ones stood all the time, and no container of theirs
+/// started again.
+pub(super) fn went_away(
+    pods: &[Pod],
+    called: &str,
+    copies: u32,
+    since: Timestamp,
+) -> Option<String> {
+    let router = router_of(called);
+    let server = |pod: &Pod| label(pod, SERVER_POD_LABEL.0) == Some(SERVER_POD_LABEL.1);
+    for (what, of, copies) in [("server", called, copies.max(1)), ("router", &router, 1)] {
+        let away = format!("the model's {what} went away while this part ran");
+        let mut stood = 0;
+        for pod in pods {
+            if label(pod, POD_NAME_LABEL) != Some(of) || has_ended(pod) {
+                continue;
+            }
+            if what == "server" && !server(pod) {
+                continue;
+            }
+            let name = pod.metadata.name.as_deref().unwrap_or("?");
+            // What came before its containers has ended, or runs beside them.
+            let status = pod.status.as_ref();
+            let main = status.and_then(|s| s.container_statuses.as_ref());
+            let main = main.filter(|all| !all.is_empty() && !leaves(pod));
+            let run = main.is_some_and(|all| all.iter().all(|c| runs_since(c).is_some()));
+            if !run {
+                return Some(format!("{away}: its pod `{name}` does not run"));
+            }
+            let starts = status
+                .into_iter()
+                .flat_map(containers)
+                .filter_map(runs_since);
+            let last = starts.chain(created(pod)).max();
+            if let Some(last) = last.filter(|last| *last > since.as_jiff()) {
+                let last = Timestamp::from_jiff(last);
+                return Some(format!("{away}: its pod `{name}` runs only since {last}"));
+            }
+            stood += 1;
+        }
+        if stood < copies {
+            return Some(away);
+        }
+    }
+    None
 }
 
 fn created(pod: &Pod) -> Option<jiff::Timestamp> {

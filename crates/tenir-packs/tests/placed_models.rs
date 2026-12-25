@@ -1439,3 +1439,54 @@ fn the_restricted_level_takes_every_pod() {
         ]
     );
 }
+
+/// The digest of what runs a version changes with its image, with the CPU and
+/// memory that the charter gives it, and with nothing else on the platform.
+#[test]
+fn what_a_version_runs_by_has_a_digest() {
+    let (mut record, _) = Snapshot::from_dir(&fixture("packs/models")).expect("readable");
+    let platform = record.platforms[&lab()].clone();
+    let model = &platform.models[0];
+    let digest = |record: &Snapshot| model::runs_on(record, &lab(), model, &model.versions[0]);
+    let of = |edit: fn(&mut Platform, &mut Charter)| {
+        let mut record = record.clone();
+        let files = rendered(edit).files.into_iter();
+        record
+            .files
+            .extend(files.map(|(path, bytes)| (path.to_string(), bytes)));
+        digest(&record)
+    };
+    let was = of(|_, _| {});
+    let callers = |platform: &mut Platform, _: &mut Charter| platform.models[0].callers.clear();
+    assert_eq!(of(callers), was);
+    let last = |platform: &mut Platform, _: &mut Charter| platform.models.truncate(1);
+    assert_eq!(of(last), was);
+    let memory = |_: &mut Platform, charter: &mut Charter| {
+        for gpu in charter.gpus.values_mut() {
+            gpu.memory_per_gpu = Quantity::parse("100Gi").unwrap();
+        }
+    };
+    assert_ne!(of(memory), was);
+
+    // The image of the model server is in the preset of the pack.
+    let files = rendered(|_, _| {}).files.into_iter();
+    record
+        .files
+        .extend(files.map(|(path, bytes)| (path.to_string(), bytes)));
+    let packs = Index::builtin().unwrap();
+    let image = packs.get("kserve").unwrap().images["server"].to_string();
+    let (name, _) = image.split_once('@').unwrap();
+    let other = format!("{name}@sha256:{}", "0".repeat(64));
+    let mut found = 0;
+    for bytes in record.files.values_mut() {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        if text.contains(&image) {
+            found += 1;
+            *bytes = text.replace(&image, &other).into_bytes();
+        }
+    }
+    assert!(found > 0, "{image} is in the record");
+    assert_ne!(digest(&record), was);
+}

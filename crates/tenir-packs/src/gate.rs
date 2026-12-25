@@ -14,6 +14,7 @@ use tenir_record::values::Timestamp;
 use tenir_record::{RecordError, Snapshot};
 
 use crate::Index;
+use crate::render::model_proof::load;
 use crate::render::{ArgoCd, check_change_reverting};
 
 /// Who asks the gate, and when.
@@ -69,6 +70,7 @@ pub fn judge(
     head_errors.extend(placements(&base, &head));
     head_errors.extend(crate::render::agent::back_faults(&base, &head));
     head_errors.extend(starts(&base, &head, &base_commit));
+    head_errors.extend(unprovable(&base, &head));
     head_errors.extend(more(&base, &head));
     Ok(verdict(
         Revision {
@@ -88,6 +90,34 @@ pub fn judge(
         },
         packs,
     ))
+}
+
+/// Every model of `head` that `base` does not have so, and that no proof can
+/// ever send its calls: it would never be opened to its callers.
+fn unprovable(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
+    let traffic = |record: &Snapshot, workload| {
+        let model = record.workloads.get(workload)?.workload.model.as_ref()?;
+        Some(model.traffic.clone())
+    };
+    let mut errors = Vec::new();
+    for workload in head.workloads.keys() {
+        let Some(now) = traffic(head, workload).filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        if traffic(base, workload).as_ref() == Some(&now) {
+            continue;
+        }
+        if let Some(why) = load::unprovable(&now) {
+            errors.push(RecordError {
+                path: format!("workloads/{workload}/workload.yaml"),
+                field: "traffic".to_owned(),
+                message: format!(
+                    "Tenir could never prove this model, so nobody could call it. {why}"
+                ),
+            });
+        }
+    }
+    errors
 }
 
 /// What the gate says of a report: it waits while changes need approvals
@@ -121,4 +151,43 @@ fn commit_of(repo: &Path, revision: &str) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file that comes with calls that no proof can send is refused, however
+    /// it comes, and one that the record has already holds up nothing else.
+    #[test]
+    fn a_model_that_can_never_be_proven_is_refused() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees/models-with-volumes");
+        let (base, errors) = Snapshot::from_dir(&root).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        assert_eq!(unprovable(&base, &base), []);
+        assert_eq!(unprovable(&Snapshot::default(), &base), []);
+        let file = "workloads/growth/answers/workload.yaml";
+        let mut files = base.files.clone();
+        let text = String::from_utf8(files[file].clone()).unwrap();
+        assert!(text.contains("tpot: 50ms"), "{text}");
+        files.insert(file.into(), text.replace("tpot: 50ms", "tpot: 60s").into());
+        let (head, errors) = Snapshot::from_files(files);
+        assert!(errors.is_empty(), "{errors:#?}");
+        assert_eq!(unprovable(&head, &head), []);
+        let refused = unprovable(&base, &head);
+        let [refused] = &refused[..] else {
+            panic!("one error: {refused:#?}");
+        };
+        assert_eq!(
+            (refused.path.as_str(), refused.field.as_str()),
+            (file, "traffic")
+        );
+        assert!(
+            refused
+                .message
+                .contains("a proof sends no class whose answers take more than an hour: give "),
+            "{refused:?}"
+        );
+    }
 }

@@ -9,14 +9,20 @@
 //!
 //! - Which proof of the version it is comes from the changelog: one more than
 //!   the last that is there ([`asked`]). Its Jobs carry that number.
-//! - A Job stays on the cluster until the entry of its proof is in the record,
-//!   with its result or with what it cost. So none is lost, and none is started
-//!   twice: its name says the class and the try.
+//! - What each Job came to is written down once, beside the Job ([`parts`]),
+//!   until the entry of its proof is in the record. So neither a result nor
+//!   what it cost goes with its pod, and none is started twice: its name says
+//!   the class and the try.
 //! - Each proof ends in one change. It holds the entry, and with it the version
 //!   that serves, or the server that is stopped and the question to the team.
 //!   Until that change is merged, the same Jobs give the same one again.
-//! - A result counts only while the record says what was proven. Once it says
-//!   something else, the entry keeps what the proof cost, and the next begins.
+//! - A result counts only while the record says what was proven, and the
+//!   cluster runs the version by the same images, CPU and memory
+//!   ([`runs_on`]). Once either is another, the entry keeps what the proof
+//!   cost, and the next begins. While what models run on is being changed, no
+//!   Job starts.
+//! - A proof that ends before its last Job does stops that Job first, so that
+//!   its entry has all that was taken.
 //!
 //! A team's proofs run one after the other, since its quota holds one: the time
 //! of a Job runs while it waits for room. What waits for something else, such as
@@ -24,17 +30,18 @@
 
 mod asked;
 mod numbers;
+mod parts;
 mod week;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use k8s_openapi::api::batch::v1::Job;
 use tenir_cluster::gitops::GitOpsEngine;
-use tenir_githost::GitHost;
+use tenir_githost::{GitHost, Revision};
 use tenir_packs::needs::MODEL_DOOR;
-use tenir_packs::render::model::checkpoints_claim;
+use tenir_packs::render::model::{checkpoints_claim, runs_on};
 use tenir_packs::render::model_door::{HOST, models_namespace, routes_version};
-use tenir_packs::render::model_proof::load::proven;
+use tenir_packs::render::model_proof::load::{Unsendable, run_by, unprovable};
 use tenir_packs::render::model_proof::{self, Plan, TOGETHER, TRIES, called};
 use tenir_record::changelog::{ChangelogEntry, CheckRecord, CheckResult};
 use tenir_record::charter::Charter;
@@ -46,17 +53,16 @@ use tenir_record::values::{Timestamp, WorkloadRef};
 use tenir_record::workload::Workload;
 use tenir_record::{Decision, Id, Name, Snapshot};
 
-use super::fetching::{End, end, has_ended, has_run, holds, label, name, only};
+use super::fetching::{has_run, holds, only};
 use super::on_cluster::{Fetches, OnCluster};
-use super::place::{ASK, Leads, Next, PROVE, START, Seen, Step, as_accepted};
-use super::proof::{
-    Done, Failed, Kind, Proof, Ran, Said, Verdict, entry, entry_id, given_up, held, verdict,
-};
+use super::place::{ASK, Leads, Next, PROVE, START, Seen, Step, as_accepted, proven_of};
+use super::proof::{Failed, Proof, Ran, Verdict, entry, entry_id, given_up, held, verdict};
 use crate::checks::waits::quote;
 use crate::execute::Checker;
 use crate::{Keeper, RecordSource};
 use asked::{About, Ends, Hours, about_hours, misses, recorded, spends, withdrawn};
 pub(super) use asked::{Left, left};
+use parts::{At, Of, parts};
 use week::Room;
 
 /// What a change of a proof does, for its status.
@@ -70,6 +76,8 @@ pub(super) enum Does {
     Misses,
     /// It stops the server of a version that Tenir could not measure.
     Untold,
+    /// It stops the server of a version whose calls no proof can send.
+    Never,
     /// It writes down the cost of a proof whose results no longer count.
     Counts,
 }
@@ -82,6 +90,7 @@ impl Does {
             Self::Opens => "it keeps what it promises, and ",
             Self::Misses => "it misses what it promises, and ",
             Self::Untold => "it is not proven, and ",
+            Self::Never => "it can never be proven, and ",
             Self::Counts => "what is to be proven has changed, and ",
         }
     }
@@ -91,7 +100,7 @@ impl Does {
         match self {
             Self::Asks => "asks ops for the GPU time to prove it",
             Self::Opens => "opens it to its callers",
-            Self::Misses => "takes its server down and asks its team",
+            Self::Misses | Self::Never => "takes its server down and asks its team",
             Self::Untold => "takes its server down and asks ops",
             Self::Counts => "writes down what its last proof took, before it proves it again",
         }
@@ -109,103 +118,6 @@ pub(super) fn serves(record: &Snapshot, cluster: &Name, model: &PlacedModel) -> 
         "it serves its callers on {cluster}, at `https://{HOST}/{}/{}/v1`, and Tenir keeps it{proof}",
         model.team, model.name
     )
-}
-
-/// A Job of a proof on the cluster.
-#[derive(Debug)]
-struct Of<'a> {
-    job: &'a Job,
-    /// Which version it calls: `<team>/<model>@<id>`.
-    calls: &'a str,
-    plan: Plan,
-    /// Which try it is.
-    nth: u32,
-    started: Timestamp,
-    at: At,
-}
-
-#[derive(Debug)]
-enum At {
-    /// It runs, or its pod does.
-    Runs,
-    Over(Result<Done, Failed>, Timestamp),
-    /// It is over, and its result could not be read now.
-    Unread(String),
-}
-
-/// What the command, the name and the start of a proof's Job say. None for a
-/// Job that this build of Tenir would not make.
-fn reads(job: &Job) -> Option<(&str, Plan, u32, Timestamp)> {
-    let pod = job.spec.as_ref()?.template.spec.as_ref()?;
-    let args = pod.containers.first()?.args.as_ref()?;
-    let after = |flag: &str| {
-        let at = args.iter().position(|arg| arg == flag)?;
-        args.get(at + 1).map(String::as_str)
-    };
-    let plan = serde_json::from_str(after("--plan")?).ok()?;
-    let (_, nth) = name(&job.metadata).rsplit_once('-')?;
-    let started = job.metadata.creation_timestamp.as_ref()?;
-    let started = Timestamp::parse(&started.0.to_string()).ok()?;
-    Some((after("--version")?, plan, nth.parse().ok()?, started))
-}
-
-/// When `job` was over.
-fn over(job: &Job) -> Option<Timestamp> {
-    let at = match end(job)? {
-        End::Done => {
-            let at = job.status.as_ref()?.completion_time.as_ref()?;
-            at.0.to_string().parse().ok()?
-        }
-        End::Failed { at, .. } => at?,
-    };
-    Some(Timestamp::from_jiff(at))
-}
-
-fn silent(why: &str) -> Failed {
-    Failed {
-        kind: Kind::Silent,
-        why: why.to_owned(),
-    }
-}
-
-/// How `job` ended, as its last pod says it.
-async fn result(
-    on: &dyn OnCluster,
-    team: &Name,
-    seen: &Fetches,
-    job: &Job,
-) -> Result<Result<Done, Failed>, String> {
-    let of_job = |pod: &&k8s_openapi::api::core::v1::Pod| {
-        label(&pod.metadata, "job-name") == name(&job.metadata)
-    };
-    let mut pods: Vec<_> = seen.there.pods.iter().filter(of_job).collect();
-    pods.sort_by_key(|p| p.metadata.creation_timestamp.as_ref().map(|at| at.0));
-    for pod in pods.into_iter().rev() {
-        let states = pod.status.iter().flat_map(|s| &s.container_statuses);
-        let message = states.flatten().find_map(|c| {
-            let ended = c.state.as_ref()?.terminated.as_ref()?;
-            Said::read(ended.message.as_deref()?)
-        });
-        match message {
-            Some(Said::Done(done)) => return Ok(Ok(done)),
-            Some(Said::Failed(failed)) => return Ok(Err(failed)),
-            Some(Said::InLog(_)) => {
-                let log = on.log(team, name(&pod.metadata)).await?;
-                return Ok(match Said::read(&log) {
-                    Some(Said::Done(done)) => Ok(done),
-                    Some(Said::Failed(failed)) => Err(failed),
-                    _ => Err(silent("the proof had a result, and its log has it no more")),
-                });
-            }
-            None => {}
-        }
-    }
-    let late = matches!(end(job), Some(End::Failed { reason, .. }) if reason == "DeadlineExceeded");
-    Ok(Err(silent(if late {
-        "the time of the proof was over before it had a result"
-    } else {
-        "the pod of the proof ended or went away without a word"
-    })))
 }
 
 /// The proof of a version that is under way, or that comes next.
@@ -240,7 +152,8 @@ impl Proving<'_> {
         let ran = |of: &&Of<'_>| {
             let (ended, finished) = match &of.at {
                 At::Over(ended, at) => (ended.clone(), *at),
-                At::Runs | At::Unread(_) => (Err(Failed::stopped()), now),
+                At::Unread(_, at) => (Err(Failed::stopped()), *at),
+                At::Runs => (Err(Failed::stopped()), now),
             };
             Ran {
                 class: of.plan.alone.clone(),
@@ -253,17 +166,21 @@ impl Proving<'_> {
         self.jobs.iter().map(ran).collect()
     }
 
-    /// The GPU time that its Jobs took until `now`, in seconds. What one that
-    /// runs may still take counts too.
-    fn took(&self, now: Timestamp) -> u64 {
+    /// The GPU time that each of its Jobs took, in seconds, and until when. What
+    /// one that runs may still take counts too.
+    fn took(&self, now: Timestamp) -> Vec<(Timestamp, u64)> {
         let took = |of: &&Of<'_>| match &of.at {
-            At::Over(_, at) => held(self.version, of.started, *at),
-            At::Runs | At::Unread(_) => {
+            At::Over(_, at) | At::Unread(_, at) => (*at, held(self.version, of.started, *at)),
+            At::Runs => {
                 let most = of.plan.gpu_seconds(self.version);
-                most.max(held(self.version, of.started, now))
+                (now, most.max(held(self.version, of.started, now)))
             }
         };
-        self.jobs.iter().map(took).sum()
+        self.jobs.iter().map(took).collect()
+    }
+
+    fn runs(&self) -> bool {
+        self.jobs.iter().any(|of| matches!(of.at, At::Runs))
     }
 
     /// What comes next, with `plans` in their order.
@@ -297,7 +214,7 @@ impl Proving<'_> {
                     last.clone_from(&failed.why);
                     failed.kind.can_pass()
                 }
-                At::Runs | At::Unread(_) => return Turn::Runs(n),
+                At::Runs | At::Unread(..) => return Turn::Runs(n),
             };
             if again && of.nth < TRIES {
                 return Turn::Next(n, of.nth + 1);
@@ -358,7 +275,7 @@ fn waits(
     of: &Of<'_>,
 ) -> Option<String> {
     let claim = checkpoints_claim(&model.name);
-    let there = only(&there.there, name(&of.job.metadata), &claim);
+    let there = only(&there.there, &of.name, &claim);
     let namespace = models_namespace(&model.team);
     let has_run = there.pods.iter().any(has_run);
     (!has_run)
@@ -400,11 +317,15 @@ fn asks(id: &Id, asked: &Decision) -> String {
 
 /// What the models of a tick are proven from.
 #[derive(Clone, Copy)]
-struct From<'a> {
-    on: &'a dyn OnCluster,
-    record: &'a Snapshot,
-    charter: &'a Charter,
-    platform: &'a Platform,
+pub(super) struct From<'a> {
+    pub on: &'a dyn OnCluster,
+    pub record: &'a Snapshot,
+    /// The commit that `record` is.
+    pub head: &'a Revision,
+    pub charter: &'a Charter,
+    pub platform: &'a Platform,
+    /// What models run on is being changed.
+    pub under_change: bool,
 }
 
 /// A part of a proof that could start now.
@@ -427,19 +348,16 @@ where
     /// each: whose server is ready, and what it leads to beside its proof.
     pub(super) async fn prove_models(
         &self,
-        on: &dyn OnCluster,
-        record: &Snapshot,
-        charter: &Charter,
-        platform: &Platform,
+        from: &From<'_>,
         accepted: &BTreeMap<&WorkloadRef, &WorkloadDir>,
         seen: &mut Seen,
     ) {
-        let from = From {
+        let From {
             on,
             record,
-            charter,
             platform,
-        };
+            ..
+        } = *from;
         let still = |key: &str| {
             let of = |m: &PlacedModel| m.versions.iter().any(|v| key.starts_with(&called(m, v)));
             platform.models.iter().any(of)
@@ -449,15 +367,33 @@ where
         for team in teams {
             let models = platform.models.iter().filter(|m| m.team == *team);
             let models: Vec<&PlacedModel> = models.collect();
-            let there = match on.proofs(team).await {
-                Ok(there) => there,
+            let counts = |calls: &str, number: u32| {
+                let versions = models
+                    .iter()
+                    .flat_map(|m| m.versions.iter().map(move |v| (*m, v)));
+                let mut of = versions.filter(|(m, v)| called(m, v) == calls);
+                let (model, version) = of.next()?;
+                let last = recorded(record, &self.cluster, model, version);
+                (number > last.unwrap_or(0)).then_some((model, version))
+            };
+            let there = on.proofs(team).await;
+            let read = match &there {
+                Ok(there) => match parts(on, team, there, counts).await {
+                    Ok((jobs, unknown)) => Ok((there, jobs, unknown)),
+                    Err(why) => Err(why),
+                },
+                Err(why) => Err(why.clone()),
+            };
+            let (there, jobs, unknown) = match read {
+                Ok(read) => read,
                 Err(why) => {
                     self.say_once(format!(
                         "the proofs of {team}'s models could not be read: {why}"
                     ));
                     let says = quote(&why).unwrap_or_else(|| "nothing".to_owned());
                     for model in models {
-                        self.leave_as_it_is(&from, model, seen);
+                        self.leave_as_it_is(from, model, seen);
+                        self.waits_for_its_cost(model, seen);
                         if seen.ready.contains(&model.workload()) {
                             let says = format!(
                                 "{}. Tenir cannot see its proof now, and asks again by itself. The cluster says: `{says}`",
@@ -469,35 +405,10 @@ where
                     continue;
                 }
             };
-            let mut jobs = Vec::new();
-            for job in &there.jobs {
-                let Some((calls, plan, nth, started)) = reads(job) else {
-                    self.delete_proof(on, team, job).await;
-                    continue;
-                };
-                let runs = |p: &&k8s_openapi::api::core::v1::Pod| {
-                    label(&p.metadata, "job-name") == name(&job.metadata) && !has_ended(p)
-                };
-                // Its pod may outlive it for a moment, and holds the quota.
-                let runs = there.there.pods.iter().any(|p| runs(&p));
-                let at = match over(job).filter(|_| !runs) {
-                    None => At::Runs,
-                    Some(at) => match result(on, team, &there, job).await {
-                        Ok(ended) => At::Over(ended, at),
-                        Err(why) => At::Unread(why),
-                    },
-                };
-                jobs.push(Of {
-                    job,
-                    calls,
-                    plan,
-                    nth,
-                    started,
-                    at,
-                });
+            for job in unknown {
+                self.delete_proof(on, team, job).await;
             }
-            jobs.sort_by_key(|of| of.started.as_jiff());
-            self.prove_team(&from, team, &models, &there, &jobs, accepted, seen)
+            self.prove_team(from, team, &models, there, &jobs, accepted, seen)
                 .await;
         }
         // Whatever takes a model away or places it anew ends its questions.
@@ -542,11 +453,11 @@ where
         };
         for of in jobs {
             if !versions().any(|called| called == of.calls) {
-                self.delete_proof(from.on, team, of.job).await;
+                self.stop(from.on, team, of).await;
             }
         }
         // What the team's proofs took that no entry has yet.
-        let mut open = 0;
+        let mut open = Vec::new();
         let mut runs: Option<&PlacedModel> = None;
         let mut wants = Vec::new();
         for model in models {
@@ -561,7 +472,7 @@ where
                 // The reports of one that is recorded stay in its log until
                 // another proof needs its name.
                 if proves || matches!(of.at, At::Runs) {
-                    self.delete_proof(from.on, team, of.job).await;
+                    self.stop(from.on, team, of).await;
                 }
             }
             let proving = Proving {
@@ -572,7 +483,7 @@ where
                     .filter(|of| of.plan.number == last + 1)
                     .collect(),
             };
-            open += proving.took(now);
+            open.extend(proving.took(now));
             if of_version().any(|of| matches!(of.at, At::Runs)) {
                 runs.get_or_insert(model);
             }
@@ -586,7 +497,7 @@ where
         for want in wants {
             let dir = accepted.get(&want.proving.workload());
             let file = dir.map(|dir| &dir.workload);
-            if let Some(started) = self.start_next(from, want, runs, open, file, seen).await {
+            if let Some(started) = self.start_next(from, want, runs, &open, file, seen).await {
                 runs = Some(started);
             }
         }
@@ -611,13 +522,20 @@ where
         let file = dir.map(|dir| &dir.workload);
         let traffic = file.and_then(|file| file.model.as_ref());
         let traffic = traffic.map_or(&nothing, |model| &model.traffic);
-        let kept = file.filter(|file| as_accepted(model, file));
-        let of = proven(model, version, traffic)
-            .ok()
-            .filter(|_| kept.is_some());
-        let counts = |of_job: &&&Of<'_>| Some(&of_job.plan.of) == of.as_ref();
-        let whole = proving.jobs.iter().all(|job| counts(&job));
+        // While the entry only has to follow the file, what is proven is the same.
+        let follows = seen
+            .leads
+            .iter()
+            .any(|l| l.workload == workload && matches!(l.step, Step::Follows { .. }));
+        let kept = file.filter(|file| follows || as_accepted(model, file));
+        let of = file.and_then(|file| proven_of(model, version, file));
+        let of = of.unwrap_or_default();
+        let on = runs_on(from.record, cluster, model, version);
+        let by = run_by(&of, &on);
+        let whole = kept.is_some() && proving.jobs.iter().all(|job| job.plan.of == by);
         let plans = Plan::all(model, version, traffic, proving.number);
+        let plans: Result<Vec<Plan>, String> =
+            plans.map(|plans| plans.into_iter().map(|plan| plan.run_by(&on)).collect());
         let turn = plans.as_ref().ok().filter(|_| whole);
         let turn = turn.map(|plans| proving.turn(plans));
 
@@ -629,7 +547,12 @@ where
         if let Some(lead) = seen.leads.iter_mut().find(away) {
             let says_more = matches!(turn, Some(Turn::Ends(Verdict::Missed, _) | Turn::Untold(_)));
             if lead.step != Step::Stops || !says_more {
-                if !proving.jobs.is_empty() {
+                if proving.runs() {
+                    lead.next = Next::Later;
+                    let says = lead.step.later(cluster, None, "once its proof has stopped");
+                    seen.says(workload, says);
+                    self.stop_all(from.on, &proving).await;
+                } else if !proving.jobs.is_empty() {
                     let why = match lead.step {
                         Step::Stops => "its server does not come up any more",
                         Step::TakesOff => "the record no longer accepts the model",
@@ -637,7 +560,7 @@ where
                     };
                     let used_up = matches!(turn, Some(Turn::Ends(_, true)));
                     lead.entry = self
-                        .evidence(from, &proving, traffic, used_up, Some(why))
+                        .evidence(from, &proving, traffic, &by, used_up, Some(why))
                         .await;
                 }
                 return None;
@@ -646,12 +569,45 @@ where
             seen.leads
                 .retain(|l| l.workload != workload || l.step != Step::Stops);
         }
-        let file = kept?;
+        let never = unprovable(traffic);
+        let file = kept.or(file.filter(|_| never.is_some()))?;
 
         let is_ready = seen.ready.contains(&workload);
-        if !whole {
+        if !whole || never.is_some() {
+            if proving.runs() {
+                self.stop_all(from.on, &proving).await;
+                self.leave_as_it_is(from, model, seen);
+                seen.on_its_way.get_or_insert_with(|| workload.clone());
+                let says = format!(
+                    "placed on {cluster}: {}Tenir stops the part of its last proof that runs, before it proves it again",
+                    Does::Counts.before()
+                );
+                seen.says(workload, says);
+                return None;
+            }
+            if let Some(never) = never {
+                // It would hold its GPUs for nothing.
+                let about = About {
+                    record: from.record,
+                    cluster,
+                    charter: from.charter,
+                    model,
+                    version,
+                    file,
+                    number: proving.number,
+                    of: &of,
+                };
+                let mut entry = None;
+                if !proving.jobs.is_empty() {
+                    let why = "no proof can send the calls that the model's file describes by now";
+                    let made = self.evidence(from, &proving, traffic, &by, false, Some(why));
+                    entry = Some(made.await?);
+                }
+                self.can_never_be_proven(from, &proving, &about, never, entry, seen);
+                return None;
+            }
             let why = "the record says something else by now than what was to be proven";
-            let entry = self.evidence(from, &proving, traffic, false, Some(why));
+            let entry = self.evidence(from, &proving, traffic, &by, false, Some(why));
             let entry = entry.await?;
             let body = format!(
                 "What `{workload}` promises, or how it runs, is not what its last proof was of. This writes down what that proof took, and Tenir proves the model again after it."
@@ -676,7 +632,7 @@ where
             }
         };
         let unread = proving.jobs.iter().find_map(|of| match &of.at {
-            At::Unread(why) => Some(why),
+            At::Unread(why, _) => Some(why),
             _ => None,
         });
         if let Some(why) = unread {
@@ -690,7 +646,13 @@ where
             seen.says(workload, says);
             return None;
         }
-        match turn? {
+        let turn = turn?;
+        if follows && matches!(turn, Turn::Ends(..) | Turn::Untold(_)) {
+            // What it says of its callers goes into the entry before they come.
+            self.leave_as_it_is(from, model, seen);
+            return None;
+        }
+        match turn {
             Turn::Next(part, nth) => {
                 if !is_ready {
                     self.leave_as_it_is(from, model, seen);
@@ -719,10 +681,11 @@ where
                 None
             }
             Turn::Ends(Verdict::Passed, used_up) => {
-                let entry = self.evidence(from, &proving, traffic, used_up, None);
+                let entry = self.evidence(from, &proving, traffic, &by, used_up, None);
                 let entry = entry.await?;
-                if !is_ready {
-                    // It goes on once it could answer them.
+                if !is_ready || from.under_change {
+                    // It goes on once it could answer them, and runs by what it
+                    // was proven on.
                     self.leave_as_it_is(from, model, seen);
                     return None;
                 }
@@ -748,9 +711,10 @@ where
                 };
                 let why = match &ends {
                     Ends::Untold(why) => Some(why.as_str()),
-                    Ends::Missed => None,
+                    Ends::Missed | Ends::Never(_) => None,
                 };
-                let entry = self.evidence(from, &proving, traffic, used_up, why).await?;
+                let entry = self.evidence(from, &proving, traffic, &by, used_up, why);
+                let entry = entry.await?;
                 let about = About {
                     record: from.record,
                     cluster,
@@ -759,9 +723,9 @@ where
                     version,
                     file,
                     number: proving.number,
-                    of: of.as_deref().unwrap_or_default(),
+                    of: &of,
                 };
-                let (id, asked) = match about.after(&ends, &entry.1) {
+                let (id, asked) = match about.after(&ends, Some(&entry.1)) {
                     Ok(asked) => asked,
                     Err(why) => {
                         self.say_once(format!("{workload} cannot be asked about: {why}"));
@@ -777,7 +741,7 @@ where
                     Ends::Untold(why) => format!(
                         "Tenir could not measure it, which is its own trouble and not the model's: {why}"
                     ),
-                    Ends::Missed => misses(&entry.1),
+                    Ends::Missed | Ends::Never(_) => misses(&entry.1),
                 };
                 let mut lead = self.lead(&proving, does, body, next, Some(entry));
                 lead.why = Some(why);
@@ -786,6 +750,33 @@ where
                 None
             }
         }
+    }
+
+    /// Stops the server of a version whose calls no proof can send, and asks its
+    /// team, as after a miss.
+    fn can_never_be_proven(
+        &self,
+        from: &From<'_>,
+        proving: &Proving<'_>,
+        about: &About<'_>,
+        never: Unsendable,
+        entry: Option<(Id, ChangelogEntry)>,
+        seen: &mut Seen,
+    ) {
+        let workload = proving.workload();
+        let why = never.why.clone();
+        let (id, asked) = match about.after(&Ends::Never(never), None) {
+            Ok(asked) => asked,
+            Err(why) => {
+                self.say_once(format!("{workload} cannot be asked about: {why}"));
+                return;
+            }
+        };
+        let next = Self::with_stopped(from.platform, &workload, true);
+        let mut lead = self.lead(proving, Does::Never, asks(&id, &asked), next, entry);
+        lead.why = Some(why);
+        lead.decisions.push((id, asked));
+        self.leads(from, lead, seen);
     }
 
     /// What the status says of a version whose `part` was started at `started`,
@@ -833,7 +824,7 @@ where
         from: &From<'_>,
         want: Wants<'a>,
         runs: Option<&PlacedModel>,
-        open: u64,
+        open: &[(Timestamp, u64)],
         file: Option<&Workload>,
         seen: &mut Seen,
     ) -> Option<&'a PlacedModel> {
@@ -846,13 +837,20 @@ where
         let Proving { model, version, .. } = proving;
         let (team, workload, cluster) = (&model.team, model.workload(), &self.cluster);
         let ready = ready(cluster);
-        if let Some(other) = runs {
+        let mut waits = |says: String| {
             seen.on_its_way.get_or_insert_with(|| workload.clone());
-            let says = format!(
-                "{ready}. Tenir proves it after {}: it proves one model of a team at a time",
-                other.workload()
-            );
-            seen.says(workload, says);
+            seen.says(workload.clone(), format!("{ready}. {says}"));
+        };
+        if from.under_change {
+            waits("Tenir proves it once the change of what models run on is over".to_owned());
+            return None;
+        }
+        if let Some(other) = runs.map(PlacedModel::workload) {
+            waits(if other == workload {
+                "Tenir proves it once its last proof has stopped".to_owned()
+            } else {
+                format!("Tenir proves it after {other}: it proves one model of a team at a time")
+            });
             return None;
         }
 
@@ -882,7 +880,7 @@ where
                         version,
                         file: file?,
                         number: proving.number,
-                        of: &plans[part].of,
+                        of: "",
                     };
                     let (id, asked) = match about.hours(&room, whole) {
                         Ok(asked) => asked,
@@ -906,6 +904,16 @@ where
         }
 
         seen.on_its_way.get_or_insert_with(|| workload.clone());
+        // Until then its server may be the one that the last commit made.
+        let applied = self.gitops.applied(&self.models, &from.head.0).await;
+        if !applied.is_ok_and(|applied| applied.synced) {
+            let says = format!(
+                "{ready}. Tenir proves it once Argo CD has applied `{}` as the record has it by now",
+                self.models.name
+            );
+            seen.says(workload, says);
+            return None;
+        }
         let door_ca = match self.door(from).await {
             Ok(door_ca) => door_ca,
             Err(why) => {
@@ -985,6 +993,7 @@ where
         from: &From<'_>,
         proving: &Proving<'_>,
         traffic: &Traffic,
+        of: &str,
         used_up: bool,
         why: Option<&str>,
     ) -> Option<(Id, ChangelogEntry)> {
@@ -994,6 +1003,7 @@ where
             model: &fitting,
             version: proving.version,
             traffic,
+            of,
             charter: from.charter,
             number: proving.number,
             ran: &ran,
@@ -1037,7 +1047,7 @@ where
             let Ok(done) = &ran.ended else {
                 continue;
             };
-            let key = format!("{}/{}/{}", of.calls, name(&of.job.metadata), of.started);
+            let key = format!("{}/{}/{}", of.calls, of.name, of.started);
             let known = self.placing.numbers().get(&key).cloned();
             let checks = match (known, &address) {
                 (Some(known), _) => Ok(known),
@@ -1084,6 +1094,10 @@ where
             Does::Opens => format!("Open {workload} on {cluster} to its callers"),
             Does::Misses => format!(
                 "Stop {workload} on {cluster}, which misses what it promises, and ask {}",
+                proving.model.team
+            ),
+            Does::Never => format!(
+                "Stop {workload} on {cluster}, which can never be proven, and ask {}",
                 proving.model.team
             ),
             Does::Untold => {
@@ -1202,11 +1216,43 @@ where
         says
     }
 
+    /// Has what takes `model` away wait for a tick that sees what its proof took.
+    fn waits_for_its_cost(&self, model: &PlacedModel, seen: &mut Seen) {
+        let workload = model.workload();
+        if on_trial(model).is_none() {
+            return;
+        }
+        let away = |l: &&mut Leads| {
+            let away = matches!(l.step, Step::PlacesAgain | Step::TakesOff | Step::Stops);
+            l.workload == workload && away && l.next.is_now()
+        };
+        if let Some(lead) = seen.leads.iter_mut().find(away) {
+            lead.next = Next::Later;
+            let then = "once it knows what its proof took. The cluster does not say so now, and Tenir asks again by itself";
+            let says = lead.step.later(&self.cluster, None, then);
+            seen.says(workload, says);
+        }
+    }
+
+    /// Stops the Jobs of a proof that is over before its end. The next tick
+    /// sees when they were gone.
+    async fn stop_all(&self, on: &dyn OnCluster, proving: &Proving<'_>) {
+        for of in proving.jobs.iter().filter(|of| matches!(of.at, At::Runs)) {
+            self.stop(on, &proving.model.team, of).await;
+        }
+    }
+
+    async fn stop(&self, on: &dyn OnCluster, team: &Name, of: &Of<'_>) {
+        if let Some(job) = of.job {
+            self.delete_proof(on, team, job).await;
+        }
+    }
+
     async fn delete_proof(&self, on: &dyn OnCluster, team: &Name, job: &Job) {
         if job.metadata.deletion_timestamp.is_some() {
             return;
         }
-        let job = name(&job.metadata);
+        let job = job.metadata.name.as_deref().unwrap_or_default();
         if let Err(why) = on.delete(team, job).await {
             self.say_once(format!(
                 "the Job {}/{job} could not be deleted: {why}",

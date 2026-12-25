@@ -7,15 +7,19 @@
 //! - `decisions/proof-<team>-<model>-<version>-<n>.yaml`: the version missed
 //!   what the model promises, which its team decides about, or its proof had no
 //!   result, which is Tenir's own trouble and so ops'. The change that opens it
-//!   stops the server, and holds the entry of the proof `<n>`.
+//!   stops the server, and holds the entry of the proof `<n>`. A version that no
+//!   proof can send its calls to is stopped with such a question to its team
+//!   too, and has no entry.
 //! - `decisions/proof-hours-<team>-<model>-<version>-<n>.yaml`: the proof `<n>`
-//!   has no room in the week's GPU time. Ops are asked once for each proof.
+//!   has no room in the week's GPU time. Ops are asked once for each proof. When
+//!   that question was withdrawn, as when the model was placed anew, the next
+//!   one ends with `-2`, and so on.
 //!
 //! The first one's cause holds hashes of what was proven and of what the
 //! model's file set for its server. So a file that changes either starts the
 //! model anew, and nothing else does.
 
-use tenir_packs::render::model_proof::load::proven;
+use tenir_packs::render::model_proof::load::Unsendable;
 use tenir_record::changelog::{ChangelogEntry, CheckRecord, CheckResult, Outcome, StepResult};
 use tenir_record::charter::Charter;
 use tenir_record::decision::{Crew, Decision, DecisionKind, DecisionOption, Withdrawn};
@@ -24,10 +28,10 @@ use tenir_record::values::{Timestamp, WorkloadRef};
 use tenir_record::workload::Workload;
 use tenir_record::{Id, Name, Snapshot, Version};
 
-use super::super::place::short;
+use super::super::place::{proven_of, short};
 use super::super::proof::entry_id;
 use super::super::stopped::set_by;
-use super::week::{Room, hours};
+use super::week::{Room, gpu_hours};
 
 /// The options of the decisions.
 const RETRY: &str = "retry";
@@ -46,8 +50,8 @@ fn hours_cause(model: &PlacedModel, version: &ModelVersion, number: u32) -> Stri
     )
 }
 
-/// The number of the last proof of `version` that the record has, or none.
-/// Two models can share the start of such an id, and then one passes over the
+/// The number of the last proof of `version` that the record has, or none: by
+/// its entry, or by the question after one that could not be made. Two models can share the start of such an id, and then one passes over the
 /// numbers of the other.
 pub(super) fn recorded(
     record: &Snapshot,
@@ -55,7 +59,24 @@ pub(super) fn recorded(
     model: &PlacedModel,
     version: &ModelVersion,
 ) -> Option<u32> {
-    last(record, cluster, model, version, |_| true).map(|(number, _)| number)
+    let entry = last(record, cluster, model, version, |_| true).map(|(number, _)| number);
+    let asked = questions(record, cluster, model, version);
+    entry.max(asked.map(|(number, _, _)| number).max())
+}
+
+/// What was asked after the proofs of `version`, each with its number.
+fn questions<'a>(
+    record: &'a Snapshot,
+    cluster: &Name,
+    model: &PlacedModel,
+    version: &ModelVersion,
+) -> impl Iterator<Item = (u32, &'a Id, &'a Decision)> {
+    let of = cause(model, version);
+    let here = move |d: &Decision| d.cluster == *cluster;
+    record.decisions.iter().filter_map(move |(id, decision)| {
+        let number = decision.cause.strip_prefix(&of)?.split('/').next()?;
+        here(decision).then_some((number.parse().ok()?, id, decision))
+    })
 }
 
 /// The last entry of a proof of `version` that `counts`, with its number.
@@ -136,17 +157,7 @@ pub(in crate::model) fn left<'a>(
     let starts = here().filter(|(_, d)| d.cause.starts_with(&start));
     let start = starts.map(|(_, d)| d.opened_at.as_jiff()).max();
     let is_later = |at: Timestamp| start.is_none_or(|start| at.as_jiff() > start);
-    let of = cause(model, version);
-    let asked = here().filter_map(|(id, decision)| {
-        let number: u32 = decision
-            .cause
-            .strip_prefix(&of)?
-            .split('/')
-            .next()?
-            .parse()
-            .ok()?;
-        Some((number, id, decision))
-    });
+    let asked = questions(record, cluster, model, version);
     if let Some((_, id, asked)) = asked.max_by_key(|(number, _, _)| *number) {
         let asked = is_later(asked.opened_at).then_some((id, asked));
         return asked.map(|asked| Left { asked: Some(asked) });
@@ -169,8 +180,7 @@ impl Left<'_> {
         let (_, asked) = self.asked?;
         let mut parts = asked.cause.rsplit('/');
         let (of, set) = (parts.next()?, parts.next()?);
-        let traffic = &file.model.as_ref()?.traffic;
-        let now = proven(model, version, traffic).ok();
+        let now = proven_of(model, version, file);
         Some(set != set_by(file) || now.as_deref().map(hash) != Some(of))
     }
 
@@ -257,6 +267,8 @@ pub(super) enum Ends {
     Missed,
     /// Its Jobs had no result, and why the last one had none.
     Untold(String),
+    /// No Job can send the calls of a class.
+    Never(Unsendable),
 }
 
 /// Which proof a question is about.
@@ -304,11 +316,12 @@ impl About<'_> {
     }
 
     /// The question that comes with the end of the server: to the team after a
-    /// miss, and to ops after a proof without a result.
+    /// miss, or where none can be made, and to ops after a proof without a
+    /// result. `entry` is of the proof that was made.
     pub(super) fn after(
         &self,
         ends: &Ends,
-        entry: &ChangelogEntry,
+        entry: Option<&ChangelogEntry>,
     ) -> Result<(Id, Decision), String> {
         let (model, version) = (self.model, self.version);
         let (team, name) = (&model.team, &model.name);
@@ -318,7 +331,7 @@ impl About<'_> {
                 Crew::Team(team.clone()),
                 format!(
                     "{name} misses what it promises, so nobody may call it: {}. {}",
-                    missed(entry),
+                    entry.map(missed).unwrap_or_default(),
                     self.ways()
                 ),
                 "Start its server and prove it again, with the same promise.",
@@ -330,10 +343,22 @@ impl About<'_> {
                 ),
                 "Start its server and prove it again, once ops have looked at that.",
             ),
+            Ends::Never(never) => {
+                let folder = format!("workloads/{}/", model.workload());
+                (
+                    Crew::Team(team.clone()),
+                    format!(
+                        "{name} can never be proven as its file is, so nobody may call it: {}. In `{folder}workload.yaml`, {}, and Tenir proves the model by itself. Or remove `{folder}`, and Tenir takes the model off.",
+                        never.why, never.change
+                    ),
+                    "Start its server again, once a release of Tenir can send such calls.",
+                )
+            }
         };
         let likely = match ends {
             Ends::Missed => "and most likely ends the same way.",
             Ends::Untold(_) => "and ends the same way while the cause is there.",
+            Ends::Never(_) => "and ends the same way before that.",
         };
         let stays = if self.charter.fetches(&version.source) {
             ", and what was fetched of it stays"
@@ -388,7 +413,7 @@ impl About<'_> {
         };
         let folder = format!("workloads/{}/", self.model.workload());
         format!(
-            "{team} has three ways on. It changes the promise of a class or the shape of its calls in `{folder}workload.yaml`. It {larger}. Either way Tenir proves the model again by itself. Or it removes `{folder}`, and Tenir takes the model off."
+            "{team} chooses how it goes on. It changes the promise of a class or the shape of its calls in `{folder}workload.yaml`, or it {larger}. Either way Tenir proves the model again by itself. Or it removes `{folder}`, and Tenir takes the model off."
         )
     }
 
@@ -401,8 +426,8 @@ impl About<'_> {
                 SPEND,
                 "Prove it now, beyond the week's limit.",
                 format!(
-                    "About {} GPU-hours, for all that is left of this proof.",
-                    hours(whole)
+                    "About {}, for all that is left of this proof.",
+                    gpu_hours(whole)
                 ),
             )?,
             option(
@@ -416,8 +441,13 @@ impl About<'_> {
             )?,
         ];
         let number = self.number;
-        let first = format!("proof-hours-{team}-{name}-{}-{number}", self.version.id);
-        let cause = hours_cause(self.model, self.version, number);
+        let mut first = format!("proof-hours-{team}-{name}-{}-{number}", self.version.id);
+        let mut cause = hours_cause(self.model, self.version, number);
+        let asked = asked_hours(self.record, self.cluster, &cause);
+        if let Some((times, _, _)) = asked {
+            first.push_str(&format!("-{}", times + 1));
+            cause.push_str(&format!("/{}", times + 1));
+        }
         let id = id_of(self.record, self.cluster, &first, &cause)?;
         let asked = self.decision(
             Crew::Ops,
@@ -467,6 +497,22 @@ pub(super) enum Hours<'a> {
     Spend,
 }
 
+/// The last question with `cause`, and how often it was asked by then.
+fn asked_hours<'a>(
+    record: &'a Snapshot,
+    cluster: &Name,
+    cause: &str,
+) -> Option<(u32, &'a Id, &'a Decision)> {
+    let asked = record.decisions.iter().filter_map(|(id, d)| {
+        let times = match d.cause.strip_prefix(cause)? {
+            "" => 1,
+            again => again.strip_prefix('/')?.parse().ok()?,
+        };
+        (d.cluster == *cluster).then_some((times, id, d))
+    });
+    asked.max_by_key(|(times, _, _)| *times)
+}
+
 pub(super) fn about_hours<'a>(
     record: &'a Snapshot,
     cluster: &Name,
@@ -475,8 +521,9 @@ pub(super) fn about_hours<'a>(
     number: u32,
 ) -> Hours<'a> {
     let cause = hours_cause(model, version, number);
-    let mut asked = record.decisions.iter();
-    let Some((id, asked)) = asked.find(|(_, d)| d.cluster == *cluster && d.cause == cause) else {
+    // One that was withdrawn is over, and the next is asked.
+    let asked = asked_hours(record, cluster, &cause).filter(|(_, _, d)| d.withdrawn.is_none());
+    let Some((_, id, asked)) = asked else {
         return Hours::Unasked;
     };
     match &asked.answer {

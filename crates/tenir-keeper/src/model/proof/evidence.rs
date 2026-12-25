@@ -12,7 +12,7 @@
 //! the record says now: the version's GPUs were held for it all the same, and
 //! the week's limit counts it ([`gpu_seconds_of`]).
 
-use tenir_packs::render::model_proof::load::{LeftOut, gpu_seconds, left_out, proven};
+use tenir_packs::render::model_proof::load::{LeftOut, gpu_seconds, left_out};
 use tenir_packs::render::model_proof::{TOGETHER, called};
 use tenir_record::changelog::{
     ChangelogKind, CheckRecord, CheckResult, Outcome, Rule, Step, StepResult,
@@ -63,6 +63,11 @@ pub struct Proof<'a> {
     pub version: &'a ModelVersion,
     /// The model's classes, as its accepted file has them.
     pub traffic: &'a Traffic,
+    /// What a Job's plan is of ([`Plan::of`]) that proves what the record says
+    /// now, by what runs it now. A result of anything else counts for nothing.
+    ///
+    /// [`Plan::of`]: tenir_packs::render::model_proof::Plan
+    pub of: &'a str,
     pub charter: &'a Charter,
     /// Which proof of the version it is.
     pub number: u32,
@@ -159,7 +164,7 @@ enum Counts<'a> {
 
 /// What each Job of a proof counts for.
 fn jobs<'a>(proof: &Proof<'a>) -> Result<Vec<(&'a Ran, Counts<'a>)>, String> {
-    let of = proven(proof.model, proof.version, proof.traffic)?;
+    let of = proof.of;
     let mut jobs: Vec<(&Ran, Counts<'_>)> = Vec::new();
     for ran in proof.ran {
         let sent = |class: &Option<Name>| {
@@ -520,9 +525,10 @@ fn none_may(m: &Measured, slo: &Slo) -> String {
     )
 }
 
-/// What a stage measured, in words: `4.5 a minute, 1 in flight at most: 100
-/// sent, 100 answered, 99 within its times (99%); first token after 210, 480
-/// and 950 ms, each next after 21, 30 and 44 ms, at p50, p90 and p99`.
+/// What a stage measured, in words: `4.5 a minute, reckoned as 1 in
+/// flight at most: 100 sent, 100 answered, 99 within its times (99%); first
+/// token after 210, 480 and 950 ms, each next after 21, 30 and 44 ms, at p50,
+/// p90 and p99`.
 fn said(m: &Measured) -> String {
     let mut text = format!("{}: {} sent", load(m), m.sent);
     if let Some(enough) = m.enough {
@@ -572,7 +578,7 @@ fn load(m: &Measured) -> String {
         decimal(sent, seconds)
     };
     format!(
-        "{rate} a minute, {} in flight at most",
+        "{rate} a minute, reckoned as {} in flight at most",
         hundredths(m.flight)
     )
 }

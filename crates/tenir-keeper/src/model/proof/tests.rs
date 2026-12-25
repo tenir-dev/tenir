@@ -77,7 +77,7 @@ impl Placed {
     }
 
     fn of(&self) -> String {
-        proven(&self.model, self.version(), &self.traffic).unwrap()
+        proven(&self.model, self.version(), &self.traffic).unwrap_or_default()
     }
 
     fn plans(&self) -> Vec<Plan> {
@@ -151,6 +151,8 @@ impl Placed {
             model: &self.model,
             version: self.version(),
             traffic: &self.traffic,
+            // Some of these have a class that the file does not have.
+            of: Box::leak(self.of().into_boxed_str()),
             charter: &self.charter,
             number: 1,
             ran,
@@ -716,7 +718,7 @@ fn the_entry_of_a_proof_that_was_missed() {
     );
     assert_eq!(
         few.steps[0].checks[0].evidence,
-        "36 a minute, 1 in flight at most: 36 sent, of 100 that Tenir wants, 36 answered, 35 within its times (97.22%); 99% promised"
+        "36 a minute, reckoned as 1 in flight at most: 36 sent, of 100 that Tenir wants, 36 answered, 35 within its times (97.22%); 99% promised"
     );
 
     let mut one = chat(1, 0);
@@ -726,7 +728,7 @@ fn the_entry_of_a_proof_that_was_missed() {
     assert!(
         one.steps[0].checks[0]
             .evidence
-            .starts_with("0.02 a minute, 1 in flight at most: 1 sent,"),
+            .starts_with("0.02 a minute, reckoned as 1 in flight at most: 1 sent,"),
         "{:?}",
         one.steps[0].checks[0]
     );
@@ -1046,7 +1048,7 @@ fn the_entry_says_how_few_requests_a_strict_promise_had() {
     };
     assert_eq!(
         step(1_000).summary,
-        "chat: keeps its promise at 1000 a minute, 1 in flight at most, the most that was sent, judged on 1000 requests, the most that Tenir asks for, where one may miss from 10000 on"
+        "chat: keeps its promise at 1000 a minute, reckoned as 1 in flight at most, the most that was sent, judged on 1000 requests, the most that Tenir asks for, where one may miss from 10000 on"
     );
     assert_eq!(
         step(999).summary,

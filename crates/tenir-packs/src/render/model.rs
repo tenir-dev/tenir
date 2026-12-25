@@ -43,12 +43,14 @@ use tenir_record::model::{
 };
 use tenir_record::traffic::PlacedClass;
 use tenir_record::values::{ModelSource, Quantity, RegistryPath};
-use tenir_record::{Name, Platform, RecordPath, RelPath, Tree};
+use tenir_record::{Name, Platform, RecordPath, RelPath, Snapshot, Tree};
 
+use super::argo::SYNC_WAVE;
 use super::model_door::{
     self, POD_PORT, PROOF_ACCOUNT, ROUTER_HEALTH_PORT, ROUTER_HEALTH_SERVICE, ROUTER_PORT,
     models_namespace, objective_name, pods_service, router_service, version_name,
 };
+use super::model_proof::load::sha256;
 use super::model_proof::{self, PROOF_CPU_M, PROOF_MEMORY_MI};
 use super::{Generated, Marks, RenderError, door, model_fetch, system, yaml};
 use crate::index::Index;
@@ -279,6 +281,44 @@ fn profile(router: Router) -> Result<String, String> {
         "plugins": plugins,
         "schedulingProfiles": [{ "name": "default", "plugins": steps }],
     })))
+}
+
+/// The digest of what the cluster runs `version` by, as the record's generated
+/// files have it: its server and its router, with their images, CPU, memory
+/// and nodes, and the pack that runs them, whose preset has the image of the
+/// model server. A proof is of a version run by these.
+pub fn runs_on(
+    record: &Snapshot,
+    cluster: &Name,
+    model: &PlacedModel,
+    version: &ModelVersion,
+) -> String {
+    let (team, name, id) = (&model.team, &model.name, &version.id);
+    let of = [
+        format!(
+            "platform/{cluster}/{}/{team}/{name}/{id}-",
+            Tree::Models.dir()
+        ),
+        format!("platform/{cluster}/{}/{PACK}/", Tree::Serving.dir()),
+    ];
+    let mut digest = Sha256::new();
+    for (path, bytes) in &record.files {
+        if !of.iter().any(|of| path.starts_with(of.as_str())) {
+            continue;
+        }
+        digest.update(path.as_bytes());
+        // When it is applied changes with what else is on the platform, and
+        // nothing of what runs.
+        let lines = bytes.split(|byte| *byte == b'\n');
+        for line in lines.filter(|l| {
+            !l.windows(SYNC_WAVE.len())
+                .any(|w| w == SYNC_WAVE.as_bytes())
+        }) {
+            digest.update(line);
+            digest.update(b"\n");
+        }
+    }
+    sha256(&digest.finalize())
 }
 
 /// An amount of memory in whole MiB, rounded down.

@@ -26,6 +26,7 @@ use tenir_charter::models::{NOT_READY, refusals};
 use tenir_cluster::gitops::GitOpsEngine;
 use tenir_githost::drafted::{self, Answers, Draft, File, Newest};
 use tenir_githost::{COMMENT_CHARS_MAX, ChangeStatus, Comment, GitHost, Revision};
+use tenir_packs::render::model_proof::load::unprovable;
 use tenir_record::charter::{Charter, WorkloadType};
 use tenir_record::model::PlacedModel;
 use tenir_record::snapshot::WorkloadDir;
@@ -800,6 +801,10 @@ where
                 choice,
             });
         };
+
+        if let Some(never) = unprovable(&model.traffic) {
+            return Ok(Answer::cannot_by(&on, Cannot::never_proven(&never)));
+        }
 
         let folder = format!("workloads/{}/{}", workload.team, workload.name);
         let path = format!("{folder}/workload.yaml");
