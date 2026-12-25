@@ -1,0 +1,30 @@
+---
+source: crates/tenir/src/cmd/preflight/gpus/tests.rs
+expression: text
+---
+Requirements
+  met      ax/registry: wrapped images go to localhost:5001/tenir, and the Secret tenir-registry-push is in tenir-system; it serves pulls without a sign-in. Source: AX [pinned commit], docs/installation.md, Prerequisites: a registry the cluster can pull from. Tenir, docs/reference/upstream.md, Private images on kind
+  unknown  cert-manager/kubernetes-version: Kubernetes v1.37.0 is newer than 1.33 to 1.36, which this pack was proven on. Source: cert-manager, Supported Releases (https://cert-manager.io/docs/releases/): 1.21 on Kubernetes 1.33 to 1.36
+  unknown  kserve/kubernetes-version: Kubernetes v1.37.0 is newer than 1.32 to 1.36, which this pack was proven on. Source: KServe v0.21.0, docs/samples/llmisvc/e2e-gpt-oss/README.md: Kubernetes 1.32+. Its tests run on 1.34.4 (.github/actions/minikube-setup/action.yml), and docs/samples/storage/oci-image-volume/README.md measures it on 1.36.1, the newest it names
+  unknown  prometheus/default-storage-class: a volume of 10Gi will be asked for, from standard (provisioner rancher.io/local-path), the default StorageClass, and Tenir cannot know whether the quota on the cluster's disks allows it. If it does not, the volume is refused and the platform is not built: have the quota raised. Source: Prometheus v3.17.0, docs/storage.md, Operational aspects: a local, POSIX-compliant filesystem, so not NFS. Tenir, packs/prometheus/templates/prometheus.yaml: a 10Gi ReadWriteOnce volume without a storage class
+  met      prometheus/node-architecture: every node is arm64. Source: Prometheus v3.17.0's image on quay.io is built for these and four others. Tenir's own images are built for these two
+  not met  nvidia-h100-80gb/gpu-nodes: no node has cloud.google.com/gke-accelerator: nvidia-h100-80gb. Change gpus.nvidia-h100-80gb.nodes: { cloud.google.com/gke-accelerator: nvidia-h100-mega-80gb } selects gpu-3. Source: the charter's gpus, and Kubernetes, Schedule GPUs: with the device plugin installed, a node "exposes a custom schedulable resource such as amd.com/gpu or nvidia.com/gpu"
+  not met  nvidia-l4/gpu-nodes: a node has 1 GPU at most, and the charter says 4: set gpus.nvidia-l4.perNode to 1. Source: the charter's gpus, and Kubernetes, Schedule GPUs: with the device plugin installed, a node "exposes a custom schedulable resource such as amd.com/gpu or nvidia.com/gpu"
+  not met  nvidia-l4/gpu-room: 12 CPU and 64.0 GiB go with a GPU, and no node has that: gpu-1 gives 7310m CPU and 28.0 GiB after its system pods. Set gpus.nvidia-l4.cpuPerGpu to 7310m at most and gpus.nvidia-l4.memoryPerGpu to 28672Mi at most. Source: the charter's cpuPerGpu and memoryPerGpu, which a model's pod requests for each of its GPUs
+  not met  nvidia-l4/gpu-memory: a GPU of gpu-1 has 22.5 GiB, and the charter says 24.0 GiB: set gpus.nvidia-l4.memory to 23034Mi. Source: NVIDIA, GPU feature discovery: nvidia.com/gpu.memory is the "Memory of the GPU in mebibytes (MiB)"
+  not met  nvidia-l4/gpu-driver: a model's server needs NVIDIA's driver 580.65.06 or newer, and gpu-1 has 570.86.15: update it there. Source: NVIDIA, CUDA 13.0 release notes, minimum driver on Linux: "CUDA 13.0 GA >=580.65.06"; GPU feature discovery: nvidia.com/cuda.driver-version.full is the "Full version number of NVIDIA driver"
+  met      nvidia-l4/gpu-share: the teams may hold 6 GPUs, and the nodes have 1 now: a model that needs more waits for another node. Source: the gpus of the charter's allocations
+  not met  nvidia-t4/gpu-nodes: gpu-2 reports no nvidia.com/gpu: install NVIDIA's driver and its device plugin on the cluster, which Tenir does not do. Source: the charter's gpus, and Kubernetes, Schedule GPUs: with the device plugin installed, a node "exposes a custom schedulable resource such as amd.com/gpu or nvidia.com/gpu"
+  not met  models/amd64-node: no node is amd64: add one, since the load generator that measures a model runs on amd64 alone. Source: the load generator's image in the kserve pack, which is built for amd64 alone
+  unknown  models/network-policy: no network plugin that Tenir knows to enforce NetworkPolicies runs here: check yours. Where none does, nothing keeps other pods from a model's server. Source: Kubernetes, Network Policies: "Creating a NetworkPolicy resource without a controller that implements it will have no effect"
+  not met  models/storage-class: the cluster has no StorageClass standard-rwx: name one that it has in checkpoints.storageClass, or leave that out. Source: the charter's checkpoints.storageClass
+  met      platform/room: 6160m CPU and 26.6 GiB are free, the platform needs 890m CPU and 1.6 GiB: 100m CPU and 300 MiB for kserve, 100m CPU and 256 MiB for prometheus, 190m CPU and 576 MiB for tenir, and 500m CPU and 512 MiB for the worker pool at its least, one worker for AX's canary. The charter's allocations add a worker for each run they allow at once: give the charter with --charter to count them. Source: KServe v0.21.0, helm-chart-kserve-llmisvc-resources-v0.21.0.tgz: the controller's requests. A model's own pods come on top. Tenir, packs/prometheus/templates/prometheus.yaml: what its one pod requests. Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it
+
+GitOps engine: none found
+  No GitOps engine found: the platform build installs Argo CD.
+
+Platform already there: none
+
+For models: Tenir installs cert-manager v1.21.4 (kinds and a webhook for the whole cluster, and rights on every Secret), KServe v0.21.0 (kinds and a webhook for the whole cluster, and a controller that reads every Secret), a door in front of models, Envoy v1.38.9 (the one address of every model) and Prometheus v3.17.0 (a volume of 10Gi).
+
+4 met, 8 not met, 4 unknown: Tenir could not check cert-manager/kubernetes-version, kserve/kubernetes-version, prometheus/default-storage-class and models/network-policy, so check each yourself, as its line above says.
