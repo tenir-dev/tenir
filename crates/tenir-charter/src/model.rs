@@ -1637,7 +1637,8 @@ fn changed_beside(moved: &PlacedModel, entry: &PlacedModel) -> Vec<String> {
 }
 
 /// Every version and every copy together hold no more than the accepted
-/// file allows, and only the types it names.
+/// file allows, and only the types it names. A type that it names no more may
+/// stay for a version that already serves on it, while another one is tried.
 fn gpu_faults(
     was: Option<&PlacedModel>,
     entry: &PlacedModel,
@@ -1645,12 +1646,18 @@ fn gpu_faults(
 ) -> Vec<String> {
     let w = entry.workload();
     let before = was.map(held_by_entry).unwrap_or_default();
+    let served = |v: &ModelVersion| {
+        let mut before = was.into_iter().flat_map(|was| &was.versions);
+        before.any(|b| b.phase == ModelPhase::Serving && same_version(b, v))
+    };
     held_by_entry(entry)
         .into_iter()
-        // What a version that serves holds stays while another one is tried,
-        // whatever the file says of its GPUs by now.
-        .filter(|(gpu, count)| before.get(gpu).is_none_or(|held| count > held))
         .filter_map(|(gpu, count)| match model.gpus.get(gpu) {
+            None if before.get(gpu).is_some_and(|held| count <= *held)
+                && running_on(&entry.versions, gpu).all(served) =>
+            {
+                None
+            }
             None => Some(format!(
                 "places {w} on {count} {gpu}, a type that its accepted file does not name: as long as a version runs on {gpu}, the file names it under allocation.gpus"
             )),
@@ -3908,6 +3915,26 @@ mod tests {
             said[0].contains("allows 1: one copy of each of its 2 versions there takes 2, so it needs one version less there, or have its team accept more"),
             "{said:#?}"
         );
+    }
+
+    /// The file names another GPU in place of the one of the version that
+    /// serves: that one stays on it while one on the other is tried, and no
+    /// version comes to it any more.
+    #[test]
+    fn a_version_that_serves_stays_on_a_gpu_that_the_file_no_longer_names() {
+        let mut base = tree("models-serving");
+        accepted(&mut base).gpus = BTreeMap::from([(gpu(L4), 2)]);
+        let beside = |kind: &str| {
+            let mut head = base.clone();
+            let mut version = tree("models-beside").platforms[&lab()].models[0].versions[1].clone();
+            version.gpu.kind = gpu(kind);
+            version.id = version.computed_id();
+            entry(&mut head).versions.push(version);
+            faults(&base, &head).join("\n")
+        };
+        let unnamed = "nvidia-h100-80gb, a type that its accepted file does not name";
+        assert!(!beside(L4).contains("does not name"), "{}", beside(L4));
+        assert!(beside(H100).contains(unnamed), "{}", beside(H100));
     }
 
     /// What a refusal for the GPUs says to do is something the gate then lets
