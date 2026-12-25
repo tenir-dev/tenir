@@ -55,13 +55,13 @@ impl Lapses {
         all.map(of).sum::<u64>() + self.missing
     }
 
-    /// How many calls of a class without a time for each token these pods can
-    /// have counted then, and when that was at last.
-    fn untimed(&self, priority: i32) -> Option<(Hole, u64)> {
+    /// How many calls of a class these pods can have counted then that `is`
+    /// says, and when that was at last. All of them may be `missing`.
+    fn lost(&self, priority: i32, is: impl Fn(&Counted) -> u64, all: u64) -> Option<(Hole, u64)> {
         let of = |(time, classes): &((i64, i64), Classes)| {
-            (*time, classes.get(&priority).map_or(0, Counted::untimed))
+            (*time, classes.get(&priority).map_or(0, &is))
         };
-        let missing = (self.whole, self.missing);
+        let missing = (self.whole, all.min(self.missing));
         let all = self.times.iter().map(of).chain([missing]);
         let all: Vec<_> = all.filter(|(_, calls)| *calls > 0).collect();
         let (last, _) = all.iter().max_by_key(|((_, to), _)| *to)?;
@@ -122,7 +122,8 @@ impl Hour<'_> {
         let none = Counted::default();
         let of_class = |(class, promise, priority): &(Name, Option<Slo>, i32)| {
             let counted = classes.get(priority).unwrap_or(&none);
-            let door = door.untimed(*priority).map(|(hole, more)| Lost {
+            let lost = |of: &Lapses| of.lost(*priority, Counted::untimed, counted.untimed());
+            let refused = lost(&door).map(|(hole, more)| Lost {
                 hole,
                 more: Most {
                     callers: more,
@@ -130,7 +131,17 @@ impl Hour<'_> {
                     ..Most::default()
                 },
             });
-            let servers = servers.untimed(*priority).map(|(hole, more)| Lost {
+            // One that broke off is in no other number of the door's.
+            let over = if door.missing > 0 { counted.over() } else { 0 };
+            let cut = door.lost(*priority, Counted::over, over);
+            let cut = cut.map(|(hole, cut)| Lost {
+                hole,
+                more: Most {
+                    cut,
+                    ..Most::default()
+                },
+            });
+            let servers = lost(&servers).map(|(hole, more)| Lost {
                 hole,
                 more: Most {
                     single: more.min(well - read.single),
@@ -138,7 +149,7 @@ impl Hour<'_> {
                     ..Most::default()
                 },
             });
-            let lost: Vec<Lost> = door.into_iter().chain(servers).collect();
+            let lost: Vec<Lost> = refused.into_iter().chain(servers).chain(cut).collect();
             let (gets, verdict) = verdict::judged(promise.as_ref(), counted, read, &lost, past);
             OfClass {
                 class: class.clone(),
@@ -172,11 +183,13 @@ impl Hour<'_> {
     }
 
     fn door_was_read(&self) -> bool {
-        let stale = self
-            .door
-            .iter()
-            .any(|page| page.stale(self.start).is_some());
-        !self.door.is_empty() && !stale && self.times(&self.door, self.start).is_empty()
+        let known = |page: &&Page| {
+            let first = page.born || page.last(self.start).is_some();
+            first && page.stale(self.start).is_none()
+        };
+        !self.door.is_empty()
+            && self.door.iter().all(known)
+            && self.times(&self.door, self.start).is_empty()
     }
 
     /// The answers of the door in the hour, by those of its series `name` whose
@@ -331,6 +344,10 @@ impl Hour<'_> {
         if !have(&self.door, queries::ANSWERED) && self.at_the_door(begin, queries::ANSWERS) > 0 {
             return None;
         }
+        // Pods of the door may have gone before Prometheus came.
+        if !self.looks.began_by(from) {
+            return None;
+        }
         let (mut earliest, mut latest) = (begin, self.until);
         for (began, ended) in self.times(&self.door, begin) {
             if ended <= from {
@@ -370,7 +387,7 @@ impl Hour<'_> {
                 Some(if page.reads[first] < at {
                     // It was gone by then.
                     of[first]
-                } else if page.born && page.reads[0] > at {
+                } else if page.born && self.looks.missed(page) >= at {
                     // It came later.
                     0
                 } else {

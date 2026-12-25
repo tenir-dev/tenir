@@ -509,6 +509,7 @@ fn it_keeps_what_a_judgment_needs() {
         "vllm:num_requests_waiting",
         "vllm:kv_cache_usage_perc",
         "vllm:num_preemptions_total",
+        "vllm:request_success_total",
         "vllm:prefix_cache_queries_total",
         "vllm:prefix_cache_hits_total",
         "vllm:external_prefix_cache_queries_total",
@@ -552,19 +553,22 @@ fn it_keeps_what_a_judgment_needs() {
         let router = cluster("support/assistant-5e4673b0/router");
         assert_eq!(relabelled(rules, &router), None);
     }
-    // What the callers' listener answered, and no other.
-    let listener = |name| {
-        [
-            ("__name__", "envoy_http_downstream_rq_xx"),
-            ("envoy_http_conn_manager_prefix", name),
-            ("envoy_response_code_class", "5"),
-        ]
-    };
-    assert_eq!(
-        relabelled(rules, &listener("door")),
-        labels(&listener("door"))
-    );
-    assert_eq!(relabelled(rules, &listener("status")), None);
+    // What the callers' listener answered and sent past a router, and no other.
+    for metric in [
+        "envoy_http_downstream_rq_xx",
+        "envoy_http_ext_proc_failure_mode_allowed",
+    ] {
+        let listener = |name| {
+            [
+                ("__name__", metric),
+                ("envoy_http_conn_manager_prefix", name),
+                ("envoy_response_code_class", "5"),
+            ]
+        };
+        let door = listener("door");
+        assert_eq!(relabelled(rules, &door), labels(&door));
+        assert_eq!(relabelled(rules, &listener("status")), None);
+    }
 }
 
 /// One pod that answers with a redirect, with no end or with a million labels
@@ -578,9 +582,9 @@ fn a_pod_cannot_send_it_elsewhere_or_fill_it() {
         // both of its names, a server that reads ten million tokens, a door
         // before a hundred models of two versions.
         let (page, series) = match job["job_name"].as_str().unwrap() {
-            "tenir-routers" => (16, 20 * 2 * 102),
-            "tenir-servers" => (1, 58),
-            "tenir-door" => (16, 100 * 60),
+            "tenir-routers" => (16, 20 * 2 * (103 + 10)),
+            "tenir-servers" => (1, 63),
+            "tenir-door" => (16, 100 * 62 + 10),
             other => panic!("a job this test does not know: {other}"),
         };
         let limit = job["body_size_limit"].as_str().unwrap();

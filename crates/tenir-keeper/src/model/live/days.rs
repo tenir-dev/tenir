@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::prometheus::{Sample, Series};
+use super::prometheus::Series;
 use super::queries::{self, UP};
 use super::tests::{MINUTE, NOW, START, VERSION, model, series};
 use super::verdict::{Between, Gets, Target, Verdict};
@@ -190,8 +190,9 @@ impl Pod {
     }
 
     fn last_read(&self, until: i64) -> Option<i64> {
-        let good = self.looks.iter().filter(|(at, good)| *good && *at <= until);
-        good.map(|(at, _)| *at).next_back()
+        let upto = self.looks.partition_point(|(at, _)| *at <= until);
+        let last = self.looks[..upto].iter().rfind(|(_, good)| *good);
+        last.map(|(at, _)| *at)
     }
 
     /// The times in which it counted something that nobody read: from the last
@@ -215,6 +216,11 @@ struct Hour {
     /// What the door refused itself.
     refused: Vec<(usize, i64, &'static str)>,
     pauses: Vec<(i64, i64)>,
+    /// Whether the calls that no router's page can have are the bad ones: those
+    /// of its last seconds, and those that go past it.
+    unlucky: bool,
+    /// When the routers run and do not answer the door.
+    silent: (i64, i64),
 }
 
 fn whole_name(kind: &str, i: usize) -> String {
@@ -234,6 +240,8 @@ fn pods(day: Day, dice: &mut Dice) -> Hour {
         calls: Vec::new(),
         refused: Vec::new(),
         pauses: Vec::new(),
+        unlucky: dice.below(2) == 0,
+        silent: (0, 0),
     };
     let everything = day == EverythingHappens;
     let mut happens = |usual: Day, times: i64, dice: &mut Dice| {
@@ -292,6 +300,15 @@ fn pods(day: Day, dice: &mut Dice) -> Hour {
             let when = some_time(dice);
             hour.pauses
                 .push((when, when + dice.between(20_000, 12 * MINUTE)));
+        }
+        if dice.below(6) == 0 {
+            let when = some_time(dice);
+            hour.silent = (when, when + dice.between(2_000, 3 * MINUTE));
+        }
+        if dice.below(12) == 0 {
+            // Prometheus came later than the model.
+            let came = dice.between(PAGES_FROM, START + 20 * MINUTE);
+            hour.pauses.push((PAGES_FROM, came));
         }
         if dice.below(6) == 0 {
             hour.since = Some(dice.between(START - 5 * MINUTE, NOW - 5 * MINUTE));
@@ -426,7 +443,14 @@ fn call(hour: &Hour, class: usize, kind: &Kind, begun: i64, dice: &mut Dice) -> 
     let promised = CLASSES[class].1.unwrap_or((1_000, 50, 95));
     // Just within the promise or just beyond it, and between the same edges.
     let near = dice.in_10_000(kind.near);
-    let first = if dice.in_10_000(kind.slow_first) {
+    let answers = !(hour.silent.0..hour.silent.1).contains(&begun);
+    let router = which(&hour.routers, begun, dice).filter(|_| answers);
+    let ends = |i: usize| {
+        let router = &hour.routers[i];
+        router.takes.1.min(router.end(begun))
+    };
+    let unlucky = hour.unlucky && router.is_none_or(|i| ends(i) - begun < EVERY);
+    let first = if unlucky || dice.in_10_000(kind.slow_first) {
         promised.0 + dice.between(1, 4_000)
     } else {
         dice.between(50, promised.0 * 7 / 10)
@@ -443,7 +467,6 @@ fn call(hour: &Hour, class: usize, kind: &Kind, begun: i64, dice: &mut Dice) -> 
     };
     let streamed = !dice.in_10_000(kind.not_streamed);
     let door = which(&hour.doors, begun, dice)?;
-    let router = which(&hour.routers, begun, dice);
     let mut call = Call {
         class,
         streamed,
@@ -464,7 +487,8 @@ fn call(hour: &Hour, class: usize, kind: &Kind, begun: i64, dice: &mut Dice) -> 
         call.status = Some(call.ended);
         call.end = end;
     };
-    if router.is_some() && dice.in_10_000(kind.refused) {
+    let refused = kind.refused + if unlucky { 8_000 } else { 0 };
+    if router.is_some() && dice.in_10_000(refused) {
         at_once(&mut call, End::Refused, 1);
         return Some(call);
     }
@@ -513,30 +537,74 @@ fn call(hour: &Hour, class: usize, kind: &Kind, begun: i64, dice: &mut Dice) -> 
 
 // The pages.
 
+type Labels = Vec<(&'static str, &'static str)>;
+
 /// What happened on one pod: when, to which series, and by how much.
 #[derive(Default)]
 struct Book {
-    series: BTreeMap<Vec<(&'static str, String)>, usize>,
+    series: Vec<Labels>,
+    /// Where each one is, and the first edge of each histogram.
+    known: BTreeMap<Labels, usize>,
     entries: Vec<(i64, usize, i64)>,
 }
 
 impl Book {
-    fn write(&mut self, at: i64, name: &'static str, labels: &[(&'static str, &str)], by: i64) {
-        let mut of = vec![("__name__", name.to_owned())];
-        of.extend(
-            labels
-                .iter()
-                .map(|(label, value)| (*label, (*value).to_owned())),
-        );
-        let next = self.series.len();
-        let series = *self.series.entry(of).or_insert(next);
+    fn write(
+        &mut self,
+        at: i64,
+        name: &'static str,
+        labels: &[(&'static str, &'static str)],
+        by: i64,
+    ) {
+        let series = self.find(name, labels, &[]);
         self.entries.push((at, series, by));
+    }
+
+    /// Adds a time to a histogram, whose edges are all there from then on.
+    fn time(
+        &mut self,
+        at: i64,
+        name: &'static str,
+        labels: &[(&'static str, &'static str)],
+        edges: &[(i64, &'static str)],
+        took: i64,
+    ) {
+        let first = self.find(name, labels, edges);
+        for (i, (edge, _)) in edges.iter().enumerate() {
+            let by = i64::from(took <= *edge);
+            self.entries.push((at, first + i, by));
+        }
+        self.entries.push((at, first + edges.len(), 1));
+    }
+
+    fn find(
+        &mut self,
+        name: &'static str,
+        labels: &[(&'static str, &'static str)],
+        edges: &[(i64, &'static str)],
+    ) -> usize {
+        let mut of = Vec::with_capacity(labels.len() + 1);
+        of.push(("__name__", name));
+        of.extend(labels);
+        if let Some(known) = self.known.get(&of) {
+            return *known;
+        }
+        let first = self.series.len();
+        if edges.is_empty() {
+            self.series.push(of.clone());
+        } else {
+            let edges = edges.iter().map(|(_, le)| *le).chain(["+Inf"]);
+            let with = |le| of.iter().copied().chain([("le", le)]).collect();
+            self.series.extend(edges.map(with));
+        }
+        self.known.insert(of, first);
+        first
     }
 
     /// Its pages, as Prometheus stored them. A series is there once something
     /// happened to it, or from the first moment when `whole` says so.
     fn pages(mut self, pod: &Pod, version: bool, whole: bool) -> Vec<Series> {
-        self.entries.sort_by_key(|(at, _, _)| *at);
+        self.entries.sort_unstable_by_key(|(at, _, _)| *at);
         let mut samples = vec![Vec::new(); self.series.len()];
         let mut count: Vec<Option<i64>> = vec![whole.then_some(0); self.series.len()];
         let mut entries = self.entries.into_iter().peekable();
@@ -561,15 +629,11 @@ impl Book {
             .looks
             .iter()
             .map(|(at, good)| (*at, f64::from(u8::from(*good))));
-        let mut all = vec![(vec![("__name__", UP.to_owned())], up.collect())];
-        for (labels, i) in self.series {
-            all.push((labels, std::mem::take(&mut samples[i])));
-        }
+        let mut all = vec![(vec![("__name__", UP)], up.collect())];
+        all.extend(self.series.into_iter().zip(samples));
         all.into_iter()
             .filter(|(_, samples): &(_, Vec<_>)| !samples.is_empty())
-            .map(|(labels, samples)| {
-                let mut of: Vec<(&str, &str)> =
-                    labels.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            .map(|(mut of, samples)| {
                 of.push(("pod", &pod.name));
                 if version {
                     of.push(("version", VERSION));
@@ -608,10 +672,6 @@ fn answers(hour: &Hour) -> Answers {
         books(&hour.doors),
         books(&hour.servers),
     );
-    let edge = |edges: [(i64, &'static str); 5], took: i64| {
-        let within = edges.into_iter().filter(move |(edge, _)| took <= *edge);
-        within.map(|(_, edge)| edge).chain(["+Inf"])
-    };
     let pods = (
         "envoy_cluster_name",
         "support/support-assistant-16079bba/pods",
@@ -640,7 +700,7 @@ fn answers(hour: &Hour) -> Answers {
         };
         if call.end == End::Refused {
             let code = [class, name, ("error_code", "ResourceExhausted")];
-            routers[call.router.unwrap()].write(call.begun, queries::REFUSED, &code, 1);
+            routers[call.router.unwrap()].write(call.ended, queries::REFUSED, &code, 1);
             let status = ("envoy_response_code_class", "4");
             door.write(call.ended, queries::ALL_ANSWERS, &[listener, status], 1);
             continue;
@@ -676,22 +736,11 @@ fn answers(hour: &Hour) -> Answers {
                 } else {
                     call.ended - call.begun
                 };
-                // Every edge is there from the first call on.
-                for (_, le) in FIRST_EDGES {
-                    let of = [class, name, streamed, ("le", le)];
-                    router.write(call.ended, queries::FIRST, &of, 0);
-                }
-                for le in edge(FIRST_EDGES, first) {
-                    let of = [class, name, streamed, ("le", le)];
-                    router.write(call.ended, queries::FIRST, &of, 1);
-                }
+                let of = [class, name, streamed];
+                router.time(call.ended, queries::FIRST, &of, &FIRST_EDGES, first);
                 if call.streamed && matches!(call.end, End::Whole(2..)) {
-                    for (_, le) in EACH_EDGES {
-                        router.write(call.ended, queries::EACH, &[class, name, ("le", le)], 0);
-                    }
-                    for le in edge(EACH_EDGES, call.each) {
-                        router.write(call.ended, queries::EACH, &[class, name, ("le", le)], 1);
-                    }
+                    let of = [class, name];
+                    router.time(call.ended, queries::EACH, &of, &EACH_EDGES, call.each);
                 }
             }
             None => door.write(call.begun, queries::PAST, &[listener], 1),
@@ -740,10 +789,16 @@ struct Truth {
     left: u64,
     cut: u64,
     broken: u64,
+    /// The calls that a router refused, and that were not to be streamed. They
+    /// count where every answer of the class was streamed.
+    refused: u64,
     /// Those that kept each of the two times, and that have two tokens.
     first: u64,
     each: u64,
     timed: u64,
+    /// Of those of two tokens or more, how many are within the last edge up to
+    /// each target, and within the first from it on.
+    edges: [(u64, u64); 2],
 }
 
 impl Truth {
@@ -753,7 +808,7 @@ impl Truth {
             End::Left => self.left += 1,
             End::Cut => self.cut += 1,
             End::Broken => self.broken += 1,
-            End::Refused if !call.streamed => {}
+            End::Refused if !call.streamed => self.refused += 1,
             _ if !call.streamed => self.not_streamed += 1,
             End::Callers => self.callers += 1,
             End::Failed | End::FailedLate(_) | End::Refused => self.failed += 1,
@@ -762,12 +817,33 @@ impl Truth {
                 self.timed += u64::from(tokens > 1);
                 self.first += u64::from(call.first <= first);
                 self.each += u64::from(tokens == 1 || call.each <= each);
+                let of = [
+                    (FIRST_EDGES, call.first, first),
+                    (EACH_EDGES, call.each, each),
+                ];
+                for ((sure, may), (edges, took, target)) in self.edges.iter_mut().zip(of) {
+                    let within = |edge: Option<i64>| {
+                        u64::from(tokens > 1 && edge.is_some_and(|edge| took <= edge))
+                    };
+                    let mut edges = edges.iter().map(|(edge, _)| *edge);
+                    *may += within(edges.clone().find(|edge| *edge >= target));
+                    *sure += within(edges.rfind(|edge| *edge <= target));
+                }
             }
         }
     }
 
     fn count(&self) -> u64 {
-        self.whole + self.failed
+        self.whole + self.failed()
+    }
+
+    fn failed(&self) -> u64 {
+        self.failed
+            + if self.not_streamed == 0 {
+                self.refused
+            } else {
+                0
+            }
     }
 
     fn unended(&self) -> u64 {
@@ -827,9 +903,9 @@ impl Hour {
         })
     }
 
-    /// `came` says whether a router that Prometheus found as it went on again
-    /// is taken for a new one.
-    fn truth(&self, class: usize, came: bool) -> Known {
+    /// `came` says of each router that Prometheus found as it went on again
+    /// whether it is taken for a new one, by a bit.
+    fn truth(&self, class: usize, came: u32) -> Known {
         let until = self.until();
         let from = self.since.unwrap_or(START).max(START);
         // From the last read before the hour on, whichever router that was of.
@@ -837,7 +913,7 @@ impl Hour {
         let before = |pod: &Pod| {
             let last = pod.last_read(from)?;
             let next = pod.looks.iter().find(|(at, good)| *good && *at > from);
-            let stale = next.filter(|(next, _)| next - last > 5 * MINUTE);
+            let stale = next.filter(|(next, _)| next - last > 3 * EVERY);
             Some(stale.map_or(last, |(at, _)| *at))
         };
         let begin = self.routers.iter().filter_map(before);
@@ -855,8 +931,16 @@ impl Hour {
                 }
                 continue;
             };
-            let found = router.looks.iter().find(|(_, good)| *good);
-            let found = found.filter(|_| !came).map(|(at, _)| *at);
+            let found = router.looks.first();
+
+            let again = |at: i64| {
+                let mut pauses = self.pauses.iter();
+                pauses.any(|(_, to)| *to <= at && at < to + 3 * EVERY)
+            };
+            let new = call.router.is_some_and(|i| came & (1 << i) != 0);
+            let found = found.filter(|(at, _)| !new && again(*at));
+            let mut good = router.looks.iter().filter(|(_, good)| *good);
+            let found = found.and_then(|_| good.next()).map(|(at, _)| *at);
             let first = before(router).or(found).unwrap_or(router.there.0);
             // What a process that is over did after its last read, nobody knows.
             // What the others did is of the next hour.
@@ -884,17 +968,23 @@ impl Hour {
             Pods::Servers => &self.servers,
         };
         let (from, to) = (at(&hole.from), at(&hole.to));
-        // Prometheus had stopped as the hour began, or the version.
-        let began = from == START || Some(from) == self.since;
-        let stopped = self
-            .pauses
-            .iter()
-            .any(|(a, b)| a - EVERY <= from && from < b + EVERY);
-        if began && stopped {
-            let mut next = pods.iter().flat_map(|pod| &pod.looks);
-            return next.any(|(at, good)| *good && *at == to);
+        // It was not read for a while as the hour began, or the version.
+        let gap = |pod: &Pod| {
+            let mut good = pod.looks.iter().filter(|(_, good)| *good);
+            let next = good.find(|(at, _)| *at > from).map(|(at, _)| *at);
+            let last = pod.last_read(from).map(|last| to - last > 3 * EVERY);
+            next == Some(to) && last.unwrap_or(!self.pauses.is_empty())
+        };
+        if (from == START || Some(from) == self.since) && pods.iter().any(gap) {
+            return true;
+        }
+        // A process that started again while Prometheus stood still has counted
+        // more by the next read. What the others lack is known of all the hour.
+        if from <= self.since.unwrap_or(START).max(START) && to >= self.until() {
+            return pods.iter().any(|pod| pod.unread().next().is_some());
         }
         // Until Prometheus came round again, and went on if it had stopped.
+
         let known = |over: i64| {
             let paused = self.pauses.iter().map(|(_, to)| *to);
             let again = paused.filter(|to| from < *to && over <= *to).max();
@@ -1000,12 +1090,22 @@ fn wrong(hour: &Hour, seen: &Seen) -> Result<(), String> {
             return no("what the door refused", &(itself, truth));
         }
     }
-    let came = hour.pauses.is_empty() || routers(hour, seen, true).is_ok();
-    routers(hour, seen, came)
+    let ways = if hour.pauses.is_empty() {
+        1
+    } else {
+        1 << hour.routers.len()
+    };
+    let mut all = (0..ways).map(|came| routers(hour, seen, came));
+    let last = all.next_back().unwrap();
+    if all.any(|way| way.is_ok()) {
+        Ok(())
+    } else {
+        last
+    }
 }
 
 /// What is wrong with what it says of the classes.
-fn routers(hour: &Hour, seen: &Seen, came: bool) -> Result<(), String> {
+fn routers(hour: &Hour, seen: &Seen, came: u32) -> Result<(), String> {
     for (class, of_class) in seen.classes.iter().enumerate() {
         let Known { read, all, calls } = hour.truth(class, came);
         numbers(&of_class.gets, &read, &calls)
@@ -1026,7 +1126,7 @@ fn routers(hour: &Hour, seen: &Seen, came: bool) -> Result<(), String> {
 /// Whether each number that is said of a class is true of the calls that its
 /// routers' pages have.
 fn numbers(gets: &Gets, read: &Truth, calls: &[Call]) -> Result<(), String> {
-    let failed = read.failed + read.cut;
+    let failed = read.failed() + read.cut;
     let mut all = vec![
         ("calls", gets.calls, read.count()),
         ("failed", gets.failed, failed),
@@ -1065,7 +1165,13 @@ fn numbers(gets: &Gets, read: &Truth, calls: &[Call]) -> Result<(), String> {
             continue;
         };
         let truth = u64::try_from(times[slowest]).unwrap() * 1_000;
-        let now = took.now.ok_or("no time")?;
+        let Some(now) = took.now else {
+            // One answer of a single token may be none, for all that is known.
+            if read.timed == 0 {
+                continue;
+            }
+            return Err("no time".to_owned());
+        };
         let fits = now.over.is_none_or(|over| over < truth)
             && now.within.is_none_or(|within| truth <= within);
         if !fits {
@@ -1092,12 +1198,8 @@ fn holds(hour: &Hour, verdict: &Verdict, read: &Truth, all: &Truth, goal: u64) -
         }
         Verdict::TooFew => !enough,
         Verdict::TooClose(targets) => {
-            let open = read.not_streamed > 0
-                || read.count() + read.callers > read.timed
-                || read.count() < 100;
-            open || targets
-                .iter()
-                .all(|target| close(hour, *target, read, goal))
+            let few = read.timed < 100;
+            few || targets.iter().all(|of| open(*of, read, goal))
         }
         Verdict::BrokeOff(calls) => {
             let cut = |call: &&Call| {
@@ -1117,10 +1219,22 @@ fn holds(hour: &Hour, verdict: &Verdict, read: &Truth, all: &Truth, goal: u64) -
     }
 }
 
-/// Whether some calls are between the same two edges as the promised time.
-fn close(_hour: &Hour, target: Target, read: &Truth, goal: u64) -> bool {
-    // Only the time for each token has a promise between two edges here.
-    target == Target::Each && read.count() > 0 && goal > 0
+/// Whether the pages leave it open that a target is kept: by the calls between
+/// the edges around it, and by those without a time for each token, which they
+/// do not tell apart.
+fn open(of: Target, read: &Truth, goal: u64) -> bool {
+    let (sure, may) = read.edges[usize::from(of == Target::Each)];
+    let untimed = read.whole - read.timed + read.failed() + read.callers;
+    let others = untimed + read.unended() + read.not_streamed;
+    // For all that the pages say, these were fast and failed, or they were
+    // refused for what the caller sent and took long to be, and count for
+    // nothing.
+
+    let own = if of == Target::First { untimed } else { 0 };
+    let slow = (read.timed - may).saturating_sub(own);
+    let best = may + others;
+    sure.saturating_sub(own) * 100 < goal * (read.timed + others)
+        && best * 100 >= goal * (best + slow)
 }
 
 fn hour(day: Day, seed: u64) -> (Hour, super::Judged) {
@@ -1218,19 +1332,28 @@ fn told(day: Day, hours: u64) -> Said {
 /// a team is told.
 #[test]
 fn what_is_said_of_a_day_is_true_of_its_calls() {
-    let mut table = String::new();
-    for day in [
-        NothingHappens,
-        TheDoorIsReplaced,
-        ServersScale,
-        ARouterIsReplaced,
-        CallersLeave,
-        OneToken,
-        AQuietNight,
-        EverythingHappens,
-    ] {
-        let said = told(day, 2_000);
-        table += &format!("{day:?}: {said:?}\n");
+    const HOURS: u32 = 300;
+    // Of 100 classes with a promise: how many are judged at least, and of how
+    // many it is said at least that callers left or that too few called.
+    let least = [
+        (NothingHappens, 92, 2),
+        (TheDoorIsReplaced, 92, 2),
+        (ServersScale, 91, 3),
+        (ARouterIsReplaced, 67, 3),
+        (CallersLeave, 55, 38),
+        (OneToken, 86, 2),
+        (AQuietNight, 19, 79),
+        // Most of what can happen to a pod, and little of it ends well.
+        (EverythingHappens, 50, 11),
+    ];
+    let of = |classes: u32| classes * 100 / (2 * HOURS);
+    let mut less = Vec::new();
+    for (day, judged, others) in least {
+        let said = told(day, HOURS.into());
+        println!("{day:?}: {said:?}");
+        if of(said.judged) < judged || of(said.left + said.few) < others {
+            less.push((day, said));
+        }
     }
-    println!("{table}");
+    assert!(less.is_empty(), "less is said of {less:?}");
 }

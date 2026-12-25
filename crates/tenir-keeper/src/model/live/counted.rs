@@ -100,8 +100,8 @@ impl Page {
     }
 
     /// From the last read up to `from`, or the first after it, to the last one
-    /// up to `to`. When it was not read for long around `from`, it is from the
-    /// first after it on.
+    /// up to `to`. When there is a gap around `from`, it is from the first after
+    /// it on.
     pub fn window(&self, from: i64, to: i64) -> Option<Reads> {
         let first = match (self.last(from), self.stale(from)) {
             (None, _) if self.born => None,
@@ -112,12 +112,14 @@ impl Page {
         Some((first, self.last(to)?))
     }
 
-    /// The time from `from` on in which it was not read, when that is long with
-    /// the time before it.
+    /// The time from `from` on until it was read again, when the last read
+    /// before is not of just then: what it counted since can be of the time
+    /// before `from`.
     pub fn stale(&self, from: i64) -> Option<(i64, i64)> {
         let last = self.last(from)?;
         let next = *self.reads.get(last + 1)?;
-        (next - self.reads[last] > BLIND_AFTER).then_some((from, next))
+        let every = middle(gaps(self).collect())?;
+        (next - self.reads[last] > 3 * every).then_some((from, next))
     }
 
     /// All that it can have counted between the two: a pod that was first read
@@ -211,6 +213,11 @@ impl Looks {
         }
     }
 
+    /// Whether it had looked at any by then.
+    pub fn began_by(&self, at: i64) -> bool {
+        self.times.first().is_some_and(|first| *first <= at)
+    }
+
     /// Each job has its own time between two looks.
     fn every(&self, page: &Page) -> i64 {
         middle(gaps(page).collect()).unwrap_or(self.every)
@@ -244,13 +251,21 @@ impl Looks {
         None
     }
 
+    /// Until when a pod that came as Prometheus was looking was surely not there:
+    /// one round found it, and the one before did not.
+    pub fn missed(&self, page: &Page) -> i64 {
+        let first = page.up.first().map_or(0, |look| look.at);
+        first - 2 * self.every(page)
+    }
+
     /// Whether the pod of `page` came after `from`, or as it was: Prometheus was
     /// looking, went round twice, and did not find it.
     pub fn came_after(&self, page: &Page, from: i64) -> bool {
         let Some(first) = page.up.first().map(|look| look.at) else {
             return false;
         };
-        let missed = first - 2 * self.every(page);
+        let missed = self.missed(page);
+
         let before = &self.times[..self.times.partition_point(|look| *look < first)];
         let mut since = first;
         for look in before.iter().rev() {

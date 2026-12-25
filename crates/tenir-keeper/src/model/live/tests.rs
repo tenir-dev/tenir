@@ -23,7 +23,7 @@ use super::{
 const ROUTERS: &[u8] = include_bytes!("answers/routers.json");
 const DOOR: &[u8] = include_bytes!("answers/door.json");
 const SERVERS: &[u8] = include_bytes!("answers/servers.json");
-const ANSWERED_AT: i64 = 1_798_160_875_000;
+const ANSWERED_AT: i64 = 1_798_170_608_000;
 
 pub(super) const VERSION: &str = "support-assistant-16079bba";
 pub(super) const MINUTE: i64 = 60_000;
@@ -343,7 +343,7 @@ fn a_pod_that_was_not_read_is_named() {
     assert_eq!(verdict, Some(Verdict::Unseen(servers)));
     assert_eq!((gets.calls, gets.failed.most), (just(1_000), 20));
     // Too little was lost to matter.
-    let (_, verdict) = of(&some_untimed(20), single(20), 5, 5);
+    let (_, verdict) = of(&some_untimed(20), single(20), 4, 4);
     assert_eq!(verdict, Some(Verdict::Kept));
     // The promised time is between two edges, whatever was read.
     let close = counted(1_000, 1_000, [989, 1_000, 1_000]);
@@ -474,7 +474,7 @@ fn calls_that_nobody_read_turn_no_verdict() {
 
 /// It is asked about a version that serves since the second scrape.
 fn asked_of_the_real_one() -> Asked {
-    Asked::of(&model(), |_| Some(time(ANSWERED_AT - 11_000))).unwrap()
+    Asked::of(&model(), |_| Some(time(ANSWERED_AT - 10_000))).unwrap()
 }
 
 #[test]
@@ -484,8 +484,9 @@ fn the_answers_of_a_real_prometheus() {
     let [chat, documents, batch] = seen.classes.as_slice() else {
         panic!("{:?}", seen.classes);
     };
-    // Ten seconds of four calls, each under two names, twice a second.
-    assert_eq!((chat.class.as_str(), chat.gets.calls), ("chat", just(160)));
+    // Eight seconds of four calls, each under two names, twice a second. The
+    // servers were not read since, and all numbers end together.
+    assert_eq!((chat.class.as_str(), chat.gets.calls), ("chat", just(128)));
     assert_eq!(chat.verdict, Some(Verdict::Kept));
     assert_eq!(chat.gets.failed, Between { least: 0, most: 0 });
     assert_eq!((chat.gets.unended, chat.gets.cut), (0, 0));
@@ -508,22 +509,19 @@ fn the_answers_of_a_real_prometheus() {
         }
     );
     // One call, and one that the router refused, twice a second.
-    assert_eq!(documents.gets.calls, just(40 + 20));
-    let refused = Between {
-        least: 20,
-        most: 20,
-    };
-    assert_eq!(documents.gets.failed, refused);
+    assert_eq!(documents.gets.calls, just(32 + 16));
+    assert_eq!(documents.gets.failed, just(16));
     assert_eq!(documents.verdict, Some(Verdict::TooFew));
-    assert_eq!((batch.gets.calls, &batch.verdict), (just(40), &None));
+    assert_eq!((batch.gets.calls, &batch.verdict), (just(32), &None));
+    // What is said of the door alone is of ten.
     let door = Answered {
         well: 240,
         ..Answered::default()
     };
     assert_eq!(seen.door, Some(door));
-    // Those of the routers, and as many of the door's own.
+    // Those of the routers, and more of the door's own.
     let itself = OfDoor {
-        callers: 0,
+        callers: 60,
         failed: 40,
     };
     assert_eq!(seen.door_itself, Some(itself));
@@ -533,7 +531,7 @@ fn the_answers_of_a_real_prometheus() {
     let hole = Hole {
         of: Pods::Routers,
         from: time(ANSWERED_AT - 60 * MINUTE),
-        to: time(1_798_160_863_215),
+        to: time(1_798_170_597_217),
     };
     assert_eq!(seen.hole, Some(hole));
     assert_eq!(seen.classes[0].verdict, Some(Verdict::Unseen(hole)));
@@ -754,11 +752,9 @@ fn a_counter_that_starts_again_takes_the_others_with_it() {
     }
     let pages = super::counted::pages(page).unwrap();
     let page = &pages[0].1;
-    let rose: BTreeMap<(&str, &str), u64> = page
-        .series
-        .iter()
-        .map(|series| (series.name(), series.label("le")))
-        .zip(page.rises(t(1), t(4)))
+    let rose = page.rises(page.window(t(1), t(4)).unwrap());
+    let rose: BTreeMap<(&str, &str), u64> = rose
+        .map(|(series, rose)| ((series.name(), series.label("le")), rose))
         .collect();
     assert_eq!(rose[&(queries::FIRST, "1.0")], 1);
     assert_eq!(rose[&(queries::FIRST, "+Inf")], 6);
@@ -848,6 +844,7 @@ fn a_router_that_cannot_be_read_is_not_too_little_traffic() {
 #[test]
 fn too_few_calls_that_were_seen_are_not_the_same_as_too_few() {
     let hole = |from: i64, to: i64| Hole {
+        of: Pods::Routers,
         from: time(START + from * MINUTE),
         to: time(START + to * MINUTE),
     };
@@ -857,8 +854,8 @@ fn too_few_calls_that_were_seen_are_not_the_same_as_too_few() {
     let mut few = calls(START, START + 20 * MINUTE, 0.0, 1.0);
     few.extend(calls(START + 40 * MINUTE, NOW, 40.0, 1.0));
     let judged = seen_of(router(ROUTER, reads.clone(), &few, "1.0"));
-    assert_eq!(chat(&judged), (60, Some(Verdict::Unseen(hole(20, 40)))));
-    // The counts went on, and a hundred are enough.
+    // The same router was there before and after, and its counts went on.
+    assert_eq!(chat(&judged), (60, Some(Verdict::TooFew)));
     let many: Vec<_> = few.iter().map(|(at, n)| (*at, n * 2.0)).collect();
     let read = |door| {
         beside(
@@ -869,7 +866,7 @@ fn too_few_calls_that_were_seen_are_not_the_same_as_too_few() {
     };
     let judged = read(door(BEFORE, 2.0));
     assert_eq!(chat(&judged), (120, Some(Verdict::Kept)));
-    assert_eq!(judged.unwrap().hole, Some(hole(20, 40)));
+    assert_eq!(judged.unwrap().hole, None);
     // The door had twice as many, so another router came and went.
     let judged = read(door(BEFORE, 4.0));
     assert_eq!(chat(&judged), (120, Some(Verdict::Unseen(hole(20, 40)))));
@@ -913,6 +910,15 @@ fn to_samples(of: &[(i64, f64)]) -> Vec<Sample> {
 
 const BOTH: [Target; 2] = [Target::First, Target::Each];
 
+/// That such a pod was not read, from and to these minutes of the hour.
+fn unseen(of: Pods, from: i64, to: i64) -> Verdict {
+    Verdict::Unseen(Hole {
+        of,
+        from: time(START + from * MINUTE),
+        to: time(START + to * MINUTE),
+    })
+}
+
 /// One of two servers has 25 of the 150 answers of a single token. Without
 /// them, they would be 25 failures of 1,200 calls.
 #[test]
@@ -926,34 +932,30 @@ fn a_server_that_was_not_read_makes_no_promise_missed() {
         chat(&beside(some_timed(1_200.0, 1_050.0), door, servers)).1
     };
     let rest = (in_the_hour(25.0), in_the_hour(500.0));
-    let close = Some(Verdict::TooClose(BOTH.to_vec()));
+    let unseen = |from, to| Some(unseen(Pods::Servers, from, to));
     assert_eq!(
         of(server("b", &all_up, &rest.0, &rest.1)),
         Some(Verdict::Kept)
     );
     // Never read, though it is tried.
     let fails = still(BEFORE, NOW, 0.0);
-    assert_eq!(of(server("b", &fails, &[], &[])), close);
-    // Not read for long, and still tried.
-    let last = NOW - 20 * MINUTE;
+    assert_eq!(of(server("b", &fails, &[], &[])), unseen(-5, 60));
+    // Not read since the hour began, and still tried.
+    let last = START;
     let mut stops = up(BEFORE, last);
     stops.extend(still(last + MINUTE, NOW, 0.0));
     let stale = still(BEFORE, last, 0.0);
-    assert_eq!(of(server("b", &stops, &stale, &stale)), close);
+    assert_eq!(of(server("b", &stops, &stale, &stale)), unseen(0, 60));
     // It is gone, and nobody knows what it counted at last.
-    assert_eq!(of(server("b", &up(BEFORE, last), &stale, &stale)), close);
+    let gone = server("b", &up(BEFORE, last), &stale, &stale);
+    assert_eq!(of(gone), unseen(0, 1));
     // Its process started again.
-    let mut again = in_the_hour(400.0);
-    again.extend([(NOW - 1, 1.0)]);
-    let mut at_once = all_up.clone();
-    at_once.extend([(NOW - 1, 1.0)]);
-    again.sort_by_key(|(at, _)| *at);
-    at_once.sort_by_key(|(at, _)| *at);
-    let mut few = again.clone();
-    few.iter_mut().for_each(|(_, count)| *count = 0.0);
-    assert_eq!(of(server("b", &at_once, &few, &again)), close);
+    let mut again = still(BEFORE, START, 5.0);
+    again.extend(still(START + MINUTE, NOW, 1.0));
+    let none = still(BEFORE, NOW, 0.0);
+    assert_eq!(of(server("b", &all_up, &none, &again)), unseen(0, 1));
     // Prometheus does not even look for it: 500 answers are nobody's.
-    assert_eq!(of(Vec::new()), close);
+    assert_eq!(of(Vec::new()), unseen(0, 60));
 
     // One that came in the hour had counted all this before its first scrape.
     let came = START + 30 * MINUTE;
@@ -1002,9 +1004,9 @@ fn a_door_that_was_not_read_makes_no_promise_missed() {
     let read = of(door_pod("door-b", &all_up, &rest, &[]));
     assert_eq!(read, (1_080, Some(Verdict::Kept)));
     let fails = still(BEFORE, NOW, 0.0);
-    let close = Some(Verdict::TooClose(BOTH.to_vec()));
-    assert_eq!(of(door_pod("door-b", &fails, &[], &[])).1, close);
-    assert_eq!(of(Vec::new()).1, close);
+    let unseen = |from, to| Some(unseen(Pods::Door, from, to));
+    assert_eq!(of(door_pod("door-b", &fails, &[], &[])).1, unseen(-5, 60));
+    assert_eq!(of(Vec::new()).1, unseen(0, 60));
     // One that came in the hour had counted them before its first scrape.
     let came = START + 30 * MINUTE;
     let new = [
@@ -1034,11 +1036,13 @@ fn a_door_that_was_not_read_makes_no_promise_kept() {
         chat(&beside(routers, door, servers())).1
     };
     let rest = [("2", in_the_hour(400.0)), ("5", in_the_hour(20.0))];
+    // Nobody can say whose failures they were, though all was read.
     let close = Some(Verdict::TooClose(BOTH.to_vec()));
     assert_eq!(of(door_pod("door-b", &all_up, &rest, &[])), close);
+    let unseen = |from, to| Some(unseen(Pods::Door, from, to));
     let fails = still(BEFORE, NOW, 0.0);
-    assert_eq!(of(door_pod("door-b", &fails, &[], &[])), close);
-    assert_eq!(of(Vec::new()), close);
+    assert_eq!(of(door_pod("door-b", &fails, &[], &[])), unseen(-5, 60));
+    assert_eq!(of(Vec::new()), unseen(0, 60));
 }
 
 /// 1,000 calls began. A server that died cut 200 of them, and the others were
@@ -1062,12 +1066,12 @@ fn a_server_that_dies_shows_at_the_door() {
         (chat.gets.unended, chat.gets.cut, chat.verdict.unwrap())
     };
     let none = still(BEFORE, NOW, 0.0);
-    assert_eq!(of(none), (200, Some(200), Verdict::BrokeOff(200)));
+    assert_eq!(of(none), (200, 200, Verdict::BrokeOff(200)));
     // Those that still run have not broken off.
-    assert_eq!(of(in_the_hour(200.0)), (0, Some(0), Verdict::Kept));
+    assert_eq!(of(in_the_hour(200.0)), (0, 0, Verdict::Kept));
     // As many ran when the hour began as run now: 200 are missing.
     let steady = still(BEFORE, NOW, 30.0);
-    assert_eq!(of(steady), (200, Some(200), Verdict::BrokeOff(200)));
+    assert_eq!(of(steady), (200, 200, Verdict::BrokeOff(200)));
 }
 
 /// A router was not read for a while and is gone. The one after it has 600
@@ -1076,7 +1080,9 @@ fn a_server_that_dies_shows_at_the_door() {
 fn a_router_that_went_unread_is_not_forgotten() {
     let last = START + 10 * MINUTE;
     let came = START + 30 * MINUTE;
-    let of = |answered: f64, first: f64| {
+    // It took `lost` calls after its last read, and the next one had `first` by
+    // the time it was read.
+    let of = |lost: f64, first: f64| {
         let mut reads = up(BEFORE, last);
         reads.extend(still(last + MINUTE, came, 0.0));
         let mut routers = router(ROUTER, reads, &still(BEFORE, last, 7.0), "1.0");
@@ -1086,29 +1092,167 @@ fn a_router_that_went_unread_is_not_forgotten() {
             &calls(came, NOW, first, 20.0),
             "1.0",
         ));
-        let door = door_pod(
-            "door-a",
-            &up(BEFORE, NOW),
-            &[("2", in_the_hour(answered))],
-            &[],
-        );
+        let mut answers = still(BEFORE, last, 7.0);
+        answers.extend(still(last + MINUTE, came - MINUTE, 7.0 + lost));
+        answers.extend(calls(came, NOW, 7.0 + lost + first, 20.0));
+        let door = door_pod("door-a", &up(BEFORE, NOW), &[("2", answers)], &[]);
         let judged = beside(routers, door, Vec::new());
         (judged.as_ref().unwrap().hole, chat(&judged))
     };
+    // Prometheus went round once more, and did not find it.
     let lost = Hole {
+        of: Pods::Routers,
         from: time(last),
-        to: time(NOW),
+        to: time(came + MINUTE),
     };
-    assert_eq!(of(600.0, 0.0), (Some(lost), (600, Some(Verdict::Kept))));
-    assert_eq!(
-        of(700.0, 0.0),
-        (Some(lost), (600, Some(Verdict::Unseen(lost))))
-    );
-    // What the new one had counted before its first scrape is missing too.
-    assert_eq!(
-        of(700.0, 100.0),
-        (Some(lost), (600, Some(Verdict::Unseen(lost))))
-    );
+    assert_eq!(of(0.0, 0.0), (Some(lost), (600, Some(Verdict::Kept))));
+    let unseen = Some(Verdict::Unseen(lost));
+    assert_eq!(of(100.0, 0.0), (Some(lost), (600, unseen)));
+    // Prometheus looked before the new one came, so all that it ever counted is
+    // of this hour.
+    assert_eq!(of(0.0, 100.0), (Some(lost), (700, Some(Verdict::Kept))));
+}
+
+/// Another of the door's numbers, beside those of `door_pod`.
+fn of_the_door(name: &str, labels: &[(&str, &str)], samples: Vec<(i64, f64)>) -> Series {
+    let mut all = vec![("__name__", name), ("pod", "door-a")];
+    all.extend([("envoy_http_conn_manager_prefix", "door")]);
+    all.extend(labels);
+    series(&all, samples)
+}
+
+/// 1,000 good answers of a single token, and a pod of the door that is gone.
+/// It can have refused them all, for all that anybody knows.
+#[test]
+fn a_door_that_was_replaced_takes_no_call_out_of_the_count() {
+    let all_up = up(BEFORE, NOW);
+    let one = [("2", in_the_hour(500.0))];
+    let mut door = door_pod("door-a", &all_up, &one, &[]);
+    let none = still(BEFORE, START, 0.0);
+    door.extend(door_pod("door-b", &up(BEFORE, START), &[("2", none)], &[]));
+    let servers = server("a", &all_up, &in_the_hour(1_000.0), &in_the_hour(1_000.0));
+    let judged = beside(some_timed(1_000.0, 0.0), door, servers);
+    let gone = Some(unseen(Pods::Door, 0, 1));
+    assert_eq!(chat(&judged), (1_000, gone));
+    let gets = judged.unwrap().classes[0].gets;
+    assert_eq!((gets.callers.least, gets.failed.least), (0, 0));
+}
+
+/// A number that is not there is one that Prometheus does not keep only when
+/// nothing else explains it.
+#[test]
+fn a_number_that_nothing_happened_to_is_not_one_that_is_dropped() {
+    let all_up = up(BEFORE, NOW);
+    let without = |calls: f64, name: &str| {
+        let mut routers = some_timed(calls, calls);
+        routers.retain(|series| series.name() != name);
+        routers
+    };
+    // 600 answers of a single token, and one that a server failed.
+    let answers = [("2", in_the_hour(600.0)), ("5", in_the_hour(1.0))];
+    let door = || door_pod("door-a", &all_up, &answers, &[]);
+    let answered = || server("a", &all_up, &in_the_hour(600.0), &in_the_hour(600.0));
+    let judged = beside(without(601.0, queries::EACH), door(), answered());
+    assert_eq!(chat(&judged), (601, Some(Verdict::Kept)));
+    // A server that still loads its model shows no number at all.
+    let mut loads = server("b", &still(BEFORE, NOW, 0.0), &[], &[]);
+    loads.retain(|series| series.name() == queries::UP);
+    let judged = beside(some_timed(600.0, 600.0), door(), loads);
+    assert_eq!(chat(&judged), (600, Some(Verdict::Kept)));
+    // One that is gone had them, and the one after it has none yet.
+    let mut servers = server("a", &up(BEFORE, START), &still(BEFORE, START, 0.0), &[]);
+    let none = still(START, NOW, 0.0);
+    servers.extend(server("b", &up(START, NOW), &none, &none));
+    let judged = beside(without(601.0, queries::EACH), door(), servers);
+    assert_eq!(chat(&judged).1, Some(unseen(Pods::Servers, 0, 1)));
+}
+
+/// The door sent 300 calls past a router that did not answer, and nobody knows
+/// how they did.
+#[test]
+fn calls_past_a_router_hold_back_that_it_was_kept() {
+    let of = |routers: Vec<Series>, past: f64| {
+        let answers = [("2", in_the_hour(1_000.0 + past))];
+        let mut door = door_pod("door-a", &up(BEFORE, NOW), &answers, &[]);
+        door.push(of_the_door(queries::PAST, &[], in_the_hour(past)));
+        chat(&beside(routers, door, Vec::new())).1
+    };
+    let routers = || some_timed(1_000.0, 1_000.0);
+    assert_eq!(of(routers(), 300.0), Some(Verdict::Past(300)));
+    assert_eq!(of(routers(), 5.0), Some(Verdict::Kept));
+    // Nor is it said when a router is gone besides.
+    let and_one_that_went = || {
+        let mut routers = routers();
+        let went = START + 30 * MINUTE;
+        let none = still(BEFORE, went, 0.0);
+        let other = "support-assistant-16079bba-router-b";
+        routers.extend(router(other, up(BEFORE, went), &none, "1.0"));
+        routers
+    };
+    let gone = Some(unseen(Pods::Routers, 30, 31));
+    assert_eq!(of(and_one_that_went(), 300.0), gone);
+    assert_eq!(of(and_one_that_went(), 5.0), Some(Verdict::Kept));
+}
+
+/// The door gave 700 answers with 2xx and 700 have a time for each token. So
+/// none had a single one, and the 300 others failed, whatever the server that
+/// died has counted.
+#[test]
+fn the_calls_of_a_server_that_died_are_missed_at_once() {
+    let all_up = up(BEFORE, NOW);
+    let answers = [("2", in_the_hour(700.0)), ("5", in_the_hour(300.0))];
+    let door = door_pod("door-a", &all_up, &answers, &[]);
+    let none = still(BEFORE, START, 0.0);
+    let mut servers = server("a", &up(BEFORE, START), &none, &none);
+    let rest = (still(BEFORE, NOW, 0.0), in_the_hour(400.0));
+    servers.extend(server("b", &all_up, &rest.0, &rest.1));
+    let judged = beside(some_timed(1_000.0, 700.0), door, servers);
+    assert_eq!(chat(&judged).1, Some(Verdict::Missed(BOTH.to_vec())));
+}
+
+/// What the door refuses itself is no call that a router lost, unless it was
+/// while no router was read.
+#[test]
+fn what_the_door_refused_for_others_holds_nothing_back() {
+    let went = START + 30 * MINUTE;
+    let of = |refused: Vec<(i64, f64)>| {
+        let mut routers = some_timed(1_000.0, 1_000.0);
+        let other = "support-assistant-16079bba-router-b";
+        let none = still(BEFORE, went, 0.0);
+        routers.extend(router(other, up(BEFORE, went), &none, "1.0"));
+        let mut door = door(BEFORE, 0.0);
+        let status = [("envoy_response_code_class", "4")];
+        door.push(of_the_door(queries::ALL_ANSWERS, &status, refused));
+        chat(&beside(routers, door, Vec::new())).1
+    };
+    assert_eq!(of(in_the_hour(300.0)), Some(Verdict::Kept));
+    let mut then = still(BEFORE, went, 0.0);
+    then.extend(still(went + MINUTE, NOW, 300.0));
+    assert_eq!(of(then), Some(unseen(Pods::Routers, 30, 31)));
+}
+
+/// The server said 200, and failed after some tokens. The door has it as a good
+/// answer, and only the server says that it was none.
+#[test]
+fn an_answer_that_failed_after_it_began_has_failed() {
+    let all_up = up(BEFORE, NOW);
+    let of = |failed: f64| {
+        let answers = [("2", in_the_hour(1_000.0))];
+        let door = door_pod("door-a", &all_up, &answers, &[]);
+        let mut servers = server("a", &all_up, &in_the_hour(20.0), &in_the_hour(1_000.0));
+        let of_it = [
+            ("__name__", queries::FAILED),
+            ("version", VERSION),
+            ("pod", "a"),
+            ("finished_reason", "error"),
+        ];
+        servers.push(series(&of_it, in_the_hour(failed)));
+        let judged = beside(some_timed(1_000.0, 980.0), door, servers);
+        let gets = judged.as_ref().unwrap().classes[0].gets;
+        (gets.failed.most, chat(&judged).1.unwrap())
+    };
+    assert_eq!(of(0.0), (0, Verdict::Kept));
+    assert_eq!(of(20.0), (20, Verdict::TooClose(BOTH.to_vec())));
 }
 
 /// The router writes its page while calls go on.

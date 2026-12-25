@@ -146,7 +146,8 @@ pub struct Counted {
     /// last one, so nothing judges them.
     pub not_streamed: u64,
     /// The calls that a router answered itself, since it had no pod or no room
-    /// for them. It does not say which of them asked for a streamed answer.
+    /// for them. It does not say which of them asked for a streamed answer, so
+    /// all of them count as such in a class whose answers were all streamed.
     pub refused: u64,
     /// The calls that a pod was chosen for.
     pub begun: u64,
@@ -162,7 +163,13 @@ impl Counted {
         self.first.all().saturating_sub(self.each.all())
     }
 
+    /// Those that are over without a whole answer.
+    pub fn over(&self) -> u64 {
+        u64::try_from(self.unended).unwrap_or(0)
+    }
+
     /// The calls with a whole answer, an error too.
+
     pub fn ended(&self) -> u64 {
         self.first.all() + self.not_streamed
     }
@@ -369,7 +376,8 @@ impl<'a> Known<'a> {
                 least: least(single, callers),
                 most: failed,
             },
-            // Any of the refused may have been one that was not to be streamed.
+            // Any of the refused may have been one that was not to be streamed,
+            // where the class has such calls at all.
             refused: Between {
                 least: if counted.not_streamed == 0 {
                     counted.refused
@@ -553,7 +561,8 @@ pub fn judged(
     };
     let all = most(None);
     let known = Known::new(counted, all);
-    let unended = u64::try_from(counted.unended).unwrap_or(0);
+    let unended = counted.over();
+
     let promise = promise.map(Promise::of);
     let share_of = promise.as_ref().map_or(WITHOUT_A_PROMISE, |p| p.goal);
     let took = |histogram: &Histogram, of: Target, none: u64| Took {

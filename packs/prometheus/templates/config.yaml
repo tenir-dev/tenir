@@ -38,7 +38,8 @@ data:
         # A page is 320 KB for a model with three classes. It grows with the names
         # that callers write: the router keeps a thousand, of any length.
         body_size_limit: 64MB
-        # 102 series for a class, under each of the model's two names.
+        # 103 series for a class whose answers are streamed and not, and one for
+        # each kind of error, under each of the model's two names.
         sample_limit: 10000
         kubernetes_sd_configs:
           - role: pod
@@ -81,7 +82,7 @@ data:
       # the answers of all classes together are.
       - job_name: tenir-servers
         follow_redirects: false
-        # A page is 52 KB, and 46 of its series are kept for a model that reads
+        # A page is 52 KB, and 51 of its series are kept for a model that reads
         # 131,072 tokens. One that reads ten million has 12 more.
         body_size_limit: 4MB
         sample_limit: 200
@@ -100,9 +101,11 @@ data:
         metric_relabel_configs:
           # The server's own times know no class, so nothing judges by them. It
           # counts what it finds in the memory of the GPU and in a cache beside it
-          # apart, the latter as `external`.
+          # apart, the latter as `external`. An answer that fails after it began
+          # has a good status at the door, and only the server counts it, by the
+          # reason that it finished for.
           - source_labels: [__name__]
-            regex: vllm:(?:num_requests_(?:running|waiting)|kv_cache_usage_perc|num_preemptions_total|(?:external_)?prefix_cache_(?:queries|hits)_total|request_(?:prompt|generation)_tokens_(?:bucket|sum|count))
+            regex: vllm:(?:num_requests_(?:running|waiting)|kv_cache_usage_perc|num_preemptions_total|request_success_total|(?:external_)?prefix_cache_(?:queries|hits)_total|request_(?:prompt|generation)_tokens_(?:bucket|sum|count))
             action: keep
           # One pod runs one engine and serves one name.
           - regex: engine|model_name
@@ -113,7 +116,7 @@ data:
       # and how each version answered. The router does not count an error apart.
       - job_name: tenir-door
         follow_redirects: false
-        # A model with two versions takes some 150 KB of the page and 60 series.
+        # A model with two versions takes some 150 KB of the page and 62 series.
         body_size_limit: 64MB
         sample_limit: 20000
         kubernetes_sd_configs:
@@ -131,9 +134,10 @@ data:
           # named its class>`, and by version, `<team>/<version>/pods`, with the
           # connections that a version's pods closed under a call. And all the
           # answers of the callers' listener: those that no route has are the
-          # door's own refusals and the routers'.
+          # door's own refusals and the routers'. Nor does a router have the calls
+          # that the door sent to a server without its word.
           - source_labels: [__name__, envoy_cluster_name, envoy_http_conn_manager_prefix]
-            regex: envoy_vhost_route_upstream_rq_xx;;|envoy_cluster_upstream_(?:rq_xx|cx_destroy_remote_with_active_rq);.+/pods;|envoy_http_downstream_rq_xx;;door
+            regex: envoy_vhost_route_upstream_rq_xx;;|envoy_cluster_upstream_(?:rq_xx|cx_destroy_remote_with_active_rq);.+/pods;|envoy_http_(?:downstream_rq_xx|ext_proc_failure_mode_allowed);;door
             action: keep
           # The door has one virtual host.
           - regex: envoy_virtual_host
