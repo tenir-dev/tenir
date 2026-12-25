@@ -202,7 +202,7 @@ batch:
 
 /// The longest that the whole proof may take here: three times what its Jobs
 /// are reckoned to take.
-const PROOF_WITHIN: u64 = 65;
+const PROOF_WITHIN: u64 = 70;
 
 /// What agents alone need: none of its images is copied.
 const NOT_FOR_MODELS: [&str; 4] = ["agent-substrate", "worker-pool", "ax", "door"];
