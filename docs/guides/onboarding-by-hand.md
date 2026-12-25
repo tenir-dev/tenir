@@ -258,7 +258,7 @@ tenir login
 tenir whoami
 ```
 
-`tenir login` prints a page and a code; open the page, enter the code and approve. The sign-in stays in `~/.config/tenir`, readable by you alone.
+`tenir login` prints a page and a code; open the page, enter the code and approve. The sign-in stays in `~/.config/tenir`, readable by you alone. Set both variables in each shell that goes to this record: when `tenir onboard` sets up another cluster on this machine later, they tell its record and its sign-in from this one.
 
 ## 9. Declare a task
 

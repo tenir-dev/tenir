@@ -240,8 +240,9 @@ pub async fn down(options: &Options) -> anyhow::Result<ExitCode> {
     ] {
         state.undo(step);
     }
-    resolved.store.save(&state)?;
-    // Another cluster's context keeps its keeper.
+    // The context first: stopped in between, `down` run again still finds
+    // the cluster as one to take Tenir off. Another cluster's context keeps
+    // its keeper.
     let held = crate::cmd::login::held()?;
     let clusters = Clusters::read()?;
     if clusters.is_current(&cluster)
@@ -253,6 +254,7 @@ pub async fn down(options: &Options) -> anyhow::Result<ExitCode> {
         crate::cmd::login::save_context(&context)?;
     }
     drop(held);
+    resolved.store.save(&state)?;
     // What stays, as it is now: the person may have taken their time to
     // answer.
     facts.standing = look(kubeconfig.as_deref(), &context, &facts.namespace).await;

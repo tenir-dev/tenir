@@ -83,7 +83,7 @@ A status says the same on every command, so that a script can go by it:
 | Status | What it says | What to do |
 | --- | --- | --- |
 | `0` | Done. For `declare`, `hold`, `pin` and `release`, that includes that what you ask for is so already. | Nothing. |
-| `1` | It failed, and nothing waits on anyone. The reason is on standard error, after `tenir:`. | Put it right, then run it again. |
+| `1` | It is not done, and it waits on nobody's word. The reason is on standard error, after `tenir:`. | Put it right, then run it again. When the reason is that Tenir or GitHub is not that far yet, only run it again a little later. |
 | `2` | Nothing failed. It waits on a person, and the last lines say who does what. | Do what it says, such as merging the pull request. |
 | `64` | The command line does not parse, such as an unknown flag or a missing argument. | See `tenir <command> --help`. |
 | `66` | A command that judges could not read what it was to judge. Its `1` is a verdict, so this is no verdict. | Give it something it can read. |
@@ -92,9 +92,9 @@ For these commands, a status says more:
 
 | Command | `1` also says | `2` says | `66` says |
 | --- | --- | --- | --- |
-| `accept` | The gate failed the pull request, or it cannot be accepted. | It is not merged yet: the gate gave no verdict in time, or, with `--no-wait`, has given none so far. | |
+| `accept` | The gate failed the pull request, or it cannot be accepted, such as before Tenir has posted its card. | It is not merged yet: the gate gave no verdict in time, or, with `--no-wait`, has given none so far. | |
 | `decide`, `hold`, `pin`, `release`, `retire` | Another request of yours is in the way. For `decide` and `retire`, also: the decision is answered already, or the workload is gone already. | Your pull request is open, now or since you asked before, and nothing changes until a person merges it. | |
-| `declare` | Another image waits under that name already. | | |
+| `declare` | Another declaration waits under that name already, or one whose file could not be read. | | |
 | `onboard` | A step failed. | A step waits on you. For `discover`, something missing is yours to fix; for `down`, your word. | |
 | `preflight` | A requirement is not met. | | The cluster, the charter or the saved observations could not be read. |
 | `verify` | A change is not allowed yet, or is refused. | | The revisions could not be read. |
@@ -113,7 +113,7 @@ A command that names no cluster goes to the current one: the first that `tenir o
 `--cluster <CLUSTER>` names another cluster for one command. For `status`, `run`, `runs`, `accept`, `decide`, `declare` and `retire` it is optional; `hold`, `pin` and `release` always need it. These come first to last:
 
 1. The flags `--cluster`, `--record` and `--keeper`.
-2. The variables `TENIR_RECORD_REPOSITORY`, for the record, and `TENIR_KEEPER`, for the keeper. With `--cluster`, the keeper is the one this machine knows for that cluster, and the variable counts only for a cluster it does not know. The record in the variable counts when it holds that cluster's charter.
+2. The variables `TENIR_RECORD_REPOSITORY`, for the record, and `TENIR_KEEPER`, for the keeper. With `--cluster`, the keeper is the one this machine knows for that cluster, and the variable counts only for a cluster it does not know. The record in the variable counts when it holds that cluster's charter; when it cannot be read, the command stops there.
 3. What this machine knows of the current cluster.
 
 `status`, `run`, `runs` and the commands that act in your name say which cluster they are on; with `--json`, only the platform's `status` does. A command that changes something says it on standard error before it acts, with the record and your login:
@@ -190,7 +190,7 @@ Everything is in `~/.config/tenir`, or in `$TENIR_HOME` when it is set, readable
 | `onboard/<cluster>.json` | A cluster that `tenir onboard` set up here, with the same facts and the steps done. |
 | `clusters/<cluster>.json` | What another cluster had when `tenir use` moved on from it, where no onboarding on this machine holds it. |
 | `login.json` | Your sign-in for the current cluster. |
-| `sign-ins/<client id>.json` | Your sign-in through the app of another cluster. |
+| `sign-ins/<client id>.json` | Your sign-in through the app of another cluster, or of a record set up by hand. |
 
 None of them but the sign-ins holds a secret: the client secret stays in its own file, and is read from there only to renew the sign-in that the install of Tenir's app made, which GitHub renews only with it.
 
@@ -637,7 +637,7 @@ Its exit status says to an agent what comes next: 0 when done, 1 when something 
 
 | Flag | Meaning |
 | --- | --- |
-| `--cluster <CLUSTER>` | The cluster's name in the record. Default: the one onboarding that has steps left on this machine, else the current cluster, else `tenir`. `tenir onboard down` needs it on a machine that has onboarded several. |
+| `--cluster <CLUSTER>` | The cluster's name in the record. Default: the one onboarding that has steps left on this machine, else the current cluster, else `tenir`. A cluster that Tenir was taken off is not picked on a machine that has onboarded another: name it to put Tenir back. `tenir onboard down` needs it on a machine that has onboarded several. |
 | `--context <CONTEXT>` | The context of your kubeconfig that Tenir is installed through: any cluster you may install on, such as a GKE cluster, k3s, or kind on your laptop. Tenir creates no cluster. Default: the one chosen before, or the kubeconfig's current context. |
 | `--kubeconfig <FILE>` | The kubeconfig that holds the context. Default: `$KUBECONFIG`, or `~/.kube/config`, as kubectl reads them. |
 | `--owner <OWNER>` | The record's owner: your GitHub account or an organisation you own. Default: the first of them whose plan has rulesets on private repositories, your account first. |
@@ -826,12 +826,12 @@ Sign in through the `tenir` GitHub App's device flow.
 tenir login [OPTIONS]
 ```
 
-It prints a page and a code to enter there, and waits until you have signed in on GitHub. It says which clusters the sign-in is for. The sign-in is kept in `~/.config/tenir`, readable by you alone, and renewed with its refresh token when it expires. A sign-in belongs to one app, so a cluster whose record has another app keeps its own beside it. You act as yourself: what you may do comes from the charter's `people`, by the login GitHub gives. The `tenir` app must have its device flow turned on; [setting up the gate](../guides/gate-setup.md) does that.
+It prints a page and a code to enter there, and waits until you have signed in on GitHub. It says which clusters the sign-in is for. The sign-in is kept in `~/.config/tenir`, readable by you alone, and renewed with its refresh token when it expires. A sign-in belongs to one app, so a cluster whose record has another app keeps its own beside it. A record that you set up by hand does too: a command that goes to it uses the sign-in through the app that `TENIR_GITHUB_CLIENT_ID` names, and `tenir login` in that shell signs you in for it. You act as yourself: what you may do comes from the charter's `people`, by the login GitHub gives. The `tenir` app must have its device flow turned on; [setting up the gate](../guides/gate-setup.md) does that.
 
 | Flag | Meaning |
 | --- | --- |
 | `--cluster <CLUSTER>` | The cluster to sign in for: one that `tenir whoami` lists. Without it, the current one. |
-| `--client-id <CLIENT_ID>` | The Client ID of the `tenir` GitHub App. Env: `TENIR_GITHUB_CLIENT_ID`, which counts only without `--cluster`. Without either, the one this machine knows for the cluster. An app that `tenir onboard` made has its device flow off until Enable Device Flow is ticked on its settings page, which `tenir onboard` names. |
+| `--client-id <CLIENT_ID>` | The Client ID of the `tenir` GitHub App. Env: `TENIR_GITHUB_CLIENT_ID`, which counts only without `--cluster`. Without either, the one this machine knows for the cluster. With `--cluster`, another app than the one this machine knows is refused. An app that `tenir onboard` made has its device flow off until Enable Device Flow is ticked on its settings page, which `tenir onboard` names. |
 | `--github <GITHUB>` | GitHub, where the device flow runs. Default: `https://github.com`. |
 | `--api <API>` | GitHub's API, which names the person. Default: `https://api.github.com`. |
 
@@ -852,7 +852,7 @@ It removes every sign-in and says `Signed out.`, or `You were not signed in.` Th
 
 | Flag | Meaning |
 | --- | --- |
-| `--cluster <CLUSTER>` | Sign out of this cluster alone, and of those that share its app. |
+| `--cluster <CLUSTER>` | Sign out of this cluster alone, and of those that share its app. For the current cluster, that includes a sign-in through an app that this machine does not know, which its commands would use. |
 
 ```bash
 tenir logout

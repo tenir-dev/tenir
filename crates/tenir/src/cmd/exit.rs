@@ -5,7 +5,8 @@
 //! script tells a failure from a wait without reading words. The CLI
 //! reference has the same table, and a test holds the commands to it.
 
-/// It failed, and nothing waits on anyone: something is to be put right.
+/// It is not done, and it waits on nobody's word: something is to be put
+/// right, or it is run again once Tenir or GitHub has caught up.
 pub const FAILED: u8 = 1;
 /// Nothing failed: it waits on a person, and the last lines say on what.
 pub const WAITS: u8 = 2;

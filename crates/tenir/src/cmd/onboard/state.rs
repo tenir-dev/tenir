@@ -299,6 +299,27 @@ impl State {
         );
     }
 
+    /// Whether Tenir was taken off the cluster, and not put back. Up to
+    /// 0.9.0, `down` left no word of it: then the gate, or a step after it,
+    /// is done, and nothing is left of the images' step, which comes before
+    /// the gate, nor of the install.
+    pub fn is_taken_off(&self) -> bool {
+        let undone = self.keeper.is_none()
+            && self.agreed.cluster.is_none()
+            && !self.is_done(StepId::Images)
+            && !self.is_done(StepId::Install);
+        self.taken_off.is_some()
+            || (undone
+                && [
+                    StepId::Gate,
+                    StepId::Sample,
+                    StepId::Build,
+                    StepId::Placement,
+                ]
+                .iter()
+                .any(|step| self.is_done(*step)))
+    }
+
     pub fn undo(&mut self, step: StepId) {
         self.done.remove(step.name());
     }

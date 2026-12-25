@@ -5276,6 +5276,59 @@ async fn a_second_cluster_leaves_the_commands_on_the_first_and_says_so() {
     assert_eq!(kept(), first, "as it was");
 }
 
+/// A cluster that Tenir was taken off gets it back only by its name, on a
+/// machine that has onboarded another: 0.9.0's `down` left no word of it but
+/// the steps undone.
+#[test]
+fn a_run_that_names_no_cluster_puts_tenir_back_on_none() {
+    let machine = Machine::new();
+    std::fs::create_dir_all(machine.path("tenir/onboard")).expect("folder");
+    let state = |cluster: &str, done: &[&str], more: Value| {
+        let done: serde_json::Map<String, Value> = done
+            .iter()
+            .map(|step| ((*step).to_owned(), json!({ "at": "2026-11-28T00:00:00Z" })))
+            .collect();
+        let mut state = json!({
+            "version": 1, "cluster": cluster, "done": done,
+            "chosen": { "owner": "alice", "context": format!("kind-{cluster}") },
+        });
+        let more = more.as_object().expect("an object").clone();
+        state.as_object_mut().expect("an object").extend(more);
+        let file = machine.path(&format!("tenir/onboard/{cluster}.json"));
+        std::fs::write(file, state.to_string()).expect("state");
+    };
+    let before = ["record", "tenir-install"];
+    let whole = [
+        &before[..],
+        &["images", "gate", "install", "context", "kept"],
+    ]
+    .concat();
+    let off = [&before[..], &["gate", "sample", "build", "placement"]].concat();
+    let picked = || stdout(&machine.tenir(&["onboard", "status"], None));
+
+    state("lab", &whole, json!({}));
+    state("prod", &off, json!({}));
+    assert!(picked().starts_with("Onboarding lab:"), "{}", picked());
+    // Neither is it once it is the current one.
+    let context = json!({ "cluster": "prod", "record": "alice/prod" });
+    std::fs::write(machine.path("tenir/context.json"), context.to_string()).expect("context");
+    assert!(picked().starts_with("Onboarding lab:"), "{}", picked());
+
+    // One that has not come so far goes on, as one whose images are there.
+    let paused = [&before[..], &["images", "gate"]].concat();
+    state("staging", &paused, json!({}));
+    assert!(picked().starts_with("Onboarding staging:"), "{}", picked());
+    std::fs::remove_file(machine.path("tenir/onboard/staging.json")).expect("removed");
+
+    // Taken off both, by this release and by the one before.
+    state("lab", &off, json!({ "takenOff": "2026-12-24T18:00:00Z" }));
+    let output = machine.tenir(&["onboard", "--yes"], None);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("nothing was changed"), "{text}");
+    assert!(text.contains("tenir onboard --cluster prod"), "{text}");
+}
+
 #[tokio::test]
 async fn status_says_in_one_line_that_the_keeper_s_address_is_missing_until_it_is_kept() {
     let keeper = keeper_of_lab().await;

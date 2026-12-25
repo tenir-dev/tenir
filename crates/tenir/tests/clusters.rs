@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tenir_githost::Files;
 use tenir_githost::drafted::Draft;
-use wiremock::matchers::{any, method, path};
+use wiremock::matchers::{any, method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 mod hub;
@@ -48,9 +48,14 @@ struct Cluster {
 
 impl Cluster {
     async fn new(dir: &Path, cluster: &str, repo: &str) -> Self {
+        Self::with(dir, cluster, repo, &record(cluster)).await
+    }
+
+    /// As [`Self::new`], with what its record holds.
+    async fn with(dir: &Path, cluster: &str, repo: &str, record: &Files) -> Self {
         let dir = dir.join(cluster);
         std::fs::create_dir_all(&dir).unwrap();
-        let hub = Arc::new(Mutex::new(Hub::new(&dir, repo, &record(cluster))));
+        let hub = Arc::new(Mutex::new(Hub::new(&dir, repo, record)));
         let github = MockServer::start().await;
         let answers = hub.clone();
         Mock::given(any())
@@ -474,6 +479,216 @@ async fn a_sign_in_for_another_record_leaves_the_cluster_s_own() {
     assert_eq!(machine.read("sign-ins/Iv1.elsewhere.json"), theirs);
     assert_eq!(machine.types("use lab", None).await.status, 0);
     assert_eq!(machine.read("login.json")["clientId"], "Iv1.tenir-lab");
+}
+
+/// The record that a variable names may be the cluster's as long as it was
+/// not read: a failure there never sends the command to another record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_cannot_be_read_sends_the_command_nowhere_else() {
+    let dir = TempDir::new().unwrap();
+    let lab = Cluster::new(dir.path(), "lab", "acme/record").await;
+    Mock::given(path_regex("^/repos/acme/other(/|$)"))
+        .respond_with(ResponseTemplate::new(502))
+        .with_priority(1)
+        .mount(&lab.github)
+        .await;
+    let machine = Machine {
+        home: TempDir::new().unwrap(),
+        read: Mutex::default(),
+    };
+    onboarded(machine.home.path(), "lab", "acme/record", &lab);
+    let context = json!({ "cluster": "lab", "record": "acme/record", "clientId": "Iv1.tenir-lab" });
+    std::fs::write(machine.path("context.json"), context.to_string()).unwrap();
+    std::fs::write(machine.path("login.json"), sign_in("lab")).unwrap();
+    let shell = [("TENIR_RECORD_REPOSITORY", "acme/other")];
+    for typed in [
+        "hold --cluster lab".to_owned(),
+        format!("decide {} keep-limit --cluster lab", hub::DECISION),
+        "retire growth/notes --cluster lab".to_owned(),
+    ] {
+        let said = machine.types_with(&typed, Some(&lab), &shell).await;
+        assert_eq!(said.status, 1, "{typed}: {}", said.err);
+        assert!(
+            said.err
+                .contains("TENIR_RECORD_REPOSITORY names acme/other")
+                && said.err.contains("--record acme/record"),
+            "{typed}: {}",
+            said.err
+        );
+        lab.hub(|hub| assert_eq!(hub.pulls.len(), 0, "{typed}"));
+    }
+    // The way out that it names.
+    let typed = "hold --cluster lab --record acme/record";
+    let said = machine.types_with(typed, Some(&lab), &shell).await;
+    assert_eq!(said.status, 2, "{}", said.err);
+}
+
+/// A context with no name takes none from `--cluster`: its record may hold
+/// another cluster's charter too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_named_once_is_not_the_current_one_from_then_on() {
+    let dir = TempDir::new().unwrap();
+    let mut both = record("lab");
+    let of_prod = |path: &String| path.starts_with("charter/prod");
+    both.extend(record("prod").into_iter().filter(|(path, _)| of_prod(path)));
+    let lab = Cluster::with(dir.path(), "lab", "acme/record", &both).await;
+    let machine = Machine {
+        home: TempDir::new().unwrap(),
+        read: Mutex::default(),
+    };
+    let earlier = json!({
+        "record": "acme/record", "clientId": "Iv1.tenir-lab", "keeper": lab.keeper.uri(),
+    });
+    std::fs::write(machine.path("context.json"), earlier.to_string()).unwrap();
+    std::fs::write(machine.path("login.json"), sign_in("lab")).unwrap();
+    let said = machine.types("hold --cluster prod", Some(&lab)).await;
+    assert_eq!(said.status, 2, "{}", said.err);
+    assert!(said.err.contains("On prod,"), "{}", said.err);
+    assert_eq!(machine.read("context.json"), earlier);
+    // The keeper says whose the context is.
+    let said = machine.types("status", None).await;
+    assert!(said.out.starts_with("lab: Tenir"), "{}", said.out);
+    assert_eq!(machine.read("context.json")["cluster"], "lab");
+}
+
+/// A record set up by hand, with its variables and no context, goes on
+/// beside a cluster that `tenir onboard` made after it: each has the sign-in
+/// through its own app, and a new one for either leaves the other's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_set_up_by_hand_keeps_its_sign_in_beside_an_onboarded_cluster() {
+    let dir = TempDir::new().unwrap();
+    let by_hand = Cluster::new(dir.path(), "lab", "acme/record").await;
+    let prod = Cluster::new(dir.path(), "prod", "acme/prod").await;
+    let machine = Machine {
+        home: TempDir::new().unwrap(),
+        read: Mutex::default(),
+    };
+    // As the onboarding of prod leaves it.
+    onboarded(machine.home.path(), "prod", "acme/prod", &prod);
+    let context = json!({ "cluster": "prod", "record": "acme/prod", "clientId": "Iv1.tenir-prod" });
+    std::fs::write(machine.path("context.json"), context.to_string()).unwrap();
+    let of_prod = sign_in("prod").replace("avery", "bob");
+    std::fs::write(machine.path("login.json"), &of_prod).unwrap();
+    std::fs::create_dir_all(machine.path("sign-ins")).unwrap();
+    let aside = machine.path("sign-ins/Iv1.tenir-lab.json");
+    std::fs::write(&aside, sign_in("lab")).unwrap();
+
+    let shell = [
+        ("TENIR_GITHUB_CLIENT_ID", "Iv1.tenir-lab"),
+        ("TENIR_RECORD_REPOSITORY", "acme/record"),
+    ];
+    let hold = "hold --cluster lab";
+    let said = machine.types_with(hold, Some(&by_hand), &shell).await;
+    assert_eq!(said.status, 2, "{}", said.err);
+    assert!(said.err.contains("as avery."), "{}", said.err);
+
+    // Without one, the command that gets it is named, and prod's is not used.
+    std::fs::remove_file(&aside).unwrap();
+    let said = machine.types_with(hold, Some(&by_hand), &shell).await;
+    assert_eq!(said.status, 1);
+    assert!(
+        said.err.contains(
+            "not signed in through the app that TENIR_GITHUB_CLIENT_ID names: run tenir login"
+        ),
+        "{}",
+        said.err
+    );
+
+    Mock::given(path("/login/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "device_code": "device-1", "user_code": "ABCD-1234",
+            "verification_uri": "https://github.com/login/device", "expires_in": 900, "interval": 0,
+        })))
+        .with_priority(1)
+        .mount(&by_hand.github)
+        .await;
+    Mock::given(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "avery-token", "token_type": "bearer",
+        })))
+        .with_priority(1)
+        .mount(&by_hand.github)
+        .await;
+    let login = format!("login --github {}", by_hand.github.uri());
+    let said = machine.types_with(&login, Some(&by_hand), &shell).await;
+    assert_eq!(said.status, 0, "{}", said.err);
+    assert_eq!(machine.read("login.json")["login"], "bob", "prod's");
+    let said = machine.types_with(hold, Some(&by_hand), &shell).await;
+    assert!(said.err.contains("as avery."), "{}", said.err);
+
+    // And one for prod leaves the other one's.
+    let login = format!("{login} --cluster prod");
+    let said = machine.types_with(&login, Some(&by_hand), &shell).await;
+    assert_eq!(said.status, 0, "{}", said.err);
+    assert_eq!(machine.read("login.json")["clientId"], "Iv1.tenir-prod");
+    let said = machine.types_with(hold, Some(&by_hand), &shell).await;
+    assert!(said.err.contains("as avery."), "{}", said.err);
+
+    // A shell that names the record alone goes with prod's sign-in, and a
+    // record that it cannot read says how to get one of its own.
+    let shell = [("TENIR_RECORD_REPOSITORY", "acme/elsewhere")];
+    let said = machine
+        .types_with("retire growth/notes", Some(&by_hand), &shell)
+        .await;
+    assert_eq!(said.status, 1);
+    assert!(
+        said.err
+            .contains("acme/elsewhere was asked for with your sign-in for prod")
+            && said.err.contains("TENIR_GITHUB_CLIENT_ID"),
+        "{}",
+        said.err
+    );
+}
+
+/// Signed out of a cluster, no command acts on it in the person's name: not
+/// with a sign-in through an app that this machine does not know either.
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_out_of_a_cluster_no_sign_in_is_left_for_it() {
+    let dir = TempDir::new().unwrap();
+    let lab = Cluster::new(dir.path(), "lab", "acme/record").await;
+    let prod = Cluster::new(dir.path(), "prod", "acme/prod").await;
+    let machine = Machine {
+        home: TempDir::new().unwrap(),
+        read: Mutex::default(),
+    };
+    onboarded(machine.home.path(), "lab", "acme/record", &lab);
+    onboarded(machine.home.path(), "prod", "acme/prod", &prod);
+    let context = json!({ "cluster": "lab", "record": "acme/record", "clientId": "Iv1.tenir-lab" });
+    std::fs::write(machine.path("context.json"), context.to_string()).unwrap();
+    std::fs::write(machine.path("login.json"), sign_in("another")).unwrap();
+    std::fs::create_dir_all(machine.path("sign-ins")).unwrap();
+    for cluster in ["lab", "prod"] {
+        std::fs::write(
+            machine.path(&format!("sign-ins/Iv1.tenir-{cluster}.json")),
+            sign_in(cluster),
+        )
+        .unwrap();
+    }
+    // Another cluster's leaves the current one's.
+    let said = machine.types("logout --cluster prod", None).await;
+    assert_eq!(said.out, "Signed out of prod.\n");
+    assert!(machine.path("login.json").exists());
+
+    let said = machine.types("logout --cluster lab", None).await;
+    assert_eq!(said.out, "Signed out of lab.\n");
+    let said = machine.types("hold --cluster lab", Some(&lab)).await;
+    assert_eq!(said.status, 1, "{}", said.err);
+    assert!(
+        said.err.contains("you are not signed in for lab"),
+        "{}",
+        said.err
+    );
+    lab.hub(|hub| assert_eq!(hub.pulls.len(), 0));
+
+    // Nor does one through another app pass for the cluster's.
+    let typed = "login --cluster lab --client-id Iv1.other";
+    let said = machine.types(typed, None).await;
+    assert_eq!((said.status, said.out.as_str()), (1, ""));
+    assert!(
+        said.err.contains("lab's app is Iv1.tenir-lab"),
+        "{}",
+        said.err
+    );
 }
 
 /// Automation that says all of it on the command line needs no home.

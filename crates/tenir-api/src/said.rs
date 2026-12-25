@@ -304,7 +304,8 @@ pub struct WaitsAlready {
 /// request: that it does, where, and what to do when they want something
 /// else now. `change` is what they ask for, `login` who they are.
 pub fn waits_already(change: &NewChange, open: &AlreadyOpen, login: &str) -> WaitsAlready {
-    // The same is asked for, unless the two are read and differ.
+    // The same is asked for, unless the two are read and differ, or a
+    // declaration there cannot be read.
     let mut same = true;
     let words = waiting_words(change, open, login, &mut same);
     WaitsAlready {
@@ -367,6 +368,13 @@ fn waiting_words(change: &NewChange, open: &AlreadyOpen, login: &str, same: &mut
                     *same = false;
                     format!(
                         "{team}/{name} is already declared in #{number}{by}, and its file there does not say all that you ask for now{at}\nTo declare it so, change its file in #{number}, or close it and declare again."
+                    )
+                }
+                // Another image may wait there.
+                (None, _) => {
+                    *same = false;
+                    format!(
+                        "{team}/{name} is already declared in #{number}{by}, and its file there could not be read, so it may say something else than you ask for now{at}\nRead its file in #{number}, or run the same command again."
                     )
                 }
                 _ => format!(
@@ -604,6 +612,27 @@ mod tests {
             .words,
             "growth/notes is already declared in #42, with the image ghcr.io/acme/notes:1.0, not ghcr.io/acme/notes:2.0: https://github.com/acme/record/pull/42\nTo declare ghcr.io/acme/notes:2.0 instead, change the image in #42, or close it and declare again."
         );
+        // Its file could not be read, or is no declaration any more: nobody
+        // can say that it is the same.
+        for files in [
+            Files::new(),
+            [(
+                "workloads/growth/notes/workload.yaml".to_owned(),
+                Some(b"image: [".to_vec()),
+            )]
+            .into(),
+        ] {
+            let unread = AlreadyOpen {
+                files,
+                ..open(&first, "alice")
+            };
+            let said = waits_already(&first, &unread, "alice");
+            assert!(!said.same, "{}", said.words);
+            assert_eq!(
+                said.words,
+                "growth/notes is already declared in #42, and its file there could not be read, so it may say something else than you ask for now: https://github.com/acme/record/pull/42\nRead its file in #42, or run the same command again."
+            );
+        }
         let retires = NewChange {
             branch: "retire/growth/notes/alice".into(),
             title: "Retire growth/notes".into(),

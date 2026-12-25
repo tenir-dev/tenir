@@ -125,6 +125,7 @@ const FAILS: &[(&str, &str)] = &[
         "install --cluster lab --record acme/record --charter nowhere",
     ),
     ("render", "render --cluster lab --dir nowhere"),
+    ("preflight", "preflight --database-volume-size lots"),
     ("follows", "follows --dir nowhere --at-least 0.9.0 main"),
     ("starts", "starts --dir nowhere main"),
     (

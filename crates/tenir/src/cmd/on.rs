@@ -136,17 +136,25 @@ struct Place {
     from: Option<&'static str>,
 }
 
+/// The record was read, and its charters are other clusters' than the one
+/// meant.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct OtherClusters(String);
+
 /// The charter meant in `record`, alone in it; else why there is none.
 fn only(record: &mut Snapshot, meant: Option<&str>, whose: &str) -> anyhow::Result<String> {
     let there: Vec<String> = record.charters.keys().map(ToString::to_string).collect();
     let cluster = match (meant, there.as_slice()) {
         (Some(meant), there) if there.iter().any(|c| c == meant) => meant.to_owned(),
-        (Some(meant), [one]) => bail!("{whose} holds {one}'s charter, not {meant}'s"),
+        (Some(meant), [one]) => bail!(OtherClusters(format!(
+            "{whose} holds {one}'s charter, not {meant}'s"
+        ))),
         (Some(meant), []) => bail!("{whose} holds no charter, so none for {meant}"),
-        (Some(meant), several) => bail!(
+        (Some(meant), several) => bail!(OtherClusters(format!(
             "{whose} holds the charters of {}, and none for {meant}",
             several.join(" and ")
-        ),
+        ))),
         (None, [one]) => one.clone(),
         (None, []) => bail!("{whose} holds no charter, and an action needs one"),
         (None, several) => bail!(
@@ -199,9 +207,19 @@ impl On {
                         runtime,
                     });
                 }
-                // The variable's record is not the cluster's: the one this
-                // machine knows for the cluster is.
-                Err(_) if places.peek().is_some() => {}
+                // The variable's record was read, and is another cluster's:
+                // the one this machine knows for the cluster is meant. One
+                // that was not read may be the cluster's all the same.
+                Err(e) if places.peek().is_some() => {
+                    if !e.is::<OtherClusters>() {
+                        let next = places.next().map(|p| p.record).unwrap_or_default();
+                        return Err(e.context(format!(
+                            "nothing was done: {RECORD} names {}, and whether that is {}'s record is not known (--record {next} goes to the other one this machine knows)",
+                            place.record,
+                            cluster.unwrap_or("the cluster")
+                        )));
+                    }
+                }
                 Err(e) => {
                     let unknown = cluster.filter(|c| clusters.find(c).is_none());
                     return Err(match unknown {
@@ -278,7 +296,7 @@ impl On {
                     .filter(|k| k.context.record.as_deref() == Some(place.record.as_str()))
                     .or_else(|| clusters.of_record(&place.record))
             })
-            .map_or(Whose::Current, Whose::of);
+            .map_or(Whose::Unknown, Whose::of);
         let (login, token) = runtime.block_on(super::person::github(
             &self.api,
             self.login.as_deref(),
@@ -286,12 +304,24 @@ impl On {
             &whose,
         ))?;
         let host = GitHub::new(&self.api, &place.record, &token)?;
-        let mut record = runtime.block_on(host.record())?;
+        let mut record = runtime.block_on(host.record()).map_err(|e| {
+            let hint = match self.token {
+                None => whose.may_be_another_s(&place.record),
+                Some(_) => None,
+            };
+            let e = anyhow::Error::from(e);
+            match hint {
+                Some(hint) => e.context(hint),
+                None => e,
+            }
+        })?;
         // Without a flag, the current cluster is the one meant.
         let meant = cluster.or(place.known.as_ref().and_then(|k| k.cluster.as_deref()));
         let words = format!("the record {}", place.record);
         let found = only(&mut record, meant, &words)?;
-        if place.known.as_ref().is_some_and(|k| k.cluster.is_none()) {
+        // The record's one charter names the current cluster. A name that was
+        // given need not be its: its record may hold several.
+        if cluster.is_none() && place.known.as_ref().is_some_and(|k| k.cluster.is_none()) {
             known::learned(&found);
         }
         let from = place

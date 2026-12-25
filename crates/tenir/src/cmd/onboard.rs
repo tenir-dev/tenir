@@ -630,29 +630,37 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
 
 /// Which of several onboardings a run without `--cluster` goes on with: the
 /// only one that has steps left, else the cluster that a command goes to
-/// when it names none.
+/// when it names none. One that Tenir was taken off comes last: a run puts
+/// Tenir back there.
 fn goes_on(store: &Store, many: &[String]) -> anyhow::Result<String> {
-    let mut left = many.iter().filter(|cluster| {
-        // One that cannot be read says so once it is named.
+    // One that cannot be read says so once it is named.
+    let is = |cluster: &str, so: fn(&State) -> bool| {
         store
             .load(cluster)
             .ok()
             .flatten()
-            .is_some_and(|state| state.taken_off.is_none() && !state.is_done(StepId::Kept))
-    });
+            .is_some_and(|state| so(&state))
+    };
+    let mut left = many
+        .iter()
+        .filter(|cluster| is(cluster, |s| !s.is_taken_off() && !s.is_done(StepId::Kept)));
     if let (Some(one), None) = (left.next(), left.next()) {
         return Ok(one.clone());
     }
     let clusters = super::known::Clusters::read()?;
     let current = clusters.current().and_then(|c| c.cluster.clone());
-    Ok(current
+    let default = Some(plan::DEFAULT_CLUSTER.to_owned());
+    let likely: Vec<String> = [current, default]
+        .into_iter()
+        .flatten()
         .filter(|c| many.contains(c))
-        .or_else(|| {
-            many.iter()
-                .find(|c| *c == plan::DEFAULT_CLUSTER)
-                .or(many.first())
-                .cloned()
-        })
+        .chain(many.iter().cloned())
+        .collect();
+    Ok(likely
+        .iter()
+        .find(|c| !is(c, State::is_taken_off))
+        .or(likely.first())
+        .cloned()
         .unwrap_or_else(|| plan::DEFAULT_CLUSTER.to_owned()))
 }
 
@@ -1165,6 +1173,13 @@ struct Ran {
 /// run in this release or fails.
 async fn go(options: &Options) -> anyhow::Result<ExitCode> {
     let resolved = resolve(options)?;
+    if !resolved.others.is_empty() && resolved.state.as_ref().is_some_and(State::is_taken_off) {
+        // Where Tenir goes back is named, never picked.
+        bail!(
+            "nothing was changed: Tenir was taken off {0}, and a run puts it back. Name the cluster that you mean: tenir onboard --cluster {0}",
+            resolved.cluster
+        );
+    }
     let (findings, observed) = probe(&resolved, &options.api).await;
     let chosen = chosen(&resolved, &observed);
     let plan = plan::build(&findings, &chosen, resolved.state.as_ref());

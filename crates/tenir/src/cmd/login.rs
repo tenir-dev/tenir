@@ -183,27 +183,27 @@ fn keep(sign_in: &SignIn, beside: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Keeps a sign-in: the current cluster's in `login.json`, another known
-/// cluster's beside it.
-pub fn save(sign_in: &SignIn) -> anyhow::Result<()> {
+/// Keeps a sign-in: the current cluster's in `login.json`, and beside it
+/// another known cluster's, or with `for_another` one for another record.
+fn save(sign_in: &SignIn, for_another: bool) -> anyhow::Result<()> {
     let _held = held()?;
     let clusters = Clusters::read()?;
     let id = sign_in.client_id.as_str();
     let current = clusters
         .current()
         .and_then(|c| c.context.client_id.as_deref());
-    let beside = current.is_some_and(|c| c != id) && clusters.knows_app(id);
+    let beside = current.is_some_and(|c| c != id) && (for_another || clusters.knows_app(id));
     keep(sign_in, beside)
 }
 
-/// Keeps a sign-in that was renewed where the one before it is by now.
+/// Keeps a sign-in that was renewed where the one before it is by now, and
+/// nowhere once the person has signed out.
 fn save_renewed(sign_in: &SignIn) -> anyhow::Result<()> {
-    let held = held()?;
-    if aside(&sign_in.client_id)?.exists() {
-        return keep(sign_in, true);
+    let _held = held()?;
+    if made_with(&sign_in.client_id)?.is_none() {
+        return Ok(());
     }
-    drop(held);
-    save(sign_in)
+    keep(sign_in, aside(&sign_in.client_id)?.exists())
 }
 
 /// Keeps the sign-in that an onboarding's app just made. While another
@@ -451,6 +451,9 @@ fn aside_files() -> anyhow::Result<Vec<PathBuf>> {
 pub enum Whose {
     /// The one a command has when it names no cluster.
     Current,
+    /// The one for a record that is no cluster's this machine knows, such as
+    /// one that was set up by hand.
+    Unknown,
     /// The one made with this app, for the cluster named.
     App { client_id: String, cluster: String },
 }
@@ -476,6 +479,17 @@ impl Whose {
     /// The sign-in, as it is kept.
     pub fn load(&self) -> anyhow::Result<Option<SignIn>> {
         let client_id = match self {
+            Self::Unknown => {
+                // The shell that names such a record names its app too.
+                let Some(client_id) = super::known::variable(CLIENT_ID) else {
+                    return Self::Current.load();
+                };
+                if let Some(own) = made_with(&client_id)? {
+                    return Ok(Some(own));
+                }
+                let clusters = Clusters::read()?;
+                return Ok(load()?.filter(|s| !clusters.knows_app(&s.client_id)));
+            }
             Self::App { client_id, cluster } => {
                 if let Some(own) = made_with(client_id)? {
                     return Ok(Some(own));
@@ -512,9 +526,27 @@ impl Whose {
     /// The command that signs the person in for it.
     pub fn sign_in_with(&self) -> String {
         match self {
-            Self::Current => "tenir login".to_owned(),
+            Self::Current | Self::Unknown => "tenir login".to_owned(),
             Self::App { cluster, .. } => format!("tenir login --cluster {cluster}"),
         }
+    }
+
+    /// For a `repository` that could not be read, that its app may be
+    /// another than the one that the sign-in used was made with: a known
+    /// cluster's, since the shell names none.
+    pub fn may_be_another_s(&self, repository: &str) -> Option<String> {
+        if *self != Self::Unknown || super::known::variable(CLIENT_ID).is_some() {
+            return None;
+        }
+        let used = self.load().ok().flatten()?;
+        let clusters = Clusters::read().ok()?;
+        let of = clusters
+            .all()
+            .find(|k| k.context.client_id.as_ref() == Some(&used.client_id))?;
+        Some(format!(
+            "{repository} was asked for with your sign-in for {}; when it has a tenir app of its own, set {CLIENT_ID} to that app's Client ID and run tenir login, which leaves the other sign-in as it is",
+            of.words()
+        ))
     }
 }
 
@@ -579,7 +611,10 @@ pub async fn identity(whose: &Whose) -> anyhow::Result<SignIn> {
     let _one_at_a_time = RENEWING.lock().await;
     let Some(sign_in) = whose.load()? else {
         match whose {
-            Whose::Current => bail!("you are not signed in: run tenir login"),
+            Whose::Unknown if super::known::variable(CLIENT_ID).is_some() => bail!(
+                "you are not signed in through the app that {CLIENT_ID} names: run tenir login"
+            ),
+            Whose::Current | Whose::Unknown => bail!("you are not signed in: run tenir login"),
             Whose::App { cluster, .. } => {
                 bail!(
                     "you are not signed in for {cluster}: run {}",
@@ -625,14 +660,31 @@ pub fn run(args: &Login) -> anyhow::Result<ExitCode> {
         None => clusters.current(),
     };
     let its = of.and_then(|k| k.context.client_id.clone());
+    let mut for_another = false;
     let client_id = match (&args.cluster, args.client_id.clone()) {
-        (_, Some(given)) => given,
+        (Some(cluster), Some(given)) => match its {
+            // Its commands would go on with the sign-in of the app they know.
+            Some(its) if its != given => bail!(
+                "{cluster}'s app is {its}, as this machine knows it, and its commands would not use a sign-in through {given}: leave out --client-id to sign in for {cluster}, or --cluster to sign in through {given}"
+            ),
+            _ => given,
+        },
+        (None, Some(given)) => given,
         (Some(cluster), None) => its.with_context(|| {
             format!("this machine does not know the app that signs people in on {cluster}: --client-id names its Client ID")
         })?,
-        (None, None) => super::known::variable(CLIENT_ID)
-            .or(its)
-            .context("--client-id or TENIR_GITHUB_CLIENT_ID names the tenir app's Client ID")?,
+        (None, None) => match super::known::variable(CLIENT_ID) {
+            Some(named) => {
+                // With the record that the shell names beside it.
+                for_another = super::known::variable(super::on::RECORD).is_some_and(|record| {
+                    !of.and_then(|k| k.context.record.as_deref())
+                        .is_some_and(|its| its.eq_ignore_ascii_case(record.trim()))
+                });
+                named
+            }
+            None => its
+                .context("--client-id or TENIR_GITHUB_CLIENT_ID names the tenir app's Client ID")?,
+        },
     };
     let sign_in = runtime.block_on(device_flow(
         &args.github,
@@ -642,7 +694,7 @@ pub fn run(args: &Login) -> anyhow::Result<ExitCode> {
             println!("Open {page} and enter {code}.");
         },
     ))?;
-    save(&sign_in)?;
+    save(&sign_in, for_another)?;
     let on: Vec<&str> = clusters
         .all()
         .filter(|k| k.context.client_id.as_deref() == Some(client_id.as_str()))
@@ -664,6 +716,8 @@ pub struct Logout {
 }
 
 pub fn logout(args: &Logout) -> anyhow::Result<ExitCode> {
+    // A renewal under way would keep the sign-in again.
+    let _held = held()?;
     // Clusters of one record share its app, and so a sign-in.
     let mut of = Vec::new();
     let files = match &args.cluster {
@@ -680,14 +734,21 @@ pub fn logout(args: &Logout) -> anyhow::Result<ExitCode> {
                 .filter(|k| client_id.is_some() && k.context.client_id == client_id)
                 .filter_map(|k| k.cluster.clone())
                 .collect();
-            let own = client_id.unwrap_or_default();
-            let mut files = vec![aside(&own)?];
-            files.extend(
-                load()?
-                    .filter(|s| s.client_id == own)
-                    .map(|_| path())
-                    .transpose()?,
-            );
+            // The current cluster's commands go on with one through an app
+            // that this machine does not know: see `Whose::load`.
+            let is_current = clusters
+                .current()
+                .is_some_and(|c| c.context.client_id == client_id);
+            let mut files = Vec::new();
+            if let Some(there) = load()?
+                && (client_id.as_ref() == Some(&there.client_id)
+                    || (is_current && !clusters.knows_app(&there.client_id)))
+            {
+                files.push(path()?);
+            }
+            if let Some(own) = &client_id {
+                files.push(aside(own)?);
+            }
             files
         }
     };
