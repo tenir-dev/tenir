@@ -154,6 +154,53 @@ async fn collects_the_recorded_cluster() {
     insta::assert_json_snapshot!("ax_e2e_collection", collection);
 }
 
+/// The nodes' labels and GPUs, what their system pods request and the
+/// DaemonSets that run, with the nodes and the pods read once.
+#[tokio::test]
+async fn what_a_model_asks_of_the_nodes_is_kept_when_it_is_asked_for() {
+    // The recording leaves out what only this reads.
+    let mut responses = recorded();
+    let node = &mut responses["/api/v1/nodes"]["items"][0];
+    node["metadata"]["labels"]["pool"] = json!("gpu");
+    node["status"]["allocatable"]["nvidia.com/gpu"] = json!("2");
+    let pods = responses
+        .iter_mut()
+        .find_map(|(key, body)| key.starts_with("/api/v1/pods").then_some(body))
+        .expect("pods");
+    for pod in pods["items"].as_array_mut().expect("items") {
+        pod["spec"]["nodeName"] = json!("ax-e2e-control-plane");
+        if pod["metadata"]["name"] == "kindnet-zlvcb" {
+            pod["metadata"]["ownerReferences"] = json!([{
+                "apiVersion": "apps/v1", "kind": "DaemonSet", "name": "kindnet", "uid": "u",
+            }]);
+        }
+    }
+    let server = server_with(&[], responses).await;
+    let (reader, _dir) = reader(&server).await;
+    let ask = Ask {
+        for_models: true,
+        ..Ask::default()
+    };
+    let collection = Collector::new(&reader).collect(&ask).await;
+
+    let nodes = collection.nodes.value().expect("nodes");
+    let read = nodes[0].for_models.as_ref().expect("read for models");
+    assert_eq!((read.gpus, read.labels["pool"].as_str()), (2, "gpu"));
+    let every = collection.pod_requests.value().expect("the pods");
+    let system = read.system.expect("the pods");
+    assert!(system.cpu_millis > 0, "{system:?}");
+    assert!(system.cpu_millis < every.cpu_millis, "{system:?}");
+    let sets = collection.daemon_sets.expect("the DaemonSets");
+    assert_eq!(sets.len(), 1, "{sets:?}");
+    assert_eq!(sets[0].name, "kindnet");
+
+    let asked = server.received_requests().await.expect("requests");
+    for list in ["/api/v1/nodes", "/api/v1/pods"] {
+        let times = asked.iter().filter(|r| r.url.path() == list).count();
+        assert_eq!(times, 1, "{list}");
+    }
+}
+
 #[tokio::test]
 async fn reads_pod_security_labels() {
     let mut responses = recorded();
