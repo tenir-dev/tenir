@@ -1,0 +1,9 @@
+# claims/triage names growth/answers, and growth/answers lists it, but the charter lets claims call none of growth's models: both go to ops.
+base: models-accepted
+modelsServed: true
+author: carol
+approvals: []
+passes: false
+expect:
+  - { change: workload claims/triage declared, outcome: needs, from: [ops], why: "reaches models that the charter does not let it call: growth/answers" }
+  - { change: "workload growth/answers changed: serve", outcome: needs, from: [ops], why: "callers beyond what the charter lets call growth's models: claims/triage" }

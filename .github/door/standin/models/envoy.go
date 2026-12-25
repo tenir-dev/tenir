@@ -200,6 +200,7 @@ type envoy struct {
 	log      *lockedBuffer // what Envoy says of itself
 	requests *lockedBuffer // a line for each request
 	names    []string
+	more     []string // directories the pod mounts beside those of every door
 }
 
 type lockedBuffer struct {
@@ -286,12 +287,25 @@ func (w *world) start(name string, f *files) (*envoy, error) {
 	} else {
 		config["bootstrap.yaml"], _ = json.Marshal(f.bootstrap)
 	}
+	// What only the door that tasks and agents call has.
+	var workloads error
+	if text, ok := w.door.config["workloads.yaml"]; ok {
+		config["workloads.yaml"] = []byte(text)
+		for _, dir := range []string{"run/door/workloads", "run/door/servicedns-ca"} {
+			workloads = errors.Join(workloads, os.MkdirAll(filepath.Join(e.dir, dir), 0o755))
+			e.more = append(e.more, dir)
+		}
+		workloads = errors.Join(workloads,
+			place(filepath.Join(e.dir, "run/door/workloads"), 1, map[string][]byte{"credential-bundle.pem": w.pki.workloads}),
+			place(filepath.Join(e.dir, "run/door/servicedns-ca"), 1, map[string][]byte{"trust-bundle.pem": w.pki.servicesCert}))
+	}
 	if w.native != "" {
 		for name, text := range config {
 			config[name] = w.localPaths(e.dir, text)
 		}
 	}
 	if err := errors.Join(
+		workloads,
 		place(filepath.Join(e.dir, "etc/door"), 1, config),
 		place(filepath.Join(e.dir, "run/door/serving"), 1, map[string][]byte{"tls.crt": w.pki.servingCert, "tls.key": w.pki.servingKey}),
 		e.placeRoutes(f),
@@ -336,12 +350,15 @@ func (e *envoy) command(what string, args []string) *exec.Cmd {
 		return cmd
 	}
 	mount := func(at string) string { return filepath.Join(e.dir, at) + ":/" + at }
-	return exec.Command("docker", append([]string{
+	var more []string
+	for _, dir := range e.more {
+		more = append(more, "-v", mount(dir))
+	}
+	return exec.Command("docker", append(append([]string{
 		"run", "--rm", "--name", "models-door-" + what, "--network", "host", "--user", "65532", "--memory", "1g",
 		"-v", e.w.resolvConf + ":/etc/resolv.conf:ro",
 		"-v", mount("etc/door"), "-v", mount("etc/door-routes"), "-v", mount("run/door/serving"), "-v", mount("run/door/admin"),
-		"--entrypoint", e.w.door.command[0], e.w.door.image,
-	}, args...)...)
+	}, append(more, "--entrypoint", e.w.door.command[0], e.w.door.image)...), args...)...)
 }
 
 func (e *envoy) stop() {

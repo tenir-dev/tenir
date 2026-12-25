@@ -10,7 +10,8 @@
 //
 // Each case says what must hold. The cases named `without …` take one setting
 // out of the files and say what then goes wrong, so that a case that would
-// pass without the setting it is there for fails here.
+// pass without the setting it is there for fails here. The cases of
+// workloads.go run on the files of a platform where a task names a model.
 //
 // With --envoy <path> it runs that Envoy instead of the image, outside a
 // container, on this machine's own address: the names of the cluster, the
@@ -61,10 +62,12 @@ func check(ok bool, what string, args ...any) {
 
 type call struct {
 	path, token string
-	headers     map[string]string
-	client      *http.Client
-	method      string
-	within      time.Duration
+	// The name of the door that is called: the first one, if none is given.
+	host    string
+	headers map[string]string
+	client  *http.Client
+	method  string
+	within  time.Duration
 	// How many bytes the prompt has besides its own words.
 	long int
 }
@@ -109,7 +112,10 @@ func (w *world) send(c call) answer {
 	if c.method == http.MethodPost {
 		body = strings.NewReader(`{"messages":[{"role":"user","content":"` + promptCanary + strings.Repeat("a", c.long) + `"}]}`)
 	}
-	req, err := http.NewRequestWithContext(ctx, c.method, "https://"+doorHost+c.path, body)
+	if c.host == "" {
+		c.host = doorHost
+	}
+	req, err := http.NewRequestWithContext(ctx, c.method, "https://"+c.host+c.path, body)
 	if err != nil {
 		return answer{err: err}
 	}
@@ -303,7 +309,7 @@ func run(root, native, out, only string) error {
 		v.holds(v.name)
 		e.stop()
 	}
-	return nil
+	return w.calledByWorkloads(root, matches)
 }
 
 func (w *world) asRendered(e *envoy, f *files) {

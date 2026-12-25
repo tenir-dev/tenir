@@ -449,6 +449,11 @@ fn trial_faults(
             "places a trial of {w} that reaches a model: a trial runs without the team's credential, which comes with the accepted agent"
         ));
     }
+    if !entry.reach.models.is_empty() {
+        faults.push(format!(
+            "places a trial of {w} that reaches models of the platform: a trial calls none"
+        ));
+    }
     if !entry.reach.repositories.is_empty() || !entry.reach.agents.is_empty() {
         faults.push(format!(
             "places a trial of {w} that reaches repositories or other agents: a trial reaches neither"

@@ -54,7 +54,7 @@ use tenir_cluster::gitops::GitOpsEngine;
 use tenir_githost::{GitHost, Revision};
 use tenir_packs::needs::MODEL_DOOR;
 use tenir_packs::render::model::{checkpoints_claim, runs_on};
-use tenir_packs::render::model_door::{HOST, models_namespace, routes_version};
+use tenir_packs::render::model_door::{self, models_namespace, routes_version};
 use tenir_packs::render::model_proof::load::{Unsendable, run_by, unprovable};
 use tenir_packs::render::model_proof::{self, Plan, TOGETHER, TRIES, called};
 use tenir_record::changelog::{ChangelogEntry, CheckRecord, CheckResult};
@@ -132,9 +132,15 @@ impl Does {
     }
 }
 
-/// Where the callers of `model` find it.
+/// Where the callers of `model` find it, in marks, with whose each address is
+/// where they have two.
 fn address(model: &PlacedModel) -> String {
-    format!("https://{HOST}/{}/{}/v1", model.team, model.name)
+    let workload = model.workload();
+    let pods = model_door::address(&workload);
+    match model_door::workloads_address(&model.callers, &workload) {
+        Some(theirs) => format!("`{pods}` from a pod and at `{theirs}` from a task or an agent"),
+        None => format!("`{pods}`"),
+    }
 }
 
 /// What a team reads while a pod of the door does not have the routes yet, as
@@ -145,7 +151,7 @@ const A_MOMENT: &str = "That takes a moment, and nobody has to do anything";
 /// What is true of a model that was just opened to its callers.
 fn opened(cluster: &Name, model: &PlacedModel) -> String {
     format!(
-        "it keeps what it promises, and its callers come in on {cluster}, at `{}`, {DOOR_KNOWS}",
+        "it keeps what it promises, and its callers come in on {cluster}, at {}, {DOOR_KNOWS}",
         address(model)
     )
 }
@@ -158,7 +164,7 @@ pub(super) fn just_opened(cluster: &Name, model: &PlacedModel) -> String {
 /// Where the callers of a model that is open come in: the start of all that the
 /// status says of one.
 fn open_at(cluster: &Name, model: &PlacedModel) -> String {
-    format!("serves its callers on {cluster} at `{}`", address(model))
+    format!("serves its callers on {cluster} at {}", address(model))
 }
 
 /// What the status says of a model whose callers the door lets in, by the record
@@ -814,8 +820,9 @@ where
                     (version.phase, version.weight) = (ModelPhase::Serving, 100);
                 }
                 let body = format!(
-                    "{}. This lets its callers in, at `https://{HOST}/{workload}/v1`. The entry of the proof in the changelog has what was measured, class by class.",
-                    entry.1.reason
+                    "{}. This lets its callers in, at {}. The entry of the proof in the changelog has what was measured, class by class.",
+                    entry.1.reason,
+                    address(model)
                 );
                 let next = Next::Now(Box::new(next));
                 let lead = self.lead(&proving, Does::Opens, body, next, Some(entry));

@@ -12,15 +12,15 @@ use std::fmt::Write as _;
 
 use tenir_githost::drafted::{MODEL, UNTYPED};
 use tenir_packs::needs::{MODEL_DOOR, PROMETHEUS};
-use tenir_packs::render::model_door::AUDIENCE as DOOR;
+use tenir_packs::render::model_door;
 use tenir_packs::render::model_proof::load::Unsendable;
-use tenir_record::Name;
 use tenir_record::agent::Caller;
 use tenir_record::charter::{Authority, AuthorityClass, Charter};
 use tenir_record::platform::Platform;
 use tenir_record::traffic::{Promise, Traffic};
 use tenir_record::values::WorkloadRef;
 use tenir_record::workload::{ModelWorkload, PassRule};
+use tenir_record::{Name, Snapshot};
 
 use super::blanks::Blank;
 use super::complete::{Completed, Ends, GPUS, Kept};
@@ -662,6 +662,8 @@ pub struct Card<'a> {
     pub charter: &'a Charter,
     pub platform: Option<&'a Platform>,
     pub scenarios: usize,
+    /// What the files of its callers still have to say ([`to_be_named`]).
+    pub to_be_named: Vec<String>,
     /// The rows of [`tenir_api::card::model_needs`].
     pub needs: &'a [(&'static str, Vec<String>)],
 }
@@ -698,6 +700,28 @@ fn caller(caller: &Caller) -> String {
         Caller::Workload(w) => w.to_string(),
         Caller::Pod { namespace, account } => format!("pods of {namespace}/{account}"),
     }
+}
+
+/// Whose file needs which line before each task and agent among `callers` can
+/// call `model`: the caller names the model as the model names the caller, and
+/// the gate takes the caller's line once the model's is in the record.
+pub fn to_be_named(record: &Snapshot, model: &WorkloadRef, callers: &[Caller]) -> Vec<String> {
+    let names = |w: &WorkloadRef| {
+        let file = record.workloads.get(w);
+        file.is_some_and(|dir| dir.workload.reach.models.contains(model))
+    };
+    let missing = callers.iter().filter_map(|caller| match caller {
+        Caller::Workload(w) if !names(w) => Some(w),
+        _ => None,
+    });
+    missing
+        .map(|w| {
+            format!(
+                "{w} calls it once workloads/{w}/workload.yaml has {model} under reach.models, which team {} adds",
+                w.team
+            )
+        })
+        .collect()
 }
 
 impl Card<'_> {
@@ -916,17 +940,19 @@ impl Card<'_> {
         )];
         let mut callers: Vec<String> = model.callers.iter().map(caller).collect();
         callers.push("nobody else".to_owned());
-        rows.push(("Called by", vec![callers.join(" · ")]));
-        rows.push((
-            "Called at",
-            vec![
-                format!("{DOOR}/{}/v1", self.workload),
-                format!(
-                    "with the model name {served} and the header Tenir-Class: {}",
-                    listed(&classes, "or")
-                ),
-            ],
+        let mut called_by = vec![callers.join(" · ")];
+        called_by.extend(self.to_be_named.iter().cloned());
+        rows.push(("Called by", called_by));
+        let mut called_at = vec![model_door::address(self.workload)];
+        if let Some(theirs) = model_door::workloads_address(&model.callers, self.workload) {
+            called_at[0].push_str(" from a pod");
+            called_at.push(format!("{theirs} from a task or an agent"));
+        }
+        called_at.push(format!(
+            "with the model name {served} and the header Tenir-Class: {}",
+            listed(&classes, "or")
         ));
+        rows.push(("Called at", called_at));
         rows.push((
             "Keeps true",
             model
@@ -1080,5 +1106,29 @@ fn promised(promise: &Promise) -> String {
         Promise::Sheddable => {
             "answered when there is room, refused first when there is not".to_owned()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The caller whose file names the model already needs nothing more.
+    #[test]
+    fn a_card_says_whose_file_still_has_to_name_the_model() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees/models-called");
+        let (record, errors) = Snapshot::from_dir(&dir).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        let answers = WorkloadRef::parse("growth/answers").unwrap();
+        let file = &record.workloads[&answers].workload;
+        let callers = &file.model.as_ref().unwrap().callers;
+        assert_eq!(callers.len(), 3);
+        assert_eq!(
+            to_be_named(&record, &answers, callers),
+            [
+                "support/triage calls it once workloads/support/triage/workload.yaml has growth/answers under reach.models, which team support adds"
+            ]
+        );
     }
 }

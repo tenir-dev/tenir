@@ -853,6 +853,14 @@ pub fn agent_file_from(workload: &Workload, trialled: bool) -> String {
     )
 }
 
+/// The models of the platform that `w` may call, each with the address that a
+/// task and an agent call it by.
+fn models_reached(w: &Workload) -> impl Iterator<Item = String> {
+    let address = tenir_packs::render::model_door::address_for_workloads;
+    let models = w.reach.models.iter();
+    models.map(move |m| format!("the model {m} at {}", address(m)))
+}
+
 fn caller_words(caller: &tenir_record::agent::Caller) -> String {
     match caller {
         tenir_record::agent::Caller::Workload(w) => w.to_string(),
@@ -985,6 +993,7 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
     }
     reach.extend(w.reach.hosts.iter().map(|h| h.as_str().to_owned()));
     reach.extend(w.reach.agents.iter().map(|a| format!("the agent {a}")));
+    reach.extend(models_reached(w));
     reach.push("nothing else".to_owned());
     let _ = writeln!(out, "May reach:       {}", reach.join(" · "));
     if let Some(a) = &w.allocation {
@@ -1178,6 +1187,8 @@ pub fn card(card: &Card<'_>) -> String {
     }
     reach.extend(w.reach.hosts.iter().map(|h| h.as_str().to_owned()));
     reach.extend(w.reach.repositories.iter().map(|r| r.as_str().to_owned()));
+    reach.extend(w.reach.agents.iter().map(|a| format!("the agent {a}")));
+    reach.extend(models_reached(w));
     reach.push("nothing else".to_owned());
     let _ = writeln!(out, "May reach:       {}", reach.join(" · "));
     if let Some(a) = &w.allocation {

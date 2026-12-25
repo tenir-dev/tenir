@@ -37,7 +37,7 @@ use tenir_record::{Name, RecordError, RecordPath, Snapshot};
 use super::blanks::blanks;
 use super::card::{
     Cannot, Card, Longest, Unsaid, WAITS, asks, asks_for_it, is_question, is_refusal, reads_now,
-    without_what_it_rests_on,
+    to_be_named, without_what_it_rests_on,
 };
 use super::complete::complete;
 use super::reading::{Read, Reading};
@@ -832,6 +832,7 @@ where
             charter,
             platform: main.platforms.get(&self.cluster),
             scenarios: dir.scenarios.len(),
+            to_be_named: to_be_named(main, workload, &model.callers),
             needs: &model_needs(&needs),
         };
         card.comment(&drafted)

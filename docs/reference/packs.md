@@ -27,7 +27,7 @@ Packs ship inside the Tenir release: the `tenir` binary carries them, and one re
 | `argo-cd` | release `v3.6.1` | Argo CD, for a cluster that has no GitOps engine. Upstream's manifest as it is, with its images pinned. |
 | `cert-manager` | release `v1.21.4` | [cert-manager](https://github.com/cert-manager/cert-manager), for a cluster that has none: the certificate of KServe's webhook comes from it. Upstream's manifest as it is, with its images pinned. |
 | `kserve` | release `v0.21.0` | [KServe](https://github.com/kserve/kserve)'s controller for language models (`LLMInferenceService`), its kinds, and the one preset that a model without a router needs. The files are what upstream's published charts render, with its images pinned. |
-| `model-door` | release `v1.38.9` | The one address of every model, `https://door.tenir-models.svc`: [Envoy](https://github.com/envoyproxy/envoy) as its project releases it, two pods in `tenir-models`, on two nodes where two can take them, each with the key relay of the agents' door beside it. Its certificate comes from cert-manager. [What it does with a request](#the-door-in-front-of-models) is below. |
+| `model-door` | release `v1.38.9` | The door of every model, `https://door.tenir-models.svc` for pods and `https://workloads.tenir-models.svc` for tasks and agents: [Envoy](https://github.com/envoyproxy/envoy) as its project releases it, two pods in `tenir-models`, on two nodes where two can take them, each with the key relay of the agents' door beside it. Its certificate comes from cert-manager. [What it does with a request](#the-door-in-front-of-models) is below. |
 | `prometheus` | release `v3.17.0` | [Prometheus](https://github.com/prometheus/prometheus), for a cluster that has none: the numbers that a model is judged by. One pod, with 15 days on a 10Gi volume of the cluster's default StorageClass. It reads [the models and their door](#the-numbers-a-model-is-judged-by), and nothing else on the cluster. |
 | `tenir` | release `v0.9.0`, this release | The keeper itself, its rights, and what the engine's jobs may reach. It renders no Secret, so a sync never overwrites one that ops created. |
 
@@ -66,19 +66,18 @@ Upstream lets KServe's controller write Secrets, Deployments and roles in every 
 
 ### The door in front of models
 
-A caller sends an OpenAI client to `https://door.tenir-models.svc/<team>/<model>/v1`, with a token of its own service account made for the audience `https://door.tenir-models.svc`. It trusts the certificate in the ConfigMap `door-ca` of `tenir-models`, which every account of the cluster may read. Only `/v1/chat/completions`, `/v1/completions` and `/v1/models` pass.
+A pod sends an OpenAI client to `https://door.tenir-models.svc/<team>/<model>/v1`, with a token of its own service account made for the audience `https://door.tenir-models.svc`. It trusts the certificate in the ConfigMap `door-ca` of `tenir-models`, which every account of the cluster may read. Only `/v1/chat/completions`, `/v1/completions` and `/v1/models` pass. A task or an agent has [an address of its own](#calls-from-a-task-or-an-agent).
 
 For each request the door:
 
 1. drops the headers by which a caller could steer the model's pods or the door;
-2. verifies the token against the API server's keys, and looks the caller up in the model's `callers`;
+2. verifies the token against the API server's keys, or for a task or an agent against Agent Substrate's, and looks the caller up in the model's `callers`;
 3. picks a version by the weights in the record;
 4. sets the objective of the class that the request names in `Tenir-Class`. A class the model does not have passes without one, and is counted apart;
 5. asks that version's router which pod should answer. The router sees the prompt, the class's objective and the headers that describe the request, and no other header a caller sent. While the router is down, frozen or stopping, any ready pod of the version answers;
 6. calls the pod. When the connection fails, it tries another one, for a request of up to 1 MiB.
 
-A version that is being proven has only the path `/<team>/<model>@<id>/v1`, which admits the service account `tenir-proof` of `tenir-models-<team>`. Callers that are Tenir's own tasks and agents are not admitted yet: their tokens have another issuer.
-
+A version that is being proven has only the path `/<team>/<model>@<id>/v1`, which admits the service account `tenir-proof` of `tenir-models-<team>`.
 Without an answer of the model, a caller reads one sentence with the next step, in the form of an OpenAI error (`{"error": {"message", "type", "param", "code"}}`):
 
 | Status | `code` | When |
@@ -98,6 +97,21 @@ Without an answer of the model, a caller reads one sentence with the next step, 
 An error of the model's own server passes as it is, and a streamed answer that breaks is cut, not rewritten. The door logs one line for each request, with the model, the class, the caller, the status, the pod and the times, and never a prompt, an answer or a path.
 
 The routes and clusters are the ConfigMap `door-routes`, which the record holds under `models/door/` and Tenir renders from `models`, `retiredModels` and `formerCallers` in `platform.yaml`. When Tenir takes a retired model off, it leaves a note under `retiredModels` with the model's callers and the day, so that they still reach the door and read `model_retired` there. When a model drops a caller, or one is placed again under a retired name without a caller it had, Tenir leaves a note under `formerCallers`: that caller still reaches the door, and reads `caller_not_allowed` there and nothing else of the model. A note older than 30 days goes with Tenir's next change of a model, whose text says so. The note of a retired model whose name is placed again goes with that change, and all of them go with the door. Every pod takes a new version of it without a restart. The rest is the pack's own, and a change of it rolls the pods. A pod that stops finishes the answers in flight for at most ten minutes.
+
+#### Calls from a task or an agent
+
+Two lines in two files, and one pull request may hold both:
+
+1. In the model's file, list the caller under `serve.callers`: `callers: [growth/triage]`. The model must be accepted already, or its callers are not settled and the gate refuses the second line.
+2. In the caller's file, name the model under `reach.models`: `reach: { models: [support/support-assistant] }`. The gate refuses it while the model does not list the caller, and says whose file needs which line. This is not `reach.model`, which names the credential of a model outside.
+
+A caller of another team that the charter's `callers` does not name for the model's team goes to ops, from both sides. A task that names a model has a name of at most 33 characters, as one that names an agent.
+
+A run or a session then calls `https://workloads.tenir-models.svc/<team>/<model>/v1`. Nothing tells the image this address: set it in the image or its command, as the base URL of its OpenAI client. The request needs an `Authorization` header of any value, so give the client any API key: the egress gateway puts a token for that run or session in its place, made for this door alone and good for 15 minutes. The image needs no certificate of the door's. It trusts the egress gateway already, as for every other host it calls. The gateway cuts an answer that sends nothing for five minutes, so ask for a long one as a stream.
+
+A caller that the model does not list reads `caller_not_allowed`, with its name as a team writes it, `growth/triage`. A trial run calls no model.
+
+This address is the same door, with the same pods, checks, sentences and callers, and a pod that calls it gets the same answers. It has a second name because the egress gateway trusts only the certificates of the public web and those that Agent Substrate gives the cluster's Services, and Envoy shows one certificate for one name. The Service `workloads`, its certificate, Agent Substrate's keys and the rule that lets the egress gateway in are there only while a task or an agent on the cluster names a model. The first one to name a model, and the last one to stop, roll the door's pods.
 
 ### The numbers a model is judged by
 

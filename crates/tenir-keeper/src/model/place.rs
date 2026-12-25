@@ -31,7 +31,7 @@ use tenir_cluster::gitops::GitOpsEngine;
 use tenir_githost::{ChangeStatus, Gate, GitHost, NewChange, Revision};
 use tenir_packs::needs::MODEL_DOOR;
 use tenir_packs::render::model;
-use tenir_packs::render::model_door::{models_namespace, version_name};
+use tenir_packs::render::model_door::{self, models_namespace, version_name};
 use tenir_packs::render::model_proof::load::{proven, unprovable};
 use tenir_record::agent::Caller;
 use tenir_record::charter::{Charter, WorkloadType};
@@ -42,7 +42,7 @@ use tenir_record::values::{Date, Quantity, WorkloadRef};
 use tenir_record::workload::Workload;
 use tenir_record::{ChangelogEntry, Decision, Id, Name, RecordPath, Snapshot};
 
-use super::card::{Cannot, Longest};
+use super::card::{Cannot, Longest, to_be_named};
 use super::declared::{WAIT, is_accepted, others, some_download};
 use super::fetching::{Files, Placing};
 use super::on_cluster::{OnCluster, Server};
@@ -1143,12 +1143,26 @@ where
             .find(|m| m.workload() == workload)?
             .callers
             .clone_from(callers);
+        let mut body = format!(
+            "The file of `{workload}` names other callers now, and this writes them into its entry, and nothing else of the file. It changes nothing of its server, which goes on serving."
+        );
+        // A task or an agent that is new here has an address of its own.
+        let was = &model.callers;
+        let new: Vec<Caller> = callers
+            .iter()
+            .filter(|c| !was.contains(c))
+            .cloned()
+            .collect();
+        if let Some(theirs) = model_door::workloads_address(&new, &workload) {
+            body.push_str(&format!("\n\nA task or an agent calls it at `{theirs}`."));
+            for needs in to_be_named(record, &workload, &new) {
+                body.push_str(&format!("\n\n{needs}."));
+            }
+        }
         Some(Leads {
             branch: branch(&self.branch_prefix, &workload, file),
             title: format!("Follow the callers of {workload} on {cluster}"),
-            body: format!(
-                "The file of `{workload}` names other callers now, and this writes them into its entry, and nothing else of the file. It changes nothing of its server, which goes on serving."
-            ),
+            body,
             next: Next::Now(Box::new(next)),
             step: Step::LetsIn,
             why: Some(proving::serves(record, cluster, model)),

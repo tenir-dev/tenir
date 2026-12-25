@@ -1,0 +1,7 @@
+# expect: reach.model | for a model of this platform write models: [support/support-assistant]
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agents/release-helper:1.0
+reach: { model: [support/support-assistant] }

@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use tenir_githost::NewChange;
-use tenir_packs::render::model_door::HOST;
+use tenir_packs::render::model_door;
 use tenir_record::model::{ModelPhase, PlacedModel, RETIRED_DAYS};
 use tenir_record::values::{Timestamp, WorkloadRef};
 use tenir_record::workload::Completeness;
@@ -112,11 +112,18 @@ pub fn card(record: &Snapshot, workload: &WorkloadRef, calls: &Calls) -> Vec<Str
     } else {
         "nobody. It answers no caller yet".to_owned()
     };
-    let mut lines = vec![
-        format!("What goes: {goes}."),
+    let mut lines = vec![format!("What goes: {goes}.")];
+    // Nothing was at the address of a model that is not on the cluster.
+    let theirs = entry.and_then(|e| model_door::workloads_address(&e.callers, workload));
+    if let Some(theirs) = theirs {
+        lines.push(format!(
+            "What goes for a task or an agent: the address by which they call it, {theirs}."
+        ));
+    }
+    lines.extend([
         format!("What comes back: {comes_back}."),
         format!("Who still calls it: {calls}."),
-    ];
+    ]);
     if served {
         lines.push(format!(
             "What they read then: for {RETIRED_DAYS} days, that it was retired, and to ask {team} which model takes its place."
@@ -159,7 +166,7 @@ fn goes(model: &PlacedModel) -> String {
             format!("version {}, {does}", v.id)
         })
         .collect();
-    let address = format!("https://{HOST}/{}/v1", model.workload());
+    let address = model_door::address(&model.workload());
     let address = if serves(model) {
         format!("its address {address}")
     } else {

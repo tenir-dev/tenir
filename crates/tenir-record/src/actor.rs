@@ -194,6 +194,12 @@ pub fn made(suffix: &str) -> Option<Made> {
     }
 }
 
+/// The suffixes of the actors that call a model, as one expression in RE2's
+/// words: a run, a scenario's run, and an agent's session of either kind. A
+/// trial's run ([`Made::TrialRun`]) is not among them, since a trial calls no
+/// model.
+pub const CALLS_MODELS: &str = "((s[0-9a-f]{6}-)?[0-9]{8}t[0-9]{6}-[0-9a-f]{4}|p?[0-9a-f]{20})";
+
 /// The workload of an actor that Tenir named: the text before the last `--`
 /// ([`workload_of`]), when the suffix has one of the shapes Tenir makes
 /// ([`made`]), with that shape. Any other actor is nobody.

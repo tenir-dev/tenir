@@ -29,7 +29,7 @@ use tenir_record::charter::{Charter, Credential, WorkloadType};
 use tenir_record::layout::{RecordPath, RelPath, Tree};
 use tenir_record::platform::{Component, Parameter, Placed, Platform};
 
-use super::{Generated, Marks, RenderError, agent, door, session_driver, yaml};
+use super::{Generated, Marks, RenderError, agent, door, model_door, session_driver, yaml};
 use crate::Index;
 use crate::needs::{AGENT_SUBSTRATE, Needs};
 
@@ -396,6 +396,7 @@ fn workload_files(
         .chain(placed.reach.repositories.iter().map(|r| r.host()))
         .filter(|h| Some(*h) != injected)
         .filter(|h| placed.reach.agents.is_empty() || !door::is_door_name(h))
+        .filter(|h| placed.reach.models.is_empty() || !model_door::is_workloads_name(h))
         .collect();
     hosts.sort_unstable();
     hosts.dedup();
@@ -408,6 +409,10 @@ fn workload_files(
     // `Authorization`. A task that names none renders as it did.
     if !placed.reach.agents.is_empty() {
         egress.push(door::egress_rule());
+    }
+    // And the models it names, through the models' door.
+    if !placed.reach.models.is_empty() {
+        egress.push(model_door::egress_rule());
     }
     let gateway = object(json!({
         "apiVersion": "ax.io/v1alpha1",
