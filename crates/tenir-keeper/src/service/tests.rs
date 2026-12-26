@@ -195,6 +195,7 @@ impl Of1 {
 
     fn looks(&mut self) -> Of {
         let cluster = Name::new("lab").unwrap();
+        let shown = [(Name::new("shop").unwrap(), self.shown.clone())].into();
         let look = Look {
             record: &self.record,
             cluster: &cluster,
@@ -202,6 +203,7 @@ impl Of1 {
             platform: &self.record.platforms[&cluster],
             image: "ghcr.io/tenir-dev/tenir:0.10.0",
             now: self.now,
+            shown: &shown,
             prefix: "tenir/",
             scales: &Ok(true),
             taken: &self.taken,
@@ -209,7 +211,7 @@ impl Of1 {
             unapplied: self.unapplied.as_deref(),
         };
         let w = WorkloadRef::parse("shop/checkout").unwrap();
-        look.of(&w, &self.shown, &mut self.remembers)
+        look.of(&w, &mut self.remembers)
     }
 
     fn says(&mut self, state: WorkloadState) -> String {

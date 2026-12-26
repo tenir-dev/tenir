@@ -223,6 +223,17 @@ impl OnLab {
         }
     }
 
+    /// So many copies of `service` alone.
+    fn answers(&self, service: &str, ready: i32) {
+        for deployment in &mut self.has().shown.deployments {
+            let called = deployment.metadata.name.as_deref().unwrap_or_default();
+            if called.starts_with(&format!("{service}-")) {
+                let status = json!({ "readyReplicas": ready });
+                deployment.status = Some(serde_json::from_value(status).unwrap());
+            }
+        }
+    }
+
     fn jobs(&self) -> Vec<String> {
         let there = self.has();
         let names = there.shown.jobs.iter();
@@ -1080,14 +1091,17 @@ async fn a_placement_keeps_its_approvals_when_main_moves_on_elsewhere() {
     );
 }
 
-fn cart() -> Files {
+/// The files of `shop/cart`, which lets these callers in. `shop/checkout` lets
+/// it in, so cart may call checkout.
+fn cart(callers: &str) -> Files {
     let mut files = Files::new();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/records/trees/services-serving/workloads/shop/checkout");
     let file = std::fs::read_to_string(root.join("workload.yaml")).unwrap();
     let file = file
-        .replace("shop/cart", "shop/checkout")
+        .replace("[shop/cart, \"namespace:web\"]", callers)
         .replace("atOnce: 6", "atOnce: 2");
+    assert!(file.contains(callers), "{file}");
     files.extend(text("workloads/shop/cart/workload.yaml", file));
     let browse = std::fs::read_to_string(root.join("scenarios/browse/scenario.yaml")).unwrap();
     files.extend(text(
@@ -1097,30 +1111,178 @@ fn cart() -> Files {
     files
 }
 
-/// Two services of one team go their ways side by side: one that fails its
-/// scenarios holds up nothing of the other.
+const BY_CHECKOUT: &str = "[shop/checkout]";
+const BY_WEB: &str = "[\"namespace:web\"]";
+
+impl World {
+    /// The name of the `nth` proof of the version of `name` that is placed.
+    async fn proof_of(&self, name: &str, nth: u32) -> String {
+        let placed = self.placed(name).await.expect("it is placed");
+        format!("{name}-{}-proof-{nth}", placed.versions[0].id)
+    }
+
+    /// `n` ticks, with every approval that a change waits for, and a keeper
+    /// that starts again before each.
+    async fn goes_on(&mut self, n: usize) {
+        for _ in 0..n {
+            self.approve().await;
+            self.starts_again();
+            self.tick().await;
+        }
+    }
+}
+
+/// Two services of one team are accepted in one change, and cart calls
+/// checkout. Ops are asked once whether the team may have services, and cart is
+/// proven once checkout is open.
 #[tokio::test(flavor = "multi_thread")]
-async fn two_services_do_not_hold_each_other_up() {
-    let mut world = World::of(&with(&record(false), &cart()));
+async fn a_service_is_proven_once_the_one_that_it_calls_is_open() {
+    let mut world = World::of(&with(&record(false), &cart(BY_WEB)));
+    world.hold("platform/lab/services/", Gate::Pending);
+    world.tick().await;
+    let mut said = vec![world.line("checkout")];
+    for _ in 0..3 {
+        world.starts_again();
+        world.tick().await;
+    }
+    assert_eq!(world.titles().await, ["Place shop/cart on lab"]);
+    said.push(world.line("checkout"));
+    world.lets_go();
     world.until("checkout", ServicePhase::Proving).await;
+    assert_eq!(world.phase("cart").await, Some(ServicePhase::Proving));
+
+    // Checkout's copies wait for something, and cart's answer.
+    world.on.answers("cart", 2);
+    world.goes_on(2).await;
+    said.push(world.line("cart"));
+    assert!(world.on.started().is_empty());
+    world.on.answers("checkout", 2);
+    world.goes_on(2).await;
+    assert_eq!(world.on.started(), [PROOF]);
+    said.push(world.line("cart"));
+    world.on.later(1);
+    world.on.ends(PROOF, WELL);
+    world.until("checkout", ServicePhase::Serving).await;
+    world.goes_on(1).await;
+    let of_cart = world.proof_of("cart", 1).await;
+    assert_eq!(world.on.started(), [PROOF, &of_cart]);
+    world.on.later(1);
+    world.on.ends(&of_cart, &[("browse", "ppppp")]);
+    world.until("cart", ServicePhase::Serving).await;
+    world.tick().await;
+    said.push(world.line("cart"));
+    insta::assert_snapshot!(said.join("\n"));
+}
+
+/// Checkout does not pass its own scenarios, so nothing is gained by waiting
+/// for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_waits_for_a_service_that_failed() {
+    let mut world = World::of(&with(&record(false), &cart(BY_WEB)));
+    world.until("cart", ServicePhase::Proving).await;
+    world.until("checkout", ServicePhase::Proving).await;
+    world.on.answer(2);
+    world.goes_on(1).await;
+    assert_eq!(world.on.started(), [PROOF]);
+    world.on.later(1);
+    world.on.ends(PROOF, &[("browse", "ff"), ("pay", "ppppp")]);
+    world.goes_on(4).await;
+    let of_cart = world.proof_of("cart", 1).await;
+    assert_eq!(world.on.started(), [PROOF, &of_cart]);
+}
+
+/// Cart was accepted first, and failed without checkout. Once checkout is open
+/// its scenarios run again, and only once for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_that_failed_runs_again_once_a_service_that_it_calls_opens() {
+    let base = record(false);
+    let checkout: Files = base
+        .files
+        .iter()
+        .filter(|(path, _)| path.starts_with("workloads/shop/checkout/"))
+        .map(|(path, bytes)| (path.clone(), Some(bytes.clone())))
+        .collect();
+    let mut files = cart(BY_WEB);
+    files.extend(checkout.keys().map(|path| (path.clone(), None)));
+    let mut world = World::of(&with(&base, &files));
     world.until("cart", ServicePhase::Proving).await;
     world.on.answer(2);
-    world.says().await;
+    world.goes_on(1).await;
+    let first = world.proof_of("cart", 1).await;
+    world.on.later(1);
+    world.on.ends(&first, &[("browse", "ff")]);
+    world.goes_on(4).await;
+    assert_eq!(world.on.started(), [first.clone()]);
+    let mut said = vec![world.line("cart")];
+
+    world.commit(&checkout, "Accept checkout");
+    world.on.later(10);
+    world.until("checkout", ServicePhase::Proving).await;
+    said.push(world.line("cart"));
+    world.on.answers("checkout", 2);
+    world.goes_on(1).await;
+    world.on.later(1);
+    world.on.ends(PROOF, WELL);
+    world.until("checkout", ServicePhase::Serving).await;
+    world.goes_on(2).await;
+    let second = world.proof_of("cart", 2).await;
+    assert_eq!(world.on.started(), [&first, PROOF, &second]);
+    world.on.later(1);
+    world.on.ends(&second, &[("browse", "ff")]);
+    world.goes_on(6).await;
+    assert_eq!(world.on.started().len(), 3, "{:?}", world.on.started());
+    assert!(world.titles().await.is_empty());
+    insta::assert_snapshot!(said.join("\n"));
+}
+
+/// Two services that call each other do not wait for each other. The one that
+/// failed since the other was not open yet runs again once it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_services_that_call_each_other_do_not_wait_for_each_other() {
+    let mut world = World::of(&with(&record(false), &cart(BY_CHECKOUT)));
+    world.until("cart", ServicePhase::Proving).await;
+    world.until("checkout", ServicePhase::Proving).await;
+    world.on.answer(2);
+    world.goes_on(1).await;
+    let of_cart = world.proof_of("cart", 1).await;
     let mut jobs = world.on.jobs();
     jobs.sort();
-    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    assert_eq!(jobs, [&of_cart, PROOF]);
     world.on.later(1);
-    world.on.ends(&jobs[0], &[("browse", "ff")]);
-    world.on.ends(&jobs[1], WELL);
-    // Nobody lets the first one's change through.
+    world.on.ends(PROOF, WELL);
+    world.on.ends(&of_cart, &[("browse", "ff")]);
+    // Nobody lets cart's change through, and that holds up nothing of
+    // checkout.
     world.hold("prove-shop-cart-", Gate::Pending);
     world.until("checkout", ServicePhase::Serving).await;
+    world.on.later(1);
     world.tick().await;
-    insta::assert_snapshot!(format!(
-        "{}\n{}",
-        world.line("cart"),
-        world.line("checkout")
-    ));
+    let said = format!("{}\n{}", world.line("cart"), world.line("checkout"));
+    world.lets_go();
+    world.goes_on(4).await;
+    let again = world.proof_of("cart", 2).await;
+    assert_eq!(world.on.jobs(), [again.clone()]);
+    world.on.later(1);
+    world.on.ends(&again, &[("browse", "ppppp")]);
+    world.until("cart", ServicePhase::Serving).await;
+    insta::assert_snapshot!(said);
+}
+
+/// The change that brings a team its first service is closed without a merge:
+/// the next one goes on by itself, and asks on its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_second_service_goes_on_when_the_first_is_declined() {
+    let mut world = World::of(&with(&record(false), &cart(BY_WEB)));
+    world.tick().await;
+    world.tick().await;
+    assert_eq!(world.titles().await, ["Place shop/cart on lab"]);
+    let first = world.open().await.remove(0);
+    world.keeper.host.close_change(&first.change).await.unwrap();
+    world.starts_again();
+    world.tick().await;
+    assert_eq!(world.titles().await, ["Place shop/checkout on lab"]);
+    world.until("checkout", ServicePhase::Proving).await;
+    assert!(world.placed("cart").await.is_none());
 }
 
 /// A task's placement that waits for a person holds up no service, and the
