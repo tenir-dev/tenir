@@ -70,6 +70,9 @@ pub struct Times {
     pub first: f64,
     /// From one token to the next, on average.
     pub each: f64,
+    /// When it was asked and when its last line came, by the node's clock.
+    pub asked: f64,
+    pub ended: f64,
 }
 
 /// What the door said to one caller.
@@ -183,7 +186,7 @@ impl<'a> Caller<'a> {
     pub fn ask(&self, address: &str, model: &str, class: &str) -> anyhow::Result<Answer> {
         let out = self.runs(ASK, address, model, class, PIECES)?;
         let answer = Answer::of(&out);
-        self.had(address, class, &answer);
+        self.had(address, class, &answer, PIECES);
         Ok(answer)
     }
 
@@ -210,8 +213,8 @@ impl<'a> Caller<'a> {
             answers.len()
         );
         for answer in &answers {
-            self.had(address, class, answer);
-            answer.times().with_context(|| {
+            self.had(address, class, answer, SHORT);
+            answer.times(SHORT).with_context(|| {
                 format!(
                     "{}/{} at {address}, class {class}",
                     self.namespace, self.name
@@ -241,7 +244,7 @@ impl<'a> Caller<'a> {
         tally.refused
     }
 
-    fn had(&self, address: &str, class: &str, answer: &Answer) {
+    fn had(&self, address: &str, class: &str, answer: &Answer, tokens: usize) {
         let mut tally = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
         // The door counts one by its status, however the rest of it came.
         if answer.status == 200 {
@@ -252,7 +255,7 @@ impl<'a> Caller<'a> {
         } else if (400..500).contains(&answer.status) {
             tally.refused += 1;
         }
-        if let Ok(times) = answer.times() {
+        if let Ok(times) = answer.times(tokens) {
             let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
             answers.entry(class.to_owned()).or_default().push(times);
         }
@@ -422,6 +425,8 @@ pub struct Answer {
     /// the headers', and to the last one.
     headers: f64,
     whole: f64,
+    /// The node's uptime when it was asked.
+    asked: f64,
     /// Every line, with the seconds from the question to its arrival in the
     /// caller's pod.
     lines: Vec<(f64, String)>,
@@ -447,6 +452,7 @@ impl Answer {
             status: status as u16,
             headers,
             whole,
+            asked,
             ..Self::default()
         };
         for line in rest.lines() {
@@ -512,6 +518,15 @@ impl Answer {
             "the answer did not come to its end: {}",
             self.body()
         );
+        let events = || self.events().map(|(_, event)| event);
+        let failed = events().find(|event| {
+            serde_json::from_str::<Value>(event).is_ok_and(|event| !event["error"].is_null())
+        });
+        ensure!(
+            failed.is_none(),
+            "the server ended the answer with an error: {}",
+            failed.unwrap_or_default()
+        );
         let pieces = self.events().filter(|(_, event)| {
             serde_json::from_str::<Value>(event).is_ok_and(|event| {
                 event["choices"][0]["delta"]["content"]
@@ -522,15 +537,33 @@ impl Answer {
         Ok(pieces.map(|(at, _)| at).collect())
     }
 
-    /// When its first token came, and how far apart the next ones were.
-    fn times(&self) -> anyhow::Result<Times> {
+    /// How many tokens the server says that the answer has.
+    fn tokens(&self) -> Option<u64> {
+        let said = self.events().filter_map(|(_, event)| {
+            let event: Value = serde_json::from_str(event).ok()?;
+            event["usage"]["completion_tokens"].as_u64()
+        });
+        said.last()
+    }
+
+    /// When its first token came, and how far apart the next ones were; an
+    /// error when it does not have all the `tokens` that were asked for.
+    fn times(&self, tokens: usize) -> anyhow::Result<Times> {
         let pieces = self.pieces()?;
+        let has = self.tokens();
+        ensure!(
+            has == Some(tokens as u64),
+            "the answer was to have {tokens} tokens, and the server says {has:?}: {}",
+            self.body()
+        );
         let [first, .., last] = pieces[..] else {
             bail!("the answer came in {} pieces", pieces.len());
         };
         Ok(Times {
             first,
             each: (last - first) / (pieces.len() - 1) as f64,
+            asked: self.asked,
+            ended: self.asked + self.lines.last().map_or(0.0, |(at, _)| *at),
         })
     }
 
@@ -598,7 +631,7 @@ mod tests {
                 "{last:.2} data: {{\"id\":\"chatcmpl-9952db42\",\"choices\":[{{\"delta\":{{\"content\":\"word \"}}}}]}}\n{last:.2} \n"
             ));
         }
-        out.push_str(&format!("{last:.2} {end}\n"));
+        out.push_str(&format!("{last:.2} {USAGE}\n{last:.2} {end}\n"));
         out
     }
 
@@ -618,11 +651,11 @@ mod tests {
         let answers = answers_of(&run);
         assert_eq!(answers.len(), 3);
         for (answer, (first, each)) in answers.iter().zip([(0.25, 0.02), (1.5, 0.05)]) {
-            let times = answer.times().expect("whole");
+            let times = answer.times(64).expect("whole");
             assert!((times.first - first).abs() < 0.01, "{times:?}");
             assert!((times.each - each).abs() < 0.001, "{times:?}");
         }
-        assert!(answers[2].times().is_err(), "it did not come to its end");
+        assert!(answers[2].times(64).is_err(), "it did not come to its end");
         assert!(answers_of("").is_empty());
     }
 
@@ -631,6 +664,27 @@ mod tests {
     }
 
     const END: &str = "data: [DONE]";
+    const USAGE: &str = r#"data: {"usage":{"completion_tokens":64},"choices":[]}"#;
+
+    /// Only an answer with every token that was asked for, and no error on
+    /// the way, is one.
+    #[test]
+    fn an_answer_that_is_cut_short_or_fails_is_none() {
+        let whole = printed(evenly(0.25, 0.02), END);
+        let times = Answer::of(&whole).times(64).expect("whole");
+        assert!((times.asked - 1000.0).abs() < 0.01, "{times:?}");
+        assert!((times.ended - 1001.51).abs() < 0.01, "{times:?}");
+        let why = |out: &str, tokens| {
+            let answer = Answer::of(out).times(tokens);
+            answer.expect_err("not whole").to_string()
+        };
+        assert!(why(&whole, 65).starts_with("the answer was to have 65 tokens"));
+        let unsaid = whole.replace("completion_tokens", "other");
+        assert!(why(&unsaid, 64).contains("the server says None"));
+        let error = r#"data: {"error":{"message":"gone"}}"#;
+        let failed = whole.replace(END, &format!("{error}\n1001.51 {END}"));
+        assert!(why(&failed, 64).starts_with("the server ended the answer with an error"));
+    }
 
     #[test]
     fn a_streamed_answer_comes_piece_by_piece_to_its_end() {
