@@ -45,6 +45,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 use tenir_record::agent::Caller;
 use tenir_record::model::{FormerCaller, ModelPhase, ModelVersion, PlacedModel, RetiredModel};
+use tenir_record::traffic::PlacedClass;
 use tenir_record::values::WorkloadRef;
 use tenir_record::{Name, Platform, RecordPath, RelPath, Tree};
 
@@ -1375,6 +1376,7 @@ fn model_routes(model: &PlacedModel, workloads: bool) -> Vec<Value> {
             model,
             at: format!("{team}/{name}@{}", version.id),
             versions: vec![(version, 1)],
+            classes: model.classes_for(version),
             principals: vec![account(&models_namespace(team), PROOF_ACCOUNT)],
             refused: format!(
                 "Only the proof of version {} may. The model's callers use /{team}/{name}/v1, once a version of it serves.",
@@ -1439,6 +1441,7 @@ fn model_routes(model: &PlacedModel, workloads: bool) -> Vec<Value> {
             .collect(),
         refused: ask_the_team(model, workloads),
         at,
+        classes: &model.classes,
         versions: serving,
     }));
     routes
@@ -1472,6 +1475,8 @@ struct Answers<'a> {
     at: String,
     /// The versions, each with its weight.
     versions: Vec<(&'a ModelVersion, u32)>,
+    /// The classes that a call may name.
+    classes: &'a [PlacedClass],
     principals: Vec<Value>,
     /// What to do, for a caller that is not one of these.
     refused: String,
@@ -1485,6 +1490,7 @@ fn answers(answers: &Answers) -> Vec<Value> {
         model,
         at,
         versions,
+        classes,
         principals,
         refused,
     } = answers;
@@ -1549,8 +1555,7 @@ fn answers(answers: &Answers) -> Vec<Value> {
             "typed_per_filter_config": { CALLERS_FILTER: allow(principals.clone()) },
         })
     };
-    let classes: Vec<String> = model
-        .classes
+    let classes: Vec<String> = classes
         .iter()
         .map(|class| door::literal(class.name.as_str()))
         .collect();
@@ -1603,7 +1608,10 @@ fn ask_router(model: &PlacedModel, version: &ModelVersion) -> Value {
 }
 
 /// The objective of the request's class for this version. The route matched
-/// the class against the model's own, so the name is one that exists.
+/// the class against those that the address knows, so the name is one that
+/// exists. While the callers move to a version with other classes, a class
+/// that this version does not have is of no objective of its router, which
+/// then gives the request the priority of one that names none.
 fn set_objective(model: &PlacedModel, version: &ModelVersion) -> Value {
     json!({
         "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_mutation.v3.HeaderMutationPerRoute"),
@@ -1905,6 +1913,26 @@ mod tests {
         )
     }
 
+    /// The proof of a version with classes of its own names those, and the
+    /// callers name the ones that they are promised so far.
+    #[test]
+    fn a_version_that_is_tried_has_its_own_classes_at_its_own_address() {
+        let one = version("11111111", 100, "serving");
+        let two = version("22222222", 0, "proving").replace(
+            "replicas: 1",
+            "classes: [{ name: talk, sheddable: true }], replicas: 1",
+        );
+        let classes = "{ name: chat, sheddable: true }, { name: batch, sheddable: true }";
+        let tried = model("assistant", "growth/triage", classes, &[one, two]);
+        let config = config(&models(&tried), ISSUER);
+        let of = |name: &str| {
+            let route = route(&config, name);
+            route["match"]["headers"][0]["string_match"]["safe_regex"]["regex"].clone()
+        };
+        assert_eq!(of("support/assistant named"), "chat|batch");
+        assert_eq!(of("support/assistant@22222222 named"), "talk");
+    }
+
     #[test]
     fn a_model_that_serves_splits_by_weight_among_its_versions() {
         let config = config(&models(&serving()), ISSUER);
@@ -2044,6 +2072,85 @@ mod tests {
             "system:serviceaccount:growth:triage".to_owned(),
         ] {
             assert!(!whole(&triage, &subject), "{subject}");
+        }
+    }
+
+    /// Through a whole move to a newer version, a task takes the routes of the
+    /// pods, with their weights. The version that is tried is reached by its
+    /// proof alone, and a task that was dropped meanwhile reads the same in
+    /// each state.
+    #[test]
+    fn a_task_moves_to_a_newer_version_as_the_pods_do() {
+        let former: Vec<FormerCaller> = serde_saphyr::from_str(
+            "- { team: support, name: assistant, caller: growth/nightly, dropped: 2026-12-20 }",
+        )
+        .unwrap();
+        let state = |older: (u32, &str), newer: (u32, &str)| {
+            let versions = [
+                version("11111111", older.0, older.1),
+                version("22222222", newer.0, newer.1),
+            ];
+            let callers = "\"pod:apps/web\", growth/triage";
+            let text = model("assistant", callers, CHAT, &versions);
+            called_by_workloads(&models(&text), &former)
+        };
+        let nightly = principal(
+            &Caller::Workload(WorkloadRef::parse("growth/nightly").unwrap()),
+            true,
+        );
+        for (older, newer) in [
+            ((100, "serving"), (0, "proving")),
+            ((80, "serving"), (20, "serving")),
+            ((0, "leaving"), (100, "serving")),
+        ] {
+            let config = state(older, newer);
+            let sent: Vec<_> = [("11111111", older.0), ("22222222", newer.0)]
+                .into_iter()
+                .filter(|(_, weight)| *weight > 0)
+                .map(|(id, weight)| (format!("support/assistant-{id}/pods"), json!(weight)))
+                .collect();
+            for class in ["named", "none", "unknown"] {
+                let route = route(&config, &format!("support/assistant {class}"));
+                // One route for both kinds of caller, so one set of weights.
+                assert_eq!(principals(&route).len(), 2, "{newer:?}");
+                assert_eq!(regexes(&route).len(), 1, "{newer:?}");
+                let clusters = route["route"]["weighted_clusters"]["clusters"].as_array();
+                let clusters: Vec<_> = clusters
+                    .unwrap()
+                    .iter()
+                    .map(|c| (c["name"].as_str().unwrap().to_owned(), c["weight"].clone()))
+                    .collect();
+                assert_eq!(clusters, sent, "{newer:?}");
+            }
+            let mut tried = 0;
+            for route in routes_of(&config) {
+                let about = &route["metadata"]["filter_metadata"][ROUTE_METADATA];
+                let of = about["model"].as_str().unwrap_or_default();
+                if !of.starts_with("support/assistant") {
+                    continue;
+                }
+                let callers = &route["typed_per_filter_config"][CALLERS_FILTER];
+                let callers = &callers["rbac"]["rules"]["policies"]["callers"]["principals"];
+                let refused = about["refused"].as_str().unwrap();
+                if route.get("direct_response").is_some() {
+                    assert_eq!(
+                        *callers,
+                        json!([{ "not_id": { "or_ids": { "ids": [nightly] } } }])
+                    );
+                    assert!(refused.starts_with("Ask the team support to add you"));
+                } else if of.contains('@') {
+                    tried += 1;
+                    let proof = account(
+                        &models_namespace(&Name::new("support").unwrap()),
+                        PROOF_ACCOUNT,
+                    );
+                    assert_eq!(*callers, json!([proof]));
+                } else {
+                    assert!(!callers.to_string().contains("nightly"), "{callers:#}");
+                    assert!(refused.starts_with("Ask the team support to add you"));
+                }
+            }
+            assert_eq!(tried > 0, newer.1 == "proving", "{newer:?}");
         }
     }
 

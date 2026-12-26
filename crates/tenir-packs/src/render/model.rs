@@ -856,7 +856,7 @@ fn router(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
             },
         }),
     ];
-    for (class, priority) in priorities(&of.model.classes) {
+    for (class, priority) in priorities(of.model.classes_for(of.version)) {
         objects.push(json!({
             "apiVersion": "llm-d.ai/v1alpha2",
             "kind": "InferenceObjective",

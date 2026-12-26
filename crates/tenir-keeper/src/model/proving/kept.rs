@@ -30,7 +30,7 @@ use super::super::live::{
     Target, Trouble, Verdict, WINDOW, Why,
 };
 use super::super::on_cluster::Server;
-use super::super::place::{ASK, Gets, Leads, Next, Seen, Step, of_its_file};
+use super::super::place::{ASK, Gets, Leads, Next, Seen, Step, as_accepted, of_its_file};
 use super::super::server::{At, Before, Of};
 use super::promise::{self, Question};
 use super::{From, asked, asks, numbers, open_at, serves};
@@ -226,8 +226,10 @@ pub(super) struct Known<'a> {
     pub questions: Vec<Question<'a>>,
     /// What its last proof says, once that let its callers in.
     pub proof: Option<String>,
-    /// What the status says of its file, while it is not as that asks.
+    /// What the status says of its file, while its callers are not as that says.
     pub of_its_file: Option<String>,
+    /// Whether it is all that its file asks for.
+    pub is_as_asked: bool,
     pub now: Timestamp,
 }
 
@@ -620,6 +622,8 @@ impl<'a> Known<'a> {
                 let turn = answer.and_then(|a| a.is_to_do(self.model, self.version));
                 let left = answer.and_then(|a| a.is_left(self.model));
                 match turn {
+                    // Another version is on its way already.
+                    Some(_) if !self.is_as_asked => {}
                     Some(turn) if !turns.contains(&turn) => turns.push(turn),
                     None => says.extend(left.filter(|left| !says.contains(left))),
                     Some(_) => {}
@@ -669,7 +673,7 @@ impl<'a> Known<'a> {
             None => self.looked.whole && class.asked.is_none(),
         };
         self.stands()
-            && self.of_its_file.is_none()
+            && self.is_as_asked
             && self.proof.is_some()
             && self.open().is_none()
             && self
@@ -828,7 +832,9 @@ where
     C: Checker + Sync,
 {
     /// What the status says of a model that the door lets callers in to, with
-    /// the change that asks its team about a promise, or takes that back.
+    /// the change that asks its team about a promise, or takes that back. While
+    /// another version is tried or takes over, it is judged by `version` alone:
+    /// the one that answered every call when that began.
     pub(super) async fn keeps(
         &self,
         from: &From<'_>,
@@ -839,18 +845,23 @@ where
     ) -> String {
         let (cluster, record) = (&self.cluster, from.record);
         let (workload, now) = (model.workload(), crate::now());
+        let of_its_file = of_its_file(model, &dir.workload);
+        let just_serves = serves(record, cluster, model);
+        let Some(model) = &model.only(&version.id) else {
+            return just_serves;
+        };
         let questions = promise::questions(record, cluster, model, version);
         let last = promise::last(&questions);
         if let Some(says) = self.is_away(from, model, version).await {
             self.hold_the_question(model, version, last, seen);
-            let file = of_its_file(model, &dir.workload);
+            let file = of_its_file;
             let says = file.map_or_else(|| says.clone(), |file| format!("{says}. {file}"));
             seen.lets_in_after(&workload, &says);
             return says;
         }
         let Some(looked) = self.looks(from, model, version, &questions).await else {
             self.hold_the_question(model, version, last, seen);
-            return serves(record, cluster, model);
+            return just_serves;
         };
         let known = Known {
             cluster,
@@ -859,7 +870,8 @@ where
             looked: &looked,
             questions,
             proof: asked::proven_by(record, cluster, model, version),
-            of_its_file: of_its_file(model, &dir.workload),
+            of_its_file,
+            is_as_asked: as_accepted(model, &dir.workload),
             now,
         };
         let turn = known.turn(record);

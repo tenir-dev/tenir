@@ -1,0 +1,9 @@
+# Nothing says that the new version was proven, so its callers stay where they are.
+base: models-beside
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "model growth/answers lets its callers in to its version 34942485 on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }
+errors: ["lets the callers of growth/answers in to version 34942485, with no proof of it"]

@@ -62,7 +62,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::Version;
 use crate::agent::Caller;
-use crate::model::ModelVersion;
+use crate::model::{ModelVersion, PlacedModel};
 use crate::name::Name;
 use crate::parse::{Errors, FieldError, Validate};
 use crate::values::{
@@ -1030,6 +1030,22 @@ impl DatabaseVolume {
     }
 }
 
+/// The volume for a model's files, by [`Charter::volume_for`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeFor {
+    pub size: Quantity,
+    /// The room that all the files may take, where a version brings some into a
+    /// volume that is there.
+    pub needs: Option<Quantity>,
+}
+
+impl VolumeFor {
+    /// What the files may take, where the charter gives the volume less.
+    pub fn lacks(&self) -> Option<&Quantity> {
+        self.needs.as_ref().filter(|needs| **needs > self.size)
+    }
+}
+
 impl Charter {
     pub fn is_held(&self) -> bool {
         self.state == CharterState::Held
@@ -1070,6 +1086,53 @@ impl Charter {
         versions
             .any(|v| self.fetches(&v.source))
             .then(|| Quantity::of_mi(self.checkpoints_mi()))
+    }
+
+    /// The volume for the files of `versions`, which the entry of a model has
+    /// after a change, and `was` is that entry before it. A volume that is there
+    /// never gets smaller, and gets larger only with a version whose files may
+    /// not fit into it beside the others.
+    ///
+    /// Tenir sizes the volume by this, and the gate holds every entry to it.
+    pub fn volume_for(
+        &self,
+        was: Option<&PlacedModel>,
+        versions: &[ModelVersion],
+    ) -> Option<VolumeFor> {
+        let given = self.volume_size(versions)?;
+        let Some((was, had)) = was.and_then(|was| Some((was, was.volume_size.clone()?))) else {
+            let needs = None;
+            return Some(VolumeFor { size: given, needs });
+        };
+        // Files that are in the volume already need no more room.
+        let comes = |v: &ModelVersion| was.versions.iter().all(|b| b.source != v.source);
+        let brings = versions.iter().any(|v| self.fetches(&v.source) && comes(v));
+        let needs = Quantity::of_mi(self.files_mi(versions));
+        let grows = brings && needs > had && given > had;
+        Some(VolumeFor {
+            size: if grows { given } else { had },
+            needs: brings.then_some(needs),
+        })
+    }
+
+    /// The room that the files of `versions` may take in the model's volume, in
+    /// MiB: for each source, the memory of the GPUs of one copy, which hold its
+    /// weights. Two versions with the same files share them, and the smaller
+    /// copy holds them.
+    fn files_mi(&self, versions: &[ModelVersion]) -> u64 {
+        let mut sources: Vec<(&ModelSource, u64)> = Vec::new();
+        for v in versions.iter().filter(|v| self.fetches(&v.source)) {
+            let Some(gpu) = self.gpus.get(&v.gpu.kind) else {
+                continue;
+            };
+            let holds = gpu.memory.whole_mi().saturating_mul(v.gpu.count.into());
+            match sources.iter_mut().find(|(of, _)| **of == v.source) {
+                Some((_, least)) => *least = holds.min(*least),
+                None => sources.push((&v.source, holds)),
+            }
+        }
+        let each = sources.iter().map(|(_, holds)| *holds);
+        each.fold(0, u64::saturating_add)
     }
 
     /// The size that these GPUs give a model's volume of files, in whole MiB:

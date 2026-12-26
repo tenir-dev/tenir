@@ -1315,6 +1315,7 @@ mod tests {
             scenarios: 0,
             to_be_named: Vec::new(),
             needs: &needs,
+            meanwhile: Default::default(),
         };
         let card = card.comment(&drafted).expect("a card");
         names_the_checkpoint(&card, repository).unwrap();

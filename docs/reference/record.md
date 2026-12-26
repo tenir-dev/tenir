@@ -1059,9 +1059,10 @@ One way of running a model.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
+| `classes` | array | no | The classes that this version is held to, where they are others than the model's. Those of a new version become the model's once it answers every call, and the older one keeps its own until it is gone. |
 | `cpuTier` | `Quantity` | no | The memory outside the GPU that keeps prompts already read, for each copy. Left out when there is none. |
 | `gpu` | `ModelGpu` | yes | The GPUs of one copy. |
-| `id` | string | yes | Eight characters computed from the version's settings, which are every field but `replicas`, `weight` and `phase`. Tenir writes it. |
+| `id` | string | yes | Eight characters computed from the version's settings, which are every field but `classes`, `replicas`, `weight` and `phase`. Tenir writes it. |
 | `kvCache` | `KvCache` | no | How the prompts already read are stored on the GPU. Left out when it is the engine's own choice. |
 | `maxModelLen` | integer | yes | The longest prompt and answer together, in tokens. |
 | `mtp` | integer | no | How many tokens the model guesses ahead at each step. Left out when it guesses none. |
@@ -1167,7 +1168,7 @@ A model on the platform: what its accepted file says of its callers and of what 
 | `servedName` | `Name` | yes | The name that callers send as `model`, as it was accepted. |
 | `stopped` | boolean | no | Whether the server that was being started is taken down again: it did not come up, or its proof did not let its callers in. Its team is asked what to do, or ops where Tenir could not measure it, in a decision about this version. The version holds no GPU meanwhile, and its files stay in their volume. Left out while the server may run. Only a model that answers no caller can be stopped. Tenir writes it. |
 | `team` | `Name` | yes | The team that owns the model. |
-| `versions` | list of `ModelVersion` | yes | The versions that run: one, or two while one takes over from the other. |
+| `versions` | list of `ModelVersion` | yes | The versions that run, in the order they came: one, or two while one is tried beside the other or takes over from it. |
 | `volumeSize` | `Quantity` | no | The size of the volume that Tenir fetches the model's files into, as the charter's GPUs gave it when the model came. A volume never gets smaller, so it stays whatever becomes of the charter, and a version that comes may raise it. Left out when Tenir fetches no file of the model: the charter names no `checkpoints.storageClass`, or the files are in a volume already. Tenir writes it. |
 
 ### `PlatformKind`

@@ -135,6 +135,16 @@ func (w *world) workloadsCall(e *envoy) {
 	w.send(from(run, chatPath))
 	check(w.counter("support/support-assistant/named") == named+1, "its calls are counted with those of pods")
 
+	// Two versions answer the model's callers, and a run's calls go to both.
+	answered := map[string]int{}
+	for range 100 {
+		if v := w.versionOf(w.send(from(run, chatPath))); v != nil {
+			answered[v.id]++
+		}
+	}
+	older, newer := answered[w.versions[0].id], answered[w.versions[1].id]
+	check(older > 0 && newer > older && older+newer == 100, "a run's calls are split between two versions as those of pods are, 20 to 80: %d to %d", older, newer)
+
 	// Tokens. One of each issuer is for its own callers alone.
 	subject := "actor/growth/triage--" + runID
 	for what, token := range map[string]string{

@@ -34,6 +34,7 @@ use tenir_record::values::WorkloadRef;
 use tenir_record::workload::{Completeness, ModelWorkload};
 use tenir_record::{Name, RecordError, RecordPath, Snapshot};
 
+use super::beside;
 use super::blanks::blanks;
 use super::card::{
     Cannot, Card, Longest, Unsaid, WAITS, asks, asks_for_it, is_question, is_refusal, reads_now,
@@ -572,7 +573,11 @@ where
             return Ok(());
         }
         let names_its_type = drafted::type_of(subject.text.as_bytes()).is_some();
-        let accepted = names_its_type && main.workloads.get(workload).is_some_and(is_accepted);
+        // A change of an accepted model is one like any other. A pull request
+        // that began before the name was accepted declares another model.
+        let accepted = names_its_type
+            && main.workloads.get(workload).is_some_and(is_accepted)
+            && !self.changes(&status.head, main_at, workload).await;
         if let Some(card) = last.filter(|_| !accepted)
             && let Some(drafted) = Draft::read(card)
             && self.unchanged_since(&drafted, head, workload).await?
@@ -664,6 +669,21 @@ where
             Some(body) => self.post(status, newest, body, counts).await,
             None => Ok(()),
         }
+    }
+
+    /// Whether the file of `workload` was on main already where the pull request
+    /// at `head` began. Where nobody can tell, it was.
+    async fn changes(&self, head: &Revision, main: &Revision, workload: &WorkloadRef) -> bool {
+        let Ok(history) = self.source.history().await else {
+            return true;
+        };
+        let git = |args: &[&str]| tenir_githost::repo::run(&history, args);
+        let Ok(began) = git(&["merge-base", &head.0, &main.0]) else {
+            return true;
+        };
+        let file = format!("workloads/{workload}/workload.yaml");
+        git(&["ls-tree", "--name-only", began.trim(), "--", &file])
+            .is_ok_and(|there| !there.trim().is_empty())
     }
 
     /// Posts `body` on a pull request, unless it is what Tenir said there
@@ -834,6 +854,18 @@ where
             scenarios: dir.scenarios.len(),
             to_be_named: to_be_named(main, workload, &model.callers),
             needs: &model_needs(&needs),
+            meanwhile: main
+                .workloads
+                .get(workload)
+                .filter(|dir| is_accepted(dir))
+                .map_or_else(Default::default, |_| {
+                    let mut models = main.platforms.get(&self.cluster).into_iter();
+                    let placed = models.find_map(|p| {
+                        let mut models = p.models.iter();
+                        models.find(|m| m.workload() == *workload)
+                    });
+                    beside::meanwhile(placed, &completed.workload, &choice)
+                }),
         };
         card.comment(&drafted)
             .map(Answer::Card)

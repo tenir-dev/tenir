@@ -1,0 +1,10 @@
+---
+source: crates/tenir-keeper/tests/beside/mod.rs
+expression: way.told(&newer.id)
+---
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> passed its proof, and answers 50 of 100 calls by now. What the callers get is told of version <older>, until the new one answers all. Tenir gives it one copy more once growth raises `nvidia-h100-80gb` to 4 under `allocation.gpus` in `workloads/growth/answers/workload.yaml`
+
+# Pull requests
+Give version <newer> of growth/answers on lab one copy more
+Send more calls of growth/answers on lab to its version <newer>
+Take version <older> of growth/answers off lab

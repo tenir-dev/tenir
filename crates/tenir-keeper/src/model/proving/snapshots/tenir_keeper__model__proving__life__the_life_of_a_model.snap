@@ -138,7 +138,7 @@ it keeps what it promises, and its callers come in on lab, at `https://door.teni
 
 ## It serves
 
-serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. Tenir has not looked yet at what they get, and does so by itself. Its file no longer lets in growth/triage, pod:helpdesk/portal, which the door still admits until the change is merged; it also asks for other classes or promises by now: this build of Tenir proves no new version beside one that serves, so the model serves as before, and support takes that back or declares the model again under another name
+serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. Tenir has not looked yet at what they get, and does so by itself. Its file no longer lets in growth/triage, pod:helpdesk/portal, which the door still admits until the change is merged. Its file has changed since, and Tenir looks at what that takes
 
 kept: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. chat and documents got what they are promised in the hour until 14:50 UTC
 
@@ -174,9 +174,9 @@ kept: serves its callers on lab at `https://door.tenir-models.svc/support/suppor
 
 unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. documents got what it is promised in the hour until 14:50 UTC; chat had 12 calls, too few to tell; Tenir has not read the hours before yet, and does so by itself
 
-unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. chat and documents got what they are promised in the hour until 14:50 UTC. Its file asks for other classes or promises by now: this build of Tenir proves no new version beside one that serves, so the model serves as before, and support takes that back or declares the model again under another name
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. chat and documents got what they are promised in the hour until 14:50 UTC. Its file now lets in pod:elsewhere/web, and no longer growth/triage, pod:support-apps/assistant, pod:helpdesk/portal, which the door still admits until the change is merged
 
-unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. chat and documents got what they are promised in the hour until 14:50 UTC. Its file now lets in pod:elsewhere/web, and no longer growth/triage, pod:support-apps/assistant, pod:helpdesk/portal, which the door still admits until the change is merged; it also asks for other classes or promises by now: this build of Tenir proves no new version beside one that serves, so the model serves as before, and support takes that back or declares the model again under another name
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. chat and documents got what they are promised in the hour until 14:50 UTC. Its file now lets in pod:elsewhere/web, and no longer growth/triage, pod:support-apps/assistant, pod:helpdesk/portal, which the door still admits until the change is merged. Its file calls it `helper` by now, and calls still have to name it `support-assistant`: support takes that back, or declares the model again under another name
 
 
 ## A promise is not kept
@@ -219,13 +219,13 @@ unmet: serves its callers on lab at `https://door.tenir-models.svc/support/suppo
 
 unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. chat and documents got what they are promised in the hour until 14:50 UTC. Tenir takes its question back once two full hours in a row kept the promise, and until then support says what to do with `tenir decide promise-support-support-assistant-fa78ff25-1 <option>`: `promise`, `gpus` or `leave`
 
-promise: Promise its callers less. Tenir cannot change the promise of a model that serves yet. So support declares it again under another name, with a promise that these numbers bear, and its callers move there. That one holds 2 `nvidia-h100-80gb` beside this one until support retires this one.
+promise: Promise its callers less. Tenir does not prove another promise for a version that serves yet. So support declares the model again under another name, with a promise that these numbers bear, and its callers move there. That one holds 2 `nvidia-h100-80gb` beside this one until support retires this one.
 
 unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. chat has missed its promise since 12:00 UTC: too few of its calls got the first token in time; documents got what it is promised in the hour until 14:50 UTC. support declares the model again under another name, with a promise that it can keep, as it decided on 2026-12-24
 
-gpus: Give it more GPUs. Ops give support more of them in `charter/lab.yaml`. Tenir cannot add them to a model that serves yet. So support declares it again under another name, on larger GPUs or for a part of its callers.
+gpus: Run it on larger GPUs. support names a larger one instead of `nvidia-h100-80gb` in `workloads/support/support-assistant/workload.yaml`, once ops have given it one in `charter/lab.yaml` where it has none. Tenir proves the model on that beside this version, and its callers move there by themselves once it keeps the promise.
 
-unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. chat has missed its promise since 12:00 UTC: too few of its calls got the first token in time; documents got what it is promised in the hour until 14:50 UTC. Ops give support more `nvidia-h100-80gb` in `charter/lab.yaml`, as support decided on 2026-12-24, and support then declares the model again under another name
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. chat has missed its promise since 12:00 UTC: too few of its calls got the first token in time; documents got what it is promised in the hour until 14:50 UTC. support names a larger GPU instead of `nvidia-h100-80gb` in `workloads/support/support-assistant/workload.yaml`, as it decided on 2026-12-24, once ops have given it one in `charter/lab.yaml` where it has none
 
 leave: Leave it as it is. Its callers go on getting less than they are promised. Tenir asks again in 30 days if it is still so.
 
@@ -259,6 +259,114 @@ unmet: serves its callers on lab at `https://door.tenir-models.svc/support/suppo
 unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. Tenir has not seen what they get since 14:20 UTC: Prometheus at `http://prometheus.monitoring.svc:9090` does not answer: none came within 10 seconds. The model is unmet until Tenir has seen that it is kept: ops look at it
 
 unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. Tenir cannot see what they get: Prometheus at `http://prometheus.monitoring.svc:9090` does not answer: none came within 10 seconds. The model is unmet until Tenir has seen that it is kept: ops look at it
+
+
+## Its file asks for another version
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. chat and documents got what they are promised in the hour until 14:50 UTC. Its file asks for another version by now. Tenir places that beside the one that serves
+
+Its file asks for another version by now. Tenir places that beside the one that serves in #12
+
+Its file asks for another version by now. #12, which places that beside the one that serves, was closed without a merge. Tenir goes on once someone opens it again
+
+
+## There is no room for that
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. chat and documents got what they are promised in the hour until 14:50 UTC. Its file asks for another version by now, and the share of support does not have 1 `nvidia-h100-80gb` free to try it beside the one that serves. Tenir asks ops for more
+
+Its file asks for another version by now, and the share of support does not have 1 `nvidia-h100-80gb` free to try it beside the one that serves. Tenir asks ops for more in #12
+
+Its file asks for another version by now, and the share of support does not have 1 `nvidia-h100-80gb` free to try it beside the one that serves. #12, which asks ops for more, was closed without a merge. Tenir goes on once someone opens it again
+
+Its file asks for another version by now, and the share of support does not have 1 `nvidia-h100-80gb` free to try it beside the one that serves. Ops say with `tenir decide gpus-support-support-assistant-1 <option>` whether they give it more meanwhile, `allocate`, or it waits, `wait`
+
+Its file asks for another version by now, and the share of support does not have 1 `nvidia-h100-80gb` free to try it beside the one that serves. As they decided, ops raise `nvidia-h100-80gb` of support to 3 in `charter/lab.yaml` for as long as both run, and support raises `nvidia-h100-80gb` to 2 under `allocation.gpus` in `workloads/support/support-assistant/workload.yaml`
+
+Its file asks for another version by now, and the share of support does not have 1 `nvidia-h100-80gb` free to try it beside the one that serves. It waits for room there, as ops decided
+
+Its file asks for another version by now. That one runs beside the one that serves until it has taken over, and both together need 2 `nvidia-h100-80gb`, of which the file lets the model hold 1: support raises `nvidia-h100-80gb` to 2 under `allocation.gpus` in `workloads/support/support-assistant/workload.yaml`, for that time at least
+
+Its file asks for another version by now, and the files of both versions may take 144Gi, more than the 96Gi that the charter gives the model's volume: support names fewer or smaller GPUs under `allocation.gpus` in `workloads/support/support-assistant/workload.yaml`, or ops raise `gpus` in `charter/lab.yaml` where its nodes have more
+
+
+## Its file changes again
+
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1` from a pod and at `https://workloads.tenir-models.svc/support/support-assistant/v1` from a task or an agent that names it under reach.models. chat and documents got what they are promised in the hour until 14:50 UTC. Its file no longer asks for the new version. Tenir takes away the version that was tried until now
+
+Its file no longer asks for the new version. Tenir takes away the version that was tried until now in #12
+
+Its file no longer asks for the new version. #12, which takes away the version that was tried until now, was closed without a merge. Tenir goes on once someone opens it again
+
+Its file no longer asks for the new version. Tenir takes its question about it back
+
+Its file no longer asks for the new version. Tenir takes its question about it back in #12
+
+Its file no longer asks for the new version. #12, which takes its question about it back, was closed without a merge. Tenir goes on once someone opens it again
+
+Its file has other classes or promises by now, and the same settings: this build of Tenir does not prove those on the version that serves, so its callers are promised what they were, until support takes that back
+
+
+## The new version is fetched, started and proven
+
+Its new version f49be14f: its files are being fetched
+
+Its new version f49be14f: its server is starting
+
+Its new version f49be14f: its files are there, and Tenir starts its server in #12
+
+Its new version f49be14f: its server is ready, and nobody may call it before it is proven
+
+Its new version f49be14f: its server is ready, and Tenir asks ops for the GPU time to prove it in #12
+
+Its new version f49be14f: it is not proven yet. The charter or a release of Tenir gives its server other settings by now, and Tenir writes them first in #12
+
+Its new version f49be14f: what is to be proven has changed, so it is proven again. Before that, Tenir writes down what its last proof took in #12
+
+Its new version f49be14f: it keeps what it promises, and Tenir opens it to its callers in #12
+
+
+## The new version is not proven
+
+Its new version f49be14f: its server does not come up, and Tenir takes it down and asks its team in #12
+
+Its new version f49be14f: it misses what it promises, and Tenir takes its server down and asks its team in #12
+
+Its new version f49be14f: it is not proven, and Tenir takes its server down and asks its team in #12
+
+Its new version f49be14f: it can never be proven, and Tenir takes its server down and asks its team in #12
+
+Tenir could not measure the new version f49be14f of support-assistant, so its version fa78ff25 serves on. That is Tenir's own trouble and not the version's: the load generator was held up. support asks ops to look at it. To keep the version that serves as it is, take the change of `workloads/support/support-assistant/workload.yaml` back.
+
+retry: Try it beside the one that serves again, once ops have looked at that. It takes 1 `nvidia-h100-80gb` again for as long as that takes, and ends the same way while the cause is there.
+
+leave: Leave the new version out. The version that serves goes on as it is, whatever the model's file asks for.
+
+Version fa78ff25 of support-assistant serves on as it is, and the new one holds no GPU.
+
+Tenir could not measure the new version f49be14f of support-assistant, so its version fa78ff25 serves on. That is Tenir's own trouble and not the version's: the load generator was held up. support asks ops to look at it. To keep the version that serves as it is, take the change of `workloads/support/support-assistant/workload.yaml` back. Or support answers with `tenir decide proof-support-support-assistant-f49be14f-1 retry`, which tries it again as it is, or `tenir decide proof-support-support-assistant-f49be14f-1 leave`
+
+Its new version f49be14f is left out, as support decided. Tenir tries it again once support changes the source, the classes or the GPUs in `workloads/support/support-assistant/workload.yaml`, or once someone removes `decisions/proof-support-support-assistant-f49be14f-1.yaml`
+
+
+## Its callers move to the new version
+
+Its new version f49be14f passed its proof, and answers 50 of 100 calls by now. What the callers get is told of version fa78ff25, until the new one answers all. Tenir gives it one copy more
+
+Its new version f49be14f passed its proof, and answers 50 of 100 calls by now. What the callers get is told of version fa78ff25, until the new one answers all. Tenir gives it one copy more in #12
+
+Its new version f49be14f passed its proof, and answers 50 of 100 calls by now. What the callers get is told of version fa78ff25, until the new one answers all. #12, which gives it one copy more, was closed without a merge. Tenir goes on once someone opens it again
+
+Its new version f49be14f passed its proof, and answers 50 of 100 calls by now. What the callers get is told of version fa78ff25, until the new one answers all. Tenir sends it more of the calls
+
+Its new version f49be14f passed its proof, and answers 50 of 100 calls by now. What the callers get is told of version fa78ff25, until the new one answers all. Tenir sends it more of the calls in #12
+
+Its new version f49be14f passed its proof, and answers 50 of 100 calls by now. What the callers get is told of version fa78ff25, until the new one answers all. #12, which sends it more of the calls, was closed without a merge. Tenir goes on once someone opens it again
+
+Its version f49be14f answers every new call, and version fa78ff25 ends those that it had begun. Tenir takes the older one away
+
+Its version f49be14f answers every new call, and version fa78ff25 ends those that it had begun. Tenir takes the older one away in #12
+
+Its version f49be14f answers every new call, and version fa78ff25 ends those that it had begun. #12, which takes the older one away, was closed without a merge. Tenir goes on once someone opens it again
 
 
 ## It is retired

@@ -23,6 +23,7 @@
 //! whether a version keeps the model's promises, and [`live`] what says
 //! whether its callers get them.
 
+mod beside;
 pub mod blanks;
 mod cache;
 pub mod card;
