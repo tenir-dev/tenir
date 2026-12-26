@@ -746,6 +746,49 @@ fn the_door_that_a_task_calls() {
     insta::assert_snapshot!(called.to_text());
 }
 
+/// The scenarios of a new version run on the gateway of the running one, so
+/// both sides are open once the new version alone names a model, and shut again
+/// with it.
+#[test]
+fn a_model_that_a_new_version_names_is_reached_before_it_runs() {
+    let named = "    reach: { models: [support/support-assistant] }\nmodels:";
+    let with = |last: &str| {
+        rendered(|files| {
+            called_by_a_task(files);
+            platform(files, |text| {
+                assert!(text.contains(named), "{text}");
+                text.replace(named, &format!("{last}models:"))
+            });
+        })
+    };
+    let next = |reach: &str| {
+        format!(
+            "    next:\n      workload: growth/triage\n      image: ghcr.io/acme/triage@sha256:{}\n      original: ghcr.io/acme/triage@sha256:{}\n      command: [/agent]\n      finishWithin: 5m\n      allocation: {{ cpu: 500m, memory: 1Gi, atOnce: 1 }}\n{reach}",
+            "6".repeat(64),
+            "5".repeat(64)
+        )
+    };
+    let egress = |tree: &Generated| {
+        let gateway = under(tree, "ax/gateways/growth-triage.yaml");
+        object(&gateway, "Gateway", "triage")["spec"]["egress"].clone()
+    };
+    let side = |tree: &Generated| -> Vec<(String, Value)> { door(tree) };
+
+    let runs = rendered(called_by_a_task);
+    let rule = tenir_packs::render::model_door::egress_rule();
+    assert_eq!(egress(&runs), json!([rule]));
+
+    let proven = with(&next(
+        "      reach: { models: [support/support-assistant] }\n",
+    ));
+    assert_eq!(egress(&proven), egress(&runs));
+    assert_eq!(side(&proven), side(&runs));
+
+    let neither = with(&next(""));
+    assert_eq!(egress(&neither), json!([]));
+    assert_ne!(side(&neither), side(&runs));
+}
+
 /// The gateway's own pods come in, and no other of its namespace.
 #[test]
 fn the_egress_gateway_alone_comes_in_for_a_task() {

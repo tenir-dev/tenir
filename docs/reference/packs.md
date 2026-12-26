@@ -129,7 +129,7 @@ answer = client.chat.completions.create(
 )
 ```
 
-The scenarios of a task or an agent run only once the models it names can answer them: each one serves and lists it, and every pod of the door has its routes and answers at `workloads.tenir-models.svc`. Until then `tenir status` says what its proof waits for, and whose file has to change where the wait does not end by itself.
+The scenarios of a task or an agent run only once the models it names can answer them: each one lists it and has a copy that is ready, and every pod of the door has its routes and answers at `workloads.tenir-models.svc`. Until then `tenir status` says what its proof waits for, and whose file has to change where the wait does not end by itself.
 
 A caller that the model does not list reads `caller_not_allowed`, with its name as a team writes it, `growth/triage`. A trial run calls no model.
 

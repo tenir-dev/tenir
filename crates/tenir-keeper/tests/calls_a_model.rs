@@ -10,27 +10,31 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use k8s_openapi::api::batch::v1::Job;
+use k8s_openapi::api::core::v1::Pod;
 use tempfile::TempDir;
 use tenir_cluster::for_models::{Seen, Served, There};
-use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine};
+use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, ObjectRef, ObjectsApplied};
 use tenir_githost::local::LocalHost;
 use tenir_githost::repo::Identity;
 use tenir_githost::{Files, Gate, GitHost, NewChange};
 use tenir_keeper::checks::scenario::{ScenarioOutcome, ScenarioPlan, Scenarios};
 use tenir_keeper::declare::Declaration;
 use tenir_keeper::execute::{Checker, platform_files};
+use tenir_keeper::model::on_cluster::{Answer, Fetches, OnCluster, Server};
 use tenir_keeper::model::place;
 use tenir_keeper::plan::{ForModels, Inputs, plan};
 use tenir_keeper::proving::ProofStep;
 use tenir_keeper::reaches::{CANNOT_RUN, WAITS};
 use tenir_keeper::trial::{Progress, ProofRun, Trials, Wrap};
+use tenir_keeper::upgrade::Acted;
+use tenir_keeper::upgrade::ax::{Adapters, act};
 use tenir_keeper::{GitDir, Keeper, Status, now};
-use tenir_packs::model::Step;
+use tenir_packs::model::{Action, Step};
 use tenir_packs::{Index, Pack};
 use tenir_record::agent::Caller;
 use tenir_record::changelog::{CheckRecord, CheckResult};
 use tenir_record::model::{ModelPhase, RetiredModel};
-use tenir_record::platform::{Component, Placed, PlacedAgent, Platform};
+use tenir_record::platform::{Component, InChange, Placed, PlacedAgent, Platform};
 use tenir_record::values::{Date, WorkloadRef};
 use tenir_record::{Name, Snapshot};
 
@@ -56,11 +60,17 @@ struct Now {
     /// The applications that are not at the head.
     behind: Vec<&'static str>,
     /// Those that are, and are not healthy.
-    rolling: Vec<&'static str>,
+    unhealthy: Vec<&'static str>,
     /// The applications that are not there.
     missing: Vec<&'static str>,
+    /// Not every pod of the door is new.
+    rolling: bool,
     /// A pod of the door has the routes from before.
     door_lags: bool,
+    /// No copy of the model is ready.
+    no_copy: bool,
+    /// Its router is not.
+    no_router: bool,
 }
 
 impl Cluster {
@@ -78,16 +88,95 @@ impl GitOpsEngine for Cluster {
         }
         Ok(Applied {
             synced: !now.behind.contains(&name),
-            healthy: !now.rolling.contains(&name),
+            healthy: !now.unhealthy.contains(&name),
             revision: Some(revision.to_owned()),
             message: None,
         })
+    }
+
+    /// Of the door's application, only the door is asked for.
+    async fn objects_applied(
+        &self,
+        app: &AppRef,
+        revision: &str,
+        objects: &[ObjectRef],
+    ) -> Result<ObjectsApplied, tenir_cluster::Error> {
+        let asked: Vec<String> = objects.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            asked,
+            [
+                "apps/Deployment tenir-models/door",
+                "Service tenir-models/workloads"
+            ]
+        );
+        let synced = self.applied(app, revision).await?.synced;
+        let unsynced = objects.iter().filter(|_| !synced);
+        Ok(ObjectsApplied {
+            unsynced: unsynced.map(|o| (o.clone(), "OutOfSync".into())).collect(),
+            ..ObjectsApplied::default()
+        })
+    }
+}
+
+impl OnCluster for Cluster {
+    fn fetches<'a>(&'a self, _: &'a Name) -> Answer<'a, Fetches> {
+        Box::pin(async { Ok(Fetches::default()) })
+    }
+
+    fn log<'a>(&'a self, _: &'a Name, _: &'a str) -> Answer<'a, String> {
+        Box::pin(async { Ok(String::new()) })
+    }
+
+    fn start<'a>(&'a self, _: &'a Name, _: &'a Job) -> Answer<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete<'a>(&'a self, _: &'a Name, _: &'a str) -> Answer<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn node_answers<'a>(&'a self, _: &'a str) -> Answer<'a, Option<bool>> {
+        Box::pin(async { Ok(Some(true)) })
+    }
+
+    fn server<'a>(&'a self, _: &'a Name, _: &'a str, _: u32) -> Answer<'a, Server> {
+        Box::pin(async { Ok(Server::Ready) })
+    }
+
+    /// Two copies, of which one is ready at most, and the router.
+    fn pods_of<'a>(&'a self, _: &'a Name, name: &'a str) -> Answer<'a, Vec<Pod>> {
+        let now = self.0.lock().unwrap();
+        let pod = |name: &str, ready: bool| {
+            serde_json::json!({
+                "metadata": { "labels": {
+                    "app.kubernetes.io/name": name, "kserve.io/component": "workload",
+                } },
+                "status": { "conditions": [
+                    { "type": "Ready", "status": if ready { "True" } else { "False" } },
+                ] },
+            })
+        };
+        let pods = serde_json::json!([
+            pod(name, false),
+            pod(name, !now.no_copy),
+            pod(
+                &tenir_packs::render::model_door::router_of(name),
+                !now.no_router
+            ),
+        ]);
+        Box::pin(async { Ok(serde_json::from_value(pods).unwrap()) })
     }
 }
 
 impl Checker for Cluster {
     async fn check(&self, _: &Name, _: &Component, _: &Pack, _: &Step) -> Vec<CheckRecord> {
         Vec::new()
+    }
+
+    async fn rolling(&self, namespace: &str, deployment: &str) -> Option<String> {
+        assert_eq!((namespace, deployment), ("tenir-models", "door"));
+        let rolling = self.0.lock().unwrap().rolling;
+        rolling.then(|| "1 old pods are left".to_owned())
     }
 
     async fn door_holds(&self, _: &Name, _: &Component, _: &Pack, _: &str) -> Option<CheckRecord> {
@@ -319,7 +408,8 @@ impl World {
         let (cluster, ran) = (Cluster::default(), Arc::new(Ran::default()));
         let keeper = Keeper::new(lab(), host, source, packs())
             .with(cluster.clone(), cluster.clone(), inputs())
-            .with_scenarios(ran.clone());
+            .with_scenarios(ran.clone())
+            .with_models_on(Arc::new(cluster.clone()));
         Self {
             _dir: dir,
             cluster,
@@ -357,31 +447,45 @@ fn door_needs() -> Vec<(Now, &'static str)> {
     vec![
         (
             Now {
+                no_copy: true,
+                ..Now::default()
+            },
+            "until a copy of the model growth/answers is ready, and its router",
+        ),
+        (
+            Now {
+                no_router: true,
+                ..Now::default()
+            },
+            "until a copy of the model growth/answers is ready, and its router",
+        ),
+        (
+            Now {
                 missing: vec!["tenir-serving"],
                 ..Now::default()
             },
-            "until Argo CD has applied `tenir-serving`",
+            "until Argo CD has applied the door in front of models, in `tenir-serving`",
         ),
         (
             Now {
                 behind: vec!["tenir-serving"],
                 ..Now::default()
             },
-            "until Argo CD has applied `tenir-serving`",
+            "until Argo CD has applied the door in front of models, in `tenir-serving`",
         ),
         (
             Now {
-                rolling: vec!["tenir-serving"],
+                rolling: true,
                 ..Now::default()
             },
-            "until Argo CD finds `tenir-serving`, which has the door in front of models, healthy",
+            "until every pod of the door in front of models is new and available: 1 old pods are left",
         ),
         (
             Now {
                 behind: vec!["tenir-models"],
                 ..Now::default()
             },
-            "until Argo CD has applied `tenir-models`",
+            "until Argo CD has applied the routes of the door in front of models, in `tenir-models`",
         ),
         (
             Now {
@@ -393,10 +497,11 @@ fn door_needs() -> Vec<(Now, &'static str)> {
     ]
 }
 
-/// A model that is unhealthy is none of the door's.
+/// What else those applications hold may be unhealthy, as a Prometheus that no
+/// node has room for: it is none of the door's.
 fn door_answers() -> Now {
     Now {
-        rolling: vec!["tenir-models"],
+        unhealthy: vec!["tenir-serving", "tenir-models"],
         ..Now::default()
     }
 }
@@ -417,6 +522,139 @@ async fn a_proof_of_a_task_waits_for_the_door_in_front_of_models() {
     assert_eq!(world.ran(), 1, "{status:?}");
     let said = world.says();
     assert!(!said.contains(WAITS), "{said}");
+}
+
+/// A task that waits for a model keeps no tick from what comes after the
+/// proofs, whatever the platform's own applications say.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_that_waits_for_a_model_holds_nothing_else_up() {
+    let world = World::of(&record(|_| ()));
+    let platform_waits = |lags: bool| Now {
+        unhealthy: vec!["tenir-apps"],
+        door_lags: lags,
+        ..Now::default()
+    };
+    world.cluster.is(platform_waits(true));
+    let status = world.waits("until every pod of the door").await;
+    // The last word of a tick that came to its end.
+    assert!(
+        matches!(&status, Status::Applying { why, .. } if why.starts_with(TASK)),
+        "{status:?}"
+    );
+    world.cluster.is(platform_waits(false));
+    let status = world.keeper.tick().await;
+    assert!(
+        matches!(&status, Status::Applying { why, .. } if why.starts_with("tenir-apps")),
+        "{status:?}"
+    );
+    assert_eq!(world.ran(), 0);
+}
+
+/// A proof that ran waits for nothing of a model any more, while its pull
+/// request is open and once a person closed it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_that_has_run_waits_for_no_model() {
+    let world = World::of(&record(|_| ()));
+    let status = world.keeper.tick().await;
+    let Status::Opened { change, .. } = status else {
+        panic!("{status:?}")
+    };
+    world.cluster.is(Now {
+        door_lags: true,
+        ..Now::default()
+    });
+    let status = world.keeper.tick().await;
+    assert!(matches!(status, Status::Waiting { .. }), "{status:?}");
+    assert!(!world.says().contains(WAITS), "{}", world.says());
+
+    let open = world.keeper.host.all_open_changes().await.unwrap();
+    let open = open.iter().find(|c| c.change.number == change).unwrap();
+    world.keeper.host.close(&open.change).unwrap();
+    let status = world.keeper.tick().await;
+    assert!(!format!("{status:?}").contains(WAITS), "{status:?}");
+    assert!(!world.says().contains(WAITS), "{}", world.says());
+    assert_eq!(world.ran(), 1);
+}
+
+/// An upgrade of AX leaves out the scenarios of a task that a model keeps
+/// waiting, and says so. What a merge alone put behind has its time first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_of_ax_leaves_out_a_task_that_waits_for_a_model() {
+    let main = record(|_| ());
+    let platform = main.platforms[&lab()].clone();
+    let change: InChange = serde_json::from_value(serde_json::json!({
+        "phase": "upgrade", "step": "prove", "entry": "2026-12-20-upgrade-ax",
+        "wrapped": { TASK: format!("ghcr.io/acme/agents/answers-eval:wrap-3-3@{DIGEST}") },
+    }))
+    .unwrap();
+    let mut world = World::of(&main);
+    let ran = world.ran.clone();
+    let prove = |left_out| {
+        let (main, platform, change, ran) = (&main, &platform, &change, &ran);
+        async move {
+            let adapters = Adapters {
+                trials: None,
+                scenarios: Some(ran.as_ref()),
+                runs: None,
+            };
+            let action = Action::ProveWorkloads;
+            act(adapters, action, main, &lab(), platform, change, &left_out)
+                .await
+                .0
+        }
+    };
+
+    world.cluster.is(Now {
+        door_lags: true,
+        ..Now::default()
+    });
+    world.waits("until every pod of the door").await;
+    let left_out = world
+        .keeper
+        .left_out_of_the_upgrade(&main, &platform, &change);
+    let first = left_out.await.unwrap();
+    assert!(
+        matches!(&first, Err(why) if why.contains("until every pod of the door")),
+        "{first:?}"
+    );
+
+    // The step has had its time.
+    let mut later = main.clone();
+    let entry = serde_json::from_value(serde_json::json!({
+        "kind": "ChangelogEntry", "version": "v1alpha1", "summary": "Upgrade ax",
+        "reason": "A new release", "class": "platform-upgrade", "undo": "restore",
+        "rule": { "field": "authority.platform-upgrade", "authority": "ask" },
+        "openedAt": "2026-12-20T07:00:00Z",
+        "steps": [{ "id": "prove", "summary": "Prove", "startedAt": "2026-12-20T07:00:00Z" }],
+    }))
+    .unwrap();
+    later.changelog.insert((lab(), change.entry.clone()), entry);
+    world.keeper.apply_within = std::time::Duration::ZERO;
+    let left_out = world
+        .keeper
+        .left_out_of_the_upgrade(&later, &platform, &change);
+    let left_out = left_out.await.unwrap().unwrap();
+    assert_eq!(left_out.keys().collect::<Vec<_>>(), [&workload(TASK)]);
+    let acted = prove(left_out).await;
+    assert!(
+        matches!(&acted, Acted::Done(evidence) if evidence.starts_with(&format!(
+            "{TASK}'s scenarios did not run with the new runner: {WAITS} every pod of the door"
+        ))),
+        "{acted:?}"
+    );
+    assert_eq!(*ran.0.lock().unwrap(), 0);
+
+    // One that waits for nothing is proven with the upgrade.
+    world.cluster.is(door_answers());
+    world.keeper.tick().await;
+    let before = *ran.0.lock().unwrap();
+    let left_out = world
+        .keeper
+        .left_out_of_the_upgrade(&later, &platform, &change);
+    let left_out = left_out.await.unwrap().unwrap();
+    assert!(left_out.is_empty(), "{left_out:?}");
+    assert!(matches!(prove(left_out).await, Acted::Failed(_)));
+    assert_eq!(*ran.0.lock().unwrap(), before + 1);
 }
 
 /// A task that calls no model waits for none of it.

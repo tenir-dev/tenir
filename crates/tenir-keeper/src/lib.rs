@@ -3718,7 +3718,7 @@ where
                 }
                 let held = self.tasks_wait_for_models(&record, &platform).await?;
                 if let Some(scenarios) = &self.scenarios
-                    && checks::scenario::pending(&record, &self.cluster, &platform)
+                    && checks::scenario::pending(&record, &self.cluster, &platform, &held)
                 {
                     // A scenario runs against what the record placed, so the
                     // engine applies it first: `system/` and `apps/`.
@@ -4173,7 +4173,7 @@ where
         let held = self.tasks_wait_for_models(record, platform).await?;
         if let Some(scenarios) = &self.scenarios
             && !ax_changed
-            && checks::scenario::pending(record, &self.cluster, platform)
+            && checks::scenario::pending(record, &self.cluster, platform, &held)
         {
             let mut applied_all = true;
             for app in [&self.app, &self.apps] {
@@ -7282,6 +7282,7 @@ where
                 &self.cluster,
                 platform,
                 &change,
+                &BTreeMap::new(),
             )
             .await;
             return match acted {
@@ -7316,8 +7317,33 @@ where
                 scenarios: self.scenarios.as_deref(),
                 runs: self.runs.as_deref(),
             };
-            let (acted, wrapped) =
-                upgrade::ax::act(adapters, action, record, &self.cluster, platform, &change).await;
+            let left_out = if action == Action::ProveWorkloads {
+                match self
+                    .left_out_of_the_upgrade(record, platform, &change)
+                    .await?
+                {
+                    Ok(left_out) => left_out,
+                    Err(why) => {
+                        return Ok(Status::Checking {
+                            component: component.name.to_string(),
+                            step: step.id.to_string(),
+                            why,
+                        });
+                    }
+                }
+            } else {
+                BTreeMap::new()
+            };
+            let (acted, wrapped) = upgrade::ax::act(
+                adapters,
+                action,
+                record,
+                &self.cluster,
+                platform,
+                &change,
+                &left_out,
+            )
+            .await;
             let result = match acted {
                 upgrade::Acted::Waiting(why) => {
                     return Ok(Status::Checking {

@@ -495,7 +495,7 @@ impl Proofs {
 
     /// Whether the proof kept here is the one of `stem`: it ran, and what it
     /// found is still to be written.
-    async fn has(&self, stem: &str) -> bool {
+    pub(crate) async fn has(&self, stem: &str) -> bool {
         let held = self.under_way.lock().await;
         held.as_ref()
             .is_some_and(|proof| proof.key.split(' ').next() == Some(stem))
@@ -820,9 +820,15 @@ pub(crate) fn unproven<'p>(
     })
 }
 
-/// Whether a placed workload has scenarios and no proof for its image yet.
-pub fn pending(record: &Snapshot, cluster: &Name, platform: &Platform) -> bool {
-    unproven(record, cluster, platform).next().is_some()
+/// Whether a placed workload has scenarios, no proof for its image yet, and
+/// none that is in `held`.
+pub fn pending(
+    record: &Snapshot,
+    cluster: &Name,
+    platform: &Platform,
+    held: &BTreeMap<String, String>,
+) -> bool {
+    unproven(record, cluster, platform).any(|placed| !held.contains_key(&stem(placed)))
 }
 
 /// Proves the first placed workload that has scenarios and no proof for its
@@ -872,7 +878,7 @@ pub async fn prove<H: GitHost + Sync>(
             // What a person closed stays closed.
             crate::branch::Branch::Closed(_) => continue,
         }
-        if held.contains_key(&stem(placed)) && !proofs.has(&stem(placed)).await {
+        if held.contains_key(&stem(placed)) {
             continue;
         }
         let plans = plans(record, cluster, placed).map_err(Error::Change)?;

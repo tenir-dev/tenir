@@ -4,8 +4,9 @@
 //! What the proof of a task or an agent that calls models of the platform
 //! waits for. A scenario that runs before the door answers its calls fails for
 //! that and not for its image, and a failed verdict stays. So a proof starts
-//! only once each model it names serves and lists it, and once every pod of the
-//! door in front of models has the routes and the address it is let in by.
+//! only once each model it names lists it and has a copy that is ready, and once
+//! every pod of the door in front of models has the routes and the address it is
+//! let in by.
 //!
 //! What the record alone says is asked first. The cluster is asked only when a
 //! proof could start, and once a tick.
@@ -13,13 +14,14 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use tenir_cluster::gitops::ObjectRef;
 use tenir_githost::{GitHost, Revision};
 use tenir_packs::needs::MODEL_DOOR;
-use tenir_packs::render::model_door::routes_version;
+use tenir_packs::render::model_door::{self, routes_version, version_name};
 use tenir_record::agent::Caller;
 use tenir_record::changelog::CheckResult;
 use tenir_record::model::ModelPhase;
-use tenir_record::platform::Platform;
+use tenir_record::platform::{InChange, Placed, Platform};
 use tenir_record::values::WorkloadRef;
 use tenir_record::workload::Completeness;
 use tenir_record::{Name, Snapshot};
@@ -43,7 +45,9 @@ struct Known {
     head: Option<Revision>,
     /// What the door in front of models still waits for, once it was asked.
     door: Option<Option<String>>,
-    /// The first proof that waits for that door, which goes on by itself.
+    /// The models that were asked for a ready copy, and whether they have one.
+    copies: BTreeMap<WorkloadRef, bool>,
+    /// The first proof that waits for the cluster, and goes on by itself.
     waits: Option<Status>,
     /// What the status says of each task whose proof waits, by the last tick
     /// that came to the proofs.
@@ -60,6 +64,7 @@ impl Reaches {
         let mut known = self.known();
         known.head = Some(head.clone());
         known.door = None;
+        known.copies.clear();
         known.waits = None;
     }
 
@@ -198,8 +203,12 @@ where
             };
             return Ok(Some(format!("{WAITS} {words}")));
         }
-        let Some(why) = self.models_door_waits(platform).await else {
-            return Ok(None);
+        let why = match self.no_copy_answers(platform, models).await {
+            Some(why) => why,
+            None => match self.models_door_waits(platform).await {
+                Some(why) => why,
+                None => return Ok(None),
+            },
         };
         let words = format!("{WAITS} {why}");
         let mut known = self.reaches.known();
@@ -230,6 +239,43 @@ where
         })
     }
 
+    /// The first of `models` without a copy that is ready behind each version
+    /// that calls go to. The record says that a model serves from its switch
+    /// on, whatever becomes of its copies. One read for each such version, once
+    /// a tick.
+    async fn no_copy_answers(&self, platform: &Platform, models: &[WorkloadRef]) -> Option<String> {
+        let on = self.placing.on.as_deref()?;
+        for named in models {
+            let placed = platform.models.iter().find(|m| m.workload() == *named)?;
+            let known = self.reaches.known().copies.get(named).copied();
+            let answers = match known {
+                Some(answers) => answers,
+                None => {
+                    let mut answers = true;
+                    for version in placed.versions.iter().filter(|v| v.weight > 0) {
+                        let name = version_name(placed, version);
+                        answers &= match on.pods_of(&placed.team, &name).await {
+                            Ok(pods) => model::on_cluster::one_answers(&pods, &name),
+                            Err(why) => {
+                                self.say_once(format!("the pods of {name} cannot be read: {why}"));
+                                false
+                            }
+                        };
+                    }
+                    let mut known = self.reaches.known();
+                    known.copies.insert(named.clone(), answers);
+                    answers
+                }
+            };
+            if !answers {
+                return Some(format!(
+                    "a copy of the model {named} is ready, and its router"
+                ));
+            }
+        }
+        None
+    }
+
     /// What the door in front of models waits for before it answers a task or
     /// an agent as the record says. Asked once a tick.
     async fn models_door_waits(&self, platform: &Platform) -> Option<String> {
@@ -249,35 +295,54 @@ where
     }
 
     async fn models_door_lacks(&self, platform: &Platform, head: &Revision) -> Option<String> {
-        // The door's own application brings the name that a task or an agent
-        // calls, its certificate and the pods that answer at it. A pod from
-        // before that has the new routes too, so only the end of the roll says
-        // that they all answer there. The other brings the routes and the
-        // network policy: whether its models are healthy is none of the door's.
-        for (app, rolls) in [(&self.serving_app, true), (&self.models, false)] {
-            let applied = self.gitops.applied(app, &head.0).await;
-            let applied = match applied {
-                Ok(applied) => applied,
-                Err(why) => {
-                    self.say_once(format!("Argo CD says nothing of `{}`: {why}", app.name));
-                    return Some(format!(
-                        "Argo CD has applied `{}` as the record has it by now",
-                        app.name
-                    ));
-                }
-            };
-            if !applied.synced {
+        // The name that a task or an agent calls and the pods that answer at it
+        // come with the door's own application. Whether the rest of that one is
+        // healthy is none of the door's, and neither are the models of the
+        // other, which brings the routes and the network policy.
+        let of_the_door = |group: &str, kind: &str, name: &str| ObjectRef {
+            group: group.to_owned(),
+            kind: kind.to_owned(),
+            namespace: model_door::NAMESPACE.to_owned(),
+            name: name.to_owned(),
+        };
+        let door = [
+            of_the_door("apps", "Deployment", model_door::DEPLOYMENT),
+            of_the_door("", "Service", model_door::WORKLOADS_SERVICE),
+        ];
+        let door = self
+            .gitops
+            .objects_applied(&self.serving_app, &head.0, &door);
+        let door = door.await.map(|found| found.unsynced.is_empty());
+        let routes = self.gitops.applied(&self.models, &head.0);
+        let routes = routes.await.map(|found| found.synced);
+        for (applied, what, app) in [
+            (door, "the door in front of models", &self.serving_app),
+            (
+                routes,
+                "the routes of the door in front of models",
+                &self.models,
+            ),
+        ] {
+            let applied = applied.unwrap_or_else(|why| {
+                self.say_once(format!("Argo CD says nothing of `{}`: {why}", app.name));
+                false
+            });
+            if !applied {
                 return Some(format!(
-                    "Argo CD has applied `{}` as the record has it by now",
+                    "Argo CD has applied {what}, in `{}`, as the record has it by now",
                     app.name
                 ));
             }
-            if rolls && !applied.healthy {
-                return Some(format!(
-                    "Argo CD finds `{}`, which has the door in front of models, healthy",
-                    app.name
-                ));
-            }
+        }
+        // A pod from before that has the new routes too, so only the end of the
+        // roll says that they all answer at that name.
+        let rolls = self
+            .checker
+            .rolling(model_door::NAMESPACE, model_door::DEPLOYMENT);
+        if let Some(why) = rolls.await {
+            return Some(format!(
+                "every pod of the door in front of models is new and available: {why}"
+            ));
         }
         let lags = self.models_door_lags(platform).await?;
         self.say_once(format!("the door in front of models is behind: {lags}"));
@@ -311,6 +376,9 @@ where
         }
         for placed in checks::scenario::unproven(record, &self.cluster, platform) {
             let (me, models) = (&placed.workload, &placed.reach.models);
+            if models.is_empty() || self.proof_has_run(placed).await? {
+                continue;
+            }
             let waits = self
                 .proof_waits_for_models(record, platform, me, models)
                 .await?;
@@ -326,6 +394,52 @@ where
             self.name_closed_placements(record);
         }
         Ok(held)
+    }
+
+    /// Whether the scenarios of `placed` ran, and what they found is still to
+    /// be written, or is in a pull request that is open or that a person closed:
+    /// such a proof waits for nothing of a model.
+    async fn proof_has_run(&self, placed: &Placed) -> Result<bool, Error> {
+        let stem = checks::scenario::stem(placed);
+        let branch = checks::scenario::branch(&self.branch_prefix, placed);
+        Ok(self.proofs.has(&stem).await
+            || matches!(
+                branch::branch(&self.host, &branch).await?,
+                branch::Branch::Open(_) | branch::Branch::Closed(_)
+            ))
+    }
+
+    /// The tasks whose scenarios an upgrade of AX leaves out, with why: one
+    /// that a model keeps waiting would fail for that and not for its new
+    /// image, and a failed one leaves every schedule paused. `Err` with what
+    /// the step waits for first: each of its merges puts the door behind the
+    /// record for a moment, and that has the time that a step's objects have.
+    pub async fn left_out_of_the_upgrade(
+        &self,
+        record: &Snapshot,
+        platform: &Platform,
+        change: &InChange,
+    ) -> Result<Result<BTreeMap<WorkloadRef, String>, String>, Error> {
+        let mut left_out = BTreeMap::new();
+        // Of these tasks alone: an agent's proof is none of the step's.
+        self.reaches.known().waits = None;
+        for placed in &platform.workloads {
+            let (me, models) = (&placed.workload, &placed.reach.models);
+            let dir = record.workloads.get(me);
+            if dir.is_none_or(|dir| dir.scenarios.is_empty()) {
+                continue;
+            }
+            let waits = self.proof_waits_for_models(record, platform, me, models);
+            if let Some(why) = waits.await? {
+                left_out.insert(me.clone(), why);
+            }
+        }
+        if let Some(Status::Applying { why, .. }) = self.reaches.waits()
+            && self.late(record, change).await?.is_none()
+        {
+            return Ok(Err(why));
+        }
+        Ok(Ok(left_out))
     }
 
     /// Names what each agent and each task waits for on the views of this

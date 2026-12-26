@@ -106,6 +106,16 @@ pub trait Checker {
         async { None }
     }
 
+    /// Why the pods of the Deployment `deployment` in `namespace` are not all
+    /// new and available yet. Nothing once they are, and when it is not asked.
+    fn rolling(
+        &self,
+        _namespace: &str,
+        _deployment: &str,
+    ) -> impl Future<Output = Option<String>> + Send {
+        async { None }
+    }
+
     /// Whether a team's session driver can hold an agent's file: the
     /// agent's ConfigMap `config_map` in `namespace` holds `file`, the file
     /// the record's head renders, and the driver's Deployment there is
