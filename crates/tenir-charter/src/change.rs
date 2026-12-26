@@ -255,6 +255,17 @@ pub enum Change {
         version: String,
     },
 
+    /// The copies of the version that serves a placed model are more or fewer,
+    /// or by what they follow the model's callers is another, and nothing else
+    /// of the entry changes. Tenir's own: the GPUs were accepted with the
+    /// model's file, and [`crate::placement::placements`] holds the numbers to
+    /// that file, to the team's share and to the version's proof.
+    ModelCopies {
+        cluster: Name,
+        workload: WorkloadRef,
+        version: String,
+    },
+
     /// The note of a model that was retired came, went or changed. Tenir's
     /// own: nobody can call a model by it. [`crate::placement::placements`]
     /// holds one that comes to the entry that goes.
@@ -457,6 +468,14 @@ impl fmt::Display for Change {
             } => write!(
                 f,
                 "model {workload} moves its callers on to its version {version} on {cluster}"
+            ),
+            Change::ModelCopies {
+                cluster,
+                workload,
+                version,
+            } => write!(
+                f,
+                "model {workload} changes how many copies of its version {version} run on {cluster}"
             ),
             Change::RetiredModelNoted {
                 cluster,
@@ -845,6 +864,7 @@ fn platform_changes(
                 let fetched = crate::model::fetched(before, after);
                 let opened = crate::model::opened(before, after).map(|id| (id, true));
                 let moved = opened.or_else(|| crate::model::moved_on(before, after));
+                let copied = crate::model::copied(before, after);
                 out.push(match (fetched, moved) {
                     (Some(version), _) => Change::ModelFetched {
                         cluster,
@@ -861,10 +881,17 @@ fn platform_changes(
                         workload,
                         version,
                     },
-                    (None, None) => Change::WorkloadReplaced {
-                        cluster,
-                        workload,
-                        fields: changed_fields(before, after, &[]),
+                    (None, None) => match copied {
+                        Some(version) => Change::ModelCopies {
+                            cluster,
+                            workload,
+                            version,
+                        },
+                        None => Change::WorkloadReplaced {
+                            cluster,
+                            workload,
+                            fields: changed_fields(before, after, &[]),
+                        },
                     },
                 });
             }
