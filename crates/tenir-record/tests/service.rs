@@ -225,6 +225,50 @@ fn the_scenarios_of_the_checks_fit_between_two_of_them() {
     );
 }
 
+/// What a check says of each scenario has to fit into one message.
+#[test]
+fn a_service_has_twenty_scenarios_at_most() {
+    let with = |many: usize| {
+        let mut record = BTreeMap::from([(
+            "workloads/shop/checkout/workload.yaml".to_owned(),
+            text("workloads/valid/service.yaml").into_bytes(),
+        )]);
+        for n in 0..many {
+            record.insert(
+                format!("workloads/shop/checkout/scenarios/s{n}/scenario.yaml"),
+                b"kind: Scenario\nversion: v1alpha1\ngoal: Answer\nrequest: { path: /x }\ncheck: { answer: { status: 200 } }\n".to_vec(),
+            );
+        }
+        let (_, errors) = Snapshot::from_files(record);
+        errors.iter().map(ToString::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(with(20), Vec::<String>::new());
+    let errors = with(21);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let why = "it has 21 scenarios, and a service has at most 20: keep those that say most about whether its callers are served, and take the others out";
+    assert!(errors[0].contains(why), "{errors:#?}");
+
+    // The same of what is placed.
+    let platform = text("platforms/valid/services.yaml");
+    let mut platform: serde_json::Value = serde_saphyr::from_str(&platform).unwrap();
+    let scenarios = &mut platform["services"][0]["versions"][0]["promise"]["scenarios"];
+    let one = scenarios
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    *scenarios = (0..21).map(|n| (format!("s{n}"), one.clone())).collect();
+    let errors = from_yaml::<Platform>(&platform.to_string()).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.field == "services[0].versions[0].promise.scenarios" && e.message == why),
+        "{errors:#?}"
+    );
+}
+
 /// A request alone may be an agent's or a service's. What only one of them
 /// may say is told by the type it sits next to.
 #[test]
