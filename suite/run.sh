@@ -41,12 +41,13 @@ for name in "$@"; do
 done
 case "${of}" in
   models) up="${suite}/cluster/models-up.sh" ;;
-  services)
-    up="${suite}/cluster/services-up.sh"
-    export TENIR_SUITE_QUICK_IMAGE=1
-    ;;
+  services) up="${suite}/cluster/services-up.sh" ;;
   *) up="${suite}/cluster/up.sh" ;;
 esac
+# Neither kind judges how fast or how small Tenir's binary is.
+if [[ "${of}" == models || "${of}" == services ]]; then
+  export TENIR_SUITE_QUICK_IMAGE=1
+fi
 
 if [[ -z "${TENIR_SUITE_REUSE:-}" ]]; then
   "${up}"
