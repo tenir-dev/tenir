@@ -34,5 +34,5 @@ checkpoints: { storageClass: standard-rwx }
 == the end
 Ready: Tenir runs on lab, and team growth's models may hold 2 GPUs of nvidia-l4.
 Next, declare a model, such as an open one that fits one nvidia-l4:
-  tenir declare --model hf://Qwen/Qwen3.5-4B --team growth
+  tenir declare --model hf://Qwen/Qwen2.5-7B-Instruct --team growth
 What models run on, KServe first, is built once you accept it. A model that asks for a sign-in needs checkpoints.readSecret in the charter first.

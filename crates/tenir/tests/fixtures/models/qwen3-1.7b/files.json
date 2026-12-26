@@ -1,0 +1,11 @@
+[
+{"type": "file", "size": 726, "path": "config.json"},
+{"type": "file", "size": 239, "path": "generation_config.json"},
+{"type": "file", "size": 3441185608, "path": "model-00001-of-00002.safetensors"},
+{"type": "file", "size": 622329984, "path": "model-00002-of-00002.safetensors"},
+{"type": "file", "size": 25605, "path": "model.safetensors.index.json"},
+{"type": "file", "size": 11422654, "path": "tokenizer.json"},
+{"type": "file", "size": 9732, "path": "tokenizer_config.json"},
+{"type": "file", "size": 2776833, "path": "vocab.json"},
+{"type": "file", "size": 1671853, "path": "merges.txt"}
+]

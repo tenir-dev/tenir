@@ -42,5 +42,5 @@ allocations:
 == the end
 Ready: Tenir runs on lab, and team growth's models may hold 8 GPUs of nvidia-h100-80gb-hbm3 and 1 GPU of nvidia-l4.
 Next, declare a model, such as an open one that fits one nvidia-h100-80gb-hbm3:
-  tenir declare --model hf://Qwen/Qwen3.6-27B-FP8 --team growth
+  tenir declare --model hf://Qwen/Qwen2.5-7B-Instruct --team growth
 What models run on, KServe first, is built once you accept it. A model that asks for a sign-in needs checkpoints.readSecret in the charter first.

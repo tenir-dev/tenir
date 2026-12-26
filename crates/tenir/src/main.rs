@@ -131,7 +131,7 @@ enum Command {
     #[command(
         after_help = "Examples:\n  tenir onboard discover --context lab --registry registry.example.com/acme/agents\n  tenir onboard --context lab --registry registry.example.com/acme/agents --snapshot-setting storage.snapshotLocation=s3://acme-snapshots/ --snapshot-secret snapshot-keys\n  tenir onboard\n\nThe last one goes on from the step after the last one done, with what you chose before."
     )]
-    Onboard(cmd::onboard::Onboard),
+    Onboard(Box<cmd::onboard::Onboard>),
     /// Keep a component at a version, in your name; ops only.
     #[command(
         after_help = "Example:\n  tenir pin ax 28c414720e32 --cluster lab --until 2027-01-31"

@@ -202,6 +202,8 @@ fn what_is_written_from_the_nodes_passes_preflight() {
         )],
     ] {
         let count = nodes.len();
+        // The Job that proves a model needs a node without a GPU's taint.
+        let nodes = nodes.into_iter().chain([cpu_node("cpu-9")]).collect();
         let observed = shared(on(nodes));
         let models = ready(&observed);
         let charter = models.judged_by("lab", "growth").expect("a charter");
@@ -364,9 +366,15 @@ impl Fixture {
 
     fn of(model: &str) -> Self {
         let folder = model.rsplit('/').next().expect("a name").to_lowercase();
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../tenir-keeper/tests/fixtures/models")
-            .join(folder);
+        let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = [
+            "tests/fixtures/models",
+            "../tenir-keeper/tests/fixtures/models",
+        ]
+        .map(|models| crates.join(models).join(&folder))
+        .into_iter()
+        .find(|root| root.is_dir())
+        .expect(model);
         let list = std::fs::read(root.join("files.json")).expect(model);
         let list: Vec<Value> = serde_json::from_slice(&list).expect("a list");
         let mut fixture = Self {
@@ -451,8 +459,8 @@ impl Source for Fixture {
     }
 }
 
-/// Each model that onboarding names fits one GPU of the memory beside it, as
-/// Tenir judges a declared model, and no GPU of 2 GiB less.
+/// Each model that onboarding names is known to fit one GPU of the memory
+/// beside it, as Tenir judges a declared model, and none of 1 GiB less.
 #[tokio::test]
 async fn the_first_models_fit_as_a_declared_one_is_judged() {
     let traffic = Traffic {
@@ -461,19 +469,14 @@ async fn the_first_models_fit_as_a_declared_one_is_judged() {
     };
     for (model, gib) in FIRST {
         let checkpoint = inspected(&Fixture::of(model), "main").await.expect(model);
-        let on = |gib: u64| {
+        let fits = |gib: &u64| {
             let node = Node {
                 gpu_bytes: gib << 30,
                 gpus: 1,
             };
             fit(&checkpoint, node, traffic).is_ok_and(|fit| fit.known)
         };
-        let least = (1..200).find(|gib| on(*gib));
-        assert!(on(gib), "{model} needs {least:?} GiB, and {gib} is said");
-        assert!(
-            !on(gib - 2),
-            "{model} needs {least:?} GiB, and {gib} is said"
-        );
+        assert_eq!((1..200).find(fits), Some(gib), "{model}");
     }
 }
 

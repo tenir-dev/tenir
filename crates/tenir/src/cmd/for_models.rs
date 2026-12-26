@@ -261,7 +261,7 @@ impl Settled {
         Some(match self {
             Self::Ready(_) => return None,
             Self::NoNode => format!(
-                "{NO_NODE}. Where they come on demand, describe them, as here nodes with one L4 each on GKE: {again} --for models {EXAMPLE}"
+                "{NO_NODE}. Where they come on demand, describe them, such as nodes with one L4 each on GKE: {again} --for models {EXAMPLE}"
             ),
             Self::Silent(silent) => {
                 let flags: Vec<String> = silent
@@ -292,7 +292,7 @@ pub(crate) const NO_NODE: &str = "no node has a GPU now";
 /// Where to read the memory that a node does not report.
 fn memory_unknown(silent: &Silent, context: &str) -> String {
     format!(
-        "{} does not say how much memory a GPU of type {} has. nvidia-smi shows it on the node, or in a pod there that has a GPU: kubectl --context {context} -n <namespace> exec <pod> -- nvidia-smi --query-gpu=memory.total --format=csv",
+        "the node {} does not say how much memory a GPU of type {} has. nvidia-smi shows it on the node, or in a pod there that has a GPU: kubectl --context {context} -n <namespace> exec <pod> -- nvidia-smi --query-gpu=memory.total --format=csv",
         silent.node,
         silent.name,
         context = super::snapshot_storage::shell_word(context)
@@ -334,11 +334,12 @@ pub(crate) fn ask(
         }
         Settled::Silent(silent) => {
             for one in silent {
-                let question = format!(
+                let mut question = format!(
                     "{}\nThe memory of one GPU of type {}, such as 23034Mi:",
                     memory_unknown(one, context),
                     one.name
                 );
+                question[..1].make_ascii_uppercase();
                 let memory = answer(ask, &question, size_of)?;
                 given.memory_of.insert(one.name.clone(), memory);
             }
@@ -616,13 +617,9 @@ impl Models {
 }
 
 /// Open models, the largest first, with the least memory of one GPU, in GiB,
-/// that holds each with a request of 8,000 tokens and an answer of 1,000. The
-/// test judges each as Tenir judges a declared one.
-const FIRST: [(&str, u64); 3] = [
-    ("Qwen/Qwen3.6-27B-FP8", 48),
-    ("Qwen/Qwen3.5-4B", 16),
-    ("HuggingFaceTB/SmolLM2-135M-Instruct", 6),
-];
+/// that is known to hold each with a request of 8,000 tokens and an answer of
+/// 1,000. The test judges each as Tenir judges a declared one.
+const FIRST: [(&str, u64); 2] = [("Qwen/Qwen2.5-7B-Instruct", 21), ("Qwen/Qwen3-1.7B", 10)];
 
 #[cfg(test)]
 mod tests;
