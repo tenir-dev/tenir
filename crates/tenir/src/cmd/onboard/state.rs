@@ -345,6 +345,11 @@ impl State {
         models.filter(|_| self.chosen.purpose == Some(Purpose::Models))
     }
 
+    /// The same, once the record's charter says it.
+    pub fn written(&self) -> Option<&Models> {
+        self.models().filter(|_| self.is_done(StepId::Record))
+    }
+
     /// The command that declares a first model on a cluster for models.
     pub fn declare_a_model(&self) -> Option<String> {
         let team = self.chosen.team.as_deref();

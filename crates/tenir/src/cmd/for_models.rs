@@ -20,7 +20,7 @@ use tenir_record::Name;
 use tenir_record::charter::{Charter, GpuType};
 use tenir_record::values::{Quantity, StorageClassName};
 
-use super::preflight::gpus::found::{self, Now, Silent};
+use super::preflight::gpus::found::{self, Now, OnNodes, Silent, There, Type};
 use super::preflight::gpus::{gpus, labels, reads_memory};
 use super::snapshot_storage::shell_word;
 
@@ -224,6 +224,31 @@ impl Given {
     fn memory_of(&self, name: &Name) -> Option<Quantity> {
         self.memory_of.get(name).or(self.memory.as_ref()).cloned()
     }
+
+    /// Each memory that was given and is not used, with why.
+    fn unused(&self, on_nodes: &OnNodes) -> Vec<String> {
+        let (asked, reported) = (&on_nodes.asked, &on_nodes.reported);
+        let names: Vec<String> = on_nodes.names.iter().map(ToString::to_string).collect();
+        let mut unused = Vec::new();
+        if self.memory.is_some() && asked.is_empty() && !reported.is_empty() {
+            unused.push(
+                "--gpu-memory is not used: the nodes report the memory themselves.".to_owned(),
+            );
+        }
+        for name in self.memory_of.keys().filter(|name| !asked.contains(name)) {
+            if let Some(memory) = reported.get(name) {
+                unused.push(format!(
+                    "--gpu-memory {name}= is not used: its nodes report {memory}."
+                ));
+            } else if !names.is_empty() && !on_nodes.names.contains(name) {
+                unused.push(format!(
+                    "--gpu-memory {name}= is not used: the nodes have {}.",
+                    super::preflight::and(&names)
+                ));
+            }
+        }
+        unused
+    }
 }
 
 fn label(text: &str) -> anyhow::Result<BTreeMap<String, String>> {
@@ -276,12 +301,25 @@ fn some(count: u32) -> anyhow::Result<u32> {
 #[serde(rename_all = "camelCase")]
 pub struct Models {
     pub gpus: BTreeMap<Name, GpuType>,
+    /// How many of each the first team's models may hold: all that were there,
+    /// or one node's where none was.
+    #[serde(default)]
+    pub share: BTreeMap<Name, u64>,
     /// What the nodes have of each type now; none for a type to come.
     #[serde(default)]
     pub now: BTreeMap<Name, Now>,
+    /// Tenir's own pods share the GPU nodes, since no other has room for them.
+    #[serde(default)]
+    pub crowded: bool,
+    /// No node has room for them beside the models' servers.
+    #[serde(default)]
+    pub no_room: bool,
     /// Why the other GPU nodes take no model now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<String>,
+    /// What a person gave that the nodes make useless, a sentence each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unused: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_class: Option<StorageClassName>,
     /// What preflight could not check, each with why and how to check it.
@@ -295,8 +333,9 @@ pub(crate) enum Settled {
     Ready(Models),
     /// No node has a GPU now, and nobody described the ones that will.
     NoNode,
-    /// The nodes of these types do not say how much memory a GPU has.
-    Silent(Vec<Silent>),
+    /// The nodes of these types do not say how much memory a GPU has; and what
+    /// a person gave to no use.
+    Silent(Vec<Silent>, Vec<String>),
     /// No GPU node takes a model now, for these reasons.
     Held(Vec<String>),
 }
@@ -304,14 +343,20 @@ pub(crate) enum Settled {
 pub(crate) fn settle(seen: &Collection, given: &Given) -> Result<Settled, String> {
     let storage_class = found::shared_class(seen);
     if let Some(gpu) = &given.described {
-        return Ok(Settled::Ready(Models {
+        let mut models = Models {
             storage_class,
             ..Models::described(gpu)
-        }));
+        };
+        models.look(seen)?;
+        for (name, now) in &models.now {
+            models.share.insert(name.clone(), now.gpus);
+        }
+        return Ok(Settled::Ready(models));
     }
     let on_nodes = found::on_nodes(seen, |name| given.memory_of(name))?;
+    let unused = given.unused(&on_nodes);
     if !on_nodes.silent.is_empty() {
-        return Ok(Settled::Silent(on_nodes.silent));
+        return Ok(Settled::Silent(on_nodes.silent, unused));
     }
     if on_nodes.types.is_empty() {
         return Ok(if on_nodes.held.is_empty() {
@@ -322,13 +367,46 @@ pub(crate) fn settle(seen: &Collection, given: &Given) -> Result<Settled, String
     }
     let mut models = Models {
         held: on_nodes.held,
+        unused,
         storage_class,
+        no_room: true,
         ..Models::default()
     };
-    for found in on_nodes.types {
-        models.now.insert(found.name.clone(), found.now);
-        models.gpus.insert(found.name, found.gpu);
+    for Type { name, gpu, there } in on_nodes.types {
+        models.gpus.insert(name.clone(), gpu);
+        if let Some(now) = &there.now {
+            models.share.insert(name.clone(), now.gpus);
+        }
+        models.add(name, there);
     }
+    models.crowded = !found::elsewhere(seen)?;
+    models.no_room &= models.crowded;
+    Ok(Settled::Ready(models))
+}
+
+/// What a run waits for: why, and the command that goes on, where there is
+/// another than the same again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wait {
+    pub why: String,
+    pub run: Option<String>,
+}
+
+impl std::fmt::Display for Wait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)?;
+        match &self.run {
+            Some(run) => write!(f, "\n{run}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What the charter that is written already says of the cluster's GPUs, with
+/// what the nodes have of them now.
+pub(crate) fn kept(seen: &Collection, written: &Models) -> Result<Settled, String> {
+    let mut models = written.clone();
+    models.look(seen)?;
     Ok(Settled::Ready(models))
 }
 
@@ -336,13 +414,16 @@ impl Settled {
     /// Why the run waits for the person, with what to do; `None` when nothing
     /// is missing. `again` is the command that goes on, and `kubectl` reaches the
     /// cluster.
-    pub fn waits(&self, again: &str, kubectl: &str) -> Option<String> {
+    pub fn waits(&self, again: &str, kubectl: &str) -> Option<Wait> {
         Some(match self {
             Self::Ready(_) => return None,
-            Self::NoNode => format!(
-                "{NO_NODE}. Where they come on demand, describe them, such as nodes with one L4 each on GKE: {again} --for models {EXAMPLE}"
-            ),
-            Self::Silent(silent) => {
+            Self::NoNode => Wait {
+                why: format!(
+                    "{NO_NODE}. Where they come on demand, describe them, such as nodes with one L4 each on GKE:"
+                ),
+                run: Some(format!("{again} --for models {EXAMPLE}")),
+            },
+            Self::Silent(silent, unused) => {
                 let flags: Vec<String> = silent
                     .iter()
                     .map(|one| match silent.len() {
@@ -350,17 +431,21 @@ impl Settled {
                         _ => format!("--gpu-memory {}=<size>", one.name),
                     })
                     .collect();
-                format!(
-                    "{}\nThen run {again} --for models {}",
-                    silent
-                        .iter()
-                        .map(|one| memory_unknown(one, kubectl))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    flags.join(" ")
-                )
+                let mut why: Vec<String> = silent
+                    .iter()
+                    .map(|one| memory_unknown(one, kubectl))
+                    .collect();
+                why.extend(unused.iter().cloned());
+                why.push("Then give the size that it prints:".to_owned());
+                Wait {
+                    why: why.join("\n"),
+                    run: Some(format!("{again} --for models {}", flags.join(" "))),
+                }
             }
-            Self::Held(why) => why.join(". "),
+            Self::Held(why) => Wait {
+                why: why.join(". "),
+                run: None,
+            },
         })
     }
 }
@@ -416,7 +501,7 @@ pub(crate) fn ask(
                 )?,
             });
         }
-        Settled::Silent(silent) => {
+        Settled::Silent(silent, _) => {
             for one in silent {
                 let mut question = format!(
                     "{}\nThe memory of one GPU of type {}, such as 23034Mi:",
@@ -574,12 +659,34 @@ impl Models {
         }
     }
 
-    /// What the first team gets: all the GPUs that are there, or one node's
-    /// where none is yet.
+    /// What the nodes of `seen` have of these types now, in place of what was
+    /// read before. What the charter says stays.
+    pub fn look(&mut self, seen: &Collection) -> Result<(), String> {
+        self.now.clear();
+        self.held.clear();
+        self.unused.clear();
+        self.no_room = true;
+        for (name, gpu) in self.gpus.clone() {
+            self.add(name, found::there(seen, &gpu)?);
+        }
+        self.crowded = !found::elsewhere(seen)?;
+        self.no_room &= self.crowded;
+        Ok(())
+    }
+
+    fn add(&mut self, name: Name, there: There) {
+        self.held.extend(there.held);
+        self.no_room &= !there.hosts;
+        if let Some(now) = there.now {
+            self.now.insert(name, now);
+        }
+    }
+
+    /// What the first team gets.
     fn shares(&self) -> impl Iterator<Item = (&Name, u64)> {
         self.gpus.iter().map(|(name, gpu)| {
-            let there = self.now.get(name).map(|now| now.gpus);
-            (name, there.unwrap_or_else(|| gpu.per_node.into()))
+            let share = self.share.get(name).copied();
+            (name, share.unwrap_or_else(|| gpu.per_node.into()))
         })
     }
 
@@ -611,6 +718,8 @@ impl Models {
 
     /// Each type of GPU, and why other nodes are left out, a sentence each.
     pub fn types(&self) -> Vec<String> {
+        // The packs say it, and reading the nodes read them already.
+        let room = found::tenirs_room().unwrap_or_default();
         let mut lines = Vec::new();
         for (name, gpu) in &self.gpus {
             let each = u64::from(gpu.per_node);
@@ -621,10 +730,11 @@ impl Models {
                         now.nodes,
                         if now.nodes == 1 { "" } else { "s" }
                     );
-                    let with = if now.gpus != now.nodes * each {
+                    // A person may describe fewer than a node has.
+                    let with = if now.nodes == 1 || now.gpus > now.nodes * each {
+                        gpus(now.gpus)
+                    } else if now.gpus != now.nodes * each {
                         format!("{}, {each} at most on one", gpus(now.gpus))
-                    } else if now.nodes == 1 {
-                        gpus(each)
                     } else {
                         format!("{} each", gpus(each))
                     };
@@ -641,27 +751,35 @@ impl Models {
                 "{name}: {there}. A GPU has {}, and {} CPU and {} of memory go with it.",
                 gpu.memory, gpu.cpu_per_gpu, gpu.memory_per_gpu
             );
-            let now = self.now.get(name).cloned().unwrap_or_default();
             if gpu.memory_per_gpu < found::a_server() {
                 let _ = write!(
                     line,
                     " That is tight: Tenir counts on {} for a model's server.",
                     found::a_server()
                 );
-            }
-            if now.full {
-                line.push_str(
-                    " Tenir's own pods have no room beside it: add a node without a GPU.",
-                );
-            } else if now.crowded && gpu.memory_per_gpu < found::a_server() {
-                line.push_str(" A node without a GPU would take Tenir's own pods off these.");
+                if self.crowded && !self.no_room {
+                    let _ = write!(
+                        line,
+                        " A node without a GPU that has {room} would take Tenir's own pods off these."
+                    );
+                }
             }
             lines.push(line);
         }
+        lines.extend(self.no_room_said());
         if !self.held.is_empty() {
             lines.push(format!("Left out: {}.", self.held.join("; ")));
         }
+        lines.extend(self.unused.iter().cloned());
         lines
+    }
+
+    /// Where no node has room for what proves a model, that and what to add.
+    fn no_room_said(&self) -> Option<String> {
+        let room = found::tenirs_room().unwrap_or_default();
+        self.no_room.then(|| format!(
+            "No node has room for Tenir's own pods, and the one that proves a model waits while the model holds its GPU: add a node without a GPU that has {room}."
+        ))
     }
 
     /// What onboarding says of them before it writes the charter.
@@ -715,6 +833,9 @@ impl Models {
             "Ready: Tenir runs on {cluster}, and team {team}'s models may hold {}.\n",
             self.share()
         );
+        if let Some(line) = self.no_room_said() {
+            let _ = writeln!(out, "{line}");
+        }
         if !self.not_checked.is_empty() {
             out.push_str("Not checked, so check each yourself:\n");
             for one in &self.not_checked {

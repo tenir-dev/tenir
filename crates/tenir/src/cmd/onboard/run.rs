@@ -21,6 +21,8 @@ pub enum Outcome {
     Done(Option<String>),
     /// It waits on the person, for this reason.
     Waits(String),
+    /// The same, and this command goes on, and no other.
+    WaitsToRun(String, String),
 }
 
 /// What runs each step. Each part of onboarding adds its steps here.
@@ -39,6 +41,8 @@ pub enum End {
     Waits {
         step: Box<Step>,
         why: String,
+        /// The command that goes on, where it is not the same again.
+        run: Option<String>,
     },
     /// The step failed, for this reason. The steps done before it stay
     /// saved, and a run again goes on from it.
@@ -81,6 +85,7 @@ pub async fn run_until(
             return Ok(End::Waits {
                 step: Box::new(step.clone()),
                 why: format!("it needs {} fixed first", step.waits_on.join(", ")),
+                run: None,
             });
         }
         // The plan says which steps this release can run.
@@ -95,6 +100,7 @@ pub async fn run_until(
                 return Ok(End::Waits {
                     step: Box::new(step.clone()),
                     why: format!("{e:#}"),
+                    run: None,
                 });
             }
             Err(e) => {
@@ -114,6 +120,14 @@ pub async fn run_until(
                 return Ok(End::Waits {
                     step: Box::new(step.clone()),
                     why,
+                    run: None,
+                });
+            }
+            Outcome::WaitsToRun(why, run) => {
+                return Ok(End::Waits {
+                    step: Box::new(step.clone()),
+                    why,
+                    run: Some(run),
                 });
             }
         }
@@ -1089,12 +1103,13 @@ impl<'a> Release<'a> {
             .await
             .map_err(unread)?;
         let mut given = chosen.given.clone();
-        // From the step record on, the charter says what the GPUs are.
-        let written = state.chosen.models.clone();
-        let mut settled = match written.filter(|_| state.is_done(StepId::Record)) {
-            Some(models) => Settled::Ready(models),
-            None => for_models::settle(&observed.collection, &given).map_err(unread)?,
-        };
+        let written = state.written();
+        let said = super::cluster::said(written.is_some());
+        let mut settled = match written {
+            Some(models) => for_models::kept(&observed.collection, models),
+            None => for_models::settle(&observed.collection, &given),
+        }
+        .map_err(unread)?;
         if self.env.asks {
             for_models::ask(&settled, &mut given, &kubectl, &mut ask_text)?;
             if given != chosen.given {
@@ -1105,12 +1120,19 @@ impl<'a> Release<'a> {
         state.chosen.gpus = given;
         self.env.store.save(state)?;
         let waits = settled.waits(&self.env.again, &kubectl);
+        if let Some(wait) = waits {
+            return Ok(match wait.run {
+                Some(run) => Outcome::WaitsToRun(wait.why, run),
+                None => Outcome::Waits(wait.why),
+            });
+        }
         let Settled::Ready(mut models) = settled else {
-            return Ok(Outcome::Waits(waits.unwrap_or_default()));
+            anyhow::bail!("the GPUs of {context} are not settled");
         };
         let judged = super::cluster::judge_for_models(
             observed,
             &models,
+            said,
             (&chosen.cluster, &chosen.team),
             kubeconfig,
             context,
@@ -1597,7 +1619,7 @@ mod tests {
                 StepId::Team
             ]
         );
-        let End::Waits { step, why } = end else {
+        let End::Waits { step, why, .. } = end else {
             panic!("{end:?}")
         };
         assert_eq!(step.id, StepId::Preflight);

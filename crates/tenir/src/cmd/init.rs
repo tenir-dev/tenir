@@ -181,10 +181,13 @@ fn charter_template(models: bool) -> String {
     }
 }
 
+/// Files by their paths in the record.
+type Files = Vec<(String, String)>;
+
 /// The files `init` writes, by path, filled in for these arguments, the
 /// charter's snapshot bucket, the nodes' image credential provider and the
-/// database volume.
-fn files_for(command: &InitCommand) -> anyhow::Result<Vec<(String, String)>> {
+/// database volume. Then what a person is told of the GPUs that a report shows.
+fn files_for(command: &InitCommand) -> anyhow::Result<(Files, Vec<String>)> {
     let storage = command.snapshot_storage.storage()?;
     let provider = &command.image_credential_provider;
     let provider = image_credential_provider(
@@ -204,7 +207,8 @@ fn files_for(command: &InitCommand) -> anyhow::Result<Vec<(String, String)>> {
         let given = Given::of(&command.gpu, &Given::default())?;
         let models = models_of(command.init.from_preflight.as_deref(), &given)?;
         *charter = for_models::charter(charter, models.as_ref(), None)?;
-        return Ok(files);
+        let read = models.filter(|_| command.init.from_preflight.is_some());
+        return Ok((files, read.map(|m| m.types()).unwrap_or_default()));
     }
     if command.gpu != GpuArgs::default() {
         bail!("{}", for_models::OF_MODELS);
@@ -212,7 +216,7 @@ fn files_for(command: &InitCommand) -> anyhow::Result<Vec<(String, String)>> {
     *charter = charter_with_storage(charter, storage.as_ref())?;
     *charter = charter_with_provider(charter, provider.as_ref())?;
     *charter = charter_with_database_volume(charter, volume.as_ref())?;
-    Ok(files)
+    Ok((files, Vec::new()))
 }
 
 /// What a charter for models says of the cluster: from the flags, or from the
@@ -245,10 +249,10 @@ fn models_of(report: Option<&Path>, given: &Given) -> anyhow::Result<Option<for_
         (Some(seen), _) => match for_models::settle(seen, given).map_err(anyhow::Error::msg)? {
             Settled::Ready(models) => Ok(Some(models)),
             Settled::NoNode => Ok(None),
-            other => bail!(
-                "{}",
-                other.waits("tenir init", "kubectl").unwrap_or_default()
-            ),
+            other => match other.waits("tenir init", "kubectl") {
+                Some(wait) => bail!("{wait}"),
+                None => Ok(None),
+            },
         },
         (None, Some(gpu)) => Ok(Some(for_models::Models::described(gpu))),
         (None, None) if given.is_empty() => Ok(None),
@@ -392,7 +396,8 @@ pub fn files_with_report(
 pub fn run(command: &InitCommand) -> anyhow::Result<ExitCode> {
     for_models::open(command.purpose)?;
     let args = &command.init;
-    for (path, content) in files_for(command)? {
+    let (files, told) = files_for(command)?;
+    for (path, content) in files {
         let target = args.dir.join(&path);
         if exists(&target)? {
             println!("kept    {path}");
@@ -404,6 +409,9 @@ pub fn run(command: &InitCommand) -> anyhow::Result<ExitCode> {
         std::fs::write(&target, content)
             .with_context(|| format!("writing {}", target.display()))?;
         println!("wrote   {path}");
+    }
+    for line in told {
+        println!("{line}");
     }
     Ok(ExitCode::SUCCESS)
 }

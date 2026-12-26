@@ -36,6 +36,12 @@ pub(crate) struct OnNodes {
     pub silent: Vec<Silent>,
     /// Why the other GPU nodes take no model now, with what to do.
     pub held: Vec<String>,
+    /// Every type, those that take no model now too.
+    pub names: Vec<Name>,
+    /// The types whose memory a person can give, since no node reports it.
+    pub asked: Vec<Name>,
+    /// The memory of the others, as their nodes report it.
+    pub reported: BTreeMap<Name, Quantity>,
 }
 
 /// One type of GPU, as the charter describes it.
@@ -43,7 +49,18 @@ pub(crate) struct OnNodes {
 pub(crate) struct Type {
     pub name: Name,
     pub gpu: GpuType,
-    pub now: Now,
+    pub there: There,
+}
+
+/// What the cluster has for a type of GPU now.
+#[derive(Debug, Default)]
+pub(crate) struct There {
+    /// `None` where no node of it takes a model's pod.
+    pub now: Option<Now>,
+    /// Why the others take none.
+    pub held: Vec<String>,
+    /// Tenir's own pods have room on its nodes, beside the models' servers.
+    pub hosts: bool,
 }
 
 /// What the nodes have of a type now, without those that take no model.
@@ -56,12 +73,6 @@ pub struct Now {
     /// How many of these no pod holds, where the pods were read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free: Option<u64>,
-    /// Tenir's own pods run on these nodes too, since no other takes them.
-    #[serde(default)]
-    pub crowded: bool,
-    /// They leave no room for them beside a model's server.
-    #[serde(default)]
-    pub full: bool,
 }
 
 /// A type whose memory only a person can say.
@@ -88,24 +99,13 @@ pub(crate) fn on_nodes(
     seen: &Collection,
     told: impl Fn(&Name) -> Option<Quantity>,
 ) -> Result<OnNodes, String> {
-    let nodes = match &seen.nodes.reading {
-        Reading::Unread(why) => return Err(format!("the nodes could not be read: {why}")),
-        Reading::Value(nodes) => nodes,
-    };
-    let nodes: Vec<Seen<'_>> = nodes
-        .iter()
-        .filter_map(|node| Some((node, node.for_models.as_ref()?)))
-        .collect();
+    let nodes = nodes_of(seen)?;
     let mut kinds: BTreeMap<BTreeMap<String, String>, Vec<Seen<'_>>> = BTreeMap::new();
     for &(node, read) in nodes.iter().filter(|(_, read)| has_gpu(read)) {
         let labels = would_select(&BTreeMap::new(), read, &nodes);
         kinds.entry(labels).or_default().push((node, read));
     }
-    // The Job that proves a model runs on amd64 alone, and Tenir's own pods go
-    // where it goes. None of them tolerates a taint.
-    let crowded = !nodes
-        .iter()
-        .any(|(node, read)| node.schedulable && node.architecture == "amd64" && !has_gpu(read));
+    let crowded = !room_elsewhere(&nodes)?;
     let mut found = OnNodes::default();
     let mut names: Vec<Name> = Vec::new();
     for (labels, nodes) in kinds {
@@ -131,7 +131,7 @@ pub(crate) fn on_nodes(
             found.held.push(why);
             continue;
         }
-        let Some((beside, full)) = beside_a_gpu(taking, crowded)? else {
+        let Some((beside, hosts)) = beside_a_gpu(taking, crowded)? else {
             found.held.push(format!(
                 "{} too little CPU and memory left for a model's server",
                 many(&names_of(taking), "has", "have")
@@ -139,7 +139,12 @@ pub(crate) fn on_nodes(
             continue;
         };
         (gpu.cpu_per_gpu, gpu.memory_per_gpu) = beside;
-        let Some(memory) = least_reported(taking).or_else(|| told(&name)) else {
+        let reported = least_reported(taking);
+        match &reported {
+            Some(memory) => drop(found.reported.insert(name.clone(), memory.clone())),
+            None => found.asked.push(name.clone()),
+        }
+        let Some(memory) = reported.or_else(|| told(&name)) else {
             found.silent.push(Silent {
                 name,
                 node: taking[0].0.name.clone(),
@@ -147,22 +152,110 @@ pub(crate) fn on_nodes(
             continue;
         };
         gpu.memory = memory;
-        found.held.extend(sorted.not_counted());
-        let taken: Option<u64> = taking.iter().map(|(_, read)| read.gpus_taken).sum();
-        let all = taking.iter().map(|(_, read)| read.gpus).sum();
         found.types.push(Type {
             name,
             gpu,
-            now: Now {
-                nodes: taking.len() as u64,
-                gpus: all,
-                free: taken.map(|taken| all.saturating_sub(taken)),
-                crowded,
-                full,
+            there: There {
+                now: Some(now(taking)),
+                held: sorted.not_counted(),
+                hosts,
             },
         });
     }
+    found.names = names;
     Ok(found)
+}
+
+fn nodes_of(seen: &Collection) -> Result<Vec<Seen<'_>>, String> {
+    match &seen.nodes.reading {
+        Reading::Unread(why) => Err(format!("the nodes could not be read: {why}")),
+        Reading::Value(nodes) => Ok(nodes
+            .iter()
+            .filter_map(|node| Some((node, node.for_models.as_ref()?)))
+            .collect()),
+    }
+}
+
+fn now(taking: &[Seen<'_>]) -> Now {
+    let taken: Option<u64> = taking.iter().map(|(_, read)| read.gpus_taken).sum();
+    let gpus = taking.iter().map(|(_, read)| read.gpus).sum();
+    Now {
+        nodes: taking.len() as u64,
+        gpus,
+        free: taken.map(|taken| gpus.saturating_sub(taken)),
+    }
+}
+
+/// What the cluster has now of a type that a person or the charter describes.
+pub(crate) fn there(seen: &Collection, gpu: &GpuType) -> Result<There, String> {
+    let nodes = nodes_of(seen)?;
+    let selected = nodes.iter().filter(|(_, read)| selects(&gpu.nodes, read));
+    let sorted = Sorted::of(&selected.copied().collect::<Vec<_>>(), 1);
+    let mut hosts = false;
+    for (node, read) in &sorted.taking {
+        let own = tenirs_own(read.gpus)?;
+        let servers = (
+            u64::try_from(gpu.cpu_per_gpu.millis()).unwrap_or(u64::MAX),
+            u64::try_from(bytes(&gpu.memory_per_gpu)).unwrap_or(u64::MAX),
+        );
+        let system = read.system.unwrap_or_default();
+        let left = |all: u64, system: u64, each: u64| {
+            all.saturating_sub(system)
+                .saturating_sub(each.saturating_mul(read.gpus))
+        };
+        hosts |= takes_tenirs(node)
+            && left(node.allocatable_cpu_millis, system.cpu_millis, servers.0) >= own.0
+            && left(
+                node.allocatable_memory_bytes,
+                system.memory_bytes,
+                servers.1,
+            ) >= own.1 * MI;
+    }
+    Ok(There {
+        now: (!sorted.taking.is_empty()).then(|| now(&sorted.taking)),
+        held: sorted.not_counted(),
+        hosts,
+    })
+}
+
+/// Whether Tenir's own pods can land on `node`: the Job that proves a model
+/// runs on amd64 alone, the others go where it goes, and none of them
+/// tolerates a taint.
+fn takes_tenirs(node: &NodeInfo) -> bool {
+    node.schedulable && node.architecture == "amd64"
+}
+
+/// Whether the nodes without a GPU have room for what Tenir adds itself, since
+/// the models' servers may take all that a GPU node has: one of them for the
+/// Job that proves a model, and all of them together for the rest too.
+pub(crate) fn elsewhere(seen: &Collection) -> Result<bool, String> {
+    room_elsewhere(&nodes_of(seen)?)
+}
+
+fn room_elsewhere(nodes: &[Seen<'_>]) -> Result<bool, String> {
+    let own = tenirs_own(1)?;
+    let mut all = (0_u64, 0_u64);
+    let mut job = false;
+    for (node, read) in nodes {
+        if !takes_tenirs(node) || has_gpu(read) {
+            continue;
+        }
+        let taken = read.requested.or(read.system).unwrap_or_default();
+        let cpu = node.allocatable_cpu_millis.saturating_sub(taken.cpu_millis);
+        let memory = node
+            .allocatable_memory_bytes
+            .saturating_sub(taken.memory_bytes);
+        job |= cpu >= PROOF_CPU_M && memory >= PROOF_MEMORY_MI * MI;
+        all = (all.0.saturating_add(cpu), all.1.saturating_add(memory));
+    }
+    Ok(job && all.0 >= own.0 && all.1 >= own.1 * MI)
+}
+
+/// The room that a node without a GPU gives all of them, in words.
+pub(crate) fn tenirs_room() -> Result<String, String> {
+    let (cpu_m, memory_mi) = tenirs_own(1)?;
+    let memory = memory(u128::from(memory_mi) * MIB);
+    Ok(format!("{} and {memory} free", cpu(cpu_m.into())))
 }
 
 fn names_of<'a>(nodes: &[Seen<'a>]) -> Vec<&'a str> {
@@ -210,14 +303,14 @@ type Beside = (Quantity, Quantity);
 
 /// The CPU and memory that go with each GPU on every one of `nodes`: what is
 /// left after its system pods and, on a `crowded` cluster, after what Tenir
-/// adds itself. Nodes too small for that keep no room for it, and the second
-/// answer says so.
+/// adds itself. The second answer says whether they keep room for that: nodes
+/// that are too small for it, or that it cannot land on, keep none.
 fn beside_a_gpu(nodes: &[Seen<'_>], crowded: bool) -> Result<Option<(Beside, bool)>, String> {
     let least = |with_tenir: bool| -> Result<_, String> {
         let mut least = (u64::MAX, u64::MAX);
         for (node, read) in nodes {
             let system = read.system.unwrap_or_default();
-            let (cpu, memory) = if with_tenir && node.schedulable {
+            let (cpu, memory) = if with_tenir && takes_tenirs(node) {
                 tenirs_own(read.gpus)?
             } else {
                 (0, 0)
@@ -236,10 +329,13 @@ fn beside_a_gpu(nodes: &[Seen<'_>], crowded: bool) -> Result<Option<(Beside, boo
         }
         Ok(round_cpu(least.0).zip(round_memory(least.1)))
     };
-    if let Some(beside) = least(crowded)? {
-        return Ok(Some((beside, false)));
+    if crowded
+        && nodes.iter().any(|(node, _)| takes_tenirs(node))
+        && let Some(beside) = least(true)?
+    {
+        return Ok(Some((beside, true)));
     }
-    Ok(least(false)?.map(|beside| (beside, crowded)))
+    Ok(least(false)?.map(|beside| (beside, false)))
 }
 
 /// A number of a hundred or more, down to a multiple of ten.

@@ -19,7 +19,9 @@ use serde_json::json;
 use tenir_cluster::Reader;
 use tenir_packs::Needs;
 use tenir_packs::sizing::{self, PoolSize};
-use tenir_record::charter::{Allocation, DatabaseVolume, ImageCredentialProvider, WorkloadType};
+use tenir_record::charter::{
+    Allocation, Charter, DatabaseVolume, ImageCredentialProvider, WorkloadType,
+};
 
 use super::gh::GitHub;
 use super::plan;
@@ -230,6 +232,27 @@ pub async fn holds_only_the_initial_commit(
         .eq([title, description(cluster)]))
 }
 
+/// Why a charter that GitHub holds is not the one of this run, with what to do:
+/// it allows no workload of the kind that the cluster is set up for. One that
+/// this release cannot read is left to the gate.
+fn of_the_other_purpose(file: &serde_json::Value, models: bool) -> Option<&'static str> {
+    let content: String = file["content"].as_str()?.split_whitespace().collect();
+    let text = base64::engine::general_purpose::STANDARD
+        .decode(content)
+        .ok()?;
+    let text = String::from_utf8(text).ok()?;
+    let charter = tenir_record::parse::from_yaml::<Charter>(&text).ok()?;
+    let is_model = |kind: WorkloadType| kind == WorkloadType::Model;
+    let fits = charter.may_run.iter().any(|m| is_model(m.kind) == models);
+    if fits || charter.may_run.is_empty() {
+        None
+    } else if models {
+        Some("for tasks: run again with --for tasks, or choose another name with --record")
+    } else {
+        Some("for models: run again with --for models, or choose another name with --record")
+    }
+}
+
 /// The repository, made or found, with its first commit. `slot` holds what
 /// is made from the moment the repository is there.
 pub async fn make(
@@ -328,6 +351,9 @@ pub async fn make(
         ))
         .await?;
     if charter.status == 200 {
+        if let Some(why) = of_the_other_purpose(&charter.body, inputs.models.is_some()) {
+            anyhow::bail!("{full} holds a charter of {} {why}", inputs.cluster);
+        }
         if let Some(made) = slot.as_mut() {
             made.commit = Some(head.clone());
         }

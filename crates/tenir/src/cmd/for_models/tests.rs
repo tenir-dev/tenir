@@ -97,8 +97,8 @@ fn written(models: &Models) -> String {
 }
 
 /// What a person sees where the cluster is `observed`: what `discover` says
-/// of its GPUs, then either what the step preflight says and the charter and
-/// the last words, or what the run waits for.
+/// of its GPUs, then what the step preflight says, the charter and the last
+/// words. What a run that waits says is in the tests of the command.
 fn screens(observed: &Observed, given: &Given) -> String {
     let settled = settled(observed, given);
     let finding = gpus_finding(&settled, "tenir onboard", KUBECTL);
@@ -106,20 +106,14 @@ fn screens(observed: &Observed, given: &Given) -> String {
     if let Some(fix) = &finding.fix {
         let _ = writeln!(out, "next or fix: {fix}");
     }
-    match &settled {
-        Settled::Ready(models) => {
-            let _ = write!(
-                out,
-                "== the step preflight\n{}\n== the charter\n{}== the end\n{}",
-                models.told("growth").join("\n"),
-                written(models),
-                models.end("lab", "growth", "", "<tenir preflight>")
-            );
-        }
-        other => {
-            let waits = other.waits("tenir onboard", KUBECTL).expect("it waits");
-            let _ = write!(out, "== the run waits\n{waits}\n");
-        }
+    if let Settled::Ready(models) = &settled {
+        let _ = write!(
+            out,
+            "== the step preflight\n{}\n== the charter\n{}== the end\n{}",
+            models.told("growth").join("\n"),
+            written(models),
+            models.end("lab", "growth", "", "<tenir preflight>")
+        );
     }
     out
 }
@@ -281,6 +275,85 @@ fn room_that_is_tight_is_said() {
     insta::assert_snapshot!(lines.join("\n"));
 }
 
+/// A node without a GPU takes the pod that proves a model only where it has
+/// the room: else the GPU nodes keep it, or a line says that none has.
+#[test]
+fn a_small_node_leaves_the_proof_its_room() {
+    let small = |name: &str| {
+        let mut node = cpu_node(name);
+        node["allocatableCpuMillis"] = json!(1_930);
+        node["allocatableMemoryBytes"] = json!(4_u64 << 30);
+        node
+    };
+    // One that is large, and whose room other pods hold.
+    let mut busy = cpu_node("cpu-1");
+    busy["forModels"]["requested"] =
+        json!({ "pods": 30, "cpuMillis": 7_000, "memoryBytes": 25_u64 << 30 });
+    let beside = |models: &Models| {
+        let gpu = models.gpus.values().next().expect("a type");
+        (gpu.cpu_per_gpu.to_string(), gpu.memory_per_gpu.to_string())
+    };
+    for other in [small("cpu-1"), busy] {
+        let models = ready(&on(vec![open_l4("gpu-1", 29), other]));
+        assert_eq!(beside(&models), ("5".into(), "17Gi".into()));
+        assert!(models.crowded && !models.no_room);
+    }
+    let models = ready(&on(vec![l4_node("gpu-1"), small("cpu-1"), small("cpu-2")]));
+    assert_eq!(beside(&models), ("7".into(), "28Gi".into()));
+    insta::assert_snapshot!(models.types().join("\n"));
+}
+
+/// Nodes that a person described are counted once they are there, and what
+/// the charter says of one cluster is told of another with its own nodes.
+#[test]
+fn described_nodes_are_counted_once_they_are_there() {
+    let nodes = |count: usize| {
+        let gpus = (0..count).map(|n| l4_node(&format!("gpu-{n}")));
+        on(gpus.chain([cpu_node("cpu-1")]).collect())
+    };
+    let Settled::Ready(models) = settled(&nodes(3), &example()) else {
+        panic!("described");
+    };
+    assert!(models.types()[0].starts_with("nvidia-l4: 3 nodes with 1 GPU each. "));
+    assert_eq!(models.share(), "3 GPUs of nvidia-l4");
+    let Ok(Settled::Ready(there)) = kept(&nodes(1).collection, &models) else {
+        panic!("written");
+    };
+    assert!(there.types()[0].starts_with("nvidia-l4: 1 node with 1 GPU. "));
+    assert_eq!(there.share(), "3 GPUs of nvidia-l4", "as the charter says");
+}
+
+/// A memory that is given to no use is not passed over in silence.
+#[test]
+fn a_memory_that_is_not_used_is_said() {
+    let given = |memory: &str| {
+        let args = GpuArgs {
+            gpu_memory: vec![memory.into()],
+            ..GpuArgs::default()
+        };
+        Given::of(&args, &Given::default()).expect("given")
+    };
+    let known = on(vec![l4_node("gpu-1"), cpu_node("cpu-1")]);
+    let silent = on(vec![without(l4_node("gpu-1"), MEMORY), cpu_node("cpu-1")]);
+    let mut said = Vec::new();
+    for memory in ["16Gi", "nvidia-l4=16Gi", "nvidia-l40=16Gi"] {
+        let Settled::Ready(models) = settled(&known, &given(memory)) else {
+            panic!("{memory}");
+        };
+        said.extend(models.types().split_off(1));
+    }
+    assert_eq!(
+        said,
+        [
+            "--gpu-memory is not used: the nodes report the memory themselves.",
+            "--gpu-memory nvidia-l4= is not used: its nodes report 23034Mi.",
+            "--gpu-memory nvidia-l40= is not used: the nodes have nvidia-l4.",
+        ]
+    );
+    let waits = settled(&silent, &given("nvidia-l40=16Gi")).waits("tenir onboard", KUBECTL);
+    assert!(waits.expect("it waits").why.contains(&said[2]));
+}
+
 /// Two GPUs on one node beside nine nodes with one: all of them are the
 /// team's, and what is left out is said with why.
 #[test]
@@ -414,12 +487,11 @@ fn the_memory_of_several_types_is_given_by_name() {
     let t4 = with_label(l4_node("gpu-2"), ACCELERATOR, "nvidia-tesla-t4");
     let observed = on(vec![without(l4_node("gpu-1"), MEMORY), without(t4, MEMORY)]);
     let waits = settled(&observed, &Given::default()).waits("tenir onboard", KUBECTL);
-    let waits = waits.expect("it waits");
-    assert!(
-        waits.ends_with(
-            "--for models --gpu-memory nvidia-l4=<size> --gpu-memory nvidia-tesla-t4=<size>"
-        ),
-        "{waits}"
+    assert_eq!(
+        waits.expect("it waits").run.as_deref(),
+        Some(
+            "tenir onboard --for models --gpu-memory nvidia-l4=<size> --gpu-memory nvidia-tesla-t4=<size>"
+        )
     );
     let both = GpuArgs {
         gpu_memory: vec!["nvidia-l4=23034Mi".into(), "nvidia-tesla-t4=15360Mi".into()],

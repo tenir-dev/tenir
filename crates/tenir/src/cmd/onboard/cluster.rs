@@ -46,6 +46,8 @@ pub struct Inputs<'a> {
     /// What the person said of its GPUs, its name in the record, its first
     /// team, and the command that goes on with it.
     pub given: &'a Given,
+    /// What the record's charter says of them, once it is written.
+    pub written: Option<&'a Models>,
     pub name: &'a str,
     pub team: &'a str,
     pub again: &'a str,
@@ -128,7 +130,10 @@ fn purpose_finding() -> Finding {
 async fn for_models(inputs: &Inputs<'_>, context: &str) -> (Vec<Finding>, Option<Judged>) {
     let read = async {
         let observed = read_for_models(inputs.kubeconfig, context, inputs.registry).await?;
-        let settled = for_models::settle(&observed.collection, inputs.given)?;
+        let settled = match inputs.written {
+            Some(written) => for_models::kept(&observed.collection, written)?,
+            None => for_models::settle(&observed.collection, inputs.given)?,
+        };
         let models = match &settled {
             Settled::Ready(models) => models.clone(),
             _ => Models::default(),
@@ -136,6 +141,7 @@ async fn for_models(inputs: &Inputs<'_>, context: &str) -> (Vec<Finding>, Option
         let judged = judge_for_models(
             observed,
             &models,
+            said(inputs.written.is_some()),
             (inputs.name, inputs.team),
             inputs.kubeconfig,
             context,
@@ -160,14 +166,25 @@ async fn for_models(inputs: &Inputs<'_>, context: &str) -> (Vec<Finding>, Option
     }
 }
 
+/// Where a person changes what is said of the GPUs: in flags until the
+/// record's charter is `written`.
+pub fn said(written: bool) -> Said {
+    if written {
+        Said::InCharter
+    } else {
+        Said::InFlags
+    }
+}
+
 /// The finding on the GPUs of a cluster for models.
 pub fn gpus_finding(settled: &Settled, again: &str, kubectl: &str) -> Finding {
     let id = "cluster.gpus";
-    let waits = settled.waits(again, kubectl).unwrap_or_default();
+    let waits = settled.waits(again, kubectl);
+    let waits = waits.map(|wait| wait.to_string()).unwrap_or_default();
     match settled {
         Settled::Ready(models) => Finding::found(id, Probe::Cluster, models.types().join(" ")),
         // The step preflight asks for these in a terminal, and waits else.
-        Settled::NoNode | Settled::Silent(_) => {
+        Settled::NoNode | Settled::Silent(..) => {
             let (what, fix) = waits.split_once(". ").unwrap_or((&waits, ""));
             let mut what = format!("{what}.");
             what[..1].make_ascii_uppercase();
@@ -409,6 +426,7 @@ pub async fn read_for_models(
 pub fn judge_for_models(
     observed: preflight::Observed,
     models: &Models,
+    said: Said,
     (cluster, team): (&str, &str),
     kubeconfig: Option<&Path>,
     context: &str,
@@ -417,7 +435,7 @@ pub fn judge_for_models(
         let charter = models.judged_by(cluster, team)?;
         let needs = preflight::needs_of_models(&charter);
         let pool = preflight::pool_of(&charter, &needs);
-        let judging = preflight::judging_models(&charter, &needs, &pool, Said::InFlags);
+        let judging = preflight::judging_models(&charter, &needs, &pool, said);
         preflight::judge(observed, judging)
     };
     let mut judged = judged().map_err(|e: anyhow::Error| format!("{e:#}"))?;
@@ -613,6 +631,7 @@ mod tests {
             database_volume: None,
             purpose: None,
             given: &NOTHING,
+            written: None,
             name: "tenir",
             team: "growth",
             again: "tenir onboard",

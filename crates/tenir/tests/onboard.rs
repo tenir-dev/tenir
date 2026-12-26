@@ -8312,9 +8312,16 @@ async fn a_cluster_for_models_is_refused_until_they_are_served() {
 
 /// A cluster with one node for pods and one with an L4.
 async fn cluster_with_a_gpu() -> MockServer {
+    cluster_with_nodes(|_| {}).await
+}
+
+/// The same, with its nodes changed: the first is for pods, the second has the
+/// GPU.
+async fn cluster_with_nodes(change: impl FnOnce(&mut Vec<Value>)) -> MockServer {
     let mut responses = responses_without_the_platform();
     let nodes = &mut responses["/api/v1/nodes"]["items"];
     nodes[0]["status"]["nodeInfo"]["architecture"] = json!("amd64");
+    nodes[0]["status"]["allocatable"] = json!({ "cpu": "7910m", "memory": "30Gi" });
     let mut gpu = nodes[0].clone();
     gpu["metadata"] = json!({ "name": "gpu-1", "labels": {
         "cloud.google.com/gke-accelerator": "nvidia-l4",
@@ -8325,7 +8332,9 @@ async fn cluster_with_a_gpu() -> MockServer {
         json!([{ "key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule" }]);
     gpu["status"]["allocatable"] =
         json!({ "cpu": "7910m", "memory": "30Gi", "nvidia.com/gpu": "1" });
-    nodes.as_array_mut().expect("nodes").push(gpu);
+    let nodes = nodes.as_array_mut().expect("nodes");
+    nodes.push(gpu);
+    change(nodes);
     for (path, kind) in [
         ("validatingwebhookconfigurations", "Validating"),
         ("mutatingwebhookconfigurations", "Mutating"),
@@ -8482,6 +8491,9 @@ async fn a_purpose_answered_after_a_run_for_tasks_reads_the_cluster_again() {
     state["done"]["preflight"] = json!({ "at": "2026-11-20T00:00:00Z" });
     state["chosen"]["context"] = json!(CONTEXT);
     state["chosen"]["databaseVolume"] = json!({ "size": "10Gi" });
+    // The registry of tasks, whose Secret is not there: models need neither.
+    state["chosen"]["registry"] = json!(named);
+    state["chosen"]["registryNames"] = json!({ "push": "acme-push" });
     let file = host.machine.path("tenir/onboard/tenir.json");
     std::fs::write(file, state.to_string()).expect("the state");
 
@@ -8492,7 +8504,9 @@ async fn a_purpose_answered_after_a_run_for_tasks_reads_the_cluster_again() {
     is_for_models(&charter_written(&github).await);
     let state = host.state();
     assert_eq!(state["chosen"]["purpose"], "models");
-    assert_eq!(state["chosen"].get("databaseVolume"), None, "{state:#}");
+    for of_tasks in ["databaseVolume", "registry", "registryNames"] {
+        assert_eq!(state["chosen"].get(of_tasks), None, "{state:#}");
+    }
 }
 
 /// The purpose changes by its flag until the record is written, both ways, and
@@ -8531,4 +8545,204 @@ async fn a_purpose_changes_by_its_flag_until_the_record_is_there() {
         refused.contains("says what the cluster is for already"),
         "{refused}"
     );
+}
+
+/// What `--for` says is kept also where the first step waits already.
+#[tokio::test]
+async fn what_the_cluster_is_for_is_kept_before_any_step_is_done() {
+    let cluster = cluster_with_a_gpu().await;
+    let mut host = Host::new(&cluster);
+    host.machine.models = true;
+    host.machine.gh(false);
+    for args in [&["--for", "models"][..], &[]] {
+        let api = ["--yes", "--api", "http://127.0.0.1:9"];
+        let output = host.tenir(&[&["onboard"][..], &api, args].concat());
+        let text = both(&output);
+        assert_eq!(output.status.code(), Some(2), "{text}");
+        assert!(text.contains("0 of 15 steps done"), "{args:?}: {text}");
+        assert!(text.contains("gh auth login"), "{text}");
+    }
+}
+
+/// Where the nodes leave something open, the last line but one is the command
+/// that goes on, ready to paste, and no other is named.
+#[tokio::test]
+async fn a_run_that_waits_for_the_gpus_says_what_to_run() {
+    let github = github().await;
+    let label = |node: &mut Value, label: &str| {
+        let labels = node["metadata"]["labels"].as_object_mut();
+        labels.expect("labels").remove(label);
+    };
+    let clusters = [
+        cluster_with_nodes(|nodes| nodes.truncate(1)).await,
+        cluster_with_nodes(|nodes| label(&mut nodes[1], "nvidia.com/gpu.memory")).await,
+        cluster_with_nodes(|nodes| {
+            let taints = nodes[1]["spec"]["taints"].as_array_mut().expect("taints");
+            taints.push(json!({ "key": "dedicated", "value": "ml", "effect": "NoSchedule" }));
+        })
+        .await,
+    ];
+    let mut screens = Vec::new();
+    for cluster in &clusters {
+        let mut host = Host::new(cluster);
+        host.machine.models = true;
+        let output = host.tenir(&[
+            "onboard",
+            "--for",
+            "models",
+            "--yes",
+            "--context",
+            CONTEXT,
+            "--api",
+            &github.uri(),
+        ]);
+        let text = both(&output);
+        assert_eq!(output.status.code(), Some(2), "{text}");
+        let from = text.find("Step 5 of 14").expect("the step");
+        let folder = host.machine.dir.path().display().to_string();
+        screens.push(text[from..].replace(&folder, "<machine>"));
+    }
+    insta::assert_snapshot!(screens.join("\n"));
+}
+
+/// A record that holds a charter for tasks is not taken for one for models.
+#[tokio::test]
+async fn a_charter_of_the_other_purpose_is_refused_with_what_to_do() {
+    let github = github_taking_the_record().await;
+    let cluster = cluster_with_a_gpu().await;
+    let mut host = Host::new(&cluster);
+    host.machine.models = true;
+    let there = host.machine.path("there");
+    let init = ["init", "--cluster", "tenir", "--ops", "alice", "--dir"];
+    let output = host.tenir(&[&init[..], &[there.to_str().expect("a path")]].concat());
+    assert!(output.status.success(), "{}", both(&output));
+    let charter = std::fs::read_to_string(there.join("charter/tenir.yaml")).expect("the charter");
+    for (at, body) in [
+        (
+            "",
+            json!({ "private": true, "default_branch": "main", "permissions": { "admin": true } }),
+        ),
+        (
+            "/contents/charter/tenir.yaml",
+            json!({ "content": base64_of(&charter) }),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/alice/tenir-record{at}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&github)
+            .await;
+    }
+    let args = ["--for", "models", "--yes", "--context", CONTEXT];
+    let to = ["--stop-after", "record", "--api", &github.uri()];
+    let output = host.tenir(&[&["onboard"][..], &args, &to].concat());
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("alice/tenir-record holds a charter of tenir for tasks: run again with --for tasks, or choose another name with --record"),
+        "{text}"
+    );
+    assert_eq!(host.state()["done"].get("record"), None);
+}
+
+/// The last screen, after the steps that need clicks and a keeper, where the
+/// node without a GPU is a small one.
+#[tokio::test]
+async fn a_cluster_for_models_ends_with_what_comes_next() {
+    let github = github_taking_the_record().await;
+    let cluster = cluster_with_nodes(|nodes| {
+        nodes[0]["status"]["allocatable"] = json!({ "cpu": "1930m", "memory": "4Gi" });
+    })
+    .await;
+    let mut host = Host::new(&cluster);
+    host.machine.models = true;
+    let api = github.uri();
+    let run = |args: &[&str]| host.tenir(&[&["onboard", "--yes", "--api", &api], args].concat());
+    let first = ["--for", "models", "--context", CONTEXT];
+    let output = run(&[&first[..], &["--stop-after", "record"]].concat());
+    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    let mut state = host.state();
+    let at = json!({ "at": "2026-11-28T00:00:00Z" });
+    for step in [
+        "verify-app",
+        "verify-install",
+        "tenir-app",
+        "tenir-install",
+        "images",
+        "gate",
+        "install",
+    ] {
+        state["done"][step] = at.clone();
+    }
+    let app = |id: u64, slug: &str| json!({ "id": id, "slug": slug, "clientId": format!("Iv23li{id}"), "installationId": 186_604_145, "keyFile": "/nowhere/key.pem" });
+    state["apps"] = json!({
+        "verify": app(VERIFY_APP, "tenir-verify-alice"),
+        "tenir": app(5_957_378, "tenir-alice"),
+    });
+    let file = host.machine.path("tenir/onboard/tenir.json");
+    std::fs::write(file, state.to_string()).expect("the state");
+    let output = run(&[]);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let from = text.find("Every step is done.").expect("the end");
+    insta::assert_snapshot!(&text[from..]);
+}
+
+/// The step `images` of a cluster for models waits for what models run on.
+#[tokio::test]
+async fn the_step_images_of_a_cluster_for_models_asks_for_its_own() {
+    let mut images = Images::with_mirror(Source::Serves, registry().await).await;
+    images.sample.host.machine.models = true;
+    images.sample.change_state(|state| {
+        state["chosen"]["purpose"] = json!("models");
+        state["chosen"]["models"] = json!({ "gpus": { "nvidia-l4": {
+            "nodes": { "cloud.google.com/gke-accelerator": "nvidia-l4" },
+            "memory": "23034Mi", "perNode": 1, "cpuPerGpu": "6", "memoryPerGpu": "19Gi",
+        }}});
+    });
+    let ran = parsed(&images.run());
+    assert_eq!(ran["stopped"]["step"], "images", "{ran:#}");
+    let why = ran["stopped"]["why"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("/llmisvc-controller:") && !why.contains("/atelet:"),
+        "{why}"
+    );
+    assert!(why.contains(" --charter lab.yaml"), "{why}");
+}
+
+/// `tenir init` says which of the nodes in the report its charter leaves out.
+#[tokio::test]
+async fn an_init_from_a_report_says_what_it_leaves_out() {
+    let cluster = cluster_with_nodes(|nodes| {
+        let mut held = nodes[1].clone();
+        held["metadata"]["name"] = json!("gpu-2");
+        held["spec"]["unschedulable"] = json!(true);
+        nodes.push(held);
+    })
+    .await;
+    let mut host = Host::new(&cluster);
+    host.machine.models = true;
+    let report = host.tenir(&["preflight", "--json", "--context", CONTEXT]);
+    let file = host.machine.path("report.json");
+    std::fs::write(&file, &report.stdout).expect("the report");
+    let file = file.to_str().expect("a path");
+    let into = host.machine.path("record");
+    let into = into.to_str().expect("a path");
+    let output = host.tenir(&[
+        "init",
+        "--cluster",
+        "lab",
+        "--ops",
+        "alice",
+        "--for",
+        "models",
+        "--from-preflight",
+        file,
+        "--dir",
+        into,
+    ]);
+    let text = both(&output);
+    assert!(output.status.success(), "{text}\n{}", both(&report));
+    assert!(text.contains("\nnvidia-l4: 1 node with 1 GPU"), "{text}");
+    assert!(text.contains("\nLeft out: gpu-2 is cordoned."), "{text}");
 }

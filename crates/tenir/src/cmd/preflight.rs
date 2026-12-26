@@ -469,7 +469,7 @@ async fn observe(
         (None, None) => Reader::infer().await?,
     };
     // A report without a charter is what a charter for models is drafted from.
-    let nodes = models || tenir_charter::models::SERVED;
+    let nodes = models || super::for_models::served();
     let mut observed = collected(&reader, registry, storage, nodes).await?;
     if models {
         observed.for_models = Some(for_models(&reader).await?);

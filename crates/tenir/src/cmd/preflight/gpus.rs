@@ -313,7 +313,7 @@ fn no_node(
         } else {
             format!("{none}, and none reports a GPU")
         };
-        return format!("{none}. Where such nodes come on demand, run preflight again with one up");
+        return format!("{none}. Where such nodes come on demand, try again with one up");
     }
     let others: Vec<String> = others
         .iter()
@@ -433,7 +433,7 @@ impl<'a> Sorted<'a> {
         if !self.starting.is_empty() {
             (
                 Status::Unknown,
-                format!("{}: run preflight again in a few minutes", self.starting()),
+                format!("{}: try again in a few minutes", self.starting()),
             )
         } else if !self.held.is_empty() {
             (

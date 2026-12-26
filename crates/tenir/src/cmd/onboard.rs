@@ -788,6 +788,15 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
         // What was read and said of its GPUs was for the other purpose.
         state.chosen.models = None;
         state.chosen.gpus = Given::default();
+        // Models take their images from a mirror at most: a registry that was
+        // named for tasks alone is not asked for.
+        if given == Purpose::Models
+            && options.mirror.is_none()
+            && state.chosen.registry_names.mirror.is_none()
+        {
+            state.chosen.registry = None;
+            state.chosen.registry_names = state::RegistryNames::default();
+        }
     }
     // The cluster Tenir is installed on, and the registry the charter names,
     // change only before they are used; then down, or a new record.
@@ -978,6 +987,7 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
         database_volume: resolved.database_volume.as_ref(),
         purpose: resolved.purpose,
         given: &resolved.given,
+        written: resolved.state.as_ref().and_then(State::written),
         name: &resolved.cluster,
         team: &resolved.team,
         again: &again(resolved),
@@ -1240,6 +1250,9 @@ struct Stopped {
     /// `not-built`, `failed`, or `waits` for the person.
     reason: &'static str,
     why: String,
+    /// The command that goes on, where it is not the same again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     fixes: Vec<Finding>,
 }
@@ -1315,8 +1328,8 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
     if purpose != state.chosen.purpose {
         state.chosen.purpose = purpose;
         // Kept at once, with what it undid: this run may wait before a step
-        // ends, and the next one goes on without the flag.
-        if resolved.state.is_some() {
+        // ends, also the first, and the next one goes on without the flag.
+        if resolved.state.is_some() || options.purpose.is_some() {
             resolved.store.save(&state)?;
         }
     }
@@ -1399,15 +1412,17 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
             what: step.what.clone(),
             reason: "not-built",
             why: "this release of tenir cannot run this step yet".to_owned(),
+            run: None,
             fixes: Vec::new(),
         }),
-        run::End::Waits { step, why } => Some(Stopped {
+        run::End::Waits { step, why, run } => Some(Stopped {
             step: step.id,
             number: step.number,
             by: step.by,
             what: step.what.clone(),
             reason: "waits",
             why,
+            run,
             fixes: findings
                 .iter()
                 .filter(|f| step.waits_on.contains(&f.id))
@@ -1425,6 +1440,7 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
                 what: step.what.clone(),
                 reason: "failed",
                 why: shown::shown(&why),
+                run: None,
                 fixes: Vec::new(),
             })
         }
@@ -1485,6 +1501,9 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
                         out,
                         "  It failed, with the error above. Once that is fixed, run {again} again."
                     );
+                } else if let Some(run) = &stopped.run {
+                    let why = finding::hanging(&stopped.why, 2);
+                    let _ = writeln!(out, "  It waits on you: {why}\n  {run}");
                 } else {
                     let _ = writeln!(out, "  It waits on you: {}.", stopped.why);
                     for f in &stopped.fixes {
@@ -1496,9 +1515,13 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
                     }
                     let _ = writeln!(out, "  Then run {again} again.");
                 }
+                let goes_on = match stopped.run {
+                    Some(_) => String::new(),
+                    None => format!("; {again} goes on from there"),
+                };
                 let _ = writeln!(
                     out,
-                    "The steps done are kept in {}; {again} goes on from there.",
+                    "The steps done are kept in {}{goes_on}.",
                     ran.state.path
                 );
             }
@@ -1577,6 +1600,7 @@ mod tests {
             what: "Install Tenir".to_owned(),
             reason,
             why: String::new(),
+            run: None,
             fixes: Vec::new(),
         }
     }

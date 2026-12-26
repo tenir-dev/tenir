@@ -1,0 +1,20 @@
+---
+source: crates/tenir/tests/onboard.rs
+expression: "screens.join(\"\\n\")"
+---
+Step 5 of 14, preflight (by tenir): Read the cluster tenir through its context, and judge what it offers against what this release's packs need.
+  It waits on you: no node has a GPU now. Where they come on demand, describe them, such as nodes with one L4 each on GKE:
+  tenir onboard --for models --gpu-nodes cloud.google.com/gke-accelerator=nvidia-l4 --gpu-memory 23034Mi --gpus-per-node 1 --cpu-per-gpu 6 --memory-per-gpu 19Gi
+The steps done are kept in <machine>/tenir/onboard/tenir.json.
+
+Step 5 of 14, preflight (by tenir): Read the cluster tenir through its context, and judge what it offers against what this release's packs need.
+  It waits on you: the node gpu-1 does not say how much memory a GPU of type nvidia-l4 has. This starts a pod that reads it, and deletes it:
+  kubectl --context k3s-lab run gpu-memory --rm -i --restart=Never --image=ubuntu:24.04 --override-type=strategic --overrides='{"spec":{"nodeName":"gpu-1","containers":[{"name":"gpu-memory","resources":{"limits":{"nvidia.com/gpu":"1"}}}]}}' -- sh -c 'export PATH=$PATH:/usr/local/nvidia/bin LD_LIBRARY_PATH=/usr/local/nvidia/lib64; nvidia-smi --query-gpu=memory.total --format=csv,noheader'
+  Then give the size that it prints:
+  tenir onboard --for models --gpu-memory <size>
+The steps done are kept in <machine>/tenir/onboard/tenir.json.
+
+Step 5 of 14, preflight (by tenir): Read the cluster tenir through its context, and judge what it offers against what this release's packs need.
+  It waits on you: no node can take a model's pod, which tolerates the taint nvidia.com/gpu alone: gpu-1 has the taint dedicated=ml:NoSchedule. Free one node.
+  Then run tenir onboard again.
+The steps done are kept in <machine>/tenir/onboard/tenir.json; tenir onboard goes on from there.

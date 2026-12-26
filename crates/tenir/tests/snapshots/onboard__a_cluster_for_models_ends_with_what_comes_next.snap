@@ -1,0 +1,15 @@
+---
+source: crates/tenir/tests/onboard.rs
+expression: "&text[from..]"
+---
+Every step is done.
+Ready: Tenir runs on tenir, and team growth's models may hold 1 GPU of nvidia-l4.
+Not checked, so check each yourself:
+  - a volume of 10Gi will be asked for, from standard (provisioner rancher.io/local-path), the default StorageClass, and Tenir cannot know whether the quota on the cluster's disks allows it. If it does not, the volume is refused and the platform is not built: have the quota raised
+  - no network plugin that Tenir knows to enforce NetworkPolicies runs here: check yours, among what kubectl --context k3s-lab get daemonsets --all-namespaces lists. Where none does, nothing keeps other pods from a model's server
+To judge the cluster again:
+  gh api repos/alice/tenir-record/contents/charter/tenir.yaml -H 'Accept: application/vnd.github.raw' > tenir.yaml && tenir preflight --context k3s-lab --charter tenir.yaml
+Next, declare a model, such as an open one that fits one nvidia-l4:
+  tenir declare --model hf://Qwen/Qwen2.5-7B-Instruct --team growth
+It gets a card on its pull request. Team growth says there who calls it and how much, and accepts it. Ops then approves the pull request that builds what models run on.
+A model that asks for a sign-in needs checkpoints.readSecret in the charter first.
