@@ -3913,6 +3913,7 @@ dependencies = [
  "kube",
  "rcgen",
  "reqwest",
+ "rustix",
  "rustls",
  "serde",
  "serde-saphyr 3.1.0",

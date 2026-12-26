@@ -107,7 +107,7 @@ pub const SHARED_MI: u64 = 1_024;
 ///
 /// What the server reads of the model's files is no part of it: the kernel
 /// takes that memory back when the tier fills it.
-const ENGINE_MI: u64 = 16 * 1_024;
+pub const ENGINE_MI: u64 = 16 * 1_024;
 const WORKER_MI: u64 = 4 * 1_024;
 const MAPPED: u64 = 512;
 

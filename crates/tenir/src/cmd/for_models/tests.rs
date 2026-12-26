@@ -4,20 +4,22 @@
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use tenir_keeper::model::{File, Node, Source, SourceError, Traffic, fit, read as inspected};
+use tenir_keeper::model::size::{Choice, choose};
+use tenir_keeper::model::{Checkpoint, File, Source, SourceError, Traffic, read as inspected};
 use tenir_packs::Status;
 use tenir_record::charter::WorkloadType;
 
 use super::*;
 use crate::cmd::onboard::gpus_finding;
-use crate::cmd::preflight::gpus::judged;
 use crate::cmd::preflight::gpus::tests::{
     class, cluster, cpu_node, l4_node, node, set, with_classes, with_label, with_taint,
 };
+use crate::cmd::preflight::gpus::{Said, judged};
 use crate::cmd::preflight::{Observed, needs_of_models};
 
 const ACCELERATOR: &str = "cloud.google.com/gke-accelerator";
 const MEMORY: &str = "nvidia.com/gpu.memory";
+const KUBECTL: &str = "kubectl --context lab";
 
 /// A node with eight H100, as GPU feature discovery labels it on a cluster of
 /// one's own, where every node says that it is a `k3s`.
@@ -99,7 +101,7 @@ fn written(models: &Models) -> String {
 /// the last words, or what the run waits for.
 fn screens(observed: &Observed, given: &Given) -> String {
     let settled = settled(observed, given);
-    let finding = gpus_finding(&settled, "tenir onboard", "lab");
+    let finding = gpus_finding(&settled, "tenir onboard", KUBECTL);
     let mut out = format!("== discover\n{} {}\n", finding.status, finding.what);
     if let Some(fix) = &finding.fix {
         let _ = writeln!(out, "next or fix: {fix}");
@@ -109,13 +111,13 @@ fn screens(observed: &Observed, given: &Given) -> String {
             let _ = write!(
                 out,
                 "== the step preflight\n{}\n== the charter\n{}== the end\n{}",
-                models.told("lab", "growth").join("\n"),
+                models.told("growth").join("\n"),
                 written(models),
-                models.end("lab", "growth", "")
+                models.end("lab", "growth", "", "<tenir preflight>")
             );
         }
         other => {
-            let waits = other.waits("tenir onboard", "lab").expect("it waits");
+            let waits = other.waits("tenir onboard", KUBECTL).expect("it waits");
             let _ = write!(out, "== the run waits\n{waits}\n");
         }
     }
@@ -167,7 +169,7 @@ fn example() -> Given {
     }
     let words = std::iter::once("tenir").chain(EXAMPLE.split(' '));
     let flags = <Flags as clap::Parser>::try_parse_from(words).expect("the example's flags");
-    Given::of(&flags.gpu).expect("the example")
+    Given::of(&flags.gpu, &Given::default()).expect("the example")
 }
 
 /// What is written from the nodes passes the checks that judge a charter by
@@ -207,7 +209,7 @@ fn what_is_written_from_the_nodes_passes_preflight() {
         let observed = shared(on(nodes));
         let models = ready(&observed);
         let charter = models.judged_by("lab", "growth").expect("a charter");
-        let findings = judged(&charter, &observed.collection);
+        let findings = judged(&charter, &observed.collection, Said::InFlags);
         for finding in &findings {
             assert_ne!(finding.status, Status::NotMet, "{finding:?}");
             let of_the_block = [
@@ -246,7 +248,126 @@ fn numbers_a_person_would_write() {
     open["taints"] = json!([]);
     open["schedulable"] = json!(true);
     assert_eq!(free(tainted), ("7".into(), "28Gi".into()));
-    assert_eq!(free(open), ("6".into(), "19Gi".into()));
+    // What Tenir adds itself keeps its room too, where no other node takes it.
+    assert_eq!(free(open.clone()), ("5".into(), "17Gi".into()));
+    let models = ready(&on(vec![open, cpu_node("cpu-1")]));
+    let gpu = models.gpus.values().next().expect("a type");
+    assert_eq!(
+        (gpu.cpu_per_gpu.as_str(), gpu.memory_per_gpu.as_str()),
+        ("7", "28Gi")
+    );
+}
+
+/// An L4 node that takes every pod, with this memory.
+fn open_l4(name: &str, gib: u64) -> Value {
+    let mut node = l4_node(name);
+    node["taints"] = json!([]);
+    node["schedulable"] = json!(true);
+    node["allocatableMemoryBytes"] = json!(gib << 30);
+    node
+}
+
+/// Where every pod shares the GPU nodes, a memory under what Tenir counts on
+/// for a server is never written without a word.
+#[test]
+fn room_that_is_tight_is_said() {
+    let line = |nodes: Vec<Value>| ready(&on(nodes)).types().join("\n");
+    let lines = [
+        line(vec![open_l4("gpu-1", 26)]),
+        line(vec![open_l4("gpu-1", 9)]),
+        line(vec![open_l4("gpu-1", 15), cpu_node("cpu-1")]),
+        line(vec![open_l4("gpu-1", 60)]),
+    ];
+    insta::assert_snapshot!(lines.join("\n"));
+}
+
+/// Two GPUs on one node beside nine nodes with one: all of them are the
+/// team's, and what is left out is said with why.
+#[test]
+fn every_node_that_takes_a_model_counts() {
+    let gpus = |mut node: Value, gpus: u64, taken: u64| {
+        node["forModels"]["gpus"] = json!(gpus);
+        node["forModels"]["gpusTaken"] = json!(taken);
+        node
+    };
+    let mut two = gpus(l4_node("gpu-0"), 2, 1);
+    two["allocatableCpuMillis"] = json!(15_820);
+    two["allocatableMemoryBytes"] = json!(58_u64 << 30);
+    let mut cordoned = l4_node("gpu-cordoned");
+    cordoned["cordoned"] = json!(true);
+    let mut nodes = vec![two, cpu_node("cpu-1")];
+    nodes.extend((1..10).map(|n| gpus(l4_node(&format!("gpu-{n}")), 1, u64::from(n < 3))));
+    let whole = shared(on(nodes.clone()));
+    assert_eq!(ready(&whole).types().len(), 1, "nothing is left out");
+    nodes.extend([
+        cordoned,
+        with_taint(l4_node("gpu-taken"), "dedicated=ml:NoSchedule"),
+        with_label(l4_node("gpu-split"), "nvidia.com/gpu.replicas", "4"),
+        with_taint(
+            l4_node("gpu-new"),
+            "node.kubernetes.io/not-ready:NoSchedule",
+        ),
+    ]);
+    let observed = shared(on(nodes));
+    let models = ready(&observed);
+    assert_eq!(models.shares().map(|(_, n)| n).collect::<Vec<_>>(), [11]);
+    let charter = models.judged_by("lab", "growth").expect("a charter");
+    for finding in judged(&charter, &observed.collection, Said::InFlags) {
+        assert_eq!(finding.status, Status::Met, "{finding:?}");
+    }
+    insta::assert_snapshot!(models.told("growth").join("\n"));
+}
+
+/// The same flag corrects what it said, alone, and nothing else.
+#[test]
+fn what_was_said_of_gpus_can_be_said_again() {
+    let again = |kept: &Given, change: GpuArgs| Given::of(&change, kept);
+    let smaller = GpuArgs {
+        gpu_memory: vec!["22000 MiB".into()],
+        cpu_per_gpu: Some("4".into()),
+        ..GpuArgs::default()
+    };
+    let given = again(&example(), smaller).expect("again");
+    let gpu = given.described.expect("described");
+    assert_eq!(gpu.memory.as_str(), "22000Mi");
+    assert_eq!((gpu.cpu_per_gpu.as_str(), gpu.per_node), ("4", 1));
+    assert_eq!(gpu.memory_per_gpu.as_str(), "19Gi");
+    assert_eq!(
+        again(&example(), GpuArgs::default()).expect("kept"),
+        example()
+    );
+    let of = |memory: &str| GpuArgs {
+        gpu_memory: vec![memory.into()],
+        ..GpuArgs::default()
+    };
+    let one = again(&Given::default(), of("nvidia-l4=23034Mi")).expect("one");
+    let two = again(&one, of("nvidia-tesla-t4=15360Mi")).expect("two");
+    assert_eq!(two.memory_of.len(), 2);
+    let why = again(
+        &Given::default(),
+        GpuArgs {
+            gpu_nodes: Some("pool=gpu".into()),
+            gpus_per_node: Some(1),
+            ..GpuArgs::default()
+        },
+    );
+    assert_eq!(
+        why.expect_err("not whole").to_string(),
+        "nodes with GPUs that are not there yet are described whole: add --gpu-memory, --cpu-per-gpu and --memory-per-gpu"
+    );
+}
+
+/// A team whose name is too long for its models' namespace is told before
+/// anything is read.
+#[test]
+fn a_team_name_that_models_do_not_allow_is_refused() {
+    assert!(team_fits("growth").is_ok());
+    let long = "a".repeat(tenir_record::model::TEAM_NAME_MAX + 1);
+    let why = team_fits(&long).expect_err("too long").to_string();
+    assert!(
+        why.starts_with("--team aaa") && why.contains("at most"),
+        "{why}"
+    );
 }
 
 /// Only what is missing is asked, an answer that does not read is asked
@@ -258,7 +379,7 @@ fn a_terminal_is_asked_only_for_what_no_node_says() {
         let mut given = Given::default();
         let mut answers = answers.iter();
         let before = settled(observed, &given);
-        ask(&before, &mut given, "lab", &mut |question| {
+        ask(&before, &mut given, KUBECTL, &mut |question| {
             asked.push(question.to_owned());
             let answer = answers.next().context("asked more than was missing")?;
             asked.push(format!("> {answer}"));
@@ -292,7 +413,7 @@ fn a_terminal_is_asked_only_for_what_no_node_says() {
 fn the_memory_of_several_types_is_given_by_name() {
     let t4 = with_label(l4_node("gpu-2"), ACCELERATOR, "nvidia-tesla-t4");
     let observed = on(vec![without(l4_node("gpu-1"), MEMORY), without(t4, MEMORY)]);
-    let waits = settled(&observed, &Given::default()).waits("tenir onboard", "lab");
+    let waits = settled(&observed, &Given::default()).waits("tenir onboard", KUBECTL);
     let waits = waits.expect("it waits");
     assert!(
         waits.ends_with(
@@ -300,11 +421,11 @@ fn the_memory_of_several_types_is_given_by_name() {
         ),
         "{waits}"
     );
-    let given = Given::of(&GpuArgs {
+    let both = GpuArgs {
         gpu_memory: vec!["nvidia-l4=23034Mi".into(), "nvidia-tesla-t4=15360Mi".into()],
         ..GpuArgs::default()
-    })
-    .expect("both");
+    };
+    let given = Given::of(&both, &Given::default()).expect("both");
     let Settled::Ready(models) = settled(&observed, &given) else {
         panic!("both are given");
     };
@@ -459,24 +580,58 @@ impl Source for Fixture {
     }
 }
 
-/// Each model that onboarding names is known to fit one GPU of the memory
-/// beside it, as Tenir judges a declared model, and none of 1 GiB less.
-#[tokio::test]
-async fn the_first_models_fit_as_a_declared_one_is_judged() {
-    let traffic = Traffic {
+/// The GPUs that a declared `checkpoint` gets on a cluster with `types`.
+fn chosen(checkpoint: &Checkpoint, types: &[(&str, u64)]) -> Option<Choice> {
+    let mut models = Models::default();
+    for (name, gib) in types {
+        let gpu = GpuType {
+            memory: Quantity::parse(&format!("{gib}Gi")).expect("a size"),
+            ..example().described.expect("a type")
+        };
+        models.gpus.insert(Name::new(*name).expect("a name"), gpu);
+    }
+    let charter = models.judged_by("lab", "growth").expect("a charter");
+    let team = Name::new("growth").expect("a name");
+    let longest = Traffic {
         prompt_tokens: 8_000,
         answer_tokens: 1_000,
     };
-    for (model, gib) in FIRST {
+    choose(checkpoint, &charter, &team, &[], &BTreeMap::new(), longest).ok()
+}
+
+/// Each model that onboarding names has room to work in on one GPU of the
+/// memory beside it, as Tenir chooses the GPUs of a declared one, and not on
+/// one of 1 GiB less. And of several types, onboarding names the one that is
+/// chosen.
+#[tokio::test]
+async fn the_first_models_fit_as_a_declared_one_is_judged() {
+    let mut least = Vec::new();
+    let mut checkpoints = BTreeMap::new();
+    for (model, _) in FIRST {
         let checkpoint = inspected(&Fixture::of(model), "main").await.expect(model);
         let fits = |gib: &u64| {
-            let node = Node {
-                gpu_bytes: gib << 30,
-                gpus: 1,
-            };
-            fit(&checkpoint, node, traffic).is_ok_and(|fit| fit.known)
+            chosen(&checkpoint, &[("gpu", *gib)]).is_some_and(|c| c.roomy && c.fit.gpus == 1)
         };
-        assert_eq!((1..200).find(fits), Some(gib), "{model}");
+        least.push((model, (1..200).find(fits).expect(model)));
+        checkpoints.insert(model, checkpoint);
+    }
+    assert_eq!(least, FIRST);
+    for types in [
+        &[("a", 79), ("b", 22)][..],
+        &[("a", 22), ("b", 79), ("c", 141)],
+        &[("a", 45), ("b", 22), ("c", 22)],
+        &[("a", 16), ("b", 22), ("c", 24)],
+        &[("a", 15), ("b", 11)],
+    ] {
+        let mut models = Models::default();
+        for (name, gib) in types {
+            let mut gpu = example().described.expect("a type");
+            gpu.memory = Quantity::parse(&format!("{gib}Gi")).expect("a size");
+            models.gpus.insert(Name::new(*name).expect("a name"), gpu);
+        }
+        let (model, gpu) = models.first_model().expect("a model");
+        let choice = chosen(&checkpoints[model], types).expect("a choice");
+        assert_eq!(&choice.gpu, gpu, "{model} on {types:?}");
     }
 }
 
@@ -484,7 +639,7 @@ async fn the_first_models_fit_as_a_declared_one_is_judged() {
 #[test]
 fn a_build_that_serves_no_model_opens_for_none() {
     assert!(open(Purpose::Tasks).is_ok());
-    if tenir_charter::models::SERVED {
+    if served() {
         assert!(open(Purpose::Models).is_ok());
     } else {
         let why = open(Purpose::Models).expect_err("not yet").to_string();

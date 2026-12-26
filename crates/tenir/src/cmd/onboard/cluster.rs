@@ -22,6 +22,7 @@ use tenir_record::charter::SnapshotStorage;
 
 use super::finding::{Choice, Finding, Probe};
 use crate::cmd::for_models::{self, Given, Models, Purpose, Settled};
+use crate::cmd::preflight::gpus::Said;
 use crate::cmd::preflight::{self, Judged};
 use crate::cmd::snapshot_storage::shell_word;
 
@@ -90,7 +91,7 @@ pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
             inputs.registry,
             inputs.storage,
             inputs.database_volume,
-            inputs.purpose.is_none() && tenir_charter::models::SERVED,
+            inputs.purpose.is_none() && for_models::served(),
         )
         .await;
         let judged = judged.map(|(judged, gpu_nodes)| {
@@ -132,12 +133,19 @@ async fn for_models(inputs: &Inputs<'_>, context: &str) -> (Vec<Finding>, Option
             Settled::Ready(models) => models.clone(),
             _ => Models::default(),
         };
-        let judged = judge_for_models(observed, &models, inputs.name, inputs.team)?;
+        let judged = judge_for_models(
+            observed,
+            &models,
+            (inputs.name, inputs.team),
+            inputs.kubeconfig,
+            context,
+        )?;
         Ok((settled, judged))
     };
     match read.await {
         Ok((settled, judged)) => {
-            let gpus = gpus_finding(&settled, inputs.again, context);
+            let kubectl = for_models::kubectl(inputs.kubeconfig, context);
+            let gpus = gpus_finding(&settled, inputs.again, &kubectl);
             let judged = Ok(judged);
             let preflight = preflight_finding_for_models(context, inputs.kubeconfig, &judged);
             (vec![gpus, preflight], judged.ok())
@@ -153,9 +161,9 @@ async fn for_models(inputs: &Inputs<'_>, context: &str) -> (Vec<Finding>, Option
 }
 
 /// The finding on the GPUs of a cluster for models.
-pub fn gpus_finding(settled: &Settled, again: &str, context: &str) -> Finding {
+pub fn gpus_finding(settled: &Settled, again: &str, kubectl: &str) -> Finding {
     let id = "cluster.gpus";
-    let waits = settled.waits(again, context).unwrap_or_default();
+    let waits = settled.waits(again, kubectl).unwrap_or_default();
     match settled {
         Settled::Ready(models) => Finding::found(id, Probe::Cluster, models.types().join(" ")),
         // The step preflight asks for these in a terminal, and waits else.
@@ -343,7 +351,7 @@ pub async fn read_preflight(
             volume,
             pool: Some(&pool),
             needs: Some(&super::record::needs()),
-            charter: None,
+            ..preflight::Judging::default()
         };
         let judged = preflight::judge(observed, judging).map_err(|e| format!("{e:#}"))?;
         Ok((judged, gpu_nodes))
@@ -395,20 +403,34 @@ pub async fn read_for_models(
 }
 
 /// What preflight says of it, by the charter that onboarding writes from
-/// `models` for `team`.
+/// `models` for the `team` of `cluster`. No such charter is there yet, so a
+/// fix names the flags, and each reason is in words, without the requirement's
+/// name, with commands that reach the cluster.
 pub fn judge_for_models(
     observed: preflight::Observed,
     models: &Models,
-    cluster: &str,
-    team: &str,
+    (cluster, team): (&str, &str),
+    kubeconfig: Option<&Path>,
+    context: &str,
 ) -> Result<Judged, String> {
     let judged = || {
         let charter = models.judged_by(cluster, team)?;
         let needs = preflight::needs_of_models(&charter);
         let pool = preflight::pool_of(&charter, &needs);
-        preflight::judge(observed, preflight::judging_models(&charter, &needs, &pool))
+        let judging = preflight::judging_models(&charter, &needs, &pool, Said::InFlags);
+        preflight::judge(observed, judging)
     };
-    judged().map_err(|e: anyhow::Error| format!("{e:#}"))
+    let mut judged = judged().map_err(|e: anyhow::Error| format!("{e:#}"))?;
+    let kubectl = for_models::kubectl(kubeconfig, context);
+    for reason in judged
+        .not_met_reasons
+        .iter_mut()
+        .chain(&mut judged.not_checked_reasons)
+    {
+        let words = reason.split_once(": ").map_or("", |(_, words)| words);
+        *reason = for_models::through(&kubectl, words);
+    }
+    Ok(judged)
 }
 
 /// The choice of the volume of Agent Substrate's database: its size, which
@@ -493,8 +515,13 @@ pub fn preflight_finding_for_models(
     let mut finding = preflight_finding(context, kubeconfig, judged);
     if let Ok(judged) = judged {
         let mut reasons = Vec::new();
+        if judged.not_met + judged.not_checked.len() > 0 {
+            finding.what = format!(
+                "tenir preflight on {context}: {} met, {} not met, {} that Tenir could not check.",
+                judged.met, judged.not_met, judged.unknown
+            );
+        }
         if judged.not_met > 0 {
-            finding.what = format!("tenir preflight on {context}: {}.", judged.line());
             let secrets = Judged {
                 not_met: judged.missing_secrets.not_met,
                 ..judged.clone()
@@ -511,7 +538,7 @@ pub fn preflight_finding_for_models(
 }
 
 /// `tenir preflight` on the same cluster, as the person runs it.
-fn preflight_command(context: &str, kubeconfig: Option<&str>) -> String {
+pub fn preflight_command(context: &str, kubeconfig: Option<&str>) -> String {
     let kubeconfig = kubeconfig
         .map(|path| format!(" --kubeconfig {}", shell_word(path)))
         .unwrap_or_default();

@@ -110,15 +110,53 @@ const ONE_NODE: [(&str, &str, &str); 3] = [
 /// node mounts, which the API does not show.
 const LOCAL_PATH: &str = "rancher.io/local-path";
 
+/// Where the person says what a type of GPU has, and so what a fix names: the
+/// charter, or, before there is one, the flags of onboarding.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Said {
+    #[default]
+    InCharter,
+    InFlags,
+}
+
+impl Said {
+    fn says(self) -> &'static str {
+        match self {
+            Self::InCharter => "the charter says",
+            Self::InFlags => "you said",
+        }
+    }
+
+    fn set(self) -> &'static str {
+        match self {
+            Self::InCharter => "set",
+            Self::InFlags => "give",
+        }
+    }
+
+    /// One field of the type `name` with a value, such as
+    /// `gpus.nvidia-l4.memory to 23034Mi` or `--gpu-memory 23034Mi`.
+    fn field(self, name: &Name, field: &str, value: &str) -> String {
+        let flag = match (self, field) {
+            (Self::InCharter, _) => return format!("gpus.{name}.{field} to {value}"),
+            (Self::InFlags, "perNode") => "--gpus-per-node",
+            (Self::InFlags, "cpuPerGpu") => "--cpu-per-gpu",
+            (Self::InFlags, "memoryPerGpu") => "--memory-per-gpu",
+            (Self::InFlags, _) => "--gpu-memory",
+        };
+        format!("{flag} {value}")
+    }
+}
+
 /// The findings for `charter`, which allows models, on what was collected.
-pub(crate) fn judged(charter: &Charter, seen: &Collection) -> Vec<Finding> {
+pub(crate) fn judged(charter: &Charter, seen: &Collection, said: Said) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (name, gpu) in &charter.gpus {
         let mut found = Found {
             pack: name.as_str(),
             findings: &mut findings,
         };
-        of_a_type(&mut found, charter, name, gpu, &seen.nodes.reading);
+        of_a_type(&mut found, charter, (name, gpu), &seen.nodes.reading, said);
     }
     let mut found = Found {
         pack: "models",
@@ -167,9 +205,9 @@ type Seen<'a> = (&'a NodeInfo, &'a NodeForModels);
 fn of_a_type(
     found: &mut Found<'_>,
     charter: &Charter,
-    name: &Name,
-    gpu: &GpuType,
+    (name, gpu): (&Name, &GpuType),
     nodes: &Reading<Vec<NodeInfo>>,
+    said: Said,
 ) {
     let mut unknown = |reason: String| {
         found.push("gpu-nodes", NODES_SOURCE, Status::Unknown, reason);
@@ -194,21 +232,22 @@ fn of_a_type(
         .filter(|(_, node)| selects(&gpu.nodes, node))
         .collect();
     if selected.is_empty() {
-        return unknown(no_node(charter, name, gpu, &nodes));
+        return unknown(no_node(charter, name, gpu, &nodes, said));
     }
     let sorted = Sorted::of(&selected, u64::from(gpu.per_node));
-    let (status, reason) = sorted.judged(name, gpu);
+    let (status, reason) = sorted.judged(name, gpu, said);
     found.push("gpu-nodes", NODES_SOURCE, status, reason);
-    // What follows is of the nodes that take a model's pod, and no other.
-    let taking = sorted.taking;
-    if taking.is_empty() {
+    if sorted.taking.is_empty() {
         return;
     }
-    let (status, reason) = room(name, gpu, &taking);
+    let (status, reason) = room(name, gpu, &sorted.taking, said);
     found.push("gpu-room", ROOM_SOURCE, status, reason);
-    let (status, reason) = gpu_memory(name, gpu, &taking);
+    // What follows is of every node that takes a model's pod, also one with
+    // fewer GPUs: a server that asks for fewer lands there.
+    let usable = sorted.usable();
+    let (status, reason) = gpu_memory(name, gpu, &usable, said);
     found.push("gpu-memory", MEMORY_SOURCE, status, reason);
-    let (source, status, reason) = driver(&taking);
+    let (source, status, reason) = driver(&usable);
     found.push("gpu-driver", source, status, reason);
     let allocated: u64 = charter
         .allocations
@@ -221,7 +260,7 @@ fn of_a_type(
             "gpu-share",
             SHARE_SOURCE,
             Status::Met,
-            share(allocated, &taking),
+            share(allocated, &usable),
         );
     }
 }
@@ -244,13 +283,26 @@ fn has_gpu(node: &NodeForModels) -> bool {
 /// No node has the labels of this type: they may be wrong, or its node pool
 /// may be empty, and the nodes do not say which. The nodes with a GPU that
 /// no type of the charter selects are named, with the labels that would.
-fn no_node(charter: &Charter, name: &Name, gpu: &GpuType, nodes: &[Seen<'_>]) -> String {
+fn no_node(
+    charter: &Charter,
+    name: &Name,
+    gpu: &GpuType,
+    nodes: &[Seen<'_>],
+    said: Said,
+) -> String {
     let none = format!("no node has {} now", labels(&gpu.nodes));
+    let of = |found: &BTreeMap<String, String>| match said {
+        Said::InCharter => format!("{{ {} }}", labels(found)),
+        Said::InFlags => {
+            let one = found.iter().next();
+            one.map(|(k, v)| format!("{k}={v}")).unwrap_or_default()
+        }
+    };
     let mut others: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for (node, read) in nodes {
         if has_gpu(read) && !charter.gpus.values().any(|t| selects(&t.nodes, read)) {
             others
-                .entry(labels(&would_select(&gpu.nodes, read, nodes)))
+                .entry(of(&would_select(&gpu.nodes, read, nodes)))
                 .or_default()
                 .push(&node.name);
         }
@@ -265,10 +317,15 @@ fn no_node(charter: &Charter, name: &Name, gpu: &GpuType, nodes: &[Seen<'_>]) ->
     }
     let others: Vec<String> = others
         .iter()
-        .map(|(labels, nodes)| format!("{{ {labels} }} for {}", names(nodes)))
+        .map(|(labels, nodes)| format!("{labels} for {}", names(nodes)))
         .collect();
+    let field = match said {
+        Said::InCharter => format!("gpus.{name}.nodes:"),
+        Said::InFlags => "--gpu-nodes".to_owned(),
+    };
     format!(
-        "{none}. They may come on demand. If another GPU node is meant, set gpus.{name}.nodes: {}",
+        "{none}. They may come on demand. If another GPU node is meant, {} {field} {}",
+        said.set(),
         others.join(", or ")
     )
 }
@@ -314,6 +371,7 @@ struct Sorted<'a> {
     taking: Vec<Seen<'a>>,
     starting: Vec<&'a str>,
     held: Vec<HeldBack>,
+    /// These take a server that asks for fewer GPUs.
     few: Vec<Seen<'a>>,
     shared: Vec<&'a str>,
     without: Vec<&'a str>,
@@ -329,15 +387,20 @@ impl<'a> Sorted<'a> {
                 sorted.shared.push(&node.name);
             } else if read.gpus == 0 {
                 sorted.without.push(&node.name);
-            } else if read.gpus < per_node {
-                sorted.few.push((node, read));
             } else if let Some(back) = held_back(node) {
                 sorted.held.push(back);
+            } else if read.gpus < per_node {
+                sorted.few.push((node, read));
             } else {
                 sorted.taking.push((node, read));
             }
         }
         sorted
+    }
+
+    /// Every node that takes a model's pod.
+    fn usable(&self) -> Vec<Seen<'a>> {
+        self.taking.iter().chain(&self.few).copied().collect()
     }
 
     fn starting(&self) -> String {
@@ -362,7 +425,7 @@ impl<'a> Sorted<'a> {
 
     /// Whether the type has a node that takes a model's pod. Without one, the
     /// reason that is nearest to one, with what to do.
-    fn judged(&self, name: &Name, gpu: &GpuType) -> (Status, String) {
+    fn judged(&self, name: &Name, gpu: &GpuType, said: Said) -> (Status, String) {
         if !self.taking.is_empty() {
             return (Status::Met, self.met(gpu));
         }
@@ -385,10 +448,12 @@ impl<'a> Sorted<'a> {
             (
                 Status::NotMet,
                 format!(
-                    "a node has {} at most, and the charter says {}: set gpus.{name}.perNode to \
-                     {most}",
+                    "a node has {} at most, and {} {}: {} {}",
                     gpus(most),
-                    gpu.per_node
+                    said.says(),
+                    gpu.per_node,
+                    said.set(),
+                    said.field(name, "perNode", &most.to_string())
                 ),
             )
         } else if !self.shared.is_empty() {
@@ -408,8 +473,8 @@ impl<'a> Sorted<'a> {
         }
     }
 
-    fn met(&self, gpu: &GpuType) -> String {
-        let taking: Vec<&str> = self.taking.iter().map(|(n, _)| n.name.as_str()).collect();
+    /// The nodes that take no model's pod, by why not.
+    fn not_counted(&self) -> Vec<String> {
         let mut not_counted = Vec::new();
         if !self.starting.is_empty() {
             not_counted.push(self.starting());
@@ -417,20 +482,30 @@ impl<'a> Sorted<'a> {
         if !self.held.is_empty() {
             not_counted.push(self.held());
         }
-        for (node, read) in &self.few {
-            not_counted.push(format!("{} has {}", node.name, gpus(read.gpus)));
-        }
         if !self.shared.is_empty() {
             not_counted.push(self.shared());
         }
         if !self.without.is_empty() {
             not_counted.push(self.without());
         }
-        let also = if not_counted.is_empty() {
-            String::new()
-        } else {
-            format!("; not counted: {}", not_counted.join("; "))
-        };
+        not_counted
+    }
+
+    fn met(&self, gpu: &GpuType) -> String {
+        let taking: Vec<&str> = self.taking.iter().map(|(n, _)| n.name.as_str()).collect();
+        let mut also = String::new();
+        if !self.few.is_empty() {
+            let few: Vec<String> = self
+                .few
+                .iter()
+                .map(|(node, read)| format!("{} has {}", node.name, gpus(read.gpus)))
+                .collect();
+            also = format!("; {}, for a server that asks for no more", and(&few));
+        }
+        let not_counted = self.not_counted();
+        if !not_counted.is_empty() {
+            also.push_str(&format!("; not counted: {}", not_counted.join("; ")));
+        }
         format!(
             "{} {}, with {} or more on a node{also}",
             many(&taking, "has", "have"),
@@ -483,7 +558,7 @@ fn held_back(node: &NodeInfo) -> Option<HeldBack> {
 
 /// Whether some node gives the CPU and memory that go with its GPUs, after
 /// what its system pods request.
-fn room(name: &Name, gpu: &GpuType, nodes: &[Seen<'_>]) -> (Status, String) {
+fn room(name: &Name, gpu: &GpuType, nodes: &[Seen<'_>], said: Said) -> (Status, String) {
     let count = u128::from(gpu.per_node);
     let needs = (
         gpu.cpu_per_gpu.millis() * count,
@@ -533,13 +608,22 @@ fn room(name: &Name, gpu: &GpuType, nodes: &[Seen<'_>]) -> (Status, String) {
                 Status::Unknown,
                 format!(
                     "{asked}, and {all}, but its pods could not be read: check what its system \
-                     pods request"
+                     pods request, with kubectl describe node {node_name}"
                 ),
             )
         } else {
             (
                 Status::NotMet,
-                format!("{asked}, and {all}: lower what goes with a GPU under gpus.{name}"),
+                match said {
+                    Said::InCharter => {
+                        format!("{asked}, and {all}: lower what goes with a GPU under gpus.{name}")
+                    }
+                    Said::InFlags => {
+                        format!(
+                            "{asked}, and {all}: give a lower --cpu-per-gpu or --memory-per-gpu"
+                        )
+                    }
+                },
             )
         };
     }
@@ -549,22 +633,25 @@ fn room(name: &Name, gpu: &GpuType, nodes: &[Seen<'_>]) -> (Status, String) {
     }
     let mut most = Vec::new();
     if !cpu_fits {
-        most.push(format!("gpus.{name}.cpuPerGpu to {}m", cpu_free / count));
+        let cpu = format!("{}m", cpu_free / count);
+        most.push(said.field(name, "cpuPerGpu", &cpu));
     }
     if !memory_fits {
-        most.push(format!(
-            "gpus.{name}.memoryPerGpu to {}Mi",
-            memory_free / count / MIB
-        ));
+        let memory = format!("{}Mi", memory_free / count / MIB);
+        most.push(said.field(name, "memoryPerGpu", &memory));
     }
     (
         Status::NotMet,
-        format!("{asked}, and {given}: set {} at most", and(&most)),
+        format!(
+            "{asked}, and {given}: {} {} at most",
+            said.set(),
+            and(&most)
+        ),
     )
 }
 
 /// The GPU memory that the charter names, against what each node reports.
-fn gpu_memory(name: &Name, gpu: &GpuType, nodes: &[Seen<'_>]) -> (Status, String) {
+fn gpu_memory(name: &Name, gpu: &GpuType, nodes: &[Seen<'_>], said: Said) -> (Status, String) {
     let says = memory(bytes(&gpu.memory));
     let mut least: Option<(u64, &str)> = None;
     let mut silent = Vec::new();
@@ -581,27 +668,41 @@ fn gpu_memory(name: &Name, gpu: &GpuType, nodes: &[Seen<'_>]) -> (Status, String
         Some((mi, node)) if bytes(&gpu.memory) > u128::from(mi) * MIB => (
             Status::NotMet,
             format!(
-                "a GPU of {node} has {}, and the charter says {says}: set gpus.{name}.memory to \
-                 {mi}Mi",
-                memory(u128::from(mi) * MIB)
+                "a GPU of {node} has {}, and {} {says}: {} {}",
+                memory(u128::from(mi) * MIB),
+                said.says(),
+                said.set(),
+                said.field(name, "memory", &format!("{mi}Mi"))
             ),
         ),
         Some((mi, _)) if silent.is_empty() => (
             Status::Met,
             format!(
-                "a GPU has {}, and the charter says {says}",
-                memory(u128::from(mi) * MIB)
+                "a GPU has {}, and {} {says}",
+                memory(u128::from(mi) * MIB),
+                said.says()
             ),
         ),
         _ => (
             Status::Unknown,
             format!(
                 "{} no label {GPU_MEMORY}: check that nvidia-smi shows {says} or more. An L4, \
-                 sold as 24 GB, has about 22.5 GiB",
-                many(&silent, "has", "have")
+                 sold as 24 GB, has about 22.5 GiB. This starts a pod that reads it, and deletes \
+                 it: {}",
+                many(&silent, "has", "have"),
+                reads_memory(silent.first().copied().unwrap_or_default())
             ),
         ),
     }
+}
+
+/// The command that reads the memory of a GPU of `node`, in a pod that has one
+/// of its GPUs and is deleted after. The pod names its node, so no taint keeps
+/// it away. GKE mounts the driver's tools where no image looks for them.
+pub(crate) fn reads_memory(node: &str) -> String {
+    format!(
+        r#"kubectl run gpu-memory --rm -i --restart=Never --image=ubuntu:24.04 --override-type=strategic --overrides='{{"spec":{{"nodeName":"{node}","containers":[{{"name":"gpu-memory","resources":{{"limits":{{"{GPU}":"1"}}}}}}]}}}}' -- sh -c 'export PATH=$PATH:/usr/local/nvidia/bin LD_LIBRARY_PATH=/usr/local/nvidia/lib64; nvidia-smi --query-gpu=memory.total --format=csv,noheader'"#
+    )
 }
 
 /// Whether CUDA 13.0 runs on the GPUs and the driver of each node, as far as
@@ -828,7 +929,8 @@ fn network(found: &mut Found<'_>, sets: Option<&[RunningDaemonSet]>) {
             NETWORK_SOURCE,
             Status::Unknown,
             format!(
-                "{}: check yours. Where none does, nothing keeps other pods from a model's server",
+                "{}: check yours, among what kubectl get daemonsets --all-namespaces lists. Where \
+                 none does, nothing keeps other pods from a model's server",
                 if sets.is_some() {
                     "no network plugin that Tenir knows to enforce NetworkPolicies runs here"
                 } else {

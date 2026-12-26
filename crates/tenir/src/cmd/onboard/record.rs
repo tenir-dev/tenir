@@ -73,7 +73,8 @@ pub struct Inputs<'a> {
     pub kubeconfig: Option<&'a Path>,
     /// The registry Tenir pushes wrapped images to, and the mirror and
     /// Secrets that go with it, which the charter names.
-    pub registry: &'a preflight::RegistryAsk,
+    /// `None` on a cluster for models where none is named.
+    pub registry: Option<&'a preflight::RegistryAsk>,
     /// Agent Substrate's storage settings for snapshots, which preflight
     /// judges and the charter passes on.
     pub snapshot: Option<&'a SnapshotSettings>,
@@ -358,22 +359,24 @@ pub async fn make(
         .map(tenir_record::charter::SnapshotStorage::Settings);
     let report = match inputs.models {
         Some(models) => {
-            let observed = preflight::collect_for_models(&reader, Some(inputs.registry)).await?;
+            let observed = preflight::collect_for_models(&reader, inputs.registry).await?;
             let charter = models.judged_by(inputs.cluster, inputs.team)?;
             let needs = preflight::needs_of_models(&charter);
             let pool = preflight::pool_of(&charter, &needs);
-            preflight::report_json(observed, preflight::judging_models(&charter, &needs, &pool))?
+            preflight::report_json(
+                observed,
+                preflight::judging_models(&charter, &needs, &pool, Default::default()),
+            )?
         }
         None => {
-            let observed =
-                preflight::collect(&reader, Some(inputs.registry), storage.as_ref()).await?;
+            let observed = preflight::collect(&reader, inputs.registry, storage.as_ref()).await?;
             preflight::report_json(
                 observed,
                 preflight::Judging {
                     volume: inputs.database_volume,
                     pool: Some(&worker_pool()),
                     needs: Some(&needs()),
-                    charter: None,
+                    ..preflight::Judging::default()
                 },
             )?
         }

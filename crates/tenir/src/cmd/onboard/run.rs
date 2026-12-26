@@ -129,14 +129,14 @@ pub async fn run_until(
 /// the kubeconfig, the registry, its mirror and its Secrets, the settings
 /// for snapshots, the nodes' image credential provider and the volume of
 /// Agent Substrate's database.
-fn keep_given(state: &mut State, chosen: &Chosen, context: &str, registry: &str) {
+fn keep_given(state: &mut State, chosen: &Chosen, context: &str) {
     state.chosen.gpus.clone_from(&chosen.given);
     if chosen.purpose == Purpose::Models {
         state.chosen.snapshot = None;
     }
     state.chosen.context = Some(context.to_owned());
     state.chosen.kubeconfig.clone_from(&chosen.kubeconfig);
-    state.chosen.registry = Some(registry.to_owned());
+    state.chosen.registry.clone_from(&chosen.registry);
     state
         .chosen
         .registry_names
@@ -230,6 +230,9 @@ pub struct Env<'a> {
     pub again: String,
     /// Whether a question can be asked at a prompt.
     pub interactive: bool,
+    /// Whether what no node says is asked: at a terminal that shows it, and
+    /// not with `--yes`.
+    pub asks: bool,
     pub store: &'a Store,
     /// GitHub's API, and its pages.
     pub api: String,
@@ -403,10 +406,18 @@ impl<'a> Release<'a> {
     /// The charter's `registry` from what is chosen: where wrapped images
     /// go, the mirror, and the Secrets by their names.
     fn registry(state: &State) -> anyhow::Result<tenir_record::charter::Registry> {
-        let Some(wraps) = state.chosen.registry.as_deref() else {
-            anyhow::bail!("no registry is named yet");
-        };
-        state.chosen.registry_names.registry(wraps)
+        Self::registry_if_any(state)?.ok_or_else(|| anyhow::anyhow!("no registry is named yet"))
+    }
+
+    /// The same, or `None` on a cluster for models where none is named: Tenir
+    /// pushes nothing for models.
+    fn registry_if_any(state: &State) -> anyhow::Result<Option<tenir_record::charter::Registry>> {
+        let chosen = &state.chosen;
+        match chosen.registry.as_deref() {
+            Some(wraps) => chosen.registry_names.registry(wraps).map(Some),
+            None if chosen.purpose == Some(Purpose::Models) => Ok(None),
+            None => anyhow::bail!("no registry is named yet"),
+        }
     }
 
     /// One of the four clicks: the listener, started at the first, then
@@ -565,8 +576,8 @@ impl<'a> Release<'a> {
                 self.env.again
             )));
         };
-        let (Some(context), Some(registry)) =
-            (state.chosen.context.clone(), state.chosen.registry.clone())
+        let (Some(context), Ok(named)) =
+            (state.chosen.context.clone(), Self::registry_if_any(state))
         else {
             anyhow::bail!("preflight has not read the cluster {} yet", chosen.cluster);
         };
@@ -584,10 +595,9 @@ impl<'a> Release<'a> {
         }
         let github = super::gh::GitHub::from_gh(&self.env.api).await?;
         let keep = self.env.store.keys(&chosen.cluster);
-        let named = state.chosen.registry_names.registry(&registry)?;
-        let ask = crate::cmd::preflight::RegistryAsk::of(
-            tenir_record::charter::RegistryUse::Named(&named),
-        );
+        let ask = named.as_ref().map(|named| {
+            crate::cmd::preflight::RegistryAsk::of(tenir_record::charter::RegistryUse::Named(named))
+        });
         let before = state.clone();
         let made = |made: &super::record::Made| {
             let mut state = before.clone();
@@ -601,7 +611,7 @@ impl<'a> Release<'a> {
             team: &chosen.team,
             context: &context,
             kubeconfig: kubeconfig.as_deref(),
-            registry: &ask,
+            registry: ask.as_ref(),
             snapshot: snapshot.as_ref(),
             image_credential_provider: provider.as_ref(),
             database_volume: volume.as_ref(),
@@ -642,9 +652,8 @@ impl<'a> Release<'a> {
         let (Some(record), Some(verify)) = (state.record.clone(), state.apps.verify.clone()) else {
             anyhow::bail!("the record repository and the app tenir-verify are not made yet");
         };
-        let Some(registry) = state.chosen.registry.clone() else {
-            anyhow::bail!("no registry is named yet");
-        };
+        Self::registry_if_any(state)?;
+        let registry = state.chosen.registry.clone();
         let github = super::gh::GitHub::from_gh(&self.env.api).await?;
         let image_repository = &self.plan.chosen.image_repository;
         state.chosen.image_repository = Some(image_repository.clone());
@@ -652,7 +661,7 @@ impl<'a> Release<'a> {
             record: &record,
             verify: &verify,
             image_repository,
-            registry: &registry,
+            registry: registry.as_deref(),
             say: self.env.say,
         };
         match super::gate::make(&github, &inputs, &mut state.gate).await {
@@ -701,7 +710,7 @@ impl<'a> Release<'a> {
         // A mirror this machine may not read is read on the cluster, with
         // the Secret the keeper reads it with: the read Secret, else the
         // push Secret.
-        let named = Self::registry(state).ok();
+        let named = Self::registry_if_any(state).ok().flatten();
         let reader = named.as_ref().map(|r| {
             r.read_secret
                 .as_ref()
@@ -732,9 +741,27 @@ impl<'a> Release<'a> {
             }),
             _ => None,
         };
+        let needs = match (state.models(), &state.record) {
+            (Some(models), Some(record)) => {
+                let charter = models.judged_by(&state.cluster, &self.plan.chosen.team)?;
+                Some((
+                    crate::cmd::preflight::needs_of_models(&charter),
+                    record.repository.clone(),
+                ))
+            }
+            _ => None,
+        };
+        let models = needs
+            .as_ref()
+            .map(|(needs, record)| super::images::ForModels {
+                needs,
+                cluster: &self.plan.chosen.cluster,
+                record,
+            });
         let inputs = super::images::Inputs {
             repository,
             mirror: mirror.as_deref(),
+            models,
             cluster,
             say: self.env.say,
         };
@@ -798,15 +825,16 @@ impl<'a> Release<'a> {
         if let Some(why) = self.env.agree(Side::Cluster, &question, state)? {
             return Ok(Outcome::Waits(why));
         }
-        let registry = Self::registry(state)?;
-        if let Some(why) = self
-            .registry_waits(
-                &registry,
-                &context,
-                state.chosen.kubeconfig.as_deref(),
-                state,
-            )
-            .await?
+        let registry = Self::registry_if_any(state)?;
+        if let Some(registry) = &registry
+            && let Some(why) = self
+                .registry_waits(
+                    registry,
+                    &context,
+                    state.chosen.kubeconfig.as_deref(),
+                    state,
+                )
+                .await?
         {
             return Ok(Outcome::Waits(why));
         }
@@ -951,12 +979,14 @@ impl<'a> Release<'a> {
                 "no context of your kubeconfig is named, and none is current: name the cluster Tenir is installed on with --context, and its kubeconfig with --kubeconfig".to_owned(),
             ));
         };
-        let Some(registry) = chosen.registry.clone() else {
+        if chosen.registry.is_none() && chosen.purpose == Purpose::Tasks {
             return Ok(Outcome::Waits(
                 "no registry is named: Tenir creates none, so name the one the cluster pulls from with --registry, such as --registry ghcr.io/acme/agents".to_owned(),
             ));
         };
-        let named = chosen.registry_names.registry(&registry)?;
+        let registry = chosen.registry.as_deref();
+        let named = registry.map(|wraps| chosen.registry_names.registry(wraps));
+        let named = named.transpose()?;
         let storage = chosen
             .snapshot_storage
             .clone()
@@ -969,16 +999,17 @@ impl<'a> Release<'a> {
         {
             waits.push(why);
         }
-        if let Some(why) = self
-            .registry_waits(&named, &context, chosen.kubeconfig.as_deref(), state)
-            .await?
+        if let Some(named) = &named
+            && let Some(why) = self
+                .registry_waits(named, &context, chosen.kubeconfig.as_deref(), state)
+                .await?
         {
             waits.push(why);
         }
         if !waits.is_empty() {
             // What was given is kept, so that the run again that the wait
             // asks for, with no flags, takes the same cluster and settings.
-            keep_given(state, chosen, &context, &registry);
+            keep_given(state, chosen, &context);
             self.env.store.save(state)?;
             return Ok(Outcome::Waits(waits.join("\n\n")));
         }
@@ -986,17 +1017,18 @@ impl<'a> Release<'a> {
             "Reading the cluster {} through the context {context} with tenir preflight.",
             chosen.cluster
         ));
+        let ask = named.as_ref().map(|named| {
+            crate::cmd::preflight::RegistryAsk::of(tenir_record::charter::RegistryUse::Named(named))
+        });
         if chosen.purpose == Purpose::Models {
             return self
-                .preflight_for_models(state, &context, &registry, &named)
+                .preflight_for_models(state, &context, ask.as_ref())
                 .await;
         }
         let judged = super::cluster::read_preflight(
             chosen.kubeconfig.as_deref(),
             &context,
-            Some(&crate::cmd::preflight::RegistryAsk::of(
-                tenir_record::charter::RegistryUse::Named(&named),
-            )),
+            ask.as_ref(),
             storage.as_ref(),
             chosen.database_volume.as_ref(),
             false,
@@ -1004,7 +1036,7 @@ impl<'a> Release<'a> {
         .await
         .map(|(judged, _)| judged)
         .map_err(|why| anyhow::anyhow!("tenir preflight could not read {context}: {why}"))?;
-        keep_given(state, chosen, &context, &registry);
+        keep_given(state, chosen, &context);
         if judged.not_met > 0 {
             // Meeting a requirement is the person's fix, as making a Secret
             // is: the run waits for it, and a run again reads the cluster
@@ -1046,46 +1078,55 @@ impl<'a> Release<'a> {
         &self,
         state: &mut State,
         context: &str,
-        registry: &str,
-        named: &tenir_record::charter::Registry,
+        ask: Option<&crate::cmd::preflight::RegistryAsk>,
     ) -> anyhow::Result<Outcome> {
         let chosen = &self.plan.chosen;
+        let kubeconfig = chosen.kubeconfig.as_deref();
+        let kubectl = for_models::kubectl(kubeconfig, context);
         let unread =
             |why: String| anyhow::anyhow!("tenir preflight could not read {context}: {why}");
-        let ask = crate::cmd::preflight::RegistryAsk::of(
-            tenir_record::charter::RegistryUse::Named(named),
-        );
-        let observed =
-            super::cluster::read_for_models(chosen.kubeconfig.as_deref(), context, Some(&ask))
-                .await
-                .map_err(unread)?;
+        let observed = super::cluster::read_for_models(kubeconfig, context, ask)
+            .await
+            .map_err(unread)?;
         let mut given = chosen.given.clone();
-        let mut settled = for_models::settle(&observed.collection, &given).map_err(unread)?;
-        if self.env.interactive {
-            for_models::ask(&settled, &mut given, context, &mut ask_text)?;
-            settled = for_models::settle(&observed.collection, &given).map_err(unread)?;
+        // From the step record on, the charter says what the GPUs are.
+        let written = state.chosen.models.clone();
+        let mut settled = match written.filter(|_| state.is_done(StepId::Record)) {
+            Some(models) => Settled::Ready(models),
+            None => for_models::settle(&observed.collection, &given).map_err(unread)?,
+        };
+        if self.env.asks {
+            for_models::ask(&settled, &mut given, &kubectl, &mut ask_text)?;
+            if given != chosen.given {
+                settled = for_models::settle(&observed.collection, &given).map_err(unread)?;
+            }
         }
-        keep_given(state, chosen, context, registry);
+        keep_given(state, chosen, context);
         state.chosen.gpus = given;
         self.env.store.save(state)?;
-        let waits = settled.waits(&self.env.again, context);
+        let waits = settled.waits(&self.env.again, &kubectl);
         let Settled::Ready(mut models) = settled else {
             return Ok(Outcome::Waits(waits.unwrap_or_default()));
         };
-        let judged =
-            super::cluster::judge_for_models(observed, &models, &chosen.cluster, &chosen.team)
-                .map_err(unread)?;
+        let judged = super::cluster::judge_for_models(
+            observed,
+            &models,
+            (&chosen.cluster, &chosen.team),
+            kubeconfig,
+            context,
+        )
+        .map_err(unread)?;
         if judged.not_met > 0 {
             return Ok(Outcome::Waits(not_met(
                 judged.not_met,
                 &judged.not_met_reasons,
                 &chosen.cluster,
                 context,
-                chosen.kubeconfig.as_deref(),
+                kubeconfig,
                 Purpose::Models,
             )));
         }
-        for line in models.told(&chosen.cluster, &chosen.team) {
+        for line in models.told(&chosen.team) {
             (self.env.tell)(&line);
         }
         models.not_checked = judged
@@ -1257,6 +1298,7 @@ mod tests {
             approve: Vec::new(),
             again: "tenir onboard".to_owned(),
             interactive: false,
+            asks: false,
             store,
             api: "http://127.0.0.1:9".to_owned(),
             web: "http://127.0.0.1:9".to_owned(),

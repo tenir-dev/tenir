@@ -40,6 +40,7 @@ use tenir_record::charter::{Charter, DRAFT, DatabaseVolume, SnapshotStorage, Wor
 
 use super::exit::OrUnread as _;
 use super::snapshot_storage::SnapshotStorageArgs;
+use gpus::Said;
 
 pub(crate) mod gpus;
 
@@ -311,6 +312,7 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
         pool: pool.as_ref(),
         needs: needs.as_ref(),
         charter: charter.as_ref(),
+        said: Said::InCharter,
     };
     let observed = match &args.observations {
         Some(file) => {
@@ -438,6 +440,8 @@ pub(crate) struct Judging<'a> {
     pub needs: Option<&'a Needs>,
     /// The charter itself, for what it says of the packs that models run on.
     pub charter: Option<&'a Charter>,
+    /// Where the person says what the charter has of GPUs.
+    pub said: Said,
 }
 
 impl Judging<'_> {
@@ -531,12 +535,14 @@ pub(crate) fn judging_models<'a>(
     charter: &'a Charter,
     needs: &'a Needs,
     pool: &'a PoolSize,
+    said: Said,
 ) -> Judging<'a> {
     Judging {
         volume: None,
         pool: Some(pool),
         needs: Some(needs),
         charter: Some(charter),
+        said,
     }
 }
 
@@ -858,7 +864,7 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
     let models = models.map(|mut models| {
         findings.append(&mut models.findings);
         if let Some(charter) = judging.charter {
-            findings.extend(gpus::judged(charter, &observed.collection));
+            findings.extend(gpus::judged(charter, &observed.collection, judging.said));
         }
         let line = models_line(whole, &models, &findings, judging);
         match keda_line(whole, &observed, &observations) {

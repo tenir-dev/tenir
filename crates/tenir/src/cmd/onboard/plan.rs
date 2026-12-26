@@ -438,8 +438,14 @@ fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
         ),
         StepId::Preflight => (
             format!(
-                "Read the cluster {cluster} through its context, and judge what it offers against what this release's packs need, with the registry {} and the Secrets you made for it.",
-                chosen.registry.as_deref().unwrap_or("you name with --registry")
+                "Read the cluster {cluster} through its context, and judge what it offers against what this release's packs need{}.",
+                match (chosen.registry.as_deref(), chosen.purpose) {
+                    (None, Purpose::Models) => String::new(),
+                    (registry, _) => format!(
+                        ", with the registry {} and the Secrets you made for it",
+                        registry.unwrap_or("you name with --registry")
+                    ),
+                }
             ),
             "Tenir builds the platform on it, and onboarding changes nothing on it until Tenir is installed.".to_owned(),
             None,

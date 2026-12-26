@@ -8,7 +8,13 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
+use tenir_packs::Check;
+use tenir_packs::needs::{KSERVE, PROMETHEUS, TENIR};
+use tenir_packs::render::model::{ROUTER_CPU_M, ROUTER_MEMORY_MI};
 use tenir_packs::render::model_proof::{PROOF_CPU_M, PROOF_MEMORY_MI};
+use tenir_record::model::{ENGINE_MI, SHARED_MI};
 use tenir_record::values::StorageClassName;
 
 use super::*;
@@ -16,6 +22,10 @@ use super::*;
 /// The least CPU that is written beside a GPU, in millis.
 const LEAST_CPU: u64 = 100;
 const GIB: u64 = 1 << 30;
+const MI: u64 = 1 << 20;
+/// What the two pods of the door in front of models request, in millis and
+/// MiB: their pack states no room.
+const DOOR: (u64, u64) = (220, 576);
 
 /// The GPU nodes of a cluster, by type.
 #[derive(Debug, Default)]
@@ -33,9 +43,25 @@ pub(crate) struct OnNodes {
 pub(crate) struct Type {
     pub name: Name,
     pub gpu: GpuType,
-    /// How many nodes have it now, and how many of it they have together.
+    pub now: Now,
+}
+
+/// What the nodes have of a type now, without those that take no model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Now {
     pub nodes: u64,
+    /// How many GPUs they have together.
     pub gpus: u64,
+    /// How many of these no pod holds, where the pods were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free: Option<u64>,
+    /// Tenir's own pods run on these nodes too, since no other takes them.
+    #[serde(default)]
+    pub crowded: bool,
+    /// They leave no room for them beside a model's server.
+    #[serde(default)]
+    pub full: bool,
 }
 
 /// A type whose memory only a person can say.
@@ -75,6 +101,11 @@ pub(crate) fn on_nodes(
         let labels = would_select(&BTreeMap::new(), read, &nodes);
         kinds.entry(labels).or_default().push((node, read));
     }
+    // The Job that proves a model runs on amd64 alone, and Tenir's own pods go
+    // where it goes. None of them tolerates a taint.
+    let crowded = !nodes
+        .iter()
+        .any(|(node, read)| node.schedulable && node.architecture == "amd64" && !has_gpu(read));
     let mut found = OnNodes::default();
     let mut names: Vec<Name> = Vec::new();
     for (labels, nodes) in kinds {
@@ -87,27 +118,28 @@ pub(crate) fn on_nodes(
             cpu_per_gpu: quantity("1"),
             memory_per_gpu: gib(1),
         };
+        // Every node of the kind that takes a model's pod counts, however many
+        // GPUs it has: a server that asks for fewer lands there.
         let sorted = Sorted::of(&nodes, 1);
-        // The largest nodes of a kind say how many GPUs one model can have.
-        let Some(per_node) = sorted.taking.iter().map(|(_, read)| read.gpus).max() else {
-            found.held.push(sorted.judged(&name, &gpu).1);
+        let taking = &sorted.taking;
+        let Some(per_node) = taking.iter().map(|(_, read)| read.gpus).max() else {
+            found.held.push(sorted.judged(&name, &gpu, Said::InFlags).1);
             continue;
         };
-        let taking = Sorted::of(&nodes, per_node).taking;
         gpu.per_node = u32::try_from(per_node).unwrap_or(u32::MAX);
-        if let (_, Status::NotMet, why) = driver(&taking) {
+        if let (_, Status::NotMet, why) = driver(taking) {
             found.held.push(why);
             continue;
         }
-        let Some((cpu, memory)) = beside_a_gpu(&taking, per_node) else {
+        let Some((beside, full)) = beside_a_gpu(taking, crowded)? else {
             found.held.push(format!(
                 "{} too little CPU and memory left for a model's server",
-                many(&names_of(&taking), "has", "have")
+                many(&names_of(taking), "has", "have")
             ));
             continue;
         };
-        (gpu.cpu_per_gpu, gpu.memory_per_gpu) = (cpu, memory);
-        let Some(memory) = least_reported(&taking).or_else(|| told(&name)) else {
+        (gpu.cpu_per_gpu, gpu.memory_per_gpu) = beside;
+        let Some(memory) = least_reported(taking).or_else(|| told(&name)) else {
             found.silent.push(Silent {
                 name,
                 node: taking[0].0.name.clone(),
@@ -115,11 +147,19 @@ pub(crate) fn on_nodes(
             continue;
         };
         gpu.memory = memory;
+        found.held.extend(sorted.not_counted());
+        let taken: Option<u64> = taking.iter().map(|(_, read)| read.gpus_taken).sum();
+        let all = taking.iter().map(|(_, read)| read.gpus).sum();
         found.types.push(Type {
             name,
             gpu,
-            nodes: taking.len() as u64,
-            gpus: taking.iter().map(|(_, read)| read.gpus).sum(),
+            now: Now {
+                nodes: taking.len() as u64,
+                gpus: all,
+                free: taken.map(|taken| all.saturating_sub(taken)),
+                crowded,
+                full,
+            },
         });
     }
     Ok(found)
@@ -140,33 +180,66 @@ fn least_reported(nodes: &[Seen<'_>]) -> Option<Quantity> {
     Some(quantity(&format!("{least}Mi")))
 }
 
+/// What Tenir counts on for the server of a model on one GPU: for the engine's
+/// processes, and for what they pass each other. It is an estimate.
+pub(crate) fn a_server() -> Quantity {
+    gib((ENGINE_MI + SHARED_MI) / 1024)
+}
+
+/// What Tenir puts on a cluster beside the servers of models, in millis and
+/// MiB, where they serve on `gpus` GPUs: the Job that proves one, Tenir itself
+/// and what models run on, and a router for each version.
+fn tenirs_own(gpus: u64) -> Result<(u64, u64), String> {
+    let packs = crate::cmd::packs().map_err(|e| format!("{e:#}"))?;
+    let mut own = (
+        PROOF_CPU_M + DOOR.0 + gpus * ROUTER_CPU_M,
+        PROOF_MEMORY_MI + DOOR.1 + gpus * ROUTER_MEMORY_MI,
+    );
+    let packs = [TENIR, KSERVE, PROMETHEUS].map(|pack| packs.get(pack));
+    for requirement in packs.into_iter().flatten().flat_map(|pack| &pack.requires) {
+        if let Check::Room { cpu, memory, .. } = &requirement.check {
+            own.0 += u64::try_from(cpu.millis()).unwrap_or(u64::MAX);
+            own.1 += u64::try_from(bytes(memory) / MIB).unwrap_or(u64::MAX);
+        }
+    }
+    Ok(own)
+}
+
+/// The CPU and the memory that go with a GPU.
+type Beside = (Quantity, Quantity);
+
 /// The CPU and memory that go with each GPU on every one of `nodes`: what is
-/// left after its system pods and, where the Job that proves a model can land,
-/// after that Job. A node too small for both keeps no room for the Job, which
-/// then runs on another.
-fn beside_a_gpu(nodes: &[Seen<'_>], per_node: u64) -> Option<(Quantity, Quantity)> {
-    let least = |job: (u64, u64)| {
-        let each = nodes.iter().map(|(node, read)| {
+/// left after its system pods and, on a `crowded` cluster, after what Tenir
+/// adds itself. Nodes too small for that keep no room for it, and the second
+/// answer says so.
+fn beside_a_gpu(nodes: &[Seen<'_>], crowded: bool) -> Result<Option<(Beside, bool)>, String> {
+    let least = |with_tenir: bool| -> Result<_, String> {
+        let mut least = (u64::MAX, u64::MAX);
+        for (node, read) in nodes {
             let system = read.system.unwrap_or_default();
-            // The Job tolerates no taint, and its image is for amd64.
-            let lands = node.schedulable && node.architecture == "amd64";
-            let job = if lands { job } else { (0, 0) };
-            let left = |all: u64, system: u64, job: u64| {
-                all.saturating_sub(system).saturating_sub(job) / per_node
+            let (cpu, memory) = if with_tenir && node.schedulable {
+                tenirs_own(read.gpus)?
+            } else {
+                (0, 0)
             };
-            (
-                left(node.allocatable_cpu_millis, system.cpu_millis, job.0),
-                left(
-                    node.allocatable_memory_bytes,
-                    system.memory_bytes,
-                    job.1 * (1 << 20),
-                ),
-            )
-        });
-        let (cpu, memory) = each.reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))?;
-        Some((round_cpu(cpu)?, round_memory(memory)?))
+            let left = |all: u64, system: u64, own: u64| {
+                all.saturating_sub(system).saturating_sub(own) / read.gpus.max(1)
+            };
+            least.0 = least
+                .0
+                .min(left(node.allocatable_cpu_millis, system.cpu_millis, cpu));
+            least.1 = least.1.min(left(
+                node.allocatable_memory_bytes,
+                system.memory_bytes,
+                memory * MI,
+            ));
+        }
+        Ok(round_cpu(least.0).zip(round_memory(least.1)))
     };
-    least((PROOF_CPU_M, PROOF_MEMORY_MI)).or_else(|| least((0, 0)))
+    if let Some(beside) = least(crowded)? {
+        return Ok(Some((beside, false)));
+    }
+    Ok(least(false)?.map(|beside| (beside, crowded)))
 }
 
 /// A number of a hundred or more, down to a multiple of ten.

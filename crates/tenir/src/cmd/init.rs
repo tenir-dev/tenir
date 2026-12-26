@@ -195,18 +195,18 @@ fn files_for(command: &InitCommand) -> anyhow::Result<Vec<(String, String)>> {
         command.database_volume.database_volume_size.as_deref(),
         command.database_volume.database_storage_class.as_deref(),
     )?;
-    let given = Given::of(&command.gpu)?;
     let mut files = files_from(&command.init)?;
     let (_, charter) = &mut files[0];
     if command.purpose == Purpose::Models {
         if storage.is_some() || provider.is_some() || volume.is_some() {
             bail!("{}", for_models::OF_TASKS);
         }
+        let given = Given::of(&command.gpu, &Given::default())?;
         let models = models_of(command.init.from_preflight.as_deref(), &given)?;
         *charter = for_models::charter(charter, models.as_ref(), None)?;
         return Ok(files);
     }
-    if !given.is_empty() {
+    if command.gpu != GpuArgs::default() {
         bail!("{}", for_models::OF_MODELS);
     }
     *charter = charter_with_storage(charter, storage.as_ref())?;
@@ -247,7 +247,7 @@ fn models_of(report: Option<&Path>, given: &Given) -> anyhow::Result<Option<for_
             Settled::NoNode => Ok(None),
             other => bail!(
                 "{}",
-                other.waits("tenir init", "<context>").unwrap_or_default()
+                other.waits("tenir init", "kubectl").unwrap_or_default()
             ),
         },
         (None, Some(gpu)) => Ok(Some(for_models::Models::described(gpu))),

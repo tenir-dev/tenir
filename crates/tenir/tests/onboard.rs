@@ -33,6 +33,8 @@ struct Machine {
     /// Where the step `sample` reaches registries, as
     /// `TENIR_SAMPLE_ENDPOINTS` says.
     endpoints: std::sync::Mutex<String>,
+    /// Whether onboarding opens for models, whatever this build serves.
+    models: bool,
 }
 
 fn quoted(text: &str) -> String {
@@ -48,6 +50,7 @@ impl Machine {
         Self {
             dir,
             endpoints: std::sync::Mutex::default(),
+            models: false,
         }
     }
 
@@ -104,6 +107,10 @@ impl Machine {
     }
 
     fn tenir(&self, args: &[&str], kubeconfig: Option<&Path>) -> Output {
+        self.command(args, kubeconfig).output().expect("tenir runs")
+    }
+
+    fn command(&self, args: &[&str], kubeconfig: Option<&Path>) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tenir"));
         command
             .args(args)
@@ -118,7 +125,10 @@ impl Machine {
         if let Some(kubeconfig) = kubeconfig {
             command.env("KUBECONFIG", kubeconfig);
         }
-        command.output().expect("tenir runs")
+        if self.models {
+            command.env("TENIR_TEST_MODELS", "1");
+        }
+        command
     }
 
     fn log(&self, program: &str) -> Vec<String> {
@@ -6918,10 +6928,10 @@ impl wiremock::Respond for Stood {
         let workloads = |of: &[(&str, &str, i32, i32)]| -> Vec<Value> {
             of.iter()
                 .map(|(namespace, name, wanted, ready)| {
-                    // Of the KEDA here, Tenir's pack brought the operator alone.
+                    // What the cluster had before Tenir says so by its name here.
                     let app = match *name {
-                        "keda-operator" => "tenir-serving",
-                        _ => "own",
+                        theirs if theirs.starts_with("their-") => "own",
+                        _ => "tenir-serving",
                     };
                     let labels = json!({ "app.kubernetes.io/instance": app });
                     json!({
@@ -7574,42 +7584,50 @@ async fn a_secret_of_the_record_left_behind_is_said() {
     assert!(again.ends_with(left), "{again}");
 }
 
-/// What serves models stays too, by its parts. A cert-manager without KServe
-/// is the cluster's own, as is a KEDA that Tenir did not bring, and none of
-/// `down`'s to speak of.
+/// What serves models stays too, by its parts. A KServe, a cert-manager or a
+/// KEDA that Tenir did not bring is the cluster's own, and none of `down`'s to
+/// speak of.
 #[tokio::test]
 async fn down_names_what_serves_models() {
-    for (kserve, stays) in [
+    for (tenirs, stays) in [
         (
             true,
             "Stays: Agent Substrate, AX, the workers, KServe, the models, the models' door, Prometheus, KEDA, cert-manager and Argo CD. ",
         ),
         (
             false,
-            "Stays: Agent Substrate, AX, the workers and Argo CD, all ready. ",
+            "Stays: Agent Substrate, AX, the workers, the models, the models' door, Prometheus and Argo CD, all ready. ",
         ),
     ] {
         let sample = Sample::new(KeepWrong::default()).await;
         sample.kept();
         Stood::built().on(&sample).await.change(|s| {
-            s.deployments.push(("cert-manager", "cert-manager", 1, 0));
-            s.deployments.push(("keda", "their-keda", 1, 0));
-            if kserve {
-                s.deployments.extend([
+            s.deployments.extend([
+                ("keda", "their-keda", 1, 0),
+                ("tenir-models", "door", 2, 2),
+                ("tenir-models-growth", "chat-1", 1, 1),
+            ]);
+            s.stateful_sets
+                .push(("tenir-prometheus", "prometheus", 1, 1));
+            s.deployments.extend(if tenirs {
+                [
                     ("kserve", "llmisvc-controller-manager", 1, 1),
-                    ("tenir-models", "door", 2, 2),
-                    ("tenir-models-growth", "chat-1", 1, 1),
+                    ("cert-manager", "cert-manager", 1, 0),
                     ("keda", "keda-operator", 1, 1),
-                ]);
-                s.stateful_sets
-                    .push(("tenir-prometheus", "prometheus", 1, 1));
-            }
+                ]
+            } else {
+                [
+                    ("kserve", "their-llmisvc-controller-manager", 1, 0),
+                    ("cert-manager", "their-cert-manager", 1, 0),
+                    ("keda", "their-keda-operator", 1, 0),
+                ]
+            });
         });
         let said = sample.taken_down();
         assert!(told(&said).contains(stays), "{said}");
         assert_eq!(
             said.contains("Deployment cert-manager in cert-manager, 0 of 1 pods ready"),
-            kserve,
+            tenirs,
             "{said}"
         );
     }
@@ -8292,15 +8310,8 @@ async fn a_cluster_for_models_is_refused_until_they_are_served() {
     }
 }
 
-/// Where this release serves models: from the first line to the record, with
-/// nothing of tasks, and the choices kept for the run after.
-#[tokio::test]
-async fn a_cluster_for_models_ends_in_a_charter_of_its_gpus() {
-    if !tenir_charter::models::SERVED {
-        return;
-    }
-    let github = github_taking_the_record().await;
-    let registry = registry().await;
+/// A cluster with one node for pods and one with an L4.
+async fn cluster_with_a_gpu() -> MockServer {
     let mut responses = responses_without_the_platform();
     let nodes = &mut responses["/api/v1/nodes"]["items"];
     nodes[0]["status"]["nodeInfo"]["architecture"] = json!("amd64");
@@ -8315,10 +8326,36 @@ async fn a_cluster_for_models_ends_in_a_charter_of_its_gpus() {
     gpu["status"]["allocatable"] =
         json!({ "cpu": "7910m", "memory": "30Gi", "nvidia.com/gpu": "1" });
     nodes.as_array_mut().expect("nodes").push(gpu);
-    let cluster = cluster_answering(responses).await;
-    let host = Host::new(&cluster);
+    cluster_answering(responses).await
+}
+
+/// The charter that a run wrote into the record.
+async fn charter_written(github: &MockServer) -> String {
+    let requests = github.received_requests().await.expect("recorded");
+    let blobs = bodies(&requests, "POST", "/repos/alice/tenir-record/git/blobs");
+    let mut texts = blobs.iter().filter_map(|b| b["content"].as_str());
+    let charter = texts.find(|text| text.contains("mayRun:"));
+    charter.expect("the charter").to_owned()
+}
+
+fn is_for_models(charter: &str) {
+    for line in ["type: model", "gpus: { nvidia-l4: 1 }", "memory: 23034Mi"] {
+        assert!(charter.contains(line), "{line}: {charter}");
+    }
+    for word in ["snapshotStorage", "databaseVolume", "type: task"] {
+        assert!(!charter.contains(word), "{word}: {charter}");
+    }
+}
+
+/// From the first line to the record, with nothing of tasks and no registry
+/// asked for, and the choices kept for the run after.
+#[tokio::test]
+async fn a_cluster_for_models_ends_in_a_charter_of_its_gpus() {
+    let github = github_taking_the_record().await;
+    let cluster = cluster_with_a_gpu().await;
+    let mut host = Host::new(&cluster);
+    host.machine.models = true;
     let api = github.uri();
-    let named = format!("localhost:{}/tenir", registry.address().port());
     let seen = |args: &[&str]| {
         let output = host.tenir(&[args, &["--api", &api]].concat());
         let text = format!(
@@ -8327,20 +8364,11 @@ async fn a_cluster_for_models_ends_in_a_charter_of_its_gpus() {
             output.status.code(),
             both(&output)
         );
-        text.replace(&named, "<registry>")
-            .replace(&api, "<api>")
+        text.replace(&api, "<api>")
             .replace(&host.machine.dir.path().display().to_string(), "<machine>")
             .replace(env!("CARGO_PKG_VERSION"), "<version>")
     };
-    let first = [
-        "onboard",
-        "--for",
-        "models",
-        "--context",
-        CONTEXT,
-        "--registry",
-        &named,
-    ];
+    let first = ["onboard", "--for", "models", "--context", CONTEXT];
     let mut screens = seen(&[&["onboard", "discover"], &first[1..]].concat());
     // It asks before its first change on GitHub, then is told to go on, with
     // nothing said again.
@@ -8354,17 +8382,135 @@ async fn a_cluster_for_models_ends_in_a_charter_of_its_gpus() {
         screens += &seen(args);
     }
     insta::assert_snapshot!(screens);
-    let requests = github.received_requests().await.expect("recorded");
-    let blobs = bodies(&requests, "POST", "/repos/alice/tenir-record/git/blobs");
-    let charter = blobs
-        .iter()
-        .filter_map(|b| b["content"].as_str())
-        .find(|text| text.contains("mayRun:"))
-        .expect("the charter");
-    for line in ["type: model", "gpus: { nvidia-l4: 1 }", "memory: 23034Mi"] {
-        assert!(charter.contains(line), "{line}: {charter}");
-    }
-    for word in ["snapshotStorage", "databaseVolume", "type: task"] {
-        assert!(!charter.contains(word), "{word}: {charter}");
-    }
+    let charter = charter_written(&github).await;
+    is_for_models(&charter);
+    assert!(
+        !charter.lines().any(|l| l.starts_with("registry:")),
+        "{charter}"
+    );
+}
+
+/// Runs `tenir` at a terminal, where `answers` are typed, and gives what the
+/// terminal shows.
+fn at_a_terminal(mut command: Command, answers: &str) -> (Output, String) {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    let ours = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("a terminal");
+    grantpt(&ours).expect("granted");
+    unlockpt(&ours).expect("unlocked");
+    let name = ptsname(&ours, Vec::new()).expect("a name");
+    let theirs = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(std::ffi::OsStr::from_bytes(name.as_bytes()))
+        .expect("the other end");
+    let mut ours = std::fs::File::from(ours);
+    ours.write_all(answers.as_bytes()).expect("typed");
+    command
+        .stdin(theirs.try_clone().expect("a copy"))
+        .stdout(theirs);
+    let child = command
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("tenir runs");
+    // The command holds the other end too, until it is dropped.
+    drop(command);
+    let shown = std::thread::spawn(move || {
+        let mut shown = Vec::new();
+        let mut part = [0; 4096];
+        // Linux ends a terminal nobody holds with an error, macOS with nothing.
+        while let Ok(read @ 1..) = ours.read(&mut part) {
+            shown.extend_from_slice(&part[..read]);
+        }
+        String::from_utf8_lossy(&shown).into_owned()
+    });
+    let output = child.wait_with_output().expect("tenir ends");
+    (output, shown.join().expect("what is shown"))
+}
+
+/// A run that nobody could answer goes by tasks. A person who then answers
+/// `models` gets what the flag gives: the cluster is read again, for models,
+/// and the record is written for them. `--yes` asks nothing.
+#[tokio::test]
+async fn a_purpose_answered_after_a_run_for_tasks_reads_the_cluster_again() {
+    let question = "This cluster has GPU nodes. What is it for, tasks or models?";
+    let github = github_taking_the_record().await;
+    let registry = registry().await;
+    let cluster = cluster_with_a_gpu().await;
+    let mut host = Host::new(&cluster);
+    host.machine.models = true;
+    let api = github.uri();
+    let named = format!("localhost:{}/tenir", registry.address().port());
+    let run = |args: &[&str], answers: &str| {
+        let args = [&["onboard", "--api", &api], args].concat();
+        let command = host.machine.command(&args, Some(&host.kubeconfig));
+        let (output, shown) = at_a_terminal(command, answers);
+        (output.status.code(), format!("{shown}{}", both(&output)))
+    };
+    let (_, said) = run(
+        &[
+            "--yes",
+            "--context",
+            CONTEXT,
+            "--registry",
+            &named,
+            "--stop-after",
+            "team",
+        ],
+        "",
+    );
+    assert!(!said.contains(question), "{said}");
+    let mut state = host.state();
+    assert_eq!(state["chosen"].get("purpose"), None, "{state:#}");
+    // As a run for tasks leaves it once it read the cluster.
+    state["done"]["preflight"] = json!({ "at": "2026-11-20T00:00:00Z" });
+    state["chosen"]["context"] = json!(CONTEXT);
+    state["chosen"]["databaseVolume"] = json!({ "size": "10Gi" });
+    let file = host.machine.path("tenir/onboard/tenir.json");
+    std::fs::write(file, state.to_string()).expect("the state");
+
+    let (code, said) = run(&["--stop-after", "record"], "models\ny\n");
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(said.matches(question).count(), 1, "{said}");
+    assert!(said.contains("nvidia-l4: 1 node with 1 GPU."), "{said}");
+    is_for_models(&charter_written(&github).await);
+    let state = host.state();
+    assert_eq!(state["chosen"]["purpose"], "models");
+    assert_eq!(state["chosen"].get("databaseVolume"), None, "{state:#}");
+}
+
+/// The purpose changes by its flag until the record is written, both ways, and
+/// what was read for one is not kept for the other.
+#[tokio::test]
+async fn a_purpose_changes_by_its_flag_until_the_record_is_there() {
+    let github = github_taking_the_record().await;
+    let cluster = cluster_with_a_gpu().await;
+    let mut host = Host::new(&cluster);
+    host.machine.models = true;
+    let api = github.uri();
+    let run = |args: &[&str]| host.tenir(&[&["onboard", "--yes", "--api", &api], args].concat());
+    let models = ["--for", "models", "--context", CONTEXT, "--stop-after"];
+    let output = run(&[&models[..], &["preflight"]].concat());
+    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    assert_eq!(
+        host.state()["chosen"]["models"]["now"]["nvidia-l4"]["gpus"],
+        1
+    );
+    // Tasks need a registry, so this run waits for one.
+    let output = run(&["--for", "tasks"]);
+    let text = both(&output);
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(text.contains("no registry is named"), "{text}");
+    let state = host.state();
+    assert_eq!(state["chosen"].get("models"), None, "{state:#}");
+    assert_eq!(state["done"].get("preflight"), None, "{state:#}");
+    let output = run(&[&models[..], &["record"]].concat());
+    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    is_for_models(&charter_written(&github).await);
+    let refused = both(&run(&["--for", "tasks"]));
+    assert!(
+        refused.contains("says what the cluster is for already"),
+        "{refused}"
+    );
 }
