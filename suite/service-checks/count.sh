@@ -10,7 +10,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 source "${here}/lib.sh"
 git_up; ground
 kubectl -n argocd patch application tenir-services --type merge \
-  -p '{"spec":{"ignoreDifferences":[{"group":"apps","kind":"Deployment","jqPathExpressions":["select(.metadata.annotations[\"tenir.dev/scaled\"] == \"true\") | .spec.replicas"]}]}}'
+  -p '{"spec":{"ignoreDifferences":[{"group":"apps","kind":"Deployment","jqPathExpressions":["select(.metadata.annotations[\"argocd.argoproj.io/ignore-differences\"] != null) | .spec.replicas"]}]}}'
 said() { fact "$1: wanted $(wanted "$2"), ready $(ready "$2"), Argo CD says $(app_health)"; }
 owners() { kubectl -n "${ns}" get deployment "checkout-$1" --show-managed-fields -o json \
   | jq -c '[.metadata.managedFields[] | select(.fieldsV1["f:spec"]["f:replicas"]) | .manager + "/" + (.subresource // "")]'; }

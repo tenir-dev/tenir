@@ -95,7 +95,9 @@ def deployment(version, spec, image):
     if spec.get("replicas") is not None:
         result["spec"]["replicas"] = spec["replicas"]
     if spec.get("autoscaler", True):
-        result["metadata"]["annotations"] = {"tenir.dev/scaled": "true"}
+        result["metadata"]["annotations"] = {
+            "argocd.argoproj.io/ignore-differences": "jsonPointers:\n- /spec/replicas\n"
+        }
     return result
 
 
