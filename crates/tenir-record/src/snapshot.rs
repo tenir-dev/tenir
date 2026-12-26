@@ -365,7 +365,8 @@ impl Loader {
     }
 
     /// What is wrong with a service that its file alone does not tell: the
-    /// name of its folder, and scenarios that do not fit between two checks.
+    /// name of its folder, too many scenarios, and scenarios that do not fit
+    /// between two checks.
     fn service(
         &mut self,
         service: &WorkloadRef,
@@ -375,6 +376,9 @@ impl Loader {
         let path = format!("workloads/{service}/workload.yaml");
         for why in crate::service::name_problems(&service.name) {
             self.error(&path, "", format!("the name of its folder {why}"));
+        }
+        if let Some(why) = crate::service::scenarios_problem(scenarios.len()) {
+            self.error(&path, "", why);
         }
         let Some(serve) = workload.service.as_ref().map(|s| &s.serve) else {
             return;

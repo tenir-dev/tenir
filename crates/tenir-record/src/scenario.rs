@@ -175,7 +175,10 @@ pub enum Role {
 pub struct AnswerCheck {
     /// The HTTP status of the answer.
     pub status: u16,
-    /// A regular expression that the answer's body must match.
+    /// A regular expression that the answer's body must match. Only the first
+    /// 64 KiB of a body are read. For a service, a match that needs the end of
+    /// the text, such as one with `$`, does not count at the place where a
+    /// longer body was cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
 }
