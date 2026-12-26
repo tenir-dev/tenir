@@ -103,7 +103,7 @@ stopped() {
   curl -fsS -m 10 -o /dev/null "${url}/browse" &
   local caller=$!
   sleep 1
-  docker stop -t 30 "${name}" >/dev/null
+  docker stop -t 30 "${name}" >/dev/null || fail "${name} could not be stopped"
   wait "${caller}" || asked=$?
   echo "${asked} $(docker inspect -f '{{.State.ExitCode}}' "${name}")"
 }
@@ -122,7 +122,10 @@ ended="$(stopped stops)"
 echo "a copy that hangs answers nothing more until it is started again:"
 shop hangs -e HANG_PATH=/fault/hang
 curl -fsS -X POST "${url}/fault/hang"
-if curl -s -m 2 "${url}/healthz"; then fail "it still answers"; fi
+# 28 is curl's own time limit: the copy takes the connection and says nothing.
+asked=0
+curl -s -m 2 "${url}/healthz" || asked=$?
+((asked == 28)) || fail "curl ended with ${asked}, not with its time limit"
 docker restart -t 0 "${tag}-hangs" >/dev/null
 ports="$(docker port "${tag}-hangs" 8080/tcp)"
 url="http://${ports%%$'\n'*}"

@@ -51,15 +51,21 @@ esac
 if [[ -z "${TENIR_SUITE_REUSE:-}" ]]; then
   "${up}"
 fi
-TENIR_SUITE_IMAGE="$("${suite}/cluster/image.sh")"
-export TENIR_SUITE_IMAGE
+# service-cluster asks nothing of Tenir, so on its own it builds none.
+tenir=(-p tenir)
+if [[ "$*" == service-cluster ]]; then
+  tenir=()
+else
+  TENIR_SUITE_IMAGE="$("${suite}/cluster/image.sh")"
+  export TENIR_SUITE_IMAGE
+fi
 if [[ "${of}" == models ]]; then
   TENIR_SUITE_ENGINE="$("${suite}/cluster/models-engine.sh")"
   export TENIR_SUITE_ENGINE
 fi
 # The suite runs the keeper in its own process, so both are built with
 # optimisations: the suite profile, in the workspace's Cargo.toml.
-cargo build --quiet --locked --profile suite -p tenir -p tenir-suite
+cargo build --quiet --locked --profile suite ${tenir[@]+"${tenir[@]}"} -p tenir-suite
 target="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)"
 export TENIR_SUITE_TENIR="${target}/suite/tenir"
 status=0

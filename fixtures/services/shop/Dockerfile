@@ -17,8 +17,9 @@ ARG VERSION=1.0
 ENV VERSION=${VERSION}
 LABEL org.opencontainers.image.version="${VERSION}"
 
-# What Tenir reads of the image: the port, the ready path in the health check,
-# and what shows that the checkout works. An order is paid only in a proof.
+# What Tenir is to read of the image once it runs services: the port, the ready
+# path in the health check, and what shows that the checkout works. An order is
+# to be paid only in a proof.
 EXPOSE 8080
 HEALTHCHECK --interval=5s --timeout=3s --start-period=5s CMD ["/shop", "healthcheck", "http://localhost:8080/healthz"]
 LABEL dev.tenir.scenario.browse='{ goal: "The shop shows its goods", request: { path: /browse }, check: { answer: { status: 200, body: "goods" } } }'

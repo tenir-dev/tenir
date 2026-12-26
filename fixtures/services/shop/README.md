@@ -11,7 +11,7 @@ A sample service for Tenir's tests of services: a small HTTP server that keeps n
 | `POST /pay` with `{"order": "test-0001"}` | checkout | `{"paid": true, "order", "version", "copy"}`. 415 unless the body is sent as `application/json`, 400 without an order, 503 without `PAY_HOST` or `PAY_KEY`, and 502 when it does not reach that host over TLS. |
 | `GET /order` | cart | What the checkout answered to `/browse`, status and body. 502 when it did not answer. |
 
-Every answer, a refusal too, has the headers `Shop-Version` and `Shop-Copy`: the version and the name of the copy that answered, which in Kubernetes is the pod's name. So a caller can count who answered. A cart's answer has the cart's in the headers and the checkout's in the body.
+Every answer, a refusal too, has the headers `Shop-Version` and `Shop-Copy`: the version and the name of the copy that answered, which in Kubernetes is the pod's name. So a caller can count who answered. A cart's answer has the cart's in the headers and the checkout's in the body. The cart opens a connection for each order.
 
 To be paid, the shop opens one TLS connection to the bank, whose certificate is checked, and which is closed again. Nothing is sent over it. The key has to be there, and the shop never sends it, prints it or answers with it.
 
@@ -42,13 +42,13 @@ Each is a plain variable, and without it the shop does not have the fault. A val
 | `HOLD_MIB=200` | It holds that many MiB of memory from its start on. |
 | `HANG_PATH=/fault/hang` | A `POST` to this path is answered, and from then on the copy takes connections and answers nothing, `/healthz` too, until it is started again. The path begins with `/fault/`. |
 | `MEMORY_PATH=/fault/memory` | A `POST` to this path is answered, and from then on the copy takes 16 MiB more every 50 milliseconds, until it is killed. Give the copy a memory limit first. The path begins with `/fault/`. |
-| `ON_SIGTERM=stop` | On SIGTERM it stops at once, and the answers it has begun are cut. Without it, or with `finish`, it takes no new connection, finishes those answers within 20 seconds, and ends with status 0. |
+| `ON_SIGTERM=stop` | On SIGTERM it stops at once, and the answers it has begun are cut. Without it, or with `finish`, it lets go of the connections that callers keep open (two seconds of answers with `Connection: close`), then takes no new one, finishes the answers it has begun within 20 seconds, and ends with status 0. |
 
 `/healthz` has none of the faults of an answer, so a copy that is slow or wrong still counts as ready.
 
 ## The image
 
-It is `scratch` with one binary and the certificates, for the user `10001:10001`. The binary is its own `HEALTHCHECK`, since the image has no shell. Its labels carry two scenarios, `browse` and `pay`, and a pass rule, in the form in which [every image](../../../docs/guides/first-workload.md) can bring them. `pay` is marked `during: proof`, so that an order is paid only while a version is proven.
+It is `scratch` with one binary and the certificates, for the user `10001:10001`. The binary is its own `HEALTHCHECK`, since the image has no shell. Its labels carry two scenarios, `browse` and `pay`, and a pass rule, in the form that Tenir is to read for a service. It runs no service yet, so nothing reads them today. `pay` is marked `during: proof`: an order is to be paid only while a version is proven.
 
 ## Build and run
 

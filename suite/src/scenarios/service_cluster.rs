@@ -175,6 +175,8 @@ fn deployment(name: &str, image: &str, env: Value) -> Value {
         "metadata": { "name": name, "namespace": NAMESPACE },
         "spec": {
             "replicas": NODES,
+            // A copy on each node leaves no room for one more.
+            "strategy": { "rollingUpdate": { "maxSurge": 0, "maxUnavailable": 1 } },
             "selector": { "matchLabels": { "app": name } },
             "template": {
                 "metadata": { "labels": { "app": name } },

@@ -39,11 +39,16 @@ start_registry() {
 # by which this machine pushes, and its address on the cluster's network, by
 # which the charter names it.
 registry_for_nodes() {
-  local node certs="/etc/containerd/certs.d/localhost:${port}"
+  local node nodes certs="/etc/containerd/certs.d/localhost:${port}"
   if [[ "$(docker inspect -f "{{json (index .NetworkSettings.Networks \"${network}\")}}" "${registry}")" == null ]]; then
     docker network connect "${network}" "${registry}"
   fi
-  for node in $(kind get nodes --name "${cluster}"); do
+  nodes="$(kind get nodes --name "${cluster}")"
+  if [[ -z "${nodes}" ]]; then
+    echo "kind knows no node of ${cluster}" >&2
+    exit 1
+  fi
+  for node in ${nodes}; do
     docker exec "${node}" mkdir -p "${certs}"
     printf '[host."http://%s:5000"]\n' "${registry}" | docker exec -i "${node}" cp /dev/stdin "${certs}/hosts.toml"
   done

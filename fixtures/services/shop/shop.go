@@ -45,11 +45,16 @@ func newShop(set settings) *shop {
 	if err != nil {
 		name = "unknown"
 	}
+	// A connection for each order: the cart then finds whoever answers for
+	// the checkout now, and an order that is lost is seen, since Go sends one
+	// again by itself only over a connection that it kept.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableKeepAlives = true
 	return &shop{
 		settings: set,
 		copy:     name,
 		started:  time.Now(),
-		client:   &http.Client{Timeout: 30 * time.Second},
+		client:   &http.Client{Timeout: 30 * time.Second, Transport: transport},
 		dialer:   &tls.Dialer{},
 		eat:      eatMemory,
 		held:     touched(set.holdMiB),
@@ -60,9 +65,11 @@ func (s *shop) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(versionHeader, s.version)
 	w.Header().Set(copyHeader, s.copy)
 	if s.hangs.Load() {
-		// Until the caller gives up.
+		// Until the caller gives up, which the server only notices once the
+		// body is read. Then no answer at all, not an empty one.
+		_, _ = io.Copy(io.Discard, r.Body)
 		<-r.Context().Done()
-		return
+		panic(http.ErrAbortHandler)
 	}
 	if time.Since(s.started) < s.startAfter {
 		refuse(w, http.StatusServiceUnavailable, "the shop is starting: ask again in a moment")

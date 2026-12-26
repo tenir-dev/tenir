@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -25,6 +26,12 @@ import (
 // it is told to end. Whoever stops it gives it longer than that: Kubernetes
 // kills a pod 30 seconds after SIGTERM when nothing says otherwise.
 const maxFinish = 20 * time.Second
+
+// lastCalls is how long the shop goes on taking requests once it is told to
+// end, each answered with `Connection: close`. A caller that keeps its
+// connection open then opens another one the next time, and never sends a
+// request into a connection that is just being closed.
+const lastCalls = 2 * time.Second
 
 func main() {
 	if len(os.Args) > 1 {
@@ -59,10 +66,20 @@ func main() {
 	}
 }
 
-// serve answers until stop says to end. Then it takes no new connection,
-// finishes the answers it has begun, and returns.
+// serve answers until stop says to end. Then it lets go of the connections
+// that callers keep open, takes no new one, finishes the answers it has
+// begun, and returns.
 func serve(listener net.Listener, handler http.Handler, stop <-chan os.Signal) error {
-	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	var ending atomic.Bool
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if ending.Load() {
+				w.Header().Set("Connection", "close")
+			}
+			handler.ServeHTTP(w, r)
+		}),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
 	select {
@@ -71,6 +88,8 @@ func serve(listener net.Listener, handler http.Handler, stop <-chan os.Signal) e
 	case <-stop:
 	}
 	log.Print("told to end: finishing the answers that have begun")
+	ending.Store(true)
+	time.Sleep(lastCalls)
 	ctx, cancel := context.WithTimeout(context.Background(), maxFinish)
 	defer cancel()
 	if err := server.Shutdown(ctx); err != nil {
