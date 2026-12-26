@@ -162,18 +162,26 @@ struct Judge<'a> {
 impl Judge<'_> {
     /// What the pull request changes beside `back`, the change that takes the
     /// callers of a model back. Tenir merges that one while others wait, so
-    /// it holds only what tells of it: its changelog entry, the question that
-    /// it opens or withdraws, and the generated files.
+    /// it holds only what tells of it: the model's changelog entry, the questions
+    /// about it that it opens or withdraws, and the generated files.
     fn beside_the_way_back(&self, back: &Change) -> Vec<String> {
-        let tells = |c: &&Change| {
-            matches!(
-                c,
-                Change::ChangelogAdded { .. }
-                    | Change::ChangelogGrew { .. }
-                    | Change::DecisionOpened { .. }
-                    | Change::DecisionWithdrawn { .. }
-                    | Change::Generated { .. }
-            )
+        let Change::ModelTakenBack {
+            cluster, workload, ..
+        } = back
+        else {
+            return Vec::new();
+        };
+        let tells = |c: &&Change| match c {
+            Change::ChangelogAdded { cluster: of, entry } => {
+                let entry = self.head.changelog.get(&(of.clone(), entry.clone()));
+                of == cluster && entry.is_some_and(|e| e.workloads == [workload.clone()])
+            }
+            Change::DecisionOpened { id } | Change::DecisionWithdrawn { id } => {
+                let asked = self.head.decisions.get(id);
+                asked.is_some_and(|d| d.cluster == *cluster && d.about.as_ref() == Some(workload))
+            }
+            Change::Generated { .. } => true,
+            _ => false,
         };
         let others = self.changes.iter().filter(|c| *c != back);
         others
@@ -232,7 +240,7 @@ impl Judge<'_> {
                     && !self.beside_the_way_back(&c.change).is_empty() =>
             {
                 refused(format!(
-                    "the change that takes the callers of a model back does nothing else, since it does not wait behind the changes that are open, and this one has more: {}",
+                    "the change that takes the callers of a model back holds nothing but what tells of it, since it does not wait behind the changes that are open, and this one has more: {}",
                     self.beside_the_way_back(&c.change).join("; ")
                 ))
             }

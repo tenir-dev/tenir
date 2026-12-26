@@ -87,7 +87,7 @@ const BEFORE_THE_RESTART: Duration = Duration::from_secs(2 * 60);
 const SEEN_WITHIN: Duration = Duration::from_secs(5 * 60);
 
 /// What a server has from when its container starts.
-const START: Duration = Duration::from_secs(STARTUP_SECONDS as u64);
+pub(super) const START: Duration = Duration::from_secs(STARTUP_SECONDS as u64);
 
 /// How long a run lasts at most that never came up: its hour, the time that it
 /// has to stop, and a minute for what the kubelet needs.
@@ -521,7 +521,7 @@ impl PutAway {
     }
 }
 
-const NOBODY: &str = "Nobody has to do anything";
+pub(super) const NOBODY: &str = "Nobody has to do anything";
 
 /// ` The cluster says: ...` after a sentence.
 fn says(who: &str, raw: &str) -> String {
@@ -572,24 +572,33 @@ impl Of<'_> {
     /// Whether every copy of the server answers by its pods, with what passes it
     /// its calls and the door: KServe may not have said so yet.
     pub fn answers(&self) -> bool {
+        self.has_all() && self.ready(&router_of(&self.name())) > 0
+    }
+
+    /// Whether every copy of the server is ready.
+    pub fn has_all(&self) -> bool {
         self.has_ready(self.version.replicas.max(1) as usize)
     }
 
-    /// Whether a copy of the server answers, however many others do not.
+    /// Whether a copy of the server is ready, however many others are not. The
+    /// door sends it its calls also while its router is down.
     pub fn answers_at_all(&self) -> bool {
         self.has_ready(1)
     }
 
     fn has_ready(&self, copies: usize) -> bool {
-        let router = router_of(&self.name());
+        self.shown.door.is_none() && self.ready(&self.name()) >= copies
+    }
+
+    /// How many pods are ready of what goes by the name `called`: the server, or
+    /// its router.
+    fn ready(&self, called: &str) -> usize {
+        let is_server = called == self.name();
         let (key, value) = SERVER_POD_LABEL;
-        let ready = |called: &str| {
-            let pods = self.shown.there.pods.iter().filter(|p| is_ready(p));
-            pods.filter(|p| label(p, POD_NAME_LABEL) == Some(called))
-                .filter(|p| called == router || label(p, key) == Some(value))
-                .count()
-        };
-        self.shown.door.is_none() && ready(&self.name()) >= copies && ready(&router) > 0
+        let pods = self.shown.there.pods.iter().filter(|p| is_ready(p));
+        pods.filter(|p| label(p, POD_NAME_LABEL) == Some(called))
+            .filter(|p| !is_server || label(p, key) == Some(value))
+            .count()
     }
 
     pub fn read(&self) -> At {

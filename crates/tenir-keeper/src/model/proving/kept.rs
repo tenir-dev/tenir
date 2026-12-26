@@ -1041,7 +1041,9 @@ where
                 )
             }
         };
-        let gets = if of.answers_at_all() {
+        let gets = if of.has_all() {
+            "its calls go past its router to any copy that is ready"
+        } else if of.answers_at_all() {
             "not every copy of its server answers them now"
         } else {
             "nobody gets an answer now"

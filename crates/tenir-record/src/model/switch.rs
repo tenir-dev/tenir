@@ -209,25 +209,30 @@ mod tests {
 
     /// A model whose older version runs `copies`, and a newer one, proven.
     fn beside(copies: u32) -> PlacedModel {
-        serde_json::from_value(serde_json::json!({
+        let slo = serde_json::json!({ "ttft": "1s", "tpot": "50ms", "goodput": "99%" });
+        let mut model: PlacedModel = serde_json::from_value(serde_json::json!({
             "team": "support", "name": "answers", "servedName": "answers",
             "callers": ["pod:helpdesk/web"],
-            "classes": [{ "name": "chat", "sheddable": true }],
+            "classes": [{ "name": "chat", "slo": slo }],
             "versions": [
                 {
-                    "id": "00000001", "source": "hf://acme/one:9c925d64d72725edaf899c6cb9c377fd0709d9c5",
+                    "id": "", "source": "hf://acme/one:9c925d64d72725edaf899c6cb9c377fd0709d9c5",
                     "gpu": { "type": "l4", "count": 1 }, "maxModelLen": 4096, "router": "blind",
                     "replicas": copies, "weight": 100, "phase": "serving",
                 },
                 {
-                    "id": "00000002", "source": "hf://acme/two:9c925d64d72725edaf899c6cb9c377fd0709d9c5",
+                    "id": "", "source": "hf://acme/two:9c925d64d72725edaf899c6cb9c377fd0709d9c5",
                     "gpu": { "type": "l4", "count": 1 }, "maxModelLen": 4096, "router": "blind",
-                    "classes": [{ "name": "talk", "sheddable": true }],
+                    "classes": [{ "name": "talk", "slo": slo }],
                     "replicas": 1, "weight": 0, "phase": "proving",
                 },
             ],
         }))
-        .unwrap()
+        .unwrap();
+        for version in &mut model.versions {
+            version.id = version.computed_id();
+        }
+        model
     }
 
     /// Whatever the number of copies, each step leaves enough of them to
@@ -308,15 +313,16 @@ mod tests {
     #[test]
     fn a_version_that_is_fetched_takes_no_callers() {
         let mut model = beside(1);
+        let ids = [0, 1].map(|n| model.versions[n].id.clone());
         model.versions[1].phase = ModelPhase::Fetching;
         assert_eq!(model.next_step(), None);
-        assert_eq!(model.tried().unwrap().id, "00000002");
+        assert_eq!(model.tried().unwrap().id, ids[1]);
         let rest = model.without_tried().unwrap();
         assert_eq!((rest.next_step(), rest.tried()), (None, None));
         assert_eq!(rest.without_tried(), None);
-        let tried = model.only("00000002").unwrap();
+        let tried = model.only(&ids[1]).unwrap();
         assert_eq!(tried.classes[0].name.as_str(), "talk");
         assert_eq!(tried.versions[0].classes, None);
-        assert_eq!(model.only("00000001").unwrap().classes, model.classes);
+        assert_eq!(model.only(&ids[0]).unwrap().classes, model.classes);
     }
 }

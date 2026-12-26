@@ -9,16 +9,22 @@
 //!   merged. That moment is read from main's history, so a keeper that starts
 //!   again goes on with the same hold.
 //! - **The judgment** is of the callers' own calls ([`super::live::hold`]). A
-//!   class whose promise the older version kept and the new one misses sends the
+//!   class that misses with the new version what the older one kept sends the
 //!   callers back. What could not be judged is no reason to, and the entry of the
 //!   changelog says that it could not.
 //! - **A new version that answers nobody** sends them back too, during the hold
-//!   and while the callers move. So neither waits for one that never comes back.
+//!   and while the callers move, once that has lasted [`COMES_BACK_WITHIN`] in
+//!   all: one that comes and goes has no more time than one that stays away. So
+//!   does one whose next copy never comes up ([`COPY_COMES_WITHIN`]). A router
+//!   that is down is no such reason: the door sends each call past it.
 //! - **A file that asks for the older version again** does so as well, for as
 //!   long as that one is there.
 //! - **The way back** is one change that touches the weights and the phases of
 //!   the two versions alone ([`PlacedModel::taken_back`]). It is the one change
-//!   of a model that waits behind no other (`May` in `in_turn.rs`).
+//!   of a model that waits behind no other (`May` in `in_turn.rs`). It is made
+//!   once all copies of the older version are ready, or any one of them where
+//!   the new version answers nobody. A person who closes it wants the new
+//!   version: it is not opened again, and the hold ends by its time.
 //! - **What was taken back is not tried again by itself.** The question to the
 //!   team that comes with it says so in the record, as after a proof that missed.
 //!
@@ -29,26 +35,30 @@ use std::time::Duration;
 
 use tenir_cluster::gitops::GitOpsEngine;
 use tenir_githost::GitHost;
-use tenir_packs::render::model_door::version_name;
+use tenir_packs::render::model_door::{models_namespace, version_name};
+use tenir_packs::render::model_fetch::FETCH_DEADLINE_SECONDS;
 use tenir_record::changelog::{
     ChangelogKind, CheckRecord, CheckResult, Outcome, Rule, Step as Made, StepResult,
 };
-use tenir_record::charter::Authority;
+use tenir_record::charter::{Authority, Charter};
 use tenir_record::model::{ModelPhase, ModelVersion, PlacedModel};
 use tenir_record::platform::Platform;
+use tenir_record::traffic::Slo;
 use tenir_record::values::{Timestamp, WorkloadRef};
 use tenir_record::workload::Workload;
 use tenir_record::{ChangeClass, ChangelogEntry, Id, Name, RecordPath, UndoKind, Version};
 
-use super::live::hold::{Hold, Part, Worse};
+use super::live::hold::{Comes, Hold, Miss, Part, promise};
 use super::live::{ENOUGH, Seen as Hour, Stood, Target, Verdict};
 use super::on_cluster::Server;
 use super::place::{Next, Seen, Step, proven_of, short};
+use super::proof::{a_minute, carried};
 use super::proving::{
     About, Ends, From, asks, got, long, prometheus, proof_of, recorded, was_taken_back,
     withdrawn_of_promises,
 };
-use super::server::{At, Before, Of};
+use super::server::{At, Before, NOBODY, Of};
+use crate::branch::Branch;
 use crate::execute::Checker;
 use crate::{Keeper, RecordSource};
 
@@ -56,8 +66,13 @@ use crate::{Keeper, RecordSource};
 /// the one place that says it: a keeper can be told another time, and the
 /// entry of the switch says so then.
 pub const HOLDS_FOR: Duration = Duration::from_secs(2 * 60 * 60);
-/// How long a new version may answer nobody before its callers go back.
+/// How long in all a new version may answer nobody before its callers go back.
 pub const COMES_BACK_WITHIN: Duration = Duration::from_secs(5 * 60);
+/// How long a new version may lack a copy while its callers come, before they go
+/// back.
+pub const COPY_COMES_WITHIN: Duration = super::server::START;
+/// How much of a hold passes at most before the first part that is judged.
+const SETTLES_IN: u32 = 4;
 /// How long the hold waits at its end for a Prometheus that does not answer.
 const TOLD_WITHIN: Duration = Duration::from_secs(5 * 60);
 
@@ -85,6 +100,9 @@ pub(super) struct Merged {
 pub(super) enum Up {
     /// Every copy is ready.
     All,
+    /// So it is, and its router is not, with what that is at. The door sends
+    /// the calls past it.
+    PastItsRouter(String),
     /// Some are, and what the others are at.
     Some(String),
     /// None is, and why.
@@ -137,15 +155,41 @@ fn passed(from: &Timestamp, now: &Timestamp) -> Duration {
 
 /// `2 `nvidia-h100-80gb``: the GPUs of all copies of `version`.
 pub(super) fn holds(version: &ModelVersion) -> String {
-    let count = version.gpu.count.saturating_mul(version.replicas.max(1));
-    format!("{count} `{}`", version.gpu.kind)
+    format!("{} `{}`", all_gpus(version), version.gpu.kind)
+}
+
+fn all_gpus(version: &ModelVersion) -> u32 {
+    version.gpu.count.saturating_mul(version.replicas.max(1))
+}
+
+/// `2 `nvidia-h100-80gb` are free again`, once `version` is gone.
+pub(super) fn frees(version: &ModelVersion) -> String {
+    let are = if all_gpus(version) == 1 { "is" } else { "are" };
+    format!("{} {are} free again", holds(version))
+}
+
+/// `says`, of what is not up, with whose turn it is where it does not say so.
+fn with_ops(says: &str, model: &PlacedModel, version: &ModelVersion) -> String {
+    if says.contains("Ops ") || says.contains(" ops ") {
+        return says.to_owned();
+    }
+    format!(
+        "{says}. If that lasts, ops look at `{}` in the namespace `{}`",
+        version_name(model, version),
+        models_namespace(&model.team)
+    )
 }
 
 /// Why `seen` does not tell of a class.
 fn untold(seen: &Hour, class: &Name) -> String {
     let of = seen.of(class);
     let calls = of.map_or(0, |of| of.gets.calls.most);
-    match of.and_then(|of| of.verdict.as_ref()) {
+    says_nothing(of.and_then(|of| of.verdict.as_ref()), calls, seen.stood)
+}
+
+fn says_nothing(verdict: Option<&Verdict>, calls: u64, stood: Stood) -> String {
+    let ended = "the answers that ended were what it is promised, and";
+    match verdict {
         None | Some(Verdict::TooFew) => match calls {
             0 => "it had no calls".to_owned(),
             calls => format!("it had {calls} calls, and it takes {ENOUGH} to tell"),
@@ -153,45 +197,97 @@ fn untold(seen: &Hour, class: &Name) -> String {
         Some(Verdict::TooClose(_)) => {
             "what its calls got is too close to what is promised".to_owned()
         }
-        Some(Verdict::Missed(_)) | Some(Verdict::Unseen(_)) if seen.stood == Stood::No => {
+        Some(Verdict::BrokeOff(calls)) => {
+            format!("{ended} up to {calls} broke off, and nothing tells why")
+        }
+        Some(Verdict::Left(calls)) => {
+            format!("{ended} {calls} callers left before theirs did")
+        }
+        Some(Verdict::Past(calls)) => format!(
+            "up to {calls} calls went past a router that did not answer, and nobody counted how they did"
+        ),
+        Some(Verdict::Kept | Verdict::Missed(_) | Verdict::Unseen(_))
+            if stood == Stood::No =>
+        {
             "a pod of the model went away or started again".to_owned()
         }
-        Some(_) => "Prometheus lacks some of the numbers".to_owned(),
+        Some(Verdict::Unseen(hole)) => format!(
+            "Prometheus lacks some of the numbers, from {}",
+            span(&hole.from, &hole.to)
+        ),
+        Some(Verdict::Kept | Verdict::Missed(_)) => {
+            "calls were late or failed, and Tenir cannot tell whether that was the model or a pod of it that went away".to_owned()
+        }
     }
 }
 
-/// What the calls of `class` got in `seen`, against what `model` promises it.
-fn numbers(model: &PlacedModel, class: &Name, seen: &Hour) -> Option<String> {
-    let mut classes = model.classes.iter();
-    let slo = classes.find(|c| c.name == *class)?.promise.slo()?;
+/// What the calls of `class` got in `seen`, against `slo`.
+fn numbers(slo: &Slo, class: &Name, seen: &Hour) -> Option<String> {
     let both = [Target::First, Target::Each];
     Some(got(seen.of(class)?, slo, &both))
 }
 
+/// The ids of the newer and the older version.
+fn ids(hold: &Hold) -> (&str, &str) {
+    fn id(model: &PlacedModel) -> &str {
+        model.versions.first().map_or("", |v| &v.id)
+    }
+    (id(&hold.newer), id(&hold.older))
+}
+
+/// By which promise both versions are judged for a class that misses its own.
+fn promised(hold: &Hold, miss: &Miss) -> String {
+    let (class, share) = (&miss.class, &miss.by.goodput);
+    let (newer, older) = ids(hold);
+    if promise(&hold.newer, class) == promise(&hold.older, class) {
+        return format!("{class} is promised its times for {share} of its calls");
+    }
+    format!(
+        "Version {newer} promises {class} something else than version {older} did, so both are judged by the looser of the two: its times for {share} of its calls"
+    )
+}
+
 /// The numbers of both versions for a class that does worse.
-fn compared(hold: &Hold, part: &Part, worse: &Worse) -> String {
-    let class = &worse.class;
-    let id = |model: &PlacedModel| model.versions.first().map_or("", |v| &v.id).to_owned();
-    let (newer, older) = (id(&hold.newer), id(&hold.older));
-    let mut classes = hold.newer.classes.iter();
-    let slo = classes.find(|c| c.name == *class);
-    let slo = slo.and_then(|c| c.promise.slo());
-    let promised = slo.map_or_else(String::new, |slo| slo.goodput.to_string());
-    let seen = part.judged.as_ref().ok();
-    let seen = seen.and_then(|seen| numbers(&hold.newer, class, seen));
-    let before = worse.before.as_ref().and_then(|hour| {
-        let got = numbers(&hold.older, class, hour)?;
+fn compared(hold: &Hold, part: &Part, miss: &Miss, before: Option<&Hour>) -> String {
+    let class = &miss.class;
+    let (newer, older) = ids(hold);
+    let before = before.and_then(|hour| {
+        let got = numbers(&miss.by, class, hour)?;
         let when = span(&hour.from, &hour.to);
         Some(format!("With version {older}, {got}, from {when}"))
     });
     format!(
-        "{class} is promised its times for {promised} of its calls. With version {newer}, {}, from {}. {}",
-        seen.unwrap_or_default(),
+        "{}. With version {newer}, {}, from {}. {}",
+        promised(hold, miss),
+        numbers(&miss.by, class, &miss.seen).unwrap_or_default(),
         span(&part.from, &part.to),
         before.unwrap_or_else(|| format!(
             "Version {older} passed its proof with its promise, and no hour before the switch tells more"
         ))
     )
+}
+
+/// What a miss is, after the numbers that say so, where it sends nobody back.
+fn spared(hold: &Hold, miss: &Miss) -> String {
+    let (newer, older) = ids(hold);
+    match &miss.comes {
+        Comes::Worse(_) | Comes::AsBefore => {
+            "That misses the promise, as the version before did".to_owned()
+        }
+        Comes::New => format!("That misses the promise, and version {older} promised it nothing"),
+        Comes::Stricter => format!(
+            "That misses the promise, which is stricter than that of version {older}, and nothing says that it misses that one"
+        ),
+        Comes::Beyond {
+            class,
+            had,
+            carries,
+        } => format!(
+            "That misses the promise. {class} had {} meanwhile, and version {newer} was proven to carry {}, so it is not held against it",
+            a_minute(*had),
+            a_minute(*carries)
+        ),
+    }
 }
 
 /// What a part of the hold says of each class with a promise, as a check.
@@ -202,35 +298,31 @@ fn check(hold: &Hold, part: &Part) -> CheckRecord {
         Err(blind) => format!("Tenir could not see what the callers got: {}", blind.why),
         Ok(seen) => {
             let classes = hold.newer.classes.iter();
-            let promised = classes.filter(|c| c.promise.slo().is_some());
-            let says = promised.map(|class| {
-                let class = &class.name;
-                if let Some(worse) = part.worse.iter().find(|w| w.class == *class) {
-                    return compared(hold, part, worse);
+            let promised = classes.filter_map(|c| Some((&c.name, c.promise.slo()?)));
+            let says = promised.map(|(class, slo)| {
+                let miss = part.missed.iter().find(|miss| miss.class == *class);
+                if let Some(miss) = miss
+                    && let Comes::Worse(before) = &miss.comes
+                {
+                    return compared(hold, part, miss, before.as_ref());
                 }
-                let got = || numbers(&hold.newer, class, seen).unwrap_or_default();
-                match seen.says(class) {
-                    Some(kept) => {
-                        tells = true;
-                        let but = if kept {
-                            ""
-                        } else {
-                            ". That misses the promise, as the version before did"
-                        };
-                        format!("{class}: {}{but}", got())
-                    }
-                    None => format!("{class} could not be judged: {}", untold(seen, class)),
+                if seen.says(class).is_none() {
+                    return format!("{class} could not be judged: {}", untold(seen, class));
                 }
+                tells = true;
+                let got = numbers(slo, class, seen).unwrap_or_default();
+                let but = miss.map(|miss| format!(". {}", spared(hold, miss)));
+                format!("{class}: {got}{}", but.unwrap_or_default())
             });
             says.collect::<Vec<_>>().join(". ")
         }
     };
     CheckRecord {
         name: "promises".to_owned(),
-        result: match (part.worse.is_empty(), tells) {
-            (false, _) => CheckResult::Failed,
-            (true, true) => CheckResult::Passed,
-            (true, false) => CheckResult::Unknown,
+        result: match (part.worse().next(), tells) {
+            (Some(_), _) => CheckResult::Failed,
+            (None, true) => CheckResult::Passed,
+            (None, false) => CheckResult::Unknown,
         },
         at: part.to,
         evidence: format!("From {when}. {evidence}"),
@@ -278,8 +370,15 @@ pub(super) struct Judgment {
 impl Judgment {
     /// The numbers of the classes that do worse, where one does.
     fn worse(&self) -> Option<String> {
-        let part = self.parts.iter().find(|part| !part.worse.is_empty())?;
-        let said = part.worse.iter().map(|w| compared(&self.hold, part, w));
+        let did = |part: &&Part| part.worse().next().is_some();
+        let part = self.parts.iter().find(did)?;
+        let said = part.worse().map(|miss| {
+            let before = match &miss.comes {
+                Comes::Worse(before) => before.as_ref(),
+                _ => None,
+            };
+            compared(&self.hold, part, miss, before)
+        });
         Some(said.collect::<Vec<_>>().join(". "))
     }
 
@@ -292,8 +391,9 @@ impl Judgment {
     }
 
     /// The hold as a step of the changelog, over at `now`: by its time, or
-    /// since the callers go `back`.
-    fn step(&self, now: Timestamp, back: bool) -> Option<Made> {
+    /// since the callers go back.
+    fn step(&self, now: Timestamp, ended: &Ended<'_>) -> Option<Made> {
+        let back = matches!(ended, Ended::Back(_));
         let Hold { newer, older, .. } = &self.hold;
         let (newer, older) = (newer.versions.first()?, older.versions.first()?);
         let held = passed(&self.hold.since, &now);
@@ -306,8 +406,13 @@ impl Judgment {
         let (failed, tells) = (of(CheckResult::Failed), of(CheckResult::Passed));
         let promised = self.hold.newer.classes.iter();
         let promised = promised.filter(|c| c.promise.slo().is_some()).count();
+        let missed = self.parts.iter().any(|part| !part.missed.is_empty());
         let says = match (promised, failed, tells) {
             (_, true, _) => format!(". Version {} did worse than it", newer.id),
+            (_, _, true) if missed => format!(
+                ". Version {} missed a promise in it, and nothing says that it did worse",
+                newer.id
+            ),
             (_, _, true) => format!(
                 ". Version {} kept its promises where they could be judged",
                 newer.id
@@ -330,6 +435,16 @@ impl Judgment {
                 evidence: why.unwrap_or_else(|| "no part of the hold was judged".to_owned()),
             });
         }
+        let stays = match ended {
+            Ended::Done {
+                closed: Some(number),
+                ..
+            } => Some(format!(
+                ". #{number}, which was to send the callers back, was closed without a merge, so version {} stays",
+                newer.id
+            )),
+            _ => None,
+        };
         let other = (self.hold.lasts != HOLDS_FOR).then(|| {
             format!(
                 ". This keeper was told to hold it for {}, where Tenir holds one for {}",
@@ -340,20 +455,21 @@ impl Judgment {
         Some(Made {
             id: Name::new("hold").ok()?,
             summary: format!(
-                "Version {} stayed up without callers for {}, on {}{says}{}",
+                "Version {} stayed up without callers for {}, on {}{says}{}{}",
                 older.id,
                 long(held.as_secs()),
                 holds(older),
+                stays.unwrap_or_default(),
                 other.unwrap_or_default()
             ),
             change: None,
             revision: None,
             started_at: self.hold.since,
             finished_at: Some(now),
-            result: Some(if failed {
-                StepResult::Undone
-            } else {
-                StepResult::Passed
+            result: Some(match (failed, back) {
+                (true, true) => StepResult::Undone,
+                (true, false) => StepResult::Failed,
+                (false, _) => StepResult::Passed,
             }),
             checks,
         })
@@ -362,8 +478,12 @@ impl Judgment {
 
 /// How a switch ended.
 enum Ended<'a> {
-    /// The older version goes. What of the newer one is not up, if anything.
-    Done(Option<&'a str>),
+    /// The older version goes. What of the newer one is not up, if anything, and
+    /// the change by which the callers were to go back, where a person closed it.
+    Done {
+        lacks: Option<&'a str>,
+        closed: Option<u64>,
+    },
     Back(&'a Back),
 }
 
@@ -445,20 +565,13 @@ fn entry(
         made.revision = Some(step.commit.clone());
         steps.push(made);
     }
-    let back = matches!(ended, Ended::Back(_));
-    let hold = judgment.and_then(|of| of.step(now, back));
+    let hold = judgment.and_then(|of| of.step(now, ended));
     let held = hold.as_ref().map(|step| step.summary.clone());
     steps.extend(hold);
     let (reason, outcome) = match ended {
-        Ended::Done(lacks) => {
-            let lacks = lacks.map_or_else(String::new, |lacks| {
-                format!(". Not every copy of version {} is up: {lacks}", newer.id)
-            });
-            let summary = format!(
-                "Version {} goes, and {} are free again{lacks}",
-                older.id,
-                holds(older)
-            );
+        Ended::Done { lacks, .. } => {
+            let lacks = lacks.map_or_else(String::new, |lacks| format!(". {lacks}"));
+            let summary = format!("Version {} goes, and {}{lacks}", older.id, frees(older));
             steps.push(made("away", summary, now, now)?);
             let judged = held.map_or_else(String::new, |held| format!(". {held}"));
             let reason = format!(
@@ -577,11 +690,36 @@ where
                 format!("{}{}", fails.why, ops.unwrap_or_default())
             }
         };
-        if of.answers_at_all() {
+        // That is said of a first start, which nobody waits for.
+        let says = says.replace(&format!(". {NOBODY}"), "");
+        if of.has_all() {
+            Up::PastItsRouter(says)
+        } else if of.answers_at_all() {
             Up::Some(says)
         } else {
             Up::No(says)
         }
+    }
+
+    /// `version` of `model` since its last proof: what is remembered of it is
+    /// over once it is proven again.
+    fn since_its_proof(
+        &self,
+        from: &From<'_>,
+        model: &PlacedModel,
+        version: &ModelVersion,
+    ) -> (String, u32) {
+        let view = model.only(&version.id);
+        let number = view.and_then(|v| recorded(from.record, &self.cluster, &v, version));
+        (version.id.clone(), number.unwrap_or(1))
+    }
+
+    /// The branch of the change that sends the callers of `model` back from
+    /// `newer`. It is one for all of the switch, so that a person who closed it
+    /// is not asked twice.
+    fn way_back(&self, from: &From<'_>, model: &PlacedModel, newer: &ModelVersion) -> String {
+        let (id, number) = self.since_its_proof(from, model, newer);
+        format!("{BACK}{}-{id}-{number}", model.workload())
     }
 
     /// The steps by which the callers of `model` got where they are on the way
@@ -594,7 +732,7 @@ where
         newer: &ModelVersion,
     ) -> Option<Vec<Merged>> {
         let workload = model.workload();
-        let key = short(&model.versions);
+        let key = short(&(&model.versions, self.since_its_proof(from, model, newer)));
         if let Some(merged) = self.placing.merged(&workload, &key) {
             return Some(merged);
         }
@@ -661,14 +799,26 @@ where
             },
             |m| m.at,
         );
-        let before = model.only(&older.id)?;
+        let (before, after) = (model.only(&older.id)?, model.only(&newer.id)?);
+        let copies = |version: &ModelVersion| u64::from(version.replicas.max(1));
+        // It was proven with the copies that its first callers came to.
+        let first = merged.first().and_then(|m| m.entry.versions.last());
+        let first = copies(first.unwrap_or(newer));
+        let proof = proof_of(from.record, &self.cluster, &after, newer);
+        let carries = after.classes.iter().filter_map(|class| {
+            let (_, _, proof) = proof.as_ref()?;
+            let load = carried(proof, &class.name)?.saturating_mul(copies(newer));
+            Some((class.name.clone(), load / first))
+        });
         let hold = Hold {
-            newer: model.only(&newer.id)?,
+            carries: carries.collect(),
+            newer: after,
             proven: super::proving::proven_at(from.record, &self.cluster, &before, older),
             older: before,
             opened: merged.first().map_or(since, |m| m.at),
             since,
             lasts: self.holds_for,
+            settles: self.ends_answers_within.min(self.holds_for / SETTLES_IN),
         };
         let address = prometheus(from.charter, from.platform);
         let on = address.and_then(|address| from.on.prometheus(&address));
@@ -713,13 +863,24 @@ where
             None
         };
         let up = self.is_up(from, model, newer).await;
-        let down = match &up {
-            Up::No(_) => Some(self.placing.is_down(&workload, &newer.id)),
-            Up::All | Up::Some(_) => {
-                self.placing.came_back(&workload);
+        let of_it = short(&self.since_its_proof(from, model, newer));
+        let nobody = matches!(up, Up::No(_));
+        let down = if nobody {
+            Some(self.placing.is_down(&workload, &of_it))
+        } else {
+            self.placing.is_not_down(&workload, &of_it)
+        };
+        let lacks = match &up {
+            // While it is held, what a missing copy costs the callers is judged.
+            Up::Some(_) if judgment.is_none() => {
+                let next = format!("{of_it}-{}", newer.replicas);
+                Some(self.placing.lacks_a_copy(&workload, &next))
+            }
+            Up::All | Up::PastItsRouter(_) | Up::Some(_) => {
+                self.placing.has_its_copies(&workload);
                 None
             }
-            Up::Unknown => None,
+            Up::No(_) | Up::Unknown => None,
         };
         let view = model.only(&newer.id);
         let is_asked_for = !super::beside::asks_for_another(model, older, file);
@@ -727,39 +888,46 @@ where
             .as_ref()
             .is_some_and(|view| was_taken_back(from.record, &self.cluster, view, newer));
         let worse = judgment.as_ref().and_then(Judgment::worse);
+        let comes_within = starts_within(from.charter, newer, self.copy_comes_within);
         let back = if is_asked_for {
             Some(Back::File)
         } else if was_taken_back {
             Some(Back::Again)
         } else if let Some(worse) = worse {
             Some(Back::Worse(worse))
-        } else if let (Up::No(says), Some(down)) = (&up, down)
-            && down >= self.comes_back_within
-        {
+        } else if down.is_some_and(|down| down >= self.comes_back_within) {
             let within = long(self.comes_back_within.as_secs());
+            let now = match &up {
+                Up::No(says) => format!(": {says}"),
+                _ => ", and comes and goes".to_owned(),
+            };
             Some(Back::Down(format!(
-                "has answered nobody for {within}: {says}"
+                "has answered nobody for {within} in all{now}"
+            )))
+        } else if let (Up::Some(says), Some(lacks)) = (&up, lacks)
+            && lacks >= comes_within
+        {
+            let within = long(comes_within.as_secs());
+            Some(Back::Down(format!(
+                "has lacked one of its copies for {within}: {says}"
             )))
         } else {
             None
         };
-        if let Some(back) = back {
+        let closed = if back.is_some() || nobody {
+            self.closed_way_back(from, model, newer).await
+        } else {
+            None
+        };
+        if let Some(back) = back.as_ref().filter(|_| closed.is_none()) {
             let of = (older, newer);
-            self.sends_back(
-                from,
-                model,
-                of,
-                &merged,
-                judgment.as_ref(),
-                &back,
-                file,
-                seen,
-            )
-            .await;
+            let judgment = judgment.as_ref();
+            self.sends_back(from, model, of, &merged, judgment, back, nobody, file, seen)
+                .await;
             return After::GoesBack;
         }
         let left = down.map(|down| self.comes_back_within.saturating_sub(down));
-        if let (Up::No(says), Some(left)) = (&up, left) {
+        if let (Up::No(says), Some(left), None) = (&up, left, closed) {
             let left = long(left.as_secs().max(1));
             // While it is held, what the callers get is told of the new version,
             // so that nobody gets an answer is said already.
@@ -775,18 +943,51 @@ where
                 )
             });
         }
+        let lacks = match &up {
+            Up::All | Up::Unknown => None,
+            Up::PastItsRouter(says) => Some(format!(
+                "Version {} answers without its router: {says}",
+                newer.id
+            )),
+            Up::Some(says) => Some(format!(
+                "Not every copy of version {} is up: {says}",
+                newer.id
+            )),
+            Up::No(says) => Some(format!("Version {} answers nobody now: {says}", newer.id)),
+        };
+        // Why the callers were to go back, and that a person did not want that.
+        let stays = closed.map(|number| {
+            let why = back.map(|back| back.says(&older.id, &newer.id));
+            let why = match (why, &lacks) {
+                (Some(why), None) => why,
+                (Some(why), Some(_)) => with_ops(&why, model, newer),
+                (None, lacks) => with_ops(lacks.as_deref().unwrap_or_default(), model, newer),
+            };
+            format!(
+                "{why}. #{number}, which sends every call back to version {}, was closed without a merge, so version {} stays",
+                older.id, newer.id
+            )
+        });
         let Some(judgment) = judgment else {
-            return After::GoesOn;
+            return match stays {
+                Some(stays) if lacks.is_some() => After::IsDown(stays),
+                _ => After::GoesOn,
+            };
         };
         let until = judgment.hold.until();
         let over = passed(&until, &now);
         let is_over = until.as_jiff() <= now.as_jiff();
         if !is_over {
-            return After::Holds(format!(
-                "at {}, and sends the calls back to it before that if version {} does worse",
-                time(&until, &now),
-                newer.id
-            ));
+            let at = time(&until, &now);
+            return After::Holds(match stays {
+                Some(stays) => {
+                    format!("at {at}. {stays}. Until then someone can still open it again")
+                }
+                None => format!(
+                    "at {at}, and sends the calls back to it before that if version {} does worse",
+                    newer.id
+                ),
+            });
         }
         if judgment.is_to_come(over) {
             return After::Holds(format!(
@@ -794,17 +995,16 @@ where
                 newer.id
             ));
         }
-        let lacks = match &up {
-            Up::Some(says) => Some(says.as_str()),
-            Up::Unknown => {
-                return After::Holds(format!(
-                    "once the cluster says that version {} answers",
-                    newer.id
-                ));
-            }
-            Up::All | Up::No(_) => None,
+        if let Up::Unknown = up {
+            return After::Holds(format!(
+                "once the cluster says that version {} answers",
+                newer.id
+            ));
+        }
+        let ended = Ended::Done {
+            lacks: lacks.as_deref(),
+            closed,
         };
-        let ended = Ended::Done(lacks);
         let of = (older, newer);
         let entry = entry(
             from,
@@ -818,8 +1018,29 @@ where
         After::IsOver(entry.map(Box::new))
     }
 
+    /// The number of the change that sends the callers of `model` back from
+    /// `newer`, where a person closed it.
+    async fn closed_way_back(
+        &self,
+        from: &From<'_>,
+        model: &PlacedModel,
+        newer: &ModelVersion,
+    ) -> Option<u64> {
+        let branch = self.way_back(from, model, newer);
+        let branch = format!("{}{branch}", self.branch_prefix);
+        match self.closed.branch(&self.host, &branch).await {
+            Ok(Branch::Closed(found)) => Some(found.change.number),
+            Ok(Branch::Free | Branch::Orphan | Branch::Merged(_) | Branch::Open(_)) => None,
+            Err(why) => {
+                self.say_once(format!("the branch {branch} could not be looked up: {why}"));
+                None
+            }
+        }
+    }
+
     /// Sends every caller of `model` back to `older`, because of `back`, once
-    /// that one answers.
+    /// all copies of that one are ready, or any where `nobody` gets an answer from
+    /// `newer`.
     #[allow(clippy::too_many_arguments)]
     async fn sends_back(
         &self,
@@ -829,6 +1050,7 @@ where
         merged: &[Merged],
         judgment: Option<&Judgment>,
         back: &Back,
+        nobody: bool,
         file: &Workload,
         seen: &mut Seen,
     ) {
@@ -840,18 +1062,23 @@ where
         let says = back.says(&older.id, &newer.id);
         let mut lead = self.next_lead(
             model,
-            format!(
-                "{BACK}{workload}-{}-{number}-{}",
-                newer.id,
-                short(&(&entry_back, &model.versions))
-            ),
+            self.way_back(from, model, newer),
             Step::SendsBack,
             says.clone(),
             Next::Later,
         );
-        if !matches!(self.is_up(from, model, older).await, Up::All | Up::Some(_)) {
+        let lacks = match self.is_up(from, model, older).await {
+            Up::All => None,
+            Up::Some(_) | Up::PastItsRouter(_) if nobody => None,
+            Up::Some(says) | Up::PastItsRouter(says) | Up::No(says) => {
+                Some(with_ops(&says, model, older))
+            }
+            Up::Unknown => Some("The cluster does not say now what it is at".to_owned()),
+        };
+        if let Some(lacks) = lacks {
             seen.on_its_way.get_or_insert_with(|| workload.clone());
-            let then = format!("once version {} answers", older.id);
+            let which = if nobody { "a copy" } else { "every copy" };
+            let then = format!("once {which} of version {} is ready. {lacks}", older.id);
             seen.says(workload, lead.waits(cluster, &then));
             seen.leads.push(lead);
             return;
@@ -903,6 +1130,16 @@ where
     }
 }
 
+/// How long `version` may lack a copy that comes up, where a start has `start`.
+fn starts_within(charter: &Charter, version: &ModelVersion, start: Duration) -> Duration {
+    if version.source.is_a_volume() || charter.fetches(&version.source) {
+        start
+    } else {
+        // The files come to each copy first.
+        start + Duration::from_secs(FETCH_DEADLINE_SECONDS)
+    }
+}
+
 /// What a newer version with callers leads to.
 pub(super) enum After {
     /// Its callers go back, and what the model leads to says so.
@@ -927,4 +1164,55 @@ pub(super) fn is_held(platform: &Platform, workload: &WorkloadRef) -> bool {
         let first = m.versions.first();
         first.is_some_and(|v| v.phase == ModelPhase::Leaving) && m.taken_back().is_some()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::live::{Hole, Pods};
+
+    /// What tells nothing says why, and only a read that failed is Prometheus's.
+    #[test]
+    fn what_could_not_be_judged_says_why() {
+        let at = |text: &str| Timestamp::parse(text).unwrap();
+        let hole = Hole {
+            of: Pods::Routers,
+            from: at("2026-12-24T13:10:00Z"),
+            to: at("2026-12-24T13:20:00Z"),
+        };
+        let missed = Verdict::Missed(vec![Target::First]);
+        let all = [
+            (None, 0, Stood::Yes),
+            (Some(Verdict::TooFew), 40, Stood::Yes),
+            (
+                Some(Verdict::TooClose(vec![Target::First])),
+                400,
+                Stood::Yes,
+            ),
+            (Some(Verdict::BrokeOff(21)), 400, Stood::Yes),
+            (Some(Verdict::Left(37)), 400, Stood::Yes),
+            (Some(Verdict::Past(60)), 400, Stood::Yes),
+            (Some(Verdict::Unseen(hole)), 400, Stood::Yes),
+            (Some(Verdict::Unseen(hole)), 400, Stood::No),
+            (Some(missed.clone()), 400, Stood::No),
+            (Some(missed), 400, Stood::Unknown),
+        ];
+        let said = all.map(|(verdict, calls, stood)| says_nothing(verdict.as_ref(), calls, stood));
+        let went = "a pod of the model went away or started again";
+        assert_eq!(
+            said,
+            [
+                "it had no calls",
+                "it had 40 calls, and it takes 100 to tell",
+                "what its calls got is too close to what is promised",
+                "the answers that ended were what it is promised, and up to 21 broke off, and nothing tells why",
+                "the answers that ended were what it is promised, and 37 callers left before theirs did",
+                "up to 60 calls went past a router that did not answer, and nobody counted how they did",
+                "Prometheus lacks some of the numbers, from 13:10 to 13:20 UTC on 2026-12-24",
+                went,
+                went,
+                "calls were late or failed, and Tenir cannot tell whether that was the model or a pod of it that went away",
+            ]
+        );
+    }
 }

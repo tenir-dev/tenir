@@ -10,4 +10,4 @@ Done
 - Passed hold: Version <older> stayed up without callers for <long>, on 1 `nvidia-h100-80gb`. Whether version <newer> keeps its promises could not be judged, so the hold ended by its time
   - Unknown promises: From <time> to <time> UTC. chat could not be judged: it had 28 calls, and it takes 100 to tell
   - Unknown promises: From <time> to <time> UTC. chat could not be judged: it had 28 calls, and it takes 100 to tell
-- Passed away: Version <older> goes, and 1 `nvidia-h100-80gb` are free again
+- Passed away: Version <older> goes, and 1 `nvidia-h100-80gb` is free again

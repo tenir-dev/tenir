@@ -12,4 +12,4 @@ Done
 - Passed hold: Version <older> stayed up without callers for <long>, on 1 `nvidia-h100-80gb`. Version <newer> kept its promises where they could be judged
   - Passed promises: From <time> to <time> UTC. chat: 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each
   - Passed promises: From <time> to <time> UTC. chat: 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each
-- Passed away: Version <older> goes, and 1 `nvidia-h100-80gb` are free again
+- Passed away: Version <older> goes, and 1 `nvidia-h100-80gb` is free again

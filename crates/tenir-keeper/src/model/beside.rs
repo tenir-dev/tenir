@@ -43,7 +43,7 @@ use tenir_record::{Id, Name, Snapshot, Version};
 
 use super::declared::is_accepted;
 use super::fetching::Files;
-use super::held::{After, holds};
+use super::held::{After, frees, holds};
 use super::on_cluster::Server;
 use super::place::{ASK, Leads, Next, Seen, Step, Stops, as_accepted, short};
 use super::proving::{
@@ -1202,19 +1202,19 @@ where
             SwitchStep::Ends => (
                 format!("Take version {} of {workload} off {cluster}", older.id),
                 format!(
-                    "Version {} answers every call of `{workload}`, and version {} was held beside it without callers until now. This takes that one away, and {} are free again. The entry of the switch in the changelog has its steps, and what the calls told meanwhile.",
+                    "Version {} answers every call of `{workload}`, and version {} was held beside it without callers until now. This takes that one away, and {}. The entry of the switch in the changelog has its steps, and what the calls told meanwhile.",
                     newer.id,
                     older.id,
-                    holds(older)
+                    frees(older)
                 ),
             ),
             SwitchStep::Clears => (
                 format!("Take version {} of {workload} off {cluster}", newer.id),
                 format!(
-                    "Every call of `{workload}` is back at version {}, and version {} has had the time to end the answers that it had begun. This takes that one away, and {} are free again.",
+                    "Every call of `{workload}` is back at version {}, and version {} has had the time to end the answers that it had begun. This takes that one away, and {}.",
                     older.id,
                     newer.id,
-                    holds(newer)
+                    frees(newer)
                 ),
             ),
         };

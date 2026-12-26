@@ -1,0 +1,13 @@
+---
+source: crates/tenir-keeper/tests/beside/held.rs
+expression: said
+---
+Move the callers of growth/answers from version <older> to version <newer>
+The file of growth/answers asked for version <newer>, and it answers every call by now. Version <older> stayed up without callers for <long>, on 1 `nvidia-h100-80gb`. Version <newer> missed a promise in it, and nothing says that it did worse
+Done
+- Passed proof: growth/answers@<newer> keeps what growth/answers promises to the class chat, alone at its lowest load, as the entry prove-growth-answers-<newer>-1 has it
+- Passed calls-100: 100 of 100 calls go to version <newer>, which has 1 copy
+- Passed hold: Version <older> stayed up without callers for <long>, on 1 `nvidia-h100-80gb`. Version <newer> missed a promise in it, and nothing says that it did worse
+  - Passed promises: From <time> to <time> UTC. chat: 90% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each. That misses the promise. chat had 960 calls a minute meanwhile, and version <newer> was proven to carry 3.7 calls a minute, so it is not held against it
+  - Passed promises: From <time> to <time> UTC. chat: 90% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each. That misses the promise. chat had 960 calls a minute meanwhile, and version <newer> was proven to carry 3.7 calls a minute, so it is not held against it
+- Passed away: Version <older> goes, and 1 `nvidia-h100-80gb` is free again

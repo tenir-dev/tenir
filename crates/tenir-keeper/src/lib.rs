@@ -260,9 +260,12 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// How long that version is held in all, once another one answers every
     /// call: until then the callers can go back to it.
     pub holds_for: std::time::Duration,
-    /// How long a version of a model that has just taken over may answer nobody
-    /// before its callers go back.
+    /// How long in all a version of a model that has just taken over may answer
+    /// nobody before its callers go back.
     pub comes_back_within: std::time::Duration,
+    /// How long it may lack a copy while the callers move to it, before they go
+    /// back: as long as a server's first start has.
+    pub copy_comes_within: std::time::Duration,
     /// How long a change of the door waits on Agent Substrate's router to
     /// list exactly the identities the record renders: past it, the door's
     /// change fails and a decision asks ops (`router_failed`).
@@ -535,6 +538,7 @@ impl<H, S> Keeper<H, S> {
             ),
             holds_for: model::held::HOLDS_FOR,
             comes_back_within: model::held::COMES_BACK_WITHIN,
+            copy_comes_within: model::held::COPY_COMES_WITHIN,
             router_within: ROUTER_WITHIN,
             router_since: Mutex::new(BTreeMap::new()),
             drivers_within: DRIVERS_WITHIN,
@@ -722,6 +726,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             ends_answers_within: self.ends_answers_within,
             holds_for: self.holds_for,
             comes_back_within: self.comes_back_within,
+            copy_comes_within: self.copy_comes_within,
             checker,
             inputs,
             ax: self.ax,

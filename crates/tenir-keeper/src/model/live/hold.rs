@@ -5,21 +5,28 @@
 //! before it is still up beside it.
 //!
 //! The hold is judged in parts, each of an hour at most and one after the
-//! other. A part tells of a class by [`Seen::says`], as any hour does: too few
-//! calls, a number too close to the promise, or a pod that Prometheus did not
-//! read tell nothing. The version does worse where a part says that a promise is
-//! missed, unless the version before it missed that one too when it was last
-//! judged. Where nothing tells of that one, it passed its proof with the
-//! promise.
+//! other. The first begins once the version before had its time to end its
+//! answers: a cache that is still cold is no regression. A part tells of a
+//! class by [`Seen::says`], as any hour does: too few calls, a number too close
+//! to the promise, or a pod that Prometheus did not read tell nothing.
+//!
+//! The version does worse where a part says that a class misses the looser of
+//! what the two versions promise it ([`Slo::looser`]). So a promise that became
+//! stricter sends nobody back to a slower version, and one that became looser is
+//! not held against the new one. It is no regression either where the version
+//! before missed the same when it was last judged, or where more calls came than
+//! the new one was proven to carry ([`Comes`]).
 //!
 //! As [`super::Watch`] does, it asks beside the keeper's ticks. Every part can be
 //! asked for again as long as Prometheus has it, so a keeper that starts again
 //! comes to the same.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use tenir_record::Name;
 use tenir_record::model::{ModelPhase, ModelVersion, PlacedModel};
+use tenir_record::traffic::{Promise, Slo};
 use tenir_record::values::Timestamp;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -46,12 +53,18 @@ pub struct Hold {
     pub older: PlacedModel,
     /// When that one's proof was over.
     pub proven: Option<Timestamp>,
+    /// The most calls of each class that the newer version was proven to carry
+    /// with the copies that it has, in hundredths of a call a minute. A class is
+    /// left out where its proof does not say.
+    pub carries: BTreeMap<Name, u64>,
     /// When the first caller got to the newer version.
     pub opened: Timestamp,
     /// When all of them had.
     pub since: Timestamp,
     /// How long the hold lasts.
     pub lasts: Duration,
+    /// How long nothing is judged at its start.
+    pub settles: Duration,
 }
 
 /// What a part of a hold told.
@@ -59,18 +72,53 @@ pub struct Hold {
 pub struct Part {
     pub from: Timestamp,
     pub to: Timestamp,
+    /// By what the newer version promises.
     pub judged: Judged,
+    /// The classes that missed that.
+    pub missed: Vec<Miss>,
+}
+
+impl Part {
     /// The classes that do worse than before.
-    pub worse: Vec<Worse>,
+    pub fn worse(&self) -> impl Iterator<Item = &Miss> {
+        let missed = self.missed.iter();
+        missed.filter(|miss| matches!(miss.comes, Comes::Worse(_)))
+    }
 }
 
 /// A class whose promise the newer version misses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Worse {
+#[derive(Debug, Clone, PartialEq)]
+pub struct Miss {
     pub class: Name,
-    /// The last hour that told of it under the version before, which kept its
-    /// promise in it. Nothing where no hour did.
-    pub before: Option<Seen>,
+    /// The looser of what the two versions promise it.
+    pub by: Slo,
+    /// The part judged by that.
+    pub seen: Seen,
+    pub comes: Comes,
+}
+
+/// What a miss comes to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Comes {
+    /// The version before kept the promise in this hour, the last one that tells
+    /// of it. Nothing where no hour does: it passed its proof with the promise.
+    Worse(Option<Seen>),
+    /// The version before missed it as well.
+    AsBefore,
+    /// The version before promised the class nothing.
+    New,
+    /// Its own promise is stricter than that of the version before, and nothing
+    /// says that it misses that one.
+    Stricter,
+    /// This class had so many calls, in hundredths of a call a minute, which are
+    /// more than the version was proven to carry.
+    Beyond { class: Name, had: u64, carries: u64 },
+}
+
+/// What `model` promises `class`.
+pub fn promise<'a>(model: &'a PlacedModel, class: &Name) -> Option<&'a Slo> {
+    let mut classes = model.classes.iter();
+    classes.find(|c| c.name == *class)?.promise.slo()
 }
 
 fn after(from: &Timestamp, by: Duration) -> Timestamp {
@@ -85,65 +133,130 @@ impl Hold {
 
     /// How long a part is.
     fn part(&self) -> Duration {
-        WINDOW.min(self.lasts / PARTS)
+        WINDOW.min(self.judges() / PARTS)
+    }
+
+    /// For how long of it the version is judged.
+    fn judges(&self) -> Duration {
+        self.lasts.saturating_sub(self.settles)
     }
 
     /// How many parts it has.
     pub fn parts(&self) -> usize {
         let of = self.part().as_millis();
-        let all = self.lasts.as_millis().checked_div(of).unwrap_or(0);
+        let all = self.judges().as_millis().checked_div(of).unwrap_or(0);
         usize::try_from(all).unwrap_or(0)
     }
 
     /// From when to when part `n` is, counted from 0.
     fn nth(&self, n: usize) -> (Timestamp, Timestamp) {
         let n = u32::try_from(n).unwrap_or(u32::MAX);
-        let from = after(&self.since, self.part().saturating_mul(n));
+        let first = after(&self.since, self.settles);
+        let from = after(&first, self.part().saturating_mul(n));
         (from, after(&from, self.part()))
+    }
+
+    /// Both versions with the looser of what they promise each class.
+    fn by_the_looser(&self) -> (PlacedModel, PlacedModel) {
+        let (mut newer, mut older) = (self.newer.clone(), self.older.clone());
+        for of_class in &mut newer.classes {
+            let theirs = older.classes.iter_mut().find(|c| c.name == of_class.name);
+            if let Some(theirs) = theirs
+                && let (Some(new), Some(old)) = (of_class.promise.slo(), theirs.promise.slo())
+            {
+                let by = new.looser(old);
+                of_class.promise = Promise::Slo(by.clone());
+                theirs.promise = Promise::Slo(by);
+            }
+        }
+        (newer, older)
     }
 
     async fn judge(self, prometheus: Prometheus, n: usize) -> Result<Part, Why> {
         let (from, to) = self.nth(n);
-        let Some(asked) = Asked::of(&serving(&self.newer), |_| Some(from)) else {
-            return Err(Why::NoRouter(self.newer.workload().to_string()));
+        let asked = |model: &PlacedModel| {
+            Asked::of(&serving(model), |_| Some(from))
+                .ok_or_else(|| Why::NoRouter(model.workload().to_string()))
         };
-        let judged = answered(judge(&prometheus, &asked, Some(to)).await)?;
-        let mut worse = Vec::new();
+        let own = asked(&self.newer)?;
+        let judged = answered(judge(&prometheus, &own, Some(to)).await)?;
+        let mut missed = Vec::new();
+        let (newer, older) = self.by_the_looser();
+        let misses: Vec<&Name> = match &judged {
+            Ok(seen) => own
+                .promised()
+                .filter(|c| seen.says(c) == Some(false))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        // The same time by the looser promises, where any is another one.
+        let looser = if misses.is_empty() || newer == self.newer {
+            judged.clone()
+        } else {
+            answered(judge(&prometheus, &asked(&newer)?, Some(to)).await)?
+        };
         let mut hours = Vec::new();
-        if let Ok(seen) = &judged {
-            let missed = asked.promised().filter(|c| seen.says(c) == Some(false));
-            for class in missed {
-                let mut had = self.older.classes.iter();
-                if !had.any(|c| c.name == *class && c.promise.slo().is_some()) {
-                    continue;
+        for class in misses {
+            let seen = looser.as_ref().or(judged.as_ref());
+            let (Some(by), Ok(seen)) = (promise(&newer, class), seen) else {
+                continue;
+            };
+            let comes = if promise(&older, class).is_none() {
+                Comes::New
+            } else if looser.is_err() || seen.says(class) != Some(false) {
+                Comes::Stricter
+            } else if let Some(beyond) = self.beyond(seen) {
+                beyond
+            } else {
+                let before = self.before(&prometheus, &older, class, &mut hours);
+                match before.await? {
+                    Some((false, _)) => Comes::AsBefore,
+                    before => Comes::Worse(before.map(|(_, hour)| hour)),
                 }
-                let before = self.before(&prometheus, class, &mut hours).await?;
-                if before.as_ref().is_none_or(|(kept, _)| *kept) {
-                    worse.push(Worse {
-                        class: class.clone(),
-                        before: before.map(|(_, hour)| hour),
-                    });
-                }
-            }
+            };
+            missed.push(Miss {
+                class: class.clone(),
+                by: by.clone(),
+                seen: seen.clone(),
+                comes,
+            });
         }
         Ok(Part {
             from,
             to,
             judged,
-            worse,
+            missed,
         })
     }
 
-    /// Whether the older version kept the promise of `class` in the last hour
-    /// before the switch that tells, and that hour. `hours` are those that were
-    /// asked for already, from the last one.
+    /// Whether a class had more calls in `seen` than the newer version was proven
+    /// to carry. What it promises does not matter: all of them wait for the same
+    /// GPUs.
+    fn beyond(&self, seen: &Seen) -> Option<Comes> {
+        let lasted = u64::try_from(at(&seen.to) - at(&seen.from)).ok()?;
+        self.carries.iter().find_map(|(class, carries)| {
+            let gets = &seen.of(class)?.gets;
+            let calls = gets.calls.least + gets.not_streamed + gets.unended;
+            let had = calls.saturating_mul(100 * 60_000).checked_div(lasted)?;
+            (had > *carries).then(|| Comes::Beyond {
+                class: class.clone(),
+                had,
+                carries: *carries,
+            })
+        })
+    }
+
+    /// Whether `older`, the version before, kept what it promises `class` in the
+    /// last hour before the switch that tells, and that hour. `hours` are those
+    /// that were asked for already, from the last one.
     async fn before(
         &self,
         prometheus: &Prometheus,
+        older: &PlacedModel,
         class: &Name,
         hours: &mut Vec<Judged>,
     ) -> Result<Option<(bool, Seen)>, Why> {
-        let Some(asked) = Asked::of(&serving(&self.older), |_| self.proven) else {
+        let Some(asked) = Asked::of(&serving(older), |_| self.proven) else {
             return Ok(None);
         };
         let hour = i64::try_from(WINDOW.as_millis()).unwrap_or(i64::MAX);
@@ -236,5 +349,55 @@ impl Drop for Held {
         if let Some(asking) = &self.asking {
             asking.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hold of a model without classes.
+    fn hold(lasts: u64, settles: u64) -> Hold {
+        let model = PlacedModel {
+            team: Name::new("growth").unwrap(),
+            name: Name::new("answers").unwrap(),
+            served_name: Name::new("answers").unwrap(),
+            callers: Vec::new(),
+            classes: Vec::new(),
+            versions: Vec::new(),
+            volume_size: None,
+            stopped: false,
+        };
+        let since = Timestamp::parse("2026-12-24T12:00:00Z").unwrap();
+        Hold {
+            newer: model.clone(),
+            older: model,
+            proven: None,
+            carries: BTreeMap::new(),
+            opened: since,
+            since,
+            lasts: Duration::from_secs(lasts * 60),
+            settles: Duration::from_secs(settles * 60),
+        }
+    }
+
+    /// Nothing of the time in which the caches are cold is judged, and all parts
+    /// are over with the hold.
+    #[test]
+    fn the_first_part_begins_once_the_older_version_ended_its_answers() {
+        let parts = |hold: &Hold| {
+            let all = (0..hold.parts()).map(|n| hold.nth(n));
+            all.map(|(from, to)| format!("{from} to {to}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            parts(&hold(120, 10)),
+            [
+                "2026-12-24T12:10:00Z to 2026-12-24T13:05:00Z",
+                "2026-12-24T13:05:00Z to 2026-12-24T14:00:00Z",
+            ]
+        );
+        assert_eq!(parts(&hold(240, 10)).len(), 3);
+        assert!(parts(&hold(0, 0)).is_empty());
     }
 }
