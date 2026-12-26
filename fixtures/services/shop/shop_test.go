@@ -7,7 +7,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -341,9 +340,10 @@ func TestItFinishesWhatItHasBegun(t *testing.T) {
 }
 
 // A caller that keeps its connection and sends one POST after another, which
-// its client never sends twice, loses none while the shop ends. It may find
-// nobody there any more, once the shop has gone.
-func TestACallerThatKeepsItsConnectionLosesNothing(t *testing.T) {
+// its client never sends twice, loses none while the shop ends: the shop tells
+// it to go before it closes the connection. The caller's next connection is no
+// matter of this copy, since by then its address leads to another one.
+func TestACallerThatKeepsItsConnectionIsToldToGo(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -351,22 +351,22 @@ func TestACallerThatKeepsItsConnectionLosesNothing(t *testing.T) {
 	stop, ended := make(chan os.Signal, 1), make(chan error, 1)
 	go func() { ended <- serve(listener, newShop(set(t, nil)), stop) }()
 	client := http.Client{Transport: &http.Transport{}}
-	answered := 0
-	for {
+	for answered := 0; ; answered++ {
 		if answered == 50 {
 			stop <- syscall.SIGTERM
 		}
 		response, err := client.Post("http://"+listener.Addr().String()+"/pay", "text/plain", strings.NewReader("order"))
 		if err != nil {
-			var dial *net.OpError
-			if !errors.As(err, &dial) || dial.Op != "dial" {
-				t.Errorf("a request was lost after %d answers: %v", answered, err)
-			}
-			break
+			t.Fatalf("a request was lost after %d answers: %v", answered, err)
 		}
 		_, _ = io.Copy(io.Discard, response.Body)
 		response.Body.Close()
-		answered++
+		if response.Close {
+			if answered < 50 {
+				t.Errorf("it was told to go after %d answers, before the shop was told to end", answered)
+			}
+			break
+		}
 		time.Sleep(time.Millisecond)
 	}
 	if err := <-ended; err != nil {
