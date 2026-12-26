@@ -102,7 +102,7 @@ For these commands, a status says more:
 
 `declare` ends with `0` once its pull request is open, because Tenir has the next turn: it drafts the rest and posts its card. `hold`, `pin` and `release` end with `0` when `main` says already what you ask for, and open nothing.
 
-`model-fetch` and `model-proof`, which only Jobs of Tenir's run, have statuses of their own for those Jobs.
+`model-fetch`, `model-proof` and `service-proof`, which only Jobs of Tenir's run, have statuses of their own for those Jobs.
 
 ## Which cluster a command goes to
 
@@ -1263,7 +1263,7 @@ tenir help install
 
 ## Commands Tenir runs itself
 
-Twelve more commands are hidden from `tenir --help`. Tenir's own Jobs and pods run them; people do not.
+Thirteen more commands are hidden from `tenir --help`. Tenir's own Jobs and pods run them; people do not.
 
 | Command | What runs it | What it does |
 | --- | --- | --- |
@@ -1277,6 +1277,7 @@ Twelve more commands are hidden from `tenir --help`. Tenir's own Jobs and pods r
 | `tenir agent-proof --url <URL> --plan <PLAN> [OPTIONS]` | A placed agent's proof Job, in the team's runs namespace | Proves the agent's version with its scenarios through the door's candidate route, as the team's scenario account with the pod's token, each run in a session of its own, and prints what it saw as one line for the keeper. |
 | `tenir model-fetch --source <SOURCE> --into <FOLDER> --keep <FOLDER>... [OPTIONS]` | A model's fetch Job, in the namespace of the team's models | Fetches a model's files from Hugging Face into its volume, after it removed those of versions that are gone, and goes on where an earlier try stopped. It checks each file against the size and the hash that Hugging Face lists, and logs how far it is. When it fails, its last line says why and its exit status whether a new try can work. The keeper starts it for a placed model. Models are not ready in this release, so it starts none yet. |
 | `tenir model-proof --version <VERSION> --plan <PLAN> [OPTIONS]` | A model's proof Job, in the namespace of the team's models | Tells the load generator beside it what to send to the version `<team>/<model>@<id>`, stage by stage, reads its reports, and stops after the first stage in which a class misses its promise. Its last line says what it measured, or why it says nothing of the model. The keeper starts it, once the version's server is ready. |
+| `tenir service-proof --url <URL> --plan <FILE> --rounds <ROUNDS> [--cadence]` | The Jobs that check a service, in the namespace of the team's services | Sends the requests of the service's scenarios to one version of it, round after round, each once and on a new connection, and judges each answer by its status, its body and its time, up to its last byte. With `--cadence` it leaves out the scenarios that say `during: proof`. Its last line says for each scenario which rounds passed, how long the longest answer took and why a round failed, and never holds an answer's body. It exits with 0 when every scenario passed as often as the pass rule asks, 1 when one did not, and 2 when it could not try, which says nothing of the service. Services are not ready in this release, so nothing starts it yet. |
 | `tenir restart-deployment --namespace <NAMESPACE> --name <NAME> --reason <REASON>` | The Job that follows a change of the credential provider's policy | Restarts a Deployment, stamping the reason on its pod template. |
 | `tenir engine-job --keeper <KEEPER> --job <JOB> --token <TOKEN> --key <KEY> --url <URL> --model <MODEL> [OPTIONS]` | A pod the keeper starts | Runs one engine job against the model, through OpenAI's API or Anthropic's, and hands its answer back to the keeper. |
 

@@ -3907,6 +3907,7 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "futures",
+ "hyper",
  "insta",
  "jiff 1.1.1",
  "k8s-openapi",
