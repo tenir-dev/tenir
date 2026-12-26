@@ -1,0 +1,17 @@
+# The suite puts the digest of the shop's image here once it has pushed it.
+kind: Workload
+version: v1alpha1
+type: service
+team: shop
+image: localhost:5001/tenir/samples/shop@sha256:0000000000000000000000000000000000000000000000000000000000000000
+serve:
+  ready: /healthz
+  callers: [shop/cart, "namespace:web"]
+  answerWithin: 2s
+  checkEvery: 1m
+settings:
+  PAY_HOST: api.github.com
+reach:
+  hosts: [api.github.com]
+pass: 4 of 5
+allocation: { cpu: 200m, memory: 128Mi, atOnce: 4 }

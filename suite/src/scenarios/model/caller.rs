@@ -378,7 +378,7 @@ impl<'a> Caller<'a> {
 
 /// A pod that waits, with curl in it, as the restricted level of Kubernetes
 /// admits it.
-fn pod_with_curl(namespace: &str, runs_as: &str, name: &str) -> Value {
+pub fn pod_with_curl(namespace: &str, runs_as: &str, name: &str) -> Value {
     json!({
         "apiVersion": "v1",
         "kind": "Pod",

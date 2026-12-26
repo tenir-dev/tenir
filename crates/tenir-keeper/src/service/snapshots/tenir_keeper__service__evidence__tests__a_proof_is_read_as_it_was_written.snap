@@ -1,0 +1,40 @@
+---
+source: crates/tenir-keeper/src/service/evidence.rs
+expression: "serde_saphyr::to_string(&written).unwrap()"
+---
+kind: ChangelogEntry
+version: v1alpha1
+summary: Prove version a49e of shop/checkout with its scenarios
+reason: >-
+  shop/checkout runs
+  ghcr.io/acme/shop/checkout@sha256:9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e on the platform
+class: workload-same-version
+undo: none
+rule:
+  field: authority.workload-same-version
+  authority: alone
+workloads:
+- shop/checkout
+openedAt: "2026-12-26T14:02:00Z"
+steps:
+- id: browse
+  summary: "browse: 4 of 5 rounds passed, and 4 of 5 have to"
+  startedAt: "2026-12-26T14:02:00Z"
+  finishedAt: "2026-12-26T14:03:10Z"
+  result: passed
+  checks:
+  - name: promise-9ac69c9e
+    result: passed
+    at: "2026-12-26T14:03:10Z"
+    evidence: "rounds ppfpp, by the rule 4 of 5; the longest answer took 42ms; round 3: GET `/items` answered 502, and the scenario wants 200"
+- id: pay
+  summary: "pay: 0 of 2 rounds passed, and 4 of 5 have to"
+  startedAt: "2026-12-26T14:02:00Z"
+  finishedAt: "2026-12-26T14:03:10Z"
+  result: failed
+  checks:
+  - name: promise-9ac69c9e
+    result: failed
+    at: "2026-12-26T14:03:10Z"
+    evidence: rounds ff, by the rule 4 of 5
+outcome: failed

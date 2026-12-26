@@ -1,0 +1,6 @@
+---
+source: crates/tenir-keeper/tests/place_service.rs
+expression: said
+---
+unmet: placed on lab; its scenarios did not pass, so nobody may call it: browse failed 2 of 2 rounds, and 4 of 5 have to pass (GET `/items` answered 502, and the scenario wants 200). Tenir is writing that into the changelog in #3
+kept: serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:01 UTC

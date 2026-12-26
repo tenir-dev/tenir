@@ -1,0 +1,7 @@
+---
+source: crates/tenir-keeper/tests/place_service.rs
+expression: "said.join(\"\\n\")"
+---
+unmet: placed on lab; its scenarios told nothing: the check ended without a result, and Kubernetes says BackoffLimitExceeded: Job has reached the specified backoff limit. Tenir runs them again at 14:05 UTC
+unmet: placed on lab; its scenarios told nothing: the check ended without a result, and Kubernetes says BackoffLimitExceeded: Job has reached the specified backoff limit. Tenir runs them again now
+unmet: placed on lab; its scenarios told nothing: the check ended without a result, and Kubernetes says BackoffLimitExceeded: Job has reached the specified backoff limit. Tenir runs them again at 14:09 UTC

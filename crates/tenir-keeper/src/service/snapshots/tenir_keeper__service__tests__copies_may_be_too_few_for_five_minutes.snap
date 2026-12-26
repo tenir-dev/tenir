@@ -1,0 +1,9 @@
+---
+source: crates/tenir-keeper/src/service/tests.rs
+expression: "said.join(\"\\n\")"
+---
+serves its callers with 1 of 2 copies; browse passed 5 of its last 5 rounds, the last at 14:05 UTC
+1 of 2 copies answers on /healthz, and there have been too few since 14:12 UTC. Kubernetes starts a copy again that does not answer, and shop reads in their logs why
+none of its 2 copies answers on /healthz now; browse passed 5 of its last 5 rounds, the last at 14:05 UTC
+none of its 2 copies answers on /healthz, and there have been too few since 14:17 UTC. Kubernetes starts a copy again that does not answer, and shop reads in their logs why
+serves its callers with 3 of 4 copies; browse passed 5 of its last 5 rounds, the last at 14:05 UTC

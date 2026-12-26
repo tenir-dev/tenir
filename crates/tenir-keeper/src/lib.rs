@@ -31,6 +31,7 @@ pub mod execute;
 pub mod expiry;
 pub mod for_models;
 pub mod gate_watch;
+mod guarded;
 pub mod images;
 pub mod in_turn;
 pub mod issuer;
@@ -50,6 +51,7 @@ pub mod run;
 pub mod runs;
 pub mod self_update;
 pub mod served;
+pub mod service;
 pub mod service_proof;
 pub mod serving_trial;
 pub mod sign_in;
@@ -249,6 +251,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// The GitOps engine's application for `serving/`, which only a platform
     /// with what models run on has.
     pub serving_app: AppRef,
+    /// The GitOps engine's application for `services/`, which only a platform
+    /// whose charter allows services has.
+    pub services_app: AppRef,
     /// How long a step's objects have, from the merge of the step's pull
     /// request, to be applied synced and healthy: past it, the step fails
     /// its checks. A step that waited for ops' approval has all of it once
@@ -489,6 +494,8 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     pub declared: model::Declared,
     /// The models that the record accepts, on their way to their callers.
     pub placing: model::fetching::Placing,
+    /// The services that the record accepts, and whether each is kept.
+    pub services: service::Services,
 }
 
 /// A draft that waits for its image to be read.
@@ -536,6 +543,10 @@ impl<H, S> Keeper<H, S> {
             serving_app: AppRef {
                 namespace: "argocd".into(),
                 name: "tenir-serving".into(),
+            },
+            services_app: AppRef {
+                namespace: "argocd".into(),
+                name: "tenir-services".into(),
             },
             apply_within: APPLY_WITHIN,
             ends_answers_within: std::time::Duration::from_secs(
@@ -629,6 +640,7 @@ impl<H, S> Keeper<H, S> {
             trying: Mutex::new(trying::Trying::default()),
             declared: model::Declared::default(),
             placing: model::fetching::Placing::default(),
+            services: service::Services::default(),
         }
     }
 }
@@ -705,6 +717,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             apps: self.apps,
             models: self.models,
             serving_app: self.serving_app,
+            services_app: self.services_app,
             apply_within: self.apply_within,
             router_within: self.router_within,
             router_since: self.router_since,
@@ -780,6 +793,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             trying: self.trying,
             declared: self.declared,
             placing: self.placing,
+            services: self.services,
             ask_again_for: self.ask_again_for,
             judge_again_after: self.judge_again_after,
             refused: self.refused,
@@ -3239,6 +3253,7 @@ where
             state::name_models(&mut workloads, record, &self.cluster, &said);
             state::name_gate(&mut workloads, &unjudged);
         }
+        self.services.name(&mut workloads, record, &self.cluster);
         let views = state::Views {
             matters,
             slack: record
@@ -3332,12 +3347,15 @@ where
 
     async fn decide(&self) -> Result<Status, Error> {
         let mut look = None;
+        self.services.begins();
         let status = Box::pin(self.decide_with(&mut look)).await?;
         let done = match look {
             Some(look) => Box::pin(self.models_wait(look, &status)).await,
             None => None,
         };
-        Ok(done.unwrap_or(status))
+        let status = done.unwrap_or(status);
+        Box::pin(self.services_wait(&status)).await;
+        Ok(status)
     }
 
     /// The tick's one step. `look` is what the models are looked at with
@@ -3451,6 +3469,7 @@ where
                 let mut paths = c.paths.iter();
                 paths.any(|p| tenir_githost::is_under(p, &platform_path))
                     || self.of_a_proof(&c.change.branch)
+                    || self.of_a_service_here(c)
             })
             .filter(|c| c.change.branch.starts_with(&self.branch_prefix) && self.own(&record, c))
             .collect();
@@ -3486,6 +3505,10 @@ where
         let (for_models, open): (Vec<_>, Vec<_>) = kept
             .into_iter()
             .partition(|c| self.of_models(&c.change.branch));
+        // Nor does one of a service.
+        let (for_services, open): (Vec<_>, Vec<_>) = open
+            .into_iter()
+            .partition(|c| self.of_services(&c.change.branch));
         *look = self.look(&record, &head, &for_models);
         if let Some(change) = open.first() {
             // A step that restarts the pool's workers merges only while
@@ -3518,14 +3541,17 @@ where
                 });
             } else if !self.host.behind(&change.head).await? {
                 let waits = self.waiting(change.clone()).await;
-                let models = self.models_beside(&record, &head, &open, &for_models, &waits);
-                return Ok(match Box::pin(models).await {
-                    Some(status) => {
-                        *look = None;
-                        status
-                    }
-                    None => waits,
-                });
+                return Ok(self
+                    .go_on_beside(
+                        &record,
+                        &head,
+                        &open,
+                        &for_models,
+                        for_services,
+                        waits,
+                        look,
+                    )
+                    .await);
             } else if let Some(why) = self.door_waits_for_the_issuer(change) {
                 // Its approvals are judged again as any waiting change's.
                 self.waiting(change.clone()).await;
@@ -3602,14 +3628,17 @@ where
                     && !self.of_a_component(&stale)
                 {
                     let waits = self.waiting(stale.clone()).await;
-                    let models = self.models_beside(&record, &head, &open, &for_models, &waits);
-                    return Ok(match Box::pin(models).await {
-                        Some(status) => {
-                            *look = None;
-                            status
-                        }
-                        None => waits,
-                    });
+                    return Ok(self
+                        .go_on_beside(
+                            &record,
+                            &head,
+                            &open,
+                            &for_models,
+                            for_services,
+                            waits,
+                            look,
+                        )
+                        .await);
                 }
                 let instead = "It leads to no change of a component now.";
                 if let Some(component) = held_by {
@@ -3632,6 +3661,12 @@ where
                 let models = Box::pin(models).await;
                 *look = None;
                 if let Some(status) = models.as_ref().filter(|s| for_models::acted(s)) {
+                    return Ok(status.clone());
+                }
+                let services = self
+                    .services_part(&record, &head, &platform, for_services, &open)
+                    .await;
+                if let Some(status) = services.as_ref().filter(|s| for_models::acted(s)) {
                     return Ok(status.clone());
                 }
                 // A declared agent's draft version is placed for its trial,
@@ -3815,6 +3850,7 @@ where
                     .or(agent_going)
                     .or(self.reaches.waits())
                     .or(models)
+                    .or(services)
                     .unwrap_or(Status::Idle { revision: head.0 }))
             }
             Some(planned) => {

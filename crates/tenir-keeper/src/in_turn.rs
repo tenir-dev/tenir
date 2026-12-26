@@ -1,20 +1,20 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Models beside everything else that changes main: when one of their changes
-//! may merge, and what the status says of a model that waits for something
-//! else.
+//! Models and services beside everything else that changes main: when one of
+//! their changes may merge, and what the status says of one that waits for
+//! something else.
 //!
-//! A placement of a task or an agent and a model's own change write next to
-//! each other in `platform.yaml`, and main may move past either while it is
-//! open. One rule holds for both (`Keeper::fits`): it stays as it is, with
+//! A placement of a task or an agent and a model's or a service's own change
+//! write next to each other in `platform.yaml`, and main may move past either
+//! while it is open. One rule holds for both (`Keeper::fits`): it stays as it is, with
 //! its approvals, while merging it gives what Tenir would write now and the
 //! gate would still judge it by the same charter. The gate judges by the
 //! charter of the main that the pull request was last pushed on, also when it
 //! runs again. Otherwise it is built again on the same pull request, where the
 //! gate judges it anew, and an approval given before counts for it no more. So
-//! no model's change merges while a placement has one approval and still lacks
-//! another.
+//! no model's and no service's change merges while a placement has one approval
+//! and still lacks another.
 
 use std::collections::BTreeSet;
 
@@ -90,7 +90,7 @@ fn sentence(text: &str) -> String {
     first.trim().trim_end_matches('.').to_owned()
 }
 
-/// Whether the models may change main in a tick.
+/// Whether the models, or the services, may change main in a tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum May {
     Move,
@@ -203,6 +203,12 @@ where
             let plan = self.part(Part::Models, record);
             !plan.components.is_empty() || !plan.settings.is_empty()
         }
+    }
+
+    /// Whether something changes main beside the placements of tasks and
+    /// agents: a model, a service, or what models run on.
+    fn has_others(&self, record: &Snapshot) -> bool {
+        self.has_services(record) || self.has_models(record)
     }
 
     /// What a tick that may end before the models' turn looks at them with.
@@ -327,7 +333,7 @@ where
     ) -> Option<String> {
         let approved = |c: &&ChangeStatus| self.places_a_workload(c) && !c.approvals.is_empty();
         let approved: Vec<&ChangeStatus> = open.iter().filter(approved).collect();
-        if approved.is_empty() || !self.has_models(record) {
+        if approved.is_empty() || !self.has_others(record) {
             return None;
         }
         for change in approved {
@@ -451,7 +457,7 @@ where
         head: &Revision,
         change: &ChangeStatus,
     ) -> Result<Option<Status>, Error> {
-        if !self.places_a_workload(change) || !self.has_models(record) {
+        if !self.places_a_workload(change) || !self.has_others(record) {
             return Ok(None);
         }
         let why = match self.on_main_again(record, head, change).await {

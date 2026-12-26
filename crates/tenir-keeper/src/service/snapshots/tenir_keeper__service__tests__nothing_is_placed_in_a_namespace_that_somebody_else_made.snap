@@ -1,0 +1,8 @@
+---
+source: crates/tenir-keeper/src/service/tests.rs
+expression: "said.join(\"\\n\")"
+---
+accepted, and Tenir places nothing in the namespace tenir-services-shop, which somebody else made: whoever that is keeps their rights in it, and could read the Secrets of shop. Ops delete the namespace once nobody needs what is in it, and Tenir then makes its own
+accepted; Tenir places it on lab once the cluster says who made the namespace tenir-services-shop, and asks again by itself. It said: 503
+accepted
+accepted, and Tenir cannot place it on lab: Argo CD has no application tenir-services

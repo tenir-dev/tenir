@@ -1,0 +1,6 @@
+---
+source: crates/tenir-keeper/tests/place_service.rs
+expression: "said.join(\"\\n\")"
+---
+unmet: placed on lab; its scenarios did not pass, so nobody may call it: browse failed 2 of 2 rounds, and 4 of 5 have to pass (GET `/items` answered 502, and the scenario wants 200). Tenir runs them again once shop accepts a change of its image, its settings or its scenarios
+unmet: placed on lab; its scenarios did not pass, so nobody may call it: browse failed 2 of 2 rounds, and 4 of 5 have to pass (GET `/items` answered 502, and the scenario wants 200). Tenir runs them again once shop/checkout, which it may call, is open, or once shop accepts a change of its image, its settings or its scenarios

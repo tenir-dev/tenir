@@ -98,6 +98,12 @@ pub fn model_served_files() -> anyhow::Result<Files> {
     fixture(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/records/model-served"))
 }
 
+/// The charter of fixtures/records/service-first, and the files of its two
+/// services, whose image the scenario names once it has pushed it.
+pub fn service_first_files() -> anyhow::Result<Files> {
+    fixture(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/records/service-first"))
+}
+
 pub fn inputs() -> anyhow::Result<Inputs> {
     Ok(Inputs {
         keeper_image: std::env::var("TENIR_SUITE_IMAGE").context("TENIR_SUITE_IMAGE is not set")?,

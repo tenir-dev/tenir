@@ -163,6 +163,7 @@ fn view(workload: &str, state: WorkloadState, because: &str) -> WorkloadView {
         card: Vec::new(),
         change: None,
         decisions: Vec::new(),
+        service: None,
     }
 }
 

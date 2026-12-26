@@ -1,0 +1,16 @@
+# The suite puts the digest of the shop's image here once it has pushed it.
+kind: Workload
+version: v1alpha1
+type: service
+team: shop
+image: localhost:5001/tenir/samples/shop@sha256:0000000000000000000000000000000000000000000000000000000000000000
+serve:
+  ready: /healthz
+  callers: ["namespace:web"]
+  answerWithin: 2s
+  checkEvery: 1m
+settings:
+  ROLE: cart
+  CHECKOUT: http://checkout.tenir-services-shop.svc
+pass: 4 of 5
+allocation: { cpu: 100m, memory: 64Mi, atOnce: 3 }

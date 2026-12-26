@@ -406,6 +406,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
         keeper.apps.namespace = args.argocd_namespace.clone();
         keeper.models.namespace = args.argocd_namespace.clone();
         keeper.serving_app.namespace = args.argocd_namespace.clone();
+        keeper.services_app.namespace = args.argocd_namespace.clone();
         keeper.holds_for = Duration::from_secs(args.model_hold);
         keeper.ticks_every = Duration::from_secs(args.tick);
         // What models run on is planned only by a build that serves them.
@@ -422,6 +423,15 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
             });
             shared.asks_models_through(on.clone());
             keeper.placing.on = Some(on);
+        }
+        // So are services.
+        if tenir_charter::services::SERVED {
+            keeper.services.on = Some(std::sync::Arc::new(
+                tenir_keeper::service::on_cluster::Cluster {
+                    reader: reader.clone(),
+                    writer: writer.clone(),
+                },
+            ));
         }
         keeper.releases = Some(std::sync::Arc::new(releases(
             args,
