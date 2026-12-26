@@ -241,6 +241,9 @@ pub(super) fn a_service(errors: &mut Errors, document: &Value) {
             "traffic" => {
                 "only a model has classes of calls: take out traffic, and say how fast the service answers under serve.answerWithin"
             }
+            "replicas" => {
+                "Tenir sets how many copies run: take out replicas, and write the most there may be as allocation.atOnce"
+            }
             _ => continue,
         };
         errors.push(key, why);
@@ -290,7 +293,7 @@ pub(super) fn a_service(errors: &mut Errors, document: &Value) {
         if value.is_number() || value.is_boolean() {
             errors.push(
                 format!("settings.{name}"),
-                format!("a variable's value is text: write it in quotes, as \"{value}\""),
+                "a variable's value is text: write it in quotes, exactly as you mean it",
             );
         }
     }

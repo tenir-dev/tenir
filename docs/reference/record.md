@@ -569,7 +569,7 @@ One class of calls to a model. It has `shape`, and either `slo` or `sheddable: t
 
 ### `UrlPath`
 
-A path on the agent's HTTP server, such as /healthz.
+A path on the workload's HTTP server, such as /healthz.
 
 One of: string.
 
@@ -711,7 +711,7 @@ One step of an agent's scenario: a request with the check on its answer, or a su
 
 ### `UrlPath`
 
-A path on the agent's HTTP server, such as /healthz.
+A path on the workload's HTTP server, such as /healthz.
 
 One of: string.
 
@@ -1263,7 +1263,7 @@ A scenario of a service on the platform: all of its file that a round is judged 
 
 ### `PlacedService`
 
-A service on the platform: who may call it and how many copies it may have, as its accepted file says, and the versions that run. These follow the file while the versions stay. What a version is judged by is the version's own, so that a second one is judged by its scenarios while the first keeps its own.
+A service on the platform: who may call it and how many copies it may have, as its accepted file says, and the versions that run. The size of a copy, the hosts it may call and what it is judged by are each version's own, so that a second one brings its own while the first keeps what it has. They follow the file too, in the version whose id the file still has: none of them makes another version.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -1360,7 +1360,7 @@ One of: `proving` or `raised` or `serving` or `held` or `leaving`.
 
 ### `ServicePromise`
 
-What the rounds of a version are judged by, as it was accepted with it.
+What the rounds of a version are judged by: what the file said when the version came, or says since, if the file still asks for this version.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -1419,7 +1419,7 @@ One of: string.
 
 ### `UrlPath`
 
-A path on the agent's HTTP server, such as /healthz.
+A path on the workload's HTTP server, such as /healthz.
 
 One of: string.
 

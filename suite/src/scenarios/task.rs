@@ -91,6 +91,15 @@ pub fn image_from(name: &str, base: &str, lines: &str) -> anyhow::Result<String>
     image(name, dir.path(), &[])
 }
 
+/// The sample service, the shop, whose answers name this version.
+pub fn shop(version: &str) -> anyhow::Result<String> {
+    image(
+        "shop",
+        &root().join("fixtures/services/shop"),
+        &[format!("VERSION={version}")],
+    )
+}
+
 /// The echo sample.
 pub fn echo() -> anyhow::Result<String> {
     image("echo", &root().join("fixtures/agents/echo"), &[])

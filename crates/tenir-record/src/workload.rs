@@ -1084,8 +1084,8 @@ pub enum Completeness {
     /// What the owner pointed at. Tenir still has to draft the rest.
     Declared,
     /// Everything but the scenarios, for a type that needs them. Accepted
-    /// like this, it runs as a draft and expires unless its owner adds
-    /// scenarios.
+    /// like this, it runs as a draft: a task expires unless its owner adds
+    /// scenarios, and what serves callers goes on.
     Draft,
     /// Everything, with the scenarios of a type that needs them. Accepted like
     /// this, it can be kept. A model needs no scenario: its classes say what
@@ -1522,22 +1522,30 @@ fn validate_callers(errors: &mut Errors, callers: &[Caller]) {
     }
 }
 
-/// An agent and a model know a pod by the account that its token names, so a
-/// namespace alone would let nobody in.
-fn no_namespaces(errors: &mut Errors, field: &str, callers: &[Caller]) {
+/// Why `caller` is none of an agent or of a model, when it is a namespace:
+/// they know a pod by the account that its token names, so a namespace alone
+/// would let nobody in.
+pub(crate) fn namespace_problem(caller: &Caller) -> Option<String> {
+    let Caller::Namespace(namespace) = caller else {
+        return None;
+    };
+    let instead = if namespace.as_str().starts_with("tenir-services-") {
+        "a service calls no agent and no model yet, since that is not built: take it out".to_owned()
+    } else if namespace.as_str().starts_with("tenir-") {
+        "write the workload that calls, as team/name".to_owned()
+    } else {
+        format!("write pod:{namespace}/<account>, with the service account of the pod that calls")
+    };
+    Some(format!(
+        "only a service is called by a whole namespace: {instead}"
+    ))
+}
+
+/// [`namespace_problem`] of each caller in a list.
+pub(crate) fn no_namespaces(errors: &mut Errors, field: &str, callers: &[Caller]) {
     for (i, caller) in callers.iter().enumerate() {
-        if let Caller::Namespace(namespace) = caller {
-            let instead = if namespace.as_str().starts_with("tenir-") {
-                "write the workload that calls, as team/name".to_owned()
-            } else {
-                format!(
-                    "write pod:{namespace}/<account>, with the service account of the pod that calls"
-                )
-            };
-            errors.push(
-                format!("{field}[{i}]"),
-                format!("only a service is called by a whole namespace: {instead}"),
-            );
+        if let Some(why) = namespace_problem(caller) {
+            errors.push(format!("{field}[{i}]"), why);
         }
     }
 }

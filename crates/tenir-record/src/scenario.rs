@@ -332,7 +332,7 @@ impl Validate for Scenario {
         {
             errors.push(
                 "during",
-                "only a service's scenario has it, which is one request: take during out",
+                "a service's scenario is one request: write request and check: { answer: { status: 200 } }. No other type's has during",
             );
         }
         match &self.goal {
@@ -448,20 +448,8 @@ impl Scenario {
                 "an agent's session has the environment of its version, and so has a service's copy: a scenario sets none",
             );
         }
-        if let Some(request) = &self.request
-            && let Some(kind) = &request.content_type
-        {
-            if !is_content_type(kind) {
-                errors.push(
-                    "request.contentType",
-                    format!("{kind:?} is not the type of a body: write one such as text/csv"),
-                );
-            } else if request.body.is_none() {
-                errors.push(
-                    "request.contentType",
-                    "the request has no body to say the type of: add body, or take contentType out",
-                );
-            }
+        if let Some(why) = self.request.as_ref().and_then(content_type_problem) {
+            errors.push("request.contentType", why);
         }
         match (&self.request, self.steps.is_empty()) {
             (Some(_), false) => errors.push("request", "write one request, or steps: not both"),
@@ -524,6 +512,19 @@ impl Scenario {
             }
         }
     }
+}
+
+/// What is wrong with the type that a request says its body has.
+pub(crate) fn content_type_problem(request: &Request) -> Option<String> {
+    let kind = request.content_type.as_ref()?;
+    if !is_content_type(kind) {
+        return Some(format!(
+            "{kind:?} is not the type of a body: write one such as text/csv"
+        ));
+    }
+    request.body.is_none().then(|| {
+        "the request has no body to say the type of: add body, or take contentType out".to_owned()
+    })
 }
 
 /// Whether `text` can be the value of a `Content-Type` header: `type/subtype`,
