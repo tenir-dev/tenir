@@ -1,0 +1,6 @@
+kind: Workload
+version: v1alpha1
+type: model
+team: growth
+model: { source: hf://Qwen/Qwen3-8B }
+serve: { callers: [growth/answers-eval] }

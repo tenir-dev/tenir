@@ -185,6 +185,22 @@ fn of_version(name: &str) -> ListParams {
     ListParams::default().labels(&format!("{POD_NAME_LABEL} in ({name},{router})"))
 }
 
+/// How many of `pods` are ready and are called `called`, of those with the
+/// label `also` where one is given.
+fn ready_ones(pods: &[Pod], called: &str, also: Option<(&str, &str)>) -> usize {
+    let pods = pods.iter().filter(|p| is_ready(p));
+    pods.filter(|p| label(p, POD_NAME_LABEL) == Some(called))
+        .filter(|p| also.is_none_or(|(key, value)| label(p, key) == Some(value)))
+        .count()
+}
+
+/// Whether one copy of the version called `name` can answer, by the pods of
+/// the version and of its router.
+pub(crate) fn one_answers(pods: &[Pod], name: &str) -> bool {
+    ready_ones(pods, name, Some(SERVER_POD_LABEL)) > 0
+        && ready_ones(pods, &router_of(name), None) > 0
+}
+
 impl Cluster {
     /// The Jobs with this label in the namespace of a team's models.
     fn jobs<'a>(&'a self, team: &'a Name, label: (&'a str, &'a str)) -> Answer<'a, Fetches> {
@@ -368,20 +384,14 @@ impl OnCluster for Cluster {
                 Err(why) if why.refused() => return Ok(Server::Refused(why.to_string())),
                 Err(why) => return Err(why.to_string()),
             };
-            let answer = |called: &str, also: Option<(&str, &str)>| {
-                let pods = pods.iter().filter(|p| is_ready(p));
-                pods.filter(|p| label(p, POD_NAME_LABEL) == Some(called))
-                    .filter(|p| also.is_none_or(|(key, value)| label(p, key) == Some(value)))
-                    .count()
-            };
             let kserve_says_so = kserve.iter().flatten();
             let kserve_says_so = kserve_says_so
                 .filter(|c| c["type"] == "Ready" && c["status"] == "True")
                 .count()
                 > 0;
             let ready = kserve_says_so
-                && answer(name, Some(SERVER_POD_LABEL)) >= copies.max(1) as usize
-                && answer(&router, None) > 0;
+                && ready_ones(&pods, name, Some(SERVER_POD_LABEL)) >= copies.max(1) as usize
+                && ready_ones(&pods, &router, None) > 0;
             let mut shown = Shown {
                 kserve,
                 there: Seen {

@@ -55,12 +55,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use k8s_openapi::api::batch::v1::Job;
 use tenir_cluster::gitops::GitOpsEngine;
 use tenir_githost::{GitHost, Revision};
-use tenir_packs::needs::MODEL_DOOR;
 use tenir_packs::render::model::{checkpoints_claim, runs_on};
-use tenir_packs::render::model_door::{HOST, models_namespace, routes_version};
+use tenir_packs::render::model_door::{self, models_namespace};
 use tenir_packs::render::model_proof::load::{Unsendable, run_by, unprovable};
 use tenir_packs::render::model_proof::{self, Plan, TOGETHER, TRIES, called};
-use tenir_record::changelog::{ChangelogEntry, CheckRecord, CheckResult};
+use tenir_record::changelog::{ChangelogEntry, CheckRecord};
 use tenir_record::charter::Charter;
 use tenir_record::model::{ModelPhase, ModelVersion, PlacedModel};
 use tenir_record::platform::Platform;
@@ -143,9 +142,18 @@ impl Does {
     }
 }
 
-/// Where the callers of `model` find it.
+/// Where the callers of `model` find it, in marks, with whose each address is
+/// where they have two.
 fn address(model: &PlacedModel) -> String {
-    format!("https://{HOST}/{}/{}/v1", model.team, model.name)
+    let workload = model.workload();
+    let pods = model_door::address(&workload);
+    match model_door::workloads_address(&model.callers, &workload) {
+        Some(theirs) => format!(
+            "`{pods}` from a pod and at `{theirs}` {}",
+            model_door::WHOSE_WORKLOADS
+        ),
+        None => format!("`{pods}`"),
+    }
 }
 
 /// What a team reads while a pod of the door does not have the routes yet, as
@@ -156,7 +164,7 @@ const A_MOMENT: &str = "That takes a moment, and nobody has to do anything";
 /// What is true of a model that was just opened to its callers.
 fn opened(cluster: &Name, model: &PlacedModel) -> String {
     format!(
-        "it keeps what it promises, and its callers come in on {cluster}, at `{}`, {DOOR_KNOWS}",
+        "it keeps what it promises, and its callers come in on {cluster}, at {}, {DOOR_KNOWS}",
         address(model)
     )
 }
@@ -169,7 +177,7 @@ pub(super) fn just_opened(cluster: &Name, model: &PlacedModel) -> String {
 /// Where the callers of a model that is open come in: the start of all that the
 /// status says of one.
 fn open_at(cluster: &Name, model: &PlacedModel) -> String {
-    format!("serves its callers on {cluster} at `{}`", address(model))
+    format!("serves its callers on {cluster} at {}", address(model))
 }
 
 /// Whether `said`, what the record alone told of a model, is of one that is
@@ -854,8 +862,9 @@ where
                             (version.phase, version.weight) = (ModelPhase::Serving, 100);
                         }
                         let body = format!(
-                            "{}. This lets its callers in, at `https://{HOST}/{workload}/v1`. {evidence}",
-                            entry.1.reason
+                            "{}. This lets its callers in, at {}. {evidence}",
+                            entry.1.reason,
+                            address(model)
                         );
                         (Vec::new(), body)
                     }
@@ -1168,20 +1177,6 @@ where
         Some(model)
     }
 
-    /// What keeps a pod of the door from having the routes of what the record
-    /// places. Nothing once all of them do.
-    pub(super) async fn door_lags(&self, from: &From<'_>) -> Option<String> {
-        let door = from.platform.component(MODEL_DOOR);
-        let pack = self.packs.get(MODEL_DOOR);
-        let (Some(door), Some(pack)) = (door, pack) else {
-            return Some("the platform has no door".to_owned());
-        };
-        let routes = routes_version(from.platform, &self.packs);
-        let holds = self.checker.door_holds(&self.cluster, door, pack, &routes);
-        let lags = holds.await.filter(|c| c.result != CheckResult::Passed)?;
-        Some(lags.evidence)
-    }
-
     /// How long `workload` waits for the door, for its team, and whose turn it
     /// is: ops look only once that lasts. They read `why` in the keeper's log.
     pub(super) fn door_takes(&self, workload: &WorkloadRef, why: &str) -> String {
@@ -1218,7 +1213,7 @@ where
             };
             if !self.placing.is_let_in(&workload, &version.id) {
                 if lags.is_none() {
-                    lags = Some(self.door_lags(from).await);
+                    lags = Some(self.models_door_lags(from.platform).await);
                 }
                 if let Some(Some(why)) = &lags {
                     let mut until = self.door_takes(&workload, why);
@@ -1250,7 +1245,7 @@ where
     /// proof as if there were none. Or what is missing, with its `once`.
     async fn door(&self, from: &From<'_>, workload: &WorkloadRef) -> Result<String, String> {
         const DOOR: &str = "once the door in front of models";
-        if let Some(why) = self.door_lags(from).await {
+        if let Some(why) = self.models_door_lags(from.platform).await {
             return Err(format!("{DOOR_KNOWS}. {}", self.door_takes(workload, &why)));
         }
         self.placing.door_has_come(workload);

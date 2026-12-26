@@ -15,6 +15,13 @@ pin:
 # has no Agent Substrate; the two share what they have in common
 # (crates/tenir-packs/src/render/door.rs), the key relay among it.
 #
+# While a task or an agent on the cluster names a model in its `reach.models`,
+# the door has a second name for them, https://workloads.tenir-models.svc, with
+# the same pods, checks and callers: the egress gateway of Agent Substrate, which
+# calls for them, trusts another signer's certificate than the door's own
+# authority gives. The certificate and the keys of their tokens come from Agent
+# Substrate, which is there because the task or the agent is.
+#
 # The pack holds what does not move with the models: the pods, the certificate,
 # the listeners. The routes and clusters are files of the ConfigMap `door-routes`,
 # which the record holds under models/door/ and Tenir renders from the models in

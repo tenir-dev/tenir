@@ -1144,7 +1144,7 @@ where
         older: &ModelVersion,
     ) -> Option<String> {
         if !self.placing.is_left(workload, &older.id) {
-            if let Some(why) = self.door_lags(from).await {
+            if let Some(why) = self.models_door_lags(from.platform).await {
                 let takes = self.door_takes(workload, &why);
                 return Some(format!(
                     "once every pod of the door in front of models knows that. {takes}"
@@ -1162,7 +1162,7 @@ where
     /// What more calls wait for until the door sends by the weights of the step
     /// before.
     async fn knows_the_last_step(&self, from: &From<'_>, workload: &WorkloadRef) -> Option<String> {
-        let why = self.door_lags(from).await?;
+        let why = self.models_door_lags(from.platform).await?;
         let takes = self.door_takes(workload, &why);
         Some(format!(
             "once every pod of the door in front of models knows of the last step. {takes}"

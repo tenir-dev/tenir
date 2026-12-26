@@ -36,7 +36,8 @@ pub fn wrap_key(workload: &WorkloadRef) -> String {
     format!("upgrade.{}.{}", workload.team, workload.name)
 }
 
-/// The action on this tick, and the images it wrapped.
+/// The action on this tick, and the images it wrapped. The scenarios of the
+/// workloads in `left_out` do not run, each for the reason there.
 pub async fn act(
     adapters: Adapters<'_>,
     action: Action,
@@ -44,12 +45,13 @@ pub async fn act(
     cluster: &Name,
     platform: &Platform,
     change: &InChange,
+    left_out: &BTreeMap<WorkloadRef, String>,
 ) -> (Acted, BTreeMap<String, ImageRef>) {
     match action {
         Action::PauseRuns => (runs_ended(adapters, platform).await, BTreeMap::new()),
         Action::WrapImages => wrap(adapters, record, cluster, platform).await,
         Action::ProveWorkloads => (
-            prove(adapters, record, cluster, platform, change).await,
+            prove(adapters, record, cluster, platform, change, left_out).await,
             BTreeMap::new(),
         ),
         Action::ApplyObjects
@@ -166,6 +168,7 @@ async fn prove(
     cluster: &Name,
     platform: &Platform,
     change: &InChange,
+    left_out: &BTreeMap<WorkloadRef, String>,
 ) -> Acted {
     let Some(scenarios) = adapters.scenarios else {
         return Acted::Failed("this keeper cannot run scenarios".into());
@@ -178,6 +181,13 @@ async fn prove(
                 placed.workload
             ));
         };
+        if let Some(why) = left_out.get(&placed.workload) {
+            evidence.push(format!(
+                "{}'s scenarios did not run with the new runner: {why}",
+                placed.workload
+            ));
+            continue;
+        }
         let candidate = Placed {
             image: image.clone(),
             ..placed.clone()

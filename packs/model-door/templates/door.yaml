@@ -106,6 +106,10 @@ spec:
             - { name: config, mountPath: /etc/door, readOnly: true }
             - { name: routes, mountPath: /etc/door-routes, readOnly: true }
             - { name: serving, mountPath: /run/door/serving, readOnly: true }
+{%- if modelDoor.workloads %}
+            - { name: workloads, mountPath: /run/door/workloads, readOnly: true }
+            - { name: servicedns-ca, mountPath: /run/door/servicedns-ca, readOnly: true }
+{%- endif %}
             # Envoy's admin socket, in a volume that no other container mounts.
             - { name: admin, mountPath: /run/door/admin }
       volumes:
@@ -121,6 +125,28 @@ spec:
             items:
               - { key: tls.crt, path: tls.crt }
               - { key: tls.key, path: tls.key }
+{%- if modelDoor.workloads %}
+        # A task or an agent on this cluster calls a model. The certificate for
+        # the door's second name, the Service `workloads`, from the signer whose
+        # certificates the egress gateway of Agent Substrate trusts, and that
+        # signer's own, by which the door reads the keys of Agent Substrate.
+        - name: workloads
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+        - name: servicedns-ca
+          projected:
+            sources:
+              - clusterTrustBundle:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: trust-bundle.pem
+{%- endif %}
         - name: admin
           emptyDir: {}
         - name: api-token
@@ -155,6 +181,24 @@ spec:
     app.kubernetes.io/name: door
   ports:
     - { name: https, port: 443, targetPort: 8443 }
+{%- if modelDoor.workloads %}
+---
+# The door's second name, for tasks and agents: the same pods and port, and so
+# the same checks and callers. The signer names in a pod's certificate the
+# Services that select the pod by then, so a pod that came before this one would
+# not have the name in it for a day. Argo CD applies a Service before a
+# Deployment of the same wave, wherever the two stand in this file.
+apiVersion: v1
+kind: Service
+metadata:
+  name: workloads
+  namespace: tenir-models
+spec:
+  selector:
+    app.kubernetes.io/name: door
+  ports:
+    - { name: https, port: 443, targetPort: 8443 }
+{%- endif %}
 ---
 # The door's status, for the keeper's checks.
 apiVersion: v1

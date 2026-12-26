@@ -1,0 +1,8 @@
+# The name in reach.models is a task.
+base: models-accepted
+modelsServed: true
+author: alice
+approvals: [bob]
+passes: false
+expect:
+  - { change: "workload growth/helper declared", outcome: refused, why: "it may reach growth/answers-eval, which is not a model: remove it from reach.models" }

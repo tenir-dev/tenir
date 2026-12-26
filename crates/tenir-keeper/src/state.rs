@@ -761,6 +761,10 @@ pub fn card(
     }
     line("hosts", joined(&workload.reach.hosts));
     line("repositories", joined(&workload.reach.repositories));
+    let address = tenir_packs::render::model_door::address_for_workloads;
+    let models = workload.reach.models.iter();
+    let models: Vec<String> = models.map(|m| format!("{m} at {}", address(m))).collect();
+    line("models", models.join(", "));
     if let Some(a) = &workload.allocation {
         line(
             "allocation",
