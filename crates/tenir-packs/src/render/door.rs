@@ -892,7 +892,7 @@ const DRIVER_REDIRECT_MARK: &str = "tenir-door-driver-redirect";
 pub(super) const CONFIG_DIR: &str = "/etc/door";
 pub(super) const SERVING_DIR: &str = "/run/door/serving";
 const CLIENT_DIR: &str = "/run/door/client";
-const TRUST_BUNDLE: &str = "/run/door/servicedns-ca/trust-bundle.pem";
+pub(super) const TRUST_BUNDLE: &str = "/run/door/servicedns-ca/trust-bundle.pem";
 
 pub(super) const TYPE_URL: &str = "type.googleapis.com";
 
@@ -1141,21 +1141,46 @@ pub fn config(agents: &[Agent], substrate: &str, issuer: &str) -> Config {
     }
 }
 
+/// How a door reads the tokens that Agent Substrate in `substrate` signs for
+/// its actors: those for `audience`, with their claims left under `claims`.
+pub(super) fn actor_provider(substrate: &str, audience: &str, claims: &str) -> Value {
+    json!({
+        "issuer": actor_issuer(substrate),
+        "audiences": [audience],
+        "from_headers": bearer(),
+        "forward": false,
+        "payload_in_metadata": claims,
+        "remote_jwks": {
+            "http_uri": {
+                "uri": format!("https://idp.{substrate}.svc/openid/v1/jwks"),
+                "cluster": "idp",
+                "timeout": "5s",
+            },
+            "cache_duration": "300s",
+        },
+    })
+}
+
 /// The rule that a caller's egress policy holds for the door, in Agent
 /// Substrate's own form: the egress gateway puts a token for the calling
 /// actor in place of the placeholder in `Authorization`. It names the door's
 /// short name and its full name, because the actor's name resolution asks
 /// for both and the actor calls the short one, as seen on a cluster.
 pub fn egress_rule() -> Value {
+    egress_rule_to(HOST, AUDIENCE)
+}
+
+/// That rule for the door called `host`, whose tokens are for `audience`.
+pub(super) fn egress_rule_to(host: &str, audience: &str) -> Value {
     json!({
         "https": {
-            "hostnames": [HOST, format!("{HOST}.cluster.local")],
+            "hostnames": [host, format!("{host}.cluster.local")],
             "effects": {
                 "replaceHeaders": [{
                     "header": "Authorization",
                     "prefix": "Bearer ",
                     "actorJwt": {
-                        "audiences": [AUDIENCE],
+                        "audiences": [audience],
                         "expirationSeconds": ACTOR_TOKEN_SECONDS,
                     },
                 }],
@@ -1365,7 +1390,7 @@ pub(super) fn overload_manager() -> Value {
 /// A secret read from a credential bundle that the kubelet writes and
 /// rotates: the file source watches the directory, as Agent Substrate's own
 /// router does.
-fn secret(name: &str, dir: &str) -> Value {
+pub(super) fn secret(name: &str, dir: &str) -> Value {
     json!({
         "resources": [{
             "@type": format!("{TYPE_URL}/envoy.extensions.transport_sockets.tls.v3.Secret"),
@@ -1499,21 +1524,7 @@ fn listeners(teams: &BTreeSet<&Name>, issuer: &str, substrate: &str, version: &s
                     },
                     // Agent Substrate's actor tokens, for Tenir's tasks and
                     // agents. Its issuer publishes its own keys.
-                    "actor": {
-                        "issuer": actor_issuer(substrate),
-                        "audiences": [AUDIENCE],
-                        "from_headers": bearer(),
-                        "forward": false,
-                        "payload_in_metadata": ACTOR_CLAIMS,
-                        "remote_jwks": {
-                            "http_uri": {
-                                "uri": format!("https://idp.{substrate}.svc/openid/v1/jwks"),
-                                "cluster": "idp",
-                                "timeout": "5s",
-                            },
-                            "cache_duration": "300s",
-                        },
-                    },
+                    "actor": actor_provider(substrate, AUDIENCE, ACTOR_CLAIMS),
                 },
                 "rules": [{
                     "match": { "prefix": "/" },
@@ -2108,7 +2119,7 @@ fn status_listener(version: &str) -> Value {
 /// The cluster of an upstream that Envoy calls over TLS, which the
 /// `servicedns` trust bundle verifies by its exact name. `client` has the
 /// door present its pod certificate.
-fn tls_cluster(name: &str, host: &str, port: u16, client: bool, http2: bool) -> Value {
+pub(super) fn tls_cluster(name: &str, host: &str, port: u16, client: bool, http2: bool) -> Value {
     let mut common = json!({
         "validation_context": {
             "trusted_ca": { "filename": TRUST_BUNDLE },

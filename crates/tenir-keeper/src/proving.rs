@@ -303,6 +303,15 @@ where
                         "{WAITS_FOR} {other} at {at} to end: one proof's Job runs at a time"
                     )));
                 }
+                // Its sessions call the models it names, so the door in front
+                // of models has to let them in first.
+                let models = &entry.reach.models;
+                if let Some(why) = self
+                    .proof_waits_for_models(record, platform, w, models)
+                    .await?
+                {
+                    return Ok(ProofStep::Waits(why));
+                }
                 match trials.agent_trial_guard(&w.team).await {
                     Err(why) => format!("at {now}, its Job did not run: {why}"),
                     Ok(()) => {

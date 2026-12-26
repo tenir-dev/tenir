@@ -1,0 +1,9 @@
+# A resize of the caller passes, so that the keeper's own is not refused each time.
+base: models-called
+modelsServed: true
+author: alice
+approvals: [bob]
+passes: true
+expect:
+  - { change: "workload growth/answers changed: serve", outcome: allowed }
+  - { change: "workload growth/answers-eval changed: allocation", outcome: allowed }

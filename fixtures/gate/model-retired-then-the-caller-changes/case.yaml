@@ -1,0 +1,8 @@
+# The model was retired, and the sentence says when, as the door does.
+base: models-called-retired
+modelsServed: true
+author: alice
+approvals: [bob]
+passes: false
+expect:
+  - { change: "workload growth/answers-eval changed: image", outcome: refused, why: "it may reach model growth/answers, which was retired on 2026-11-19: remove it from reach.models" }

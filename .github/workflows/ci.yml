@@ -187,6 +187,8 @@ jobs:
           set -o pipefail
           root="${PWD}"
           mkdir -p "${RUNNER_TEMP}/door-envoy"
+          # Agent Substrate's issuer listens on 443, as its Service does.
+          sudo sysctl -q net.ipv4.ip_unprivileged_port_start=0
           cd .github/door/standin
           go vet ./models
           go run ./models --root "${root}" --out "${RUNNER_TEMP}/door-envoy/models" 2>&1 |

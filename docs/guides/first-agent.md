@@ -131,7 +131,7 @@ In that run alice had also written the sample's session settings into her declar
 | `Keeps true` | How long one answer may take before the door ends it, and the ready path. |
 | `Each session keeps` | The directories that survive a suspend, and how often a running session is saved. |
 | `Suspended` | When an idle session is suspended, when an idle one is deleted with its files, and how many sessions may exist. |
-| `May reach` | The model's credential, the hosts and the agents it may reach, then "nothing else". |
+| `May reach` | The model's credential, the hosts, the agents and the models of the platform it may reach, each model with its address, then "nothing else". |
 | `May use` | CPU and memory for each running session, how many run at once, and from which allocation. |
 | `Trial run` | What the trial saw, or why there was none. |
 | `Asks you first` | What Tenir asks the team before it changes it. |
@@ -320,6 +320,8 @@ Two lines in two files, in this order, and one pull request may hold both:
 The caller needs no token of its own. It sends its request to `https://agents.tenir-door.svc/<team>/<agent>/<path>` with an `Authorization` header of any value, and the egress gateway puts a token for the calling run or session in its place. An agent that serves `per: session` also needs `Tenir-Session`; one that serves `per: tenant` takes no `Tenir-Session`, and the caller is its own tenant unless it sends `Tenir-Tenant` and the agent lists it in `serve.tenantsFrom`.
 
 A caller that the agent does not list reads `403`, in the session driver's words, which name it: `growth/caller is not among the callers of notes`. A caller that is dropped keeps the rule and reads that `403` from the next placement of the agent on. A trial run of a task does not call the agents it names; only its runs after it is placed do. [The reference for `reach.agents`](../reference/record.md#workloadreach) has the rest.
+
+A model of the platform is called the same way, by `reach.models` and at [an address of its own](../reference/packs.md#calls-from-a-task-or-an-agent).
 
 ## 6. What a caller reads
 

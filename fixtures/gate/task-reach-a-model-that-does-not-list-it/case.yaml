@@ -1,0 +1,8 @@
+# A task of claims names growth/answers, which does not list it: the sentence says whose file needs which line.
+base: models-accepted
+modelsServed: true
+author: carol
+approvals: []
+passes: false
+expect:
+  - { change: workload claims/triage declared, outcome: refused, why: "it may reach model growth/answers, which does not list claims/triage among its callers: workloads/growth/answers/workload.yaml needs claims/triage under serve.callers, which its team adds, or remove growth/answers from reach.models" }

@@ -1017,7 +1017,7 @@ where
             }
         };
         Some(format!(
-            "it is open to its callers on {}, at `{}`, and nobody gets an answer now: {says}",
+            "it is open to its callers on {}, at {}, and nobody gets an answer now: {says}",
             self.cluster,
             super::address(model)
         ))

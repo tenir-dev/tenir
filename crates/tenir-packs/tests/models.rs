@@ -21,13 +21,16 @@ const ANNOTATIONS: usize = 262_144;
 /// What etcd takes in one request by default.
 const REQUEST: usize = 1_572_864;
 
+/// The files of a record, by path.
+type Files = BTreeMap<String, Vec<u8>>;
+
 fn packs() -> Index {
     Index::builtin().expect("the packs in packs/ load")
 }
 
 /// The platform with both packs, its platform file and charter as `edit`
 /// leaves them.
-fn rendered(edit: impl Fn(&mut BTreeMap<String, Vec<u8>>)) -> Generated {
+fn rendered(edit: impl Fn(&mut Files)) -> Generated {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/packs/models");
     let (record, errors) = Snapshot::from_dir(&dir).expect("readable");
     assert!(errors.is_empty(), "{errors:#?}");
@@ -39,7 +42,7 @@ fn rendered(edit: impl Fn(&mut BTreeMap<String, Vec<u8>>)) -> Generated {
         .unwrap_or_else(|e| panic!("{e:#?}"))
 }
 
-fn platform(files: &mut BTreeMap<String, Vec<u8>>, edit: impl Fn(&str) -> String) {
+fn platform(files: &mut Files, edit: impl Fn(&str) -> String) {
     let file = files
         .get_mut("platform/lab/platform.yaml")
         .expect("a platform");
@@ -670,6 +673,218 @@ fn the_door_in_front_of_models() {
     insta::assert_snapshot!(tree.to_text());
 }
 
+/// The same platform, where the task growth/triage names the model that lists
+/// it, and support/support-assistant has dropped the task growth/nightly.
+fn called_by_a_task(files: &mut Files) {
+    platform(files, |text| {
+        let image = |digit: &str| format!("ghcr.io/acme/triage@sha256:{}", digit.repeat(64));
+        // What tasks run on, as fixtures/packs/workloads has it.
+        let runs_tasks = r#"
+  - name: agent-substrate
+    pack: agent-substrate
+    version: v1.0.1
+    parameters:
+      routerIdentities: spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper
+      globalOwners: system:serviceaccount:ax-system:ax-server
+    reason: Tasks run in gVisor sandboxes on Agent Substrate.
+  - name: tenir-workers
+    pack: worker-pool
+    version: v1.0.1
+    parameters: { size: 2, workerCpu: "1", workerMemory: 2Gi }
+    reason: The accepted workloads' runs, and AX's canary task.
+  - name: ax
+    pack: ax
+    version: 28c414720e32
+    parameters:
+      storageClass: standard
+      tenirImage: ghcr.io/tenir-dev/tenir:0.4.0@sha256:1111111111111111111111111111111111111111111111111111111111111111
+    reason: Tasks are AX tasks.
+"#;
+        text.replace("components:\n", &format!("components:{runs_tasks}"))
+            .replace(
+            "models:\n",
+            &format!(
+                "workloads:\n  - workload: growth/triage\n    image: {}\n    original: {}\n    command: [/agent]\n    finishWithin: 5m\n    allocation: {{ cpu: 500m, memory: 1Gi, atOnce: 1 }}\n    reach: {{ models: [support/support-assistant] }}\nmodels:\n",
+                image("4"),
+                image("3")
+            ),
+        ) + "  - { team: support, name: support-assistant, caller: growth/nightly, dropped: 2026-12-18 }\n"
+    });
+    let charter = files.get_mut("charter/lab.yaml").expect("a charter");
+    *charter = std::str::from_utf8(charter)
+        .unwrap()
+        .replace(
+            "teams: { support: [sam] }",
+            "teams: { support: [sam], growth: [alice] }",
+        )
+        .replace(
+            "  draft: {",
+            "  growth: { cpu: \"1\", memory: 2Gi, atOnce: 1 }\n  draft: {",
+        )
+        .into_bytes();
+}
+
+/// The files that a task or an agent among the callers changes, and the rest
+/// as it was. CI's job `door` gives them to the real Envoy too.
+#[test]
+fn the_door_that_a_task_calls() {
+    let (alone, mut called) = (rendered(|_| {}), rendered(called_by_a_task));
+    let doors = |path: &str| path.contains("/serving/") || path.contains("/models/door/");
+    called
+        .files
+        .retain(|path, bytes| doors(&path.to_string()) && alone.files.get(path) != Some(bytes));
+    let paths: Vec<String> = called.files.keys().map(ToString::to_string).collect();
+    assert_eq!(
+        paths,
+        [
+            "platform/lab/serving/model-door/config.yaml",
+            "platform/lab/serving/model-door/door.yaml",
+            "platform/lab/models/door/door-routes.yaml",
+            "platform/lab/models/door/network-policy.yaml",
+        ]
+    );
+    insta::assert_snapshot!(called.to_text());
+}
+
+/// The scenarios of a new version run on the gateway of the running one, so
+/// both sides are open once the new version alone names a model, and shut again
+/// with it.
+#[test]
+fn a_model_that_a_new_version_names_is_reached_before_it_runs() {
+    let named = "    reach: { models: [support/support-assistant] }\nmodels:";
+    let with = |last: &str| {
+        rendered(|files| {
+            called_by_a_task(files);
+            platform(files, |text| {
+                assert!(text.contains(named), "{text}");
+                text.replace(named, &format!("{last}models:"))
+            });
+        })
+    };
+    let next = |reach: &str| {
+        format!(
+            "    next:\n      workload: growth/triage\n      image: ghcr.io/acme/triage@sha256:{}\n      original: ghcr.io/acme/triage@sha256:{}\n      command: [/agent]\n      finishWithin: 5m\n      allocation: {{ cpu: 500m, memory: 1Gi, atOnce: 1 }}\n{reach}",
+            "6".repeat(64),
+            "5".repeat(64)
+        )
+    };
+    let egress = |tree: &Generated| {
+        let gateway = under(tree, "ax/gateways/growth-triage.yaml");
+        object(&gateway, "Gateway", "triage")["spec"]["egress"].clone()
+    };
+    let side = |tree: &Generated| -> Vec<(String, Value)> { door(tree) };
+
+    let runs = rendered(called_by_a_task);
+    let rule = tenir_packs::render::model_door::egress_rule();
+    assert_eq!(egress(&runs), json!([rule]));
+
+    let proven = with(&next(
+        "      reach: { models: [support/support-assistant] }\n",
+    ));
+    assert_eq!(egress(&proven), egress(&runs));
+    assert_eq!(side(&proven), side(&runs));
+
+    let neither = with(&next(""));
+    assert_eq!(egress(&neither), json!([]));
+    assert_ne!(side(&neither), side(&runs));
+}
+
+/// The gateway's own pods come in, and no other of its namespace.
+#[test]
+fn the_egress_gateway_alone_comes_in_for_a_task() {
+    let from = |tree: &Generated| -> Vec<Value> {
+        let policy = object(&door(tree), "NetworkPolicy", "door-callers").clone();
+        policy["spec"]["ingress"][0]["from"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let before = from(&rendered(|_| {}));
+    let mut after = from(&rendered(called_by_a_task));
+    assert_eq!(
+        after.pop().unwrap(),
+        json!({
+            "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "ate-system" } },
+            "podSelector": { "matchLabels": { "app": "atenet-egress" } },
+        })
+    );
+    assert_eq!(after, before);
+}
+
+/// The second name leads to the same pods and port, and the record holds its
+/// Service, its certificate and its routes only as they render.
+#[test]
+fn the_door_s_second_name_is_only_as_tenir_renders_it() {
+    use tenir_packs::render::{check, model_door};
+    let tree = rendered(called_by_a_task);
+    let all = door(&tree);
+    let service = |name: &str| object(&all, "Service", name)["spec"].clone();
+    assert_eq!(
+        service(model_door::WORKLOADS_SERVICE),
+        service(model_door::SERVICE)
+    );
+    assert_eq!(
+        model_door::WORKLOADS_HOST,
+        format!(
+            "{}.{}.svc",
+            model_door::WORKLOADS_SERVICE,
+            model_door::NAMESPACE
+        )
+    );
+    let pod = &object(&all, "Deployment", model_door::DEPLOYMENT)["spec"]["template"]["spec"];
+    let mounts = pod["containers"][0]["volumeMounts"].as_array().unwrap();
+    let mount = mounts.iter().find(|m| m["name"] == "workloads").unwrap();
+    assert_eq!(mount["mountPath"], model_door::WORKLOADS_DIR);
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/packs/models");
+    let wrong = |edit: &dyn Fn(&mut Files)| -> Vec<String> {
+        let (record, _) = Snapshot::from_dir(&dir).unwrap();
+        let mut files = record.files.clone();
+        called_by_a_task(&mut files);
+        for (path, bytes) in &tree.files {
+            files.insert(path.to_string(), bytes.clone());
+        }
+        edit(&mut files);
+        let (record, errors) = Snapshot::from_files(files);
+        assert!(errors.is_empty(), "{errors:#?}");
+        check(&record, &packs(), &ArgoCd)
+            .into_iter()
+            .map(|m| m.path)
+            .collect()
+    };
+    assert_eq!(wrong(&|_| {}), Vec::<String>::new());
+    for (file, now, then) in [
+        (
+            "serving/model-door/door.yaml",
+            "name: workloads\n  namespace",
+            "name: tasks\n  namespace",
+        ),
+        (
+            "serving/model-door/door.yaml",
+            "servicedns.podcert.ate.dev/identity",
+            "example.com/identity",
+        ),
+        (
+            "models/door/door-routes.yaml",
+            "actor/growth/triage--",
+            "actor/growth/.*--",
+        ),
+        (
+            "models/door/network-policy.yaml",
+            "app: atenet-egress",
+            "app: atenet-router",
+        ),
+    ] {
+        let path = format!("platform/lab/{file}");
+        let changed = wrong(&|files| {
+            let text = String::from_utf8(files[&path].clone()).unwrap();
+            assert!(text.contains(now), "{path}: {now}");
+            files.insert(path.clone(), text.replacen(now, then, 1).into_bytes());
+        });
+        assert_eq!(changed, [path]);
+    }
+}
+
 #[test]
 fn kubernetes_accepts_the_door_s_objects() {
     use k8s_openapi::api::apps::v1::Deployment;
@@ -707,9 +922,9 @@ fn kubernetes_accepts_the_door_s_objects() {
             _ => assert_eq!(object, read, "{at}"),
         }
     }
-    let tree = rendered(|_| {});
+    let (alone, called) = (rendered(|_| {}), rendered(called_by_a_task));
     let mut certificates = 0;
-    for (file, object) in door(&tree) {
+    for (file, object) in door(&alone).into_iter().chain(door(&called)) {
         let kind = object["kind"].as_str().unwrap();
         let read = match kind {
             "ConfigMap" => again::<ConfigMap>(&object),
@@ -747,7 +962,7 @@ fn kubernetes_accepts_the_door_s_objects() {
             }
         }
     }
-    assert_eq!(certificates, 4);
+    assert_eq!(certificates, 8);
 }
 
 /// The renderer, the pack and the certificate name the door alike.

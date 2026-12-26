@@ -1,0 +1,8 @@
+# No model of the record has the name.
+base: models-accepted
+modelsServed: true
+author: alice
+approvals: [bob]
+passes: false
+expect:
+  - { change: "workload growth/answers-eval changed: reach.models", outcome: refused, why: "it may reach model growth/replies, which the record does not hold: remove it from reach.models" }

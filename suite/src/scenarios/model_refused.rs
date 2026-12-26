@@ -1130,6 +1130,7 @@ mod tests {
             charter,
             platform: None,
             scenarios: 0,
+            to_be_named: Vec::new(),
             needs: &needs,
             meanwhile: Default::default(),
         };

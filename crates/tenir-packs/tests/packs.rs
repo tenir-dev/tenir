@@ -2385,7 +2385,14 @@ fn a_task_that_reaches_an_agent_has_one_rule_for_the_door_s_names() {
         .reach
         .agents
         .push(tenir_record::values::WorkloadRef::parse("growth/notes").unwrap());
+    placed
+        .reach
+        .models
+        .push(tenir_record::values::WorkloadRef::parse("support/assistant").unwrap());
     let both = names_in(&render(&record, &lab, &packs, &ArgoCd).expect("renders"));
+    let models = tenir_packs::render::model_door::WORKLOADS_HOST;
+    let rules = both.iter().filter(|n| n.iter().any(|n| n == models));
+    assert_eq!(rules.count(), 1, "{both:?}");
     for name in [
         door::HOST.to_owned(),
         format!("{}.cluster.local", door::HOST),

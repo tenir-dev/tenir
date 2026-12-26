@@ -1568,6 +1568,7 @@ async fn the_card_says_one_architecture_only_when_that_is_what_the_draft_names()
                 found: &found,
                 charter: &charter,
                 needs_ops: &[],
+                calls: &[],
                 scenarios: &[],
                 words: None,
                 drafted: &drafted,

@@ -227,6 +227,7 @@ pub fn card(
             .iter()
             .map(|r| r.as_str().to_owned()),
     );
+    reach.extend(workload.reach.models.iter().map(|m| format!("model {m}")));
     reach.push("nothing else".to_owned());
     let uses = workload.allocation.as_ref().map_or_else(
         || format!("what the {} allocation gives one run", workload.team),
@@ -318,6 +319,7 @@ fn agent_card(workload: &Workload, scenarios: &[String]) -> (Vec<Row>, Vec<Row>)
     }
     reach.extend(workload.reach.hosts.iter().map(|h| h.as_str().to_owned()));
     reach.extend(workload.reach.agents.iter().map(|a| format!("agent {a}")));
+    reach.extend(workload.reach.models.iter().map(|m| format!("model {m}")));
     reach.push("nothing else".to_owned());
     let uses = workload.allocation.as_ref().map_or_else(
         || format!("what the {} allocation gives one session", workload.team),

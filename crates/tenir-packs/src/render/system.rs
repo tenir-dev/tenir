@@ -1159,6 +1159,7 @@ fn context(
             "prometheus": charted.prometheus,
             "stop": super::door::stop_command_within(super::model_door::STOP_MOST_SECONDS),
             "stopGrace": super::model_door::STOP_GRACE_SECONDS,
+            "workloads": charted.model_door.workloads,
         },
         "registry": charted.registry(),
         "serving": charted.serving,
