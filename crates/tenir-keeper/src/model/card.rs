@@ -22,6 +22,7 @@ use tenir_record::traffic::{Promise, Traffic};
 use tenir_record::values::WorkloadRef;
 use tenir_record::workload::{ModelWorkload, PassRule};
 
+use super::beside::Meanwhile;
 use super::blanks::Blank;
 use super::complete::{Completed, Ends, GPUS, Kept};
 use super::reads::{CannotRead, Cure, Found};
@@ -308,11 +309,12 @@ impl Cannot {
         Self::new(tenir_api::actions::ONLY_HUGGING_FACE, Cure::TheFile)
     }
 
-    /// The record accepts the model already.
+    /// The record accepted another model of this name since the pull request
+    /// declared it.
     pub fn accepted(workload: &WorkloadRef) -> Self {
         Self::new(
             format!(
-                "`{workload}` is accepted already, and Tenir cannot change an accepted model yet: what is accepted stays as it is"
+                "`{workload}` is accepted already, by a pull request that was merged after this one began: what is accepted stays as it is"
             ),
             Cure::AnotherName,
         )
@@ -664,6 +666,8 @@ pub struct Card<'a> {
     pub scenarios: usize,
     /// The rows of [`tenir_api::card::model_needs`].
     pub needs: &'a [(&'static str, Vec<String>)],
+    /// What happens to an accepted model until the change is there.
+    pub meanwhile: Meanwhile,
 }
 
 /// The words before the last of `items`, such as `a, b or c`.
@@ -969,7 +973,10 @@ impl Card<'_> {
                     .to_owned()
             }],
         ));
-        rows.push(("Still to prove", self.still_to_prove()));
+        if !self.meanwhile.proves_nothing {
+            rows.push(("Still to prove", self.still_to_prove()));
+        }
+        rows.push(("Meanwhile", self.meanwhile.lines.clone()));
         rows.extend(self.needs.iter().cloned());
         rows.push(("Ops later", self.ops_later()));
         rows.push((

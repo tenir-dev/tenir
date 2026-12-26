@@ -1,0 +1,8 @@
+# The old version answers no caller any more, and the new one answers all of them.
+base: models-leaving
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "model growth/answers moves its callers on to its version 34942485 on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }

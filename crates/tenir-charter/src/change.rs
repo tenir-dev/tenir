@@ -231,13 +231,25 @@ pub enum Change {
         workload: WorkloadRef,
         version: String,
     },
-    /// The first version of a placed model passed its proof and answers the
-    /// model's callers: it goes from `proving` to `serving` with every call
-    /// its own, and nothing else of the entry changes. Tenir's own, as the
+    /// A version of a placed model passed its proof and answers the model's
+    /// callers: it goes from `proving` to `serving`, with every call its own,
+    /// or beside another that serves with as many as its copies carry, and
+    /// nothing else of the entry changes. Tenir's own, as the
     /// change that lets an agent's callers in is: the version was placed
     /// with the charter's approval, and [`crate::placement::placements`]
     /// holds the change to the proof it records.
     ModelServes {
+        cluster: Name,
+        workload: WorkloadRef,
+        version: String,
+    },
+
+    /// The callers of a placed model go on to a newer version, whose proof
+    /// passed: it gets one copy more or answers more of the calls, or the
+    /// older version goes, which answers none any more. Nothing else of the
+    /// entry changes. Tenir's own, as the change that let the first of them
+    /// in: the version was placed with the charter's approval.
+    ModelMovesOn {
         cluster: Name,
         workload: WorkloadRef,
         version: String,
@@ -437,6 +449,14 @@ impl fmt::Display for Change {
             } => write!(
                 f,
                 "model {workload} lets its callers in to its version {version} on {cluster}"
+            ),
+            Change::ModelMovesOn {
+                cluster,
+                workload,
+                version,
+            } => write!(
+                f,
+                "model {workload} moves its callers on to its version {version} on {cluster}"
             ),
             Change::RetiredModelNoted {
                 cluster,
@@ -822,17 +842,21 @@ fn platform_changes(
             }),
             (Some(_), None) => out.push(Change::WorkloadUnplaced { cluster, workload }),
             (Some(before), Some(after)) if before != after => {
-                let (fetched, opened) = (
-                    crate::model::fetched(before, after),
-                    crate::model::opened(before, after),
-                );
-                out.push(match (fetched, opened) {
+                let fetched = crate::model::fetched(before, after);
+                let opened = crate::model::opened(before, after).map(|id| (id, true));
+                let moved = opened.or_else(|| crate::model::moved_on(before, after));
+                out.push(match (fetched, moved) {
                     (Some(version), _) => Change::ModelFetched {
                         cluster,
                         workload,
                         version,
                     },
-                    (None, Some(version)) => Change::ModelServes {
+                    (None, Some((version, true))) => Change::ModelServes {
+                        cluster,
+                        workload,
+                        version,
+                    },
+                    (None, Some((version, false))) => Change::ModelMovesOn {
                         cluster,
                         workload,
                         version,
