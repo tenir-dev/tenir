@@ -14,12 +14,14 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Method, Uri};
 use axum::response::Response;
 use serde::Serialize;
+use tenir_api::leaving::gpus;
 use tenir_chat::MatterKind;
+use tenir_record::Name;
 use tenir_record::charter::{Authority, Charter};
 use tenir_record::values::Quantity;
 
 use super::facts::record_facts;
-use super::home::{MatterLine, joined, matter_line};
+use super::home::{MatterLine, joined, line_of};
 use super::tenir::{Sentence, sentence};
 use super::workload::Row;
 use super::{Looked, Shell};
@@ -279,7 +281,7 @@ pub async fn page(
                 .as_ref()
                 .is_some_and(|a| a.is_open() && a.owner == "ops"),
         })
-        .map(matter_line)
+        .map(|matter| line_of(record, matter))
         .collect();
     let on_its_way: Vec<OnItsWay> = facts
         .entries()
@@ -348,7 +350,12 @@ pub async fn page(
         .collect();
     let charter = facts.charter();
     let mut used: BTreeMap<String, (u128, u128, u32)> = BTreeMap::new();
+    let mut held: BTreeMap<String, BTreeMap<Name, u32>> = BTreeMap::new();
     for (w, dir) in &record.workloads {
+        for (kind, count) in dir.workload.model.iter().flat_map(|model| &model.gpus) {
+            let of = held.entry(w.team.to_string()).or_default();
+            *of.entry(kind.clone()).or_default() += count;
+        }
         if let Some(a) = &dir.workload.allocation {
             add(
                 used.entry(w.team.to_string()).or_default(),
@@ -366,14 +373,26 @@ pub async fn page(
                 .map(|(team, a)| {
                     let (cpu, memory, at_once) =
                         used.get(team.as_str()).copied().unwrap_or_default();
+                    // Only a team that may serve models has GPUs.
+                    let and = |of: Option<&BTreeMap<Name, u32>>| {
+                        let of = of.and_then(gpus);
+                        of.map_or_else(String::new, |of| format!(", {of}"))
+                    };
                     Share {
                         team: team.to_string(),
-                        share: format!("{} CPU, {} memory, {} at once", a.cpu, a.memory, a.at_once),
+                        share: format!(
+                            "{} CPU, {} memory, {} at once{}",
+                            a.cpu,
+                            a.memory,
+                            a.at_once,
+                            and(Some(&a.gpus))
+                        ),
                         used: format!(
-                            "{} CPU, {} memory, {} at once, by its workloads at their most",
+                            "{} CPU, {} memory, {} at once{}, by its workloads at their most",
                             cpu_words(cpu),
                             memory_words(memory),
-                            at_once
+                            at_once,
+                            and(held.get(team.as_str()))
                         ),
                     }
                 })

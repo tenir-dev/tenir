@@ -14,7 +14,12 @@ use axum::http::{HeaderMap, Method, Uri};
 use axum::response::Response;
 use serde::Serialize;
 use tenir_chat::{Matter, MatterKind, words};
+use tenir_record::Snapshot;
+use tenir_record::charter::WorkloadType;
+use tenir_record::values::WorkloadRef;
 
+use super::facts::is_model;
+use super::said::{Piece, first_sentence, pieces};
 use super::tenir::{Sentence, brief, sentence};
 use super::{Crews, Looked, Shell, record_facts};
 use crate::server::{Console, no_session};
@@ -97,6 +102,21 @@ pub fn matter_line(matter: &Matter) -> MatterLine {
         workload: matter.workload.as_deref().map(workload_href),
         decision,
         action,
+    }
+}
+
+/// The same with the first sentence alone where the matter is of a model: its
+/// question has all that its team needs to answer it, where it leads.
+pub fn line_of(record: &Snapshot, matter: &Matter) -> MatterLine {
+    let line = matter_line(matter);
+    let about = matter.workload.as_deref().map(WorkloadRef::parse);
+    match about {
+        Some(Ok(w)) if is_model(record, &w) => MatterLine {
+            what: first_sentence(&line.what),
+            decision: line.decision.as_deref().map(first_sentence),
+            ..line
+        },
+        _ => line,
     }
 }
 
@@ -189,6 +209,9 @@ pub struct WorkloadRow {
     pub href: String,
     pub state: String,
     pub because: String,
+    /// The same with its marks as code and its pull requests as links, for a
+    /// workload whose reason has such.
+    pub said: Vec<Piece>,
     /// What is on its way, when something is.
     pub more: Vec<String>,
 }
@@ -259,6 +282,16 @@ pub async fn page(
             more.push(format!("a pull request about it is open: #{change}"));
         }
         more.extend(facts.on_its_way(&view.workload, &view.state));
+        let because = brief(status, &view.because);
+        let said = match facts.kind(view) {
+            Some(WorkloadType::Model) => {
+                let ids: Vec<&str> = view.decisions.iter().map(|d| d.id.as_str()).collect();
+                pieces(&because, &ids)
+            }
+            Some(WorkloadType::Task | WorkloadType::Agent | WorkloadType::Service) | None => {
+                Vec::new()
+            }
+        };
         teams
             .entry(team.to_owned())
             .or_insert_with(|| Team {
@@ -271,7 +304,8 @@ pub async fn page(
                 name: name.to_owned(),
                 href: workload_href(&view.workload),
                 state: view.state.clone(),
-                because: brief(status, &view.because),
+                because,
+                said,
                 more,
             });
     }
@@ -294,7 +328,7 @@ pub async fn page(
             shell,
             read: true,
             nothing_waits: open.is_empty() && super::tenir::open(status).words().is_none(),
-            mine: mine.into_iter().map(matter_line).collect(),
+            mine: mine.into_iter().map(|m| line_of(record, m)).collect(),
             others: for_others(&others),
             teams,
             empty,

@@ -56,7 +56,7 @@ use k8s_openapi::api::batch::v1::Job;
 use tenir_cluster::gitops::GitOpsEngine;
 use tenir_githost::{GitHost, Revision};
 use tenir_packs::render::model::{checkpoints_claim, runs_on};
-use tenir_packs::render::model_door::{self, models_namespace};
+use tenir_packs::render::model_door::models_namespace;
 use tenir_packs::render::model_proof::load::{Unsendable, run_by, unprovable};
 use tenir_packs::render::model_proof::{self, Plan, TOGETHER, TRIES, called};
 use tenir_record::changelog::{ChangelogEntry, CheckRecord};
@@ -146,15 +146,7 @@ impl Does {
 /// Where the callers of `model` find it, in marks, with whose each address is
 /// where they have two.
 fn address(model: &PlacedModel) -> String {
-    let workload = model.workload();
-    let pods = model_door::address(&workload);
-    match model_door::workloads_address(&model.callers, &workload) {
-        Some(theirs) => format!(
-            "`{pods}` from a pod and at `{theirs}` {}",
-            model_door::WHOSE_WORKLOADS
-        ),
-        None => format!("`{pods}`"),
-    }
+    tenir_api::model::address(&model.workload(), &model.callers)
 }
 
 /// What a team reads while a pod of the door does not have the routes yet, as

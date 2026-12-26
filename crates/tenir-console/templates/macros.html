@@ -4,6 +4,15 @@
 {% macro state(word, because) -%}
 <span class="state{% if word == "kept" %} state-kept{% endif %}">{{ word }}</span>{% if because %} <span class="reason">{{ because }}</span>{% endif %}
 {%- endmacro %}
+{#- What Tenir says, word for word: a command or a name in the type of code,
+    and what leads to a page of the console as a link there. -#}
+{% macro words(list) -%}
+{% for piece in list %}{% if piece.href %}<a href="{{ piece.href }}">{% endif %}{% if piece.code %}<code>{{ piece.text }}</code>{% else %}{{ piece.text }}{% endif %}{% if piece.href %}</a>{% endif %}{% endfor %}
+{%- endmacro %}
+{#- A state as above, with its reason in such words. -#}
+{% macro said(word, list) -%}
+<span class="state{% if word == "kept" %} state-kept{% endif %}">{{ word }}</span>{% if list %} <span class="reason">{{ words(list) }}</span>{% endif %}
+{%- endmacro %}
 {#- A result's text, with the console's own marking around the words that matched. -#}
 {% macro pieces(list) -%}
 {% for piece in list %}{% if piece.marked %}<mark>{{ piece.text }}</mark>{% else %}{{ piece.text }}{% endif %}{% endfor %}

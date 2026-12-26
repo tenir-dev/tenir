@@ -6,8 +6,9 @@
 //! proofs and the versions that ran.
 
 use jiff::Timestamp;
+use tenir_api::leaving;
 use tenir_record::changelog::{ChangelogEntry, Outcome};
-use tenir_record::charter::Charter;
+use tenir_record::charter::{Charter, WorkloadType};
 use tenir_record::platform::{Placed, Platform};
 use tenir_record::snapshot::WorkloadDir;
 use tenir_record::values::WorkloadRef;
@@ -53,6 +54,14 @@ impl<'a> Facts<'a> {
     pub fn file(&self, workload: &str) -> Option<&'a WorkloadDir> {
         let w = WorkloadRef::parse(workload).ok()?;
         self.record.workloads.get(&w)
+    }
+
+    /// What the workload is: by its file, and before that is on main, by what
+    /// the keeper says of it.
+    pub fn kind(&self, view: &crate::keeper::Workload) -> Option<WorkloadType> {
+        let file = self.file(&view.workload);
+        file.map(|dir| dir.workload.workload_type)
+            .or_else(|| serde_json::from_value(view.kind.clone().into()).ok())
     }
 
     /// Where the workload is placed on this cluster.
@@ -162,6 +171,15 @@ impl<'a> Facts<'a> {
         }
         lines
     }
+}
+
+/// Whether `workload` is a model, or was one: by its file, by its entry on the
+/// platform, or by the note that is left of it.
+pub fn is_model(record: &Snapshot, workload: &WorkloadRef) -> bool {
+    let mut notes = record.platforms.values().flat_map(|p| &p.retired_models);
+    leaving::is_model(record, workload)
+        || leaving::placed(record, workload).is_some()
+        || notes.any(|note| note.workload() == *workload)
 }
 
 /// Whether a proof entry kept its promise, in a word.

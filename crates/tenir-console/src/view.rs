@@ -22,6 +22,11 @@ const TEMPLATES: &[(&str, &str)] = &[
     ("macros.html", include_str!("../templates/macros.html")),
     ("home.html", include_str!("../templates/home.html")),
     ("workload.html", include_str!("../templates/workload.html")),
+    ("model.html", include_str!("../templates/model.html")),
+    (
+        "accept-part.html",
+        include_str!("../templates/accept-part.html"),
+    ),
     ("log.html", include_str!("../templates/log.html")),
     ("platform.html", include_str!("../templates/platform.html")),
     (
@@ -69,6 +74,10 @@ impl Views {
         // A fresh value for each action's form, so that a second click
         // sends nothing again.
         env.add_function("nonce", crate::sessions::random);
+        // A text of Tenir's in pieces, for the macro `words`.
+        env.add_filter("marked", |text: String| {
+            Value::from(Serde(crate::pages::said::pieces(&text, &[])))
+        });
         for (name, source) in TEMPLATES {
             env.add_template(name, source)
                 .unwrap_or_else(|e| unreachable!("the template {name} is not valid: {e}"));

@@ -16,7 +16,8 @@ use tenir_chat::words;
 use tenir_record::Snapshot;
 use tenir_record::decision::{Crew, Decision};
 
-use super::facts::day;
+use super::facts::{day, is_model};
+use super::said::{first_sentence, sentences};
 use super::workload::Choice;
 use super::{Crews, Looked, Shell};
 use crate::keeper::{DecisionItem, Status};
@@ -55,6 +56,22 @@ fn chosen(decision: &Decision, option: &str) -> String {
         .iter()
         .find(|o| o.id.as_str() == option)
         .map_or_else(|| option.to_owned(), |o| o.summary.clone())
+}
+
+/// Whether a decision is about a model. Its question has all that its owner
+/// needs, over several sentences, so a list has the first alone.
+fn of_a_model(record: &Snapshot, decision: &Decision) -> bool {
+    let about = decision.about.as_ref();
+    about.is_some_and(|w| is_model(record, w))
+}
+
+/// `text` of a decision, as a list has room for it.
+fn listed(record: &Snapshot, decision: &Decision, text: &str) -> String {
+    if of_a_model(record, decision) {
+        first_sentence(text)
+    } else {
+        text.to_owned()
+    }
 }
 
 /// Whose approval a change waits for, as the gate says it without the
@@ -126,7 +143,7 @@ fn open_lines(status: &Status, record: &Snapshot, cluster: &str, crews: &Crews) 
             d.opened_at.to_string(),
             Line {
                 href: format!("/decisions/{id}"),
-                question: d.question.clone(),
+                question: listed(record, d, &d.question),
                 about: format!(
                     "{} · opened {}{}",
                     owner_words(&d.owner),
@@ -135,7 +152,7 @@ fn open_lines(status: &Status, record: &Snapshot, cluster: &str, crews: &Crews) 
                         .as_ref()
                         .map_or(String::new(), |w| format!(" · about {w}"))
                 ),
-                then: format!("Until it is answered: {}", d.fallback),
+                then: format!("Until it is answered: {}", listed(record, d, &d.fallback)),
                 mine: crews.is_in(&owner_name(&d.owner)),
             },
         ));
@@ -215,7 +232,7 @@ pub async fn list(
                 answer.at.to_string(),
                 Line {
                     href: format!("/decisions/{id}"),
-                    question: d.question.clone(),
+                    question: listed(record, d, &d.question),
                     about: format!(
                         "{} · answered {}",
                         owner_words(&d.owner),
@@ -240,13 +257,13 @@ pub async fn list(
                 gone.at.to_string(),
                 Line {
                     href: format!("/decisions/{id}"),
-                    question: d.question.clone(),
+                    question: listed(record, d, &d.question),
                     about: format!(
                         "{} · withdrawn {}",
                         owner_words(&d.owner),
                         day(gone.at.as_jiff())
                     ),
-                    then: format!("Tenir withdrew it: {}", gone.why),
+                    then: format!("Tenir withdrew it: {}", listed(record, d, &gone.why)),
                     mine: false,
                 },
             ))
@@ -286,6 +303,10 @@ struct One {
     /// or with the CLI, and its file is the link where it says so.
     answer_elsewhere: Vec<String>,
     question: String,
+    /// Whether it is about a model, and then the rest of its question, a
+    /// sentence each.
+    of_a_model: bool,
+    more: Vec<String>,
     about: String,
     /// Above the question: how it ended, when it did.
     ended: Option<String>,
@@ -335,6 +356,8 @@ pub async fn one(
         why_not: None,
         answer_elsewhere: Vec::new(),
         question: String::new(),
+        of_a_model: false,
+        more: Vec::new(),
         about: String::new(),
         ended: None,
         options: Vec::new(),
@@ -397,8 +420,12 @@ pub async fn one(
             .page(StatusCode::NOT_FOUND, "decision.html", &page);
     };
     page.found = true;
-    page.title = decision.question.clone();
-    page.question = decision.question.clone();
+    page.of_a_model = of_a_model(record, decision);
+    page.title = listed(record, decision, &decision.question);
+    page.question = page.title.clone();
+    if page.of_a_model {
+        page.more = sentences(&decision.question).into_iter().skip(1).collect();
+    }
     page.about = format!(
         "{} · opened {}{}",
         owner_words(&decision.owner),

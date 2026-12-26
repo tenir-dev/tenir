@@ -158,6 +158,7 @@ pub fn record_of(tree: &str) -> Snapshot {
 fn view(workload: &str, state: WorkloadState, because: &str) -> WorkloadView {
     WorkloadView {
         workload: workload.into(),
+        kind: None,
         state,
         because: because.into(),
         card: Vec::new(),
@@ -378,6 +379,11 @@ pub async fn serve_preparing(
 /// As [`serve`], over another record tree, with the keeper idle.
 pub async fn serve_record(runs: Arc<StandinRuns>, views: Views, tree: &str) -> String {
     serve_with(runs, views, idle(), record_of(tree), Vec::new()).await
+}
+
+/// The same over a record that a test made.
+pub async fn serve_snapshot(runs: Arc<StandinRuns>, views: Views, record: Snapshot) -> String {
+    serve_with(runs, views, idle(), record, Vec::new()).await
 }
 
 /// The filter reads its rules on its first use, and compiles each rule's

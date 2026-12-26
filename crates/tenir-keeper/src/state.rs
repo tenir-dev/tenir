@@ -597,6 +597,10 @@ pub enum WorkloadState {
 #[serde(rename_all = "camelCase")]
 pub struct WorkloadView {
     pub workload: String,
+    /// What it is, by its file, by the pull request that brings it, or by what
+    /// the platform still has of it. Nothing where none of them says.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<WorkloadType>,
     pub state: WorkloadState,
     /// Why, in its owner's terms.
     pub because: String,
@@ -659,6 +663,8 @@ pub struct OpenWorkload {
     pub card: Vec<CardLine>,
     /// Whether it declares an agent, whose draft has no trial run.
     pub agent: bool,
+    /// The type that its file says, where that can be read.
+    pub kind: Option<WorkloadType>,
 }
 
 fn text<T: Serialize>(value: &T) -> String {
@@ -829,6 +835,25 @@ fn why_failed(entry: &tenir_record::ChangelogEntry) -> String {
         .flat_map(|s| &s.checks)
         .find(|c| c.result != CheckResult::Passed)
         .map_or(String::new(), |c| format!(" ({})", c.evidence))
+}
+
+/// The type of a workload whose file is gone, by what the platform still has
+/// of it: its entry, or the note of a model that was retired.
+fn left_type(
+    platform: &tenir_record::Platform,
+    w: &tenir_record::values::WorkloadRef,
+) -> Option<WorkloadType> {
+    let model = platform.models.iter().any(|m| m.workload() == *w)
+        || platform.retired_models.iter().any(|m| m.workload() == *w);
+    let agent = platform.agents.iter().any(|a| a.workload == *w);
+    let task = platform.workloads.iter().any(|t| t.workload == *w);
+    [
+        (task, WorkloadType::Task),
+        (agent, WorkloadType::Agent),
+        (model, WorkloadType::Model),
+    ]
+    .into_iter()
+    .find_map(|(is, kind)| is.then_some(kind))
 }
 
 /// Every workload of `cluster`'s teams, with its state: from the record on
@@ -1110,6 +1135,7 @@ pub fn workload_views(
             w.clone(),
             WorkloadView {
                 workload: w.to_string(),
+                kind: Some(dir.workload.workload_type),
                 state,
                 because,
                 card: card(&dir.workload, &names, on),
@@ -1126,6 +1152,7 @@ pub fn workload_views(
             o.workload.clone(),
             WorkloadView {
                 workload: o.workload.to_string(),
+                kind: o.kind,
                 state: WorkloadState::Proposed,
                 because: if let Some(why) = &o.waits {
                     format!(
@@ -1201,6 +1228,7 @@ pub fn workload_views(
             w.clone(),
             WorkloadView {
                 workload: w.to_string(),
+                kind: platform.and_then(|p| left_type(p, &w)),
                 state: WorkloadState::Retired,
                 because,
                 card: Vec::new(),
@@ -1228,6 +1256,7 @@ pub fn workload_views(
                     w.clone(),
                     WorkloadView {
                         workload: w.to_string(),
+                        kind: Some(WorkloadType::Agent),
                         state: WorkloadState::Proposed,
                         because: format!("on trial for #{number}: {on_trial}"),
                         card: Vec::new(),

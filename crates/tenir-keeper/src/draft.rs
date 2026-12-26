@@ -879,7 +879,7 @@ pub fn models_called(record: &tenir_record::Snapshot, w: &Workload) -> Vec<Strin
                     file.traffic.names().map(Name::as_str).collect(),
                 ),
             };
-            let sends = crate::model::card::sends(served, &classes);
+            let sends = tenir_api::model::sends(served, &classes);
             Some(format!("{named} with {sends}, and any API key"))
         })
         .collect()

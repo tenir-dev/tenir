@@ -3150,15 +3150,18 @@ where
             });
             // The mark is of the pull request, whose file may be of another
             // type since.
+            let type_of = |workload: &tenir_record::values::WorkloadRef| {
+                file(&format!("workloads/{workload}"))
+                    .and_then(|file| tenir_githost::drafted::type_of(file))
+            };
             let is_agent = |workload: &tenir_record::values::WorkloadRef| {
-                let kind = file(&format!("workloads/{workload}"))
-                    .and_then(|file| tenir_githost::drafted::type_of(file));
-                kind.is_none_or(|kind| kind == WorkloadType::Agent)
+                type_of(workload).is_none_or(|kind| kind == WorkloadType::Agent)
             };
             let agent = charter
                 .is_some_and(|charter| declare::marked(&comments, charter, declare::AGENT))
                 && workloads.iter().all(is_agent);
             open.extend(workloads.into_iter().map(|workload| state::OpenWorkload {
+                kind: type_of(&workload),
                 workload,
                 change: status.change.number,
                 waits: self.unread.lock().ok().and_then(|unread| {

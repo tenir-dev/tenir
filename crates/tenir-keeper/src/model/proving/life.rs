@@ -349,6 +349,7 @@ fn the_life_of_a_model() {
         said: None,
         card: Vec::new(),
         agent: false,
+        kind: Some(tenir_record::charter::WorkloadType::Model),
     };
     for view in workload_views(&before, &lab, &[open], &[]) {
         assert_eq!(view.state, WorkloadState::Proposed);

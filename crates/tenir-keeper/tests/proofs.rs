@@ -139,6 +139,7 @@ async fn the_keeper_gives_the_latest_proof_beside_the_workload() {
         let mut report = shared.0.write().await;
         report.workloads = vec![WorkloadView {
             workload: "growth/echo".into(),
+            kind: None,
             state: WorkloadState::Kept,
             because: "its scenarios passed".into(),
             card: Vec::new(),
