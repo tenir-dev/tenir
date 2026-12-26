@@ -1,0 +1,38 @@
+---
+source: crates/tenir-packs/tests/placed_services.rs
+expression: "serde_saphyr::to_string(&services[\"spec\"]).unwrap()"
+---
+destination:
+  namespace: tenir-services-default
+  server: https://kubernetes.default.svc
+ignoreDifferences:
+- group: apps
+  jqPathExpressions:
+  - >-
+    select(.metadata.annotations["argocd.argoproj.io/ignore-differences"] != null)
+    | .spec.replicas
+  kind: Deployment
+project: tenir-services
+source:
+  directory:
+    include: services/**
+    recurse: true
+  path: platform/lab
+  repoURL: https://github.com/acme/record.git
+  targetRevision: main
+syncPolicy:
+  automated:
+    allowEmpty: true
+    prune: true
+    selfHeal: true
+  retry:
+    backoff:
+      duration: 10s
+      factor: 2
+      maxDuration: 3m
+    limit: -1
+    refresh: true
+  syncOptions:
+  - ApplyOutOfSyncOnly=true
+  - RespectIgnoreDifferences=true
+  - PrunePropagationPolicy=background

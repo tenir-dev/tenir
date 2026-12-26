@@ -14,6 +14,10 @@ use super::Marks;
 
 pub const SYNC_WAVE: &str = "argocd.argoproj.io/sync-wave";
 pub const SYNC_OPTIONS: &str = "argocd.argoproj.io/sync-options";
+/// What of an object Argo CD leaves as it finds it, as YAML with `jsonPointers`.
+/// From 3.6 on, Argo CD reads it in the record's form of the object, so it holds
+/// from the sync that brings it, and no longer than the record says it.
+pub const IGNORE_DIFFERENCES: &str = "argocd.argoproj.io/ignore-differences";
 pub const SKIP_DRY_RUN: &str = "SkipDryRunOnMissingResource=true";
 
 #[derive(Debug, Clone, Copy, Default)]
