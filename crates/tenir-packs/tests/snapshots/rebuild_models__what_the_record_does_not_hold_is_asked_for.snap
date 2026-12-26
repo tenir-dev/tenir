@@ -1,0 +1,87 @@
+---
+source: crates/tenir-packs/tests/rebuild_models.rs
+expression: "&notes[from..]"
+---
+## What the cluster needs
+
+- cert-manager v1.21.4 is there. The platform used the cluster's own, so this repository does not hold it.
+- KServe v0.21.0 is there. The platform used the cluster's own, so this repository does not hold it.
+- Nodes with the labels `cloud.google.com/gke-accelerator=nvidia-h100-80gb` have 4 GPUs (`nvidia.com/gpu`) to spare: for support/support-assistant.
+- Prometheus answers at `http://prometheus.monitoring.svc:9090`, as the charter says. The models serve without it, and nothing measures them.
+- The API server's `issuer` is `https://kubernetes.default.svc.cluster.local`: `kubectl get --raw /.well-known/openid-configuration` shows it. The door in front of the models refuses every caller whose token has another one. A new cluster of a cloud often has another. Then first run `sed -i.old 's|https://kubernetes.default.svc.cluster.local|<the new issuer>|g' platform/lab/serving/model-door/config.yaml platform/lab/serving/model-door/door.yaml`, and commit both files, or Argo CD puts the old issuer back.
+
+## Before the build
+
+The models' namespaces come first. Parts of the build act in them, and would wait for them.
+
+```sh
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/model-door/namespace.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/system/tenir-models-support/models.yaml
+```
+
+Then the Secrets, which this repository never holds. Put in your own values:
+
+- `hf-token` reads the models' files. No server starts without it.
+
+```sh
+kubectl -n tenir-models-support create secret generic hf-token --from-literal=HF_TOKEN=<its value>
+```
+
+Then the volume claims that your teams made themselves, with their files. Nothing here brings them back:
+
+- `acme` in `tenir-models-support`: support/support-assistant reads its files there, from `pvc://acme/qwen`.
+
+## Build
+
+### model-door v1.38.9 (model-door pack)
+
+```sh
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/model-door/namespace.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/model-door/certificate.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/model-door/config.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/model-door/door.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/model-door/network-policy.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/models/door/door-routes.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/models/door/network-policy.yaml
+kubectl -n tenir-models wait --for=condition=Complete --timeout=30m job/door-ca
+kubectl -n tenir-models wait --for=create --timeout=15m deployment/door && kubectl -n tenir-models rollout status deployment/door --timeout=15m
+```
+
+## Models
+
+Nobody is answered before a model's server has read its files.
+
+Each copy fetches its own files first, in its container `storage-initializer`, which can take hours.
+
+### support/support-assistant
+
+```sh
+kubectl apply --server-side --force-conflicts -f platform/lab/models/support/support-assistant/f5644728-router.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/models/support/support-assistant/f5644728-server.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/models/support/support-assistant/fa78ff25-router.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/models/support/support-assistant/fa78ff25-server.yaml
+kubectl -n tenir-models-support wait --for=create --timeout=15m deployment/support-assistant-f5644728-kserve && kubectl -n tenir-models-support wait --for=jsonpath='{.status.readyReplicas}' --timeout=2h deployment/support-assistant-f5644728-kserve
+kubectl -n tenir-models-support wait --for=create --timeout=15m deployment/support-assistant-f5644728-router && kubectl -n tenir-models-support wait --for=jsonpath='{.status.readyReplicas}' --timeout=15m deployment/support-assistant-f5644728-router
+kubectl -n tenir-models-support wait --for=create --timeout=15m deployment/support-assistant-fa78ff25-kserve && kubectl -n tenir-models-support wait --for=jsonpath='{.status.readyReplicas}' --timeout=14h deployment/support-assistant-fa78ff25-kserve
+kubectl -n tenir-models-support wait --for=create --timeout=15m deployment/support-assistant-fa78ff25-router && kubectl -n tenir-models-support wait --for=jsonpath='{.status.readyReplicas}' --timeout=15m deployment/support-assistant-fa78ff25-router
+```
+
+### Their callers
+
+The models answer the callers that they had, at the addresses that they had:
+
+- `https://door.tenir-models.svc/support/support-assistant/v1`: growth/triage, pod:support-apps/assistant, pod:helpdesk/portal
+
+The door's certificate has a new authority. Give each pod that calls it this one in place of the old one:
+
+```sh
+kubectl -n tenir-models get configmap door-ca -o jsonpath='{.data.ca\.crt}'
+```
+
+Tenir, once it runs here again, goes on with these models as they are, and proves none of them anew.
+
+Left out, since nobody is let in to it yet: support/triage. Tenir goes on with it once it runs here again.
+
+## Credentials the record does not hold
+
+None but the models' Secrets, which came before the build. Every other credential is made on the cluster by the build itself.

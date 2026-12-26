@@ -84,7 +84,11 @@ use crate::checks::waits::{self, Cause, Cure, Seen, Waiting, at, quote, within};
 const BEFORE_THE_RESTART: Duration = Duration::from_secs(2 * 60);
 
 /// How long the files may take to be seen in a volume that holds them.
-const SEEN_WITHIN: Duration = Duration::from_secs(5 * 60);
+pub(super) const SEEN_WITHIN: Duration = Duration::from_secs(5 * 60);
+
+/// How long a server waits for its files before they are fetched again: longer
+/// than a server that finds them takes, and a fetch that finds them ends at once.
+const LACKS_AFTER: Duration = Duration::from_secs(60);
 
 /// What a server has from when its container starts.
 pub(super) const START: Duration = Duration::from_secs(STARTUP_SECONDS as u64);
@@ -129,6 +133,18 @@ fn leaves(pod: &Pod) -> bool {
 fn has_ended(pod: &Pod) -> bool {
     let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
     matches!(phase, Some("Failed" | "Succeeded"))
+}
+
+/// Whether a server of the version called `name` waits for files that its volume
+/// does not hold: the volume is new, as on a cluster that was built again, or
+/// somebody emptied it.
+pub(super) fn lacks_its_files(pods: &[Pod], name: &str, now: jiff::Timestamp) -> bool {
+    let mine = pods
+        .iter()
+        .filter(|p| label(p, POD_NAME_LABEL) == Some(name));
+    mine.filter(|p| !leaves(p) && !has_ended(p))
+        .filter_map(|p| container(p, WAITER).and_then(runs_since))
+        .any(|since| !within(Some(since), LACKS_AFTER, now))
 }
 
 /// Whether the scheduler finds no node for `pod`.
@@ -558,12 +574,17 @@ impl Of<'_> {
         format!("{} `{}`", gpu.count, gpu.kind)
     }
 
-    /// What the server is at while nothing holds it.
+    /// What the server is at while nothing holds it. One on trial starts once
+    /// Tenir saw its files come. Of one that serves, nobody knows it before its
+    /// pod found them: the volume may be a new one by now.
     pub fn starts(&self, files_are_there: bool) -> &'static str {
+        let fetched = self.charter.fetches(&self.version.source);
         if self.version.source.is_a_volume() {
             "its server is starting"
-        } else if files_are_there || self.charter.fetches(&self.version.source) {
+        } else if files_are_there || (fetched && self.version.phase.on_trial()) {
             "its files are there, and its server is starting"
+        } else if fetched {
+            "its server is starting"
         } else {
             "its server is starting, and fetches its files first"
         }
@@ -657,7 +678,8 @@ impl Of<'_> {
             let state = c.state.as_ref().and_then(|s| s.terminated.as_ref());
             state.is_some_and(|t| t.exit_code == 0)
         };
-        let starts = self.starts(fetcher.is_some_and(ended_well));
+        let waiter = waits.and_then(|pod| container(pod, WAITER));
+        let starts = self.starts(fetcher.or(waiter).is_some_and(ended_well));
         let held = match waits {
             Some(pod) => self.of_a_pod(pod).or_else(|| self.of_kserve()),
             None => self.of_no_pod(&mine),

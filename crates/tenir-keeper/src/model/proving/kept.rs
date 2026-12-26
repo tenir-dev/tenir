@@ -867,7 +867,7 @@ where
         };
         let questions = promise::questions(record, cluster, model, version);
         let last = promise::last(&questions);
-        if let Some(says) = self.is_away(from, model, version).await {
+        if let Some(says) = self.is_away(from, model, version, seen).await {
             self.hold_the_question(model, version, last, seen);
             let file = of_its_file;
             let says = file.map_or_else(|| says.clone(), |file| format!("{says}. {file}"));
@@ -990,6 +990,7 @@ where
         from: &From<'_>,
         model: &PlacedModel,
         version: &ModelVersion,
+        seen: &Seen,
     ) -> Option<String> {
         let name = version_name(model, version);
         let server = from.on.server(&model.team, &name, version.replicas).await;
@@ -1019,7 +1020,10 @@ where
                 ". Tenir does not repair a model that serves yet. If that lasts, ops look at `{name}` in the namespace `{namespace}`"
             )
         };
+        let again = seen.again.get(&(model.workload(), version.id.clone()));
         let says = match of.read() {
+            // A repair of the volume, and not of the model.
+            _ if again.is_some() => again.map(|again| again.says.clone()).unwrap_or_default(),
             At::Gone => format!(
                 "its server is not on the cluster. Ops look at whether Argo CD has applied `{}`, which brings it",
                 self.models.name

@@ -50,7 +50,7 @@ use tenir_record::{ChangelogEntry, Decision, Id, Name, RecordPath, Snapshot};
 use super::beside::{self, SWITCH, TRY, serves_beside, views};
 use super::card::{Cannot, Longest, to_be_named};
 use super::declared::{WAIT, is_accepted, others, some_download};
-use super::fetching::{Files, Placing};
+use super::fetching::{Again, Files, Placing};
 use super::held::{BACK, is_of_a_switch};
 use super::on_cluster::{OnCluster, Server};
 use super::proving;
@@ -581,6 +581,8 @@ pub(super) struct Seen {
     pub ready: BTreeSet<WorkloadRef>,
     /// What the callers of those that serve get.
     pub gets: BTreeMap<WorkloadRef, Gets>,
+    /// The versions that run, and whose files are fetched again.
+    pub again: BTreeMap<(WorkloadRef, String), Again>,
 }
 
 /// What the status says of each model.
@@ -850,7 +852,7 @@ where
         };
 
         let mut fetches = BTreeMap::new();
-        let files: Files = self
+        let mut files: Files = self
             .fetch_files(
                 on,
                 &reads,
@@ -862,6 +864,7 @@ where
                 &mut fetches,
             )
             .await;
+        seen.again = std::mem::take(&mut files.again);
         // What the next version of each model that serves is made and proven by.
         let mut asked: BTreeMap<WorkloadRef, WorkloadDir> = BTreeMap::new();
         for model in &platform.models {
@@ -1686,20 +1689,30 @@ where
                 if at != At::Gone {
                     self.placing.has_come(&workload);
                 }
-                let says = match at {
+                let again = seen.again.get(&(workload.clone(), version.id.clone()));
+                let again = again.cloned();
+                let says = match (at, again) {
+                    // Its files come back, which is nobody's to decide.
+                    (At::Goes(_) | At::Failing(_), Some(again)) => again.says,
+                    (At::Fails(_), Some(again)) if again.goes => {
+                        self.holds_the_stop(record, model, version, seen);
+                        again.says
+                    }
                     // It comes with a sync of Argo CD's.
-                    At::Gone if self.placing.misses(&workload) >= self.apply_within => format!(
-                        "{}. It is not on the cluster yet. Ops look at whether Argo CD has applied `{}`, which brings it",
-                        of.starts(false),
-                        self.models.name
-                    ),
-                    At::Gone => of.starts(false).to_owned(),
-                    At::Goes(says) => says,
-                    At::Failing(says) => {
+                    (At::Gone, _) if self.placing.misses(&workload) >= self.apply_within => {
+                        format!(
+                            "{}. It is not on the cluster yet. Ops look at whether Argo CD has applied `{}`, which brings it",
+                            of.starts(false),
+                            self.models.name
+                        )
+                    }
+                    (At::Gone, _) => of.starts(false).to_owned(),
+                    (At::Goes(says), _) => says,
+                    (At::Failing(says), _) => {
                         self.holds_the_stop(record, model, version, seen);
                         says
                     }
-                    At::Fails(fails) => {
+                    (At::Fails(fails), _) => {
                         let why = fails.why.clone();
                         match self.stops(record, charter, platform, model, version, file, fails) {
                             Ok(lead) => {

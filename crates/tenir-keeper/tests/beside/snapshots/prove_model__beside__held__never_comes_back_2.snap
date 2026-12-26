@@ -2,9 +2,9 @@
 source: crates/tenir-keeper/tests/beside/held.rs
 expression: "format!(\"{}\\n\\n{entry}\", way.told(&newer))"
 ---
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> gives nobody an answer now: its files are there, and its server is starting. Tenir sends every call back to version <older> if that lasts 5 minutes more
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> gives nobody an answer now: its server is starting. Tenir sends every call back to version <older> if that lasts 5 minutes more
 
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> has answered nobody for 0 minutes in all: its files are there, and its server is starting. Tenir sends every call back to the version before in #5
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> has answered nobody for 0 minutes in all: its server is starting. Tenir sends every call back to the version before in #5
 
 serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its version <older> answers every new call again, and version <newer> ends those that it had begun. Tenir takes the newer one away in #6
 
@@ -13,9 +13,9 @@ Send the callers of growth/answers on lab back to its version <older>
 Take version <newer> of growth/answers off lab
 
 Move the callers of growth/answers from version <older> to version <newer>
-Its new version <newer> has answered nobody for 0 minutes in all: its files are there, and its server is starting
+Its new version <newer> has answered nobody for 0 minutes in all: its server is starting
 Undone
 - Passed proof: growth/answers@<newer> keeps what growth/answers promises to the class chat, alone at its lowest load, as the entry prove-growth-answers-<newer>-1 has it
 - Undone calls-50: 50 of 100 calls go to version <newer>, which has 1 copy
-  - Failed answers: Version <newer> has answered nobody for 0 minutes in all: its files are there, and its server is starting
+  - Failed answers: Version <newer> has answered nobody for 0 minutes in all: its server is starting
 - Passed back: Every call goes back to version <older>, and version <newer> goes once it has ended the answers that it began

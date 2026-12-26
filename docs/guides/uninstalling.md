@@ -97,14 +97,7 @@ What each step deletes:
   The door and the drivers need Agent Substrate and the worker pool, not the keeper. An agent whose entry is still marked `trying: true` stays as it is: its driver refuses every caller but the team's trial account. Argo CD no longer applies the record, so a change to an agent that is merged after the keeper is gone does not reach them.
 
   Nothing watches them any more: every check the keeper made where agents serve stops with it, such as whether the door holds its routes and can fetch each issuer's keys, and whether Agent Substrate's access policies and egress gateway are as the record wants. One of them needs your hand: the egress gateway, the Deployment `atenet-egress` in `ate-system`, trusts the authority of the door's certificate as it was when its pods started, so after that authority is rotated an agent's call to the door fails until the gateway restarts. The keeper's check named the pod to restart; without it, restart the gateway yourself after a rotation, with `kubectl -n ate-system rollout restart deployment atenet-egress`.
-- **The models' parts, where the platform has KServe.** No release of Tenir sets a model up yet. On a platform that has them, these stay: KServe in `kserve`, each team's models in `tenir-models-<team>` with the keeper's right to read the logs there, the Role `tenir-keeper-logs`, the door in front of them in `tenir-models`, and the Prometheus in `tenir-prometheus`, and the cert-manager in `cert-manager` and the KEDA in `keda` that Tenir installed for them.
-- **The right to fetch models' files, and its guard, once a release fetches them.** Where the charter names `checkpoints.storageClass`, the keeper may start Jobs in each `tenir-models-<team>` whose files are fetched, by the Role `tenir-keeper-fetch` and its RoleBinding. A cluster-wide ValidatingAdmissionPolicy with its binding, `tenir-keeper-fetch-<team>`, holds that right to the Jobs that fetch. Remove the right first, in each team's namespace, and the policy after it, so that the right is never there without its guard. The models keep serving.
-
-  ```bash
-  kubectl -n tenir-models-<team> delete rolebinding,role tenir-keeper-fetch
-  kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy tenir-keeper-fetch-<team>
-  ```
-
+- **The models' parts, where the platform has KServe.** No release of Tenir sets a model up yet. On a platform that has them, the models that serve go on serving: see [the models that stay](#the-models-that-stay).
 - **The services' parts, where a team has a service placed.** No release of Tenir runs a service yet. On a platform that has them, these stay in each `tenir-services-<team>`: every service's copies and what scales them, its addresses, its network policies, and the CronJob `<name>-check`, which goes on checking it. The services keep answering their callers, and nobody reads what the checks find. The keeper's right to start a proof there stays too, the Role `tenir-keeper-services` and its RoleBinding, with the cluster-wide ValidatingAdmissionPolicy and binding `tenir-keeper-services-<team>` that hold it to those proofs. Remove the right first, and the policy after it:
 
   ```bash
@@ -122,6 +115,55 @@ What each step deletes:
 - **Argo CD.** When Tenir installed it, because the cluster had none, it stays in `argocd` and no longer applies the record. When Argo CD was there before Tenir, it stays as it was.
 - **Grants the platform gave the keeper's account**: the Role and RoleBinding `tenir-keeper-egress-log` in Agent Substrate's namespace, and the trial access `tenir-trial` in the worker pool's namespace. They name an account that no longer exists.
 - **The record repository.** `platform/<cluster>/REBUILD.md` lists the commands that rebuild the platform on an empty cluster with `kubectl` alone, without Tenir.
+
+### The models that stay
+
+A model that serves needs nothing of the keeper. Its servers and its router stay in `tenir-models-<team>`, with the volume of its files. The door that its callers go through stays in `tenir-models`, with its routes, its certificate and the list of who may call. A pod that is deleted, or whose node is lost, comes back by itself. These run what the models run on, and stay too: KServe in `kserve`, and the cert-manager in `cert-manager`, the Prometheus in `tenir-prometheus` and the KEDA in `keda` that Tenir installed.
+
+**Look at `tenir status` before you take Tenir off.** Only the keeper ends what it has begun with a model:
+
+| What the status says of a model | What happens without Tenir |
+| --- | --- |
+| Its files are being fetched | The fetch ends, and no server starts |
+| It is being proven | It holds its GPUs, and nobody is ever let in |
+| Its callers move to a new version | The calls stay split as they are. Both versions hold their GPUs |
+
+Wait until it serves, or retire it with `tenir retire <team>/<model>` and wait until it is gone.
+
+**What is yours from then on:**
+
+- **The GPUs.** A model holds its GPUs until somebody takes it away. To see which:
+
+  ```bash
+  kubectl get llminferenceservices.serving.kserve.io --all-namespaces
+  ```
+
+  To give one another number of copies, where no `ScaledObject` of the same name is beside it:
+
+  ```bash
+  kubectl -n tenir-models-<team> patch llminferenceservices.serving.kserve.io <model>-<version> --type merge -p '{"spec":{"replicas":1}}'
+  ```
+
+  Where one is, KEDA sets the number, between the `minReplicaCount` and the `maxReplicaCount` in it.
+- **The door's certificate.** It is good for 90 days, and cert-manager makes a new one 30 days before its end. So cert-manager has to stay. This shows until when the last one is good:
+
+  ```bash
+  kubectl -n tenir-models get certificates.cert-manager.io door-serving -o jsonpath='{.status.notAfter}'
+  ```
+
+- **The volume.** Each server reads its files from `<model>-checkpoints` when it starts. Nobody fetches them again: if the volume is lost, `platform/<cluster>/REBUILD.md` in the record has the command that does.
+- **The images.** A pod on a new node pulls them again. Keep Tenir's own image, which the door runs, the images in your mirror if the charter names one, and the pull Secrets in `tenir-models` and each `tenir-models-<team>`.
+
+Who may call a model, and what it runs, no longer changes. Put Tenir back for that.
+
+**Rights that nobody holds any more.** The keeper could read logs and start the Jobs that fetch and prove, in each team's namespace of models. The account is gone, and the rights are still written down. Remove them first, and the policies that guard them after, so that a right is never there without its guard:
+
+```bash
+kubectl -n tenir-models-<team> delete rolebinding,role tenir-keeper-fetch tenir-keeper-proof tenir-keeper-logs --ignore-not-found
+kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy tenir-keeper-fetch-<team> tenir-keeper-proof-<team> --ignore-not-found
+```
+
+The models keep serving.
 
 ## Taking the agents off
 
@@ -157,6 +199,68 @@ Delete the namespace itself only when the team has no scheduled run and you no l
 
 Tenir prints no command for what Agent Substrate holds. The team's atespace and the actors of the agents' sessions stay until you remove them there or remove Agent Substrate. Agent Substrate's router still admits the door's identity, `spiffe://cluster.local/ns/tenir-door/sa/door`, and each team's atespace still makes the account `session-driver` of the team's runs namespace its editor. Until you change that in Agent Substrate or remove it, let nobody make a namespace `tenir-door`, or an account `session-driver` in a runs namespace.
 
+## Taking a model off
+
+To take one model away without Tenir, and keep the others. Do it after Tenir is off: while Argo CD applies the record, it puts the model back. With Tenir there, use `tenir retire` instead.
+
+The model's callers get an error from then on. The door does not tell them that the model was retired, since only Tenir writes that.
+
+1. What scales it, if there is anything, while KEDA still runs:
+
+   ```bash
+   kubectl -n tenir-models-<team> delete scaledobjects.keda.sh -l tenir.dev/model=<model> --timeout=60s
+   ```
+
+   "The server doesn't have a resource type" means that the cluster has no KEDA, and nothing to delete.
+
+2. Its servers, while KServe still runs. This gives the GPUs back:
+
+   ```bash
+   kubectl -n tenir-models-<team> delete llminferenceservices.serving.kserve.io -l tenir.dev/model=<model> --timeout=60s
+   ```
+
+   A server ends the answers that it has begun first, for up to ten minutes. This shows what still runs:
+
+   ```bash
+   kubectl -n tenir-models-<team> get pods
+   ```
+
+3. Its router, and what is around both:
+
+   ```bash
+   kubectl -n tenir-models-<team> delete job,deployment,service,serviceaccount,rolebinding,role,networkpolicy,poddisruptionbudget,inferenceobjectives.llm-d.ai,inferencepools.inference.networking.k8s.io -l tenir.dev/model=<model>
+   ```
+
+4. The volume with its files. **This deletes them**, unless its class keeps the disk. It waits until the last pod that uses it is gone:
+
+   ```bash
+   kubectl -n tenir-models-<team> delete persistentvolumeclaim <model>-checkpoints --ignore-not-found
+   ```
+
+If the first or the second command times out, [let go of it yourself](#when-a-model-does-not-go).
+
+### When a model does not go
+
+Two kinds are held by a finalizer until their controller lets go of them: a `ScaledObject` by KEDA, and an `LLMInferenceService` by KServe. If the controller is gone, or has lost its rights in the namespace, they stay for ever, and so does their namespace.
+
+A `ScaledObject`:
+
+```bash
+kubectl -n tenir-models-<team> patch scaledobjects.keda.sh <name> --type merge -p '{"metadata":{"finalizers":null}}'
+```
+
+An `LLMInferenceService`:
+
+```bash
+kubectl -n tenir-models-<team> patch llminferenceservices.serving.kserve.io <name> --type merge -p '{"metadata":{"finalizers":null}}'
+```
+
+The API server asks KServe's webhook about that change, and refuses it when KServe is gone. Then delete the webhook's configuration first, only if KServe is not to come back:
+
+```bash
+kubectl delete mutatingwebhookconfiguration,validatingwebhookconfiguration llminferenceservice.serving.kserve.io --ignore-not-found
+```
+
 ## Remove what stays
 
 This empties the cluster of everything Tenir brought. **It deletes data for good**: read the next section before the first command. Do it only once [Tenir is off](#take-tenir-off): while Argo CD applies the record, it puts back what you delete.
@@ -188,17 +292,14 @@ kubectl get pv -o custom-columns=CLAIM:.spec.claimRef.namespace,NAME:.spec.claim
 
 Check which cluster `kubectl` points at, with `kubectl config current-context`: these commands name none. Then run them in this order. Each waits until what it deletes is gone. "Not found", and "the server doesn't have a resource type", mean that a thing was not there, as after a build that stopped part way.
 
-1. What scales each team's models, where the cluster has KEDA, whoever installed it. KEDA must still run here, and the teams' namespaces must still be there: only KEDA lets go of a `ScaledObject`, by a right that it has in each of them.
+1. What scales each team's models, where the cluster has KEDA, whoever installed it, and then the models. KEDA and KServe must still run here, and the teams' namespaces must still be there: only KEDA lets go of a `ScaledObject`, and only KServe of a model, each by a right that it has in each of them.
 
    ```bash
    for team in $(kubectl get namespace -l app.kubernetes.io/managed-by=tenir,tenir.dev/team -o name | grep '/tenir-models-'); do kubectl -n "${team#*/}" delete scaledobjects.keda.sh --all --timeout=60s; done
+   for team in $(kubectl get namespace -l app.kubernetes.io/managed-by=tenir,tenir.dev/team -o name | grep '/tenir-models-'); do kubectl -n "${team#*/}" delete llminferenceservices.serving.kserve.io --all --timeout=60s; done
    ```
 
-   If one times out, KEDA does not run or has lost that right. Let go of it yourself, or its namespace never ends:
-
-   ```bash
-   kubectl -n tenir-models-<team> patch scaledobjects.keda.sh <name> --type merge -p '{"metadata":{"finalizers":null}}'
-   ```
+   If one times out, its controller does not run or has lost that right. [Let go of it yourself](#when-a-model-does-not-go) before the next step, or its namespace never ends.
 
 2. The agents' door, and each team's namespaces, with its schedules, runs, models, services and credentials:
 
@@ -342,6 +443,8 @@ On GitHub, delete the two apps, Tenir's and `tenir-verify`, in your account's or
 The record says what the platform was. `platform/<cluster>/REBUILD.md` in it says what an empty cluster needs, then lists the `kubectl` commands that build the same components on it, at the same versions, without Tenir. Argo CD is one of them: once you make the Secret that lets it read the record, as `REBUILD.md` shows, it brings back the teams' namespaces and their scheduled tasks.
 
 It does not bring back what was never in Git: the databases, the sessions, the runs' history and the Secrets. Make the Secrets again yourself: the snapshot store's in `ate-system` before Agent Substrate, and each team's credentials in its `tenir-runs-<team>` and `tenir-services-<team>`.
+
+Models come back with their addresses, their callers and their promises. `REBUILD.md` says what they need, such as nodes with their GPUs, and has one command for each model that fetches its files again into its new volume. That can take hours, and nobody is answered before. A cluster that Tenir runs on again does it without you: the keeper sees that a server waits for its files and fetches them, and `tenir status` says how far that is. Nothing is proven again, and nobody is asked.
 
 ## What stops
 

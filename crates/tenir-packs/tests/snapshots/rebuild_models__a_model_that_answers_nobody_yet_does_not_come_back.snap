@@ -1,0 +1,9 @@
+---
+source: crates/tenir-packs/tests/rebuild_models.rs
+expression: "&notes[from..to]"
+---
+## Models
+
+No model answered its callers yet, so none comes back here.
+
+Left out, since nobody is let in to it yet: support/triage. Tenir goes on with it once it runs here again.

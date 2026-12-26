@@ -2,18 +2,18 @@
 source: crates/tenir-keeper/tests/beside/held.rs
 expression: "format!(\"{}\\n\\n{entry}\", way.told(&newer))"
 ---
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> passed its proof, and answers 33 of 100 calls by now. What the callers get is told of version <older>, until the new one answers all. Tenir sends it more of the calls once all copies of version <newer> are ready: its files are there, and its server is starting. It waits: its last copy is still stopping, and the next one starts after it. Nobody has to do anything
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> passed its proof, and answers 33 of 100 calls by now. What the callers get is told of version <older>, until the new one answers all. Tenir sends it more of the calls once all copies of version <newer> are ready: its server is starting. It waits: its last copy is still stopping, and the next one starts after it. Nobody has to do anything
 
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> has lacked one of its copies for 0 minutes: its files are there, and its server is starting. It waits: its last copy is still stopping, and the next one starts after it. Tenir sends every call back to the version before in #6
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> has lacked one of its copies for 0 minutes: its server is starting. It waits: its last copy is still stopping, and the next one starts after it. Tenir sends every call back to the version before in #6
 
 # Pull requests
 Send the callers of growth/answers on lab back to its version <older>
 
 Move the callers of growth/answers from version <older> to version <newer>
-Its new version <newer> has lacked one of its copies for 0 minutes: its files are there, and its server is starting. It waits: its last copy is still stopping, and the next one starts after it
+Its new version <newer> has lacked one of its copies for 0 minutes: its server is starting. It waits: its last copy is still stopping, and the next one starts after it
 Undone
 - Passed proof: growth/answers@<newer> keeps what growth/answers promises to the class chat, alone at its lowest load, as the entry prove-growth-answers-<newer>-1 has it
 - Passed calls-33: 33 of 100 calls go to version <newer>, which has 1 copy
 - Undone copies-2: Version <newer> gets another copy, and has 2 copies
-  - Failed answers: Version <newer> has lacked one of its copies for 0 minutes: its files are there, and its server is starting. It waits: its last copy is still stopping, and the next one starts after it
+  - Failed answers: Version <newer> has lacked one of its copies for 0 minutes: its server is starting. It waits: its last copy is still stopping, and the next one starts after it
 - Passed back: Every call goes back to version <older>, and version <newer> goes once it has ended the answers that it began

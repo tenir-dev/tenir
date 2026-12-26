@@ -5,7 +5,10 @@
 //! with `kubectl` alone, without Tenir. What the cluster needs, then each
 //! component in the order of its needs, each install step's files followed
 //! by the waits for the checks that prove the step, then the credentials
-//! that the record does not hold.
+//! that the record does not hold. The models have a part of their own
+//! ([`models`]).
+
+mod models;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -26,6 +29,11 @@ use crate::sizing::{MIB_MILLIS, cores, mebibytes};
 const TENIR: &str = "tenir";
 /// The worker pool's pack, whose workers' requests its parameters size.
 const WORKER_POOL: &str = "worker-pool";
+
+/// The command that applies the record's file at `path`.
+fn apply(path: &str) -> String {
+    format!("kubectl apply --server-side --force-conflicts -f {path}\n")
+}
 
 /// `before` gives the notes the record has already, for a component that waits
 /// for its turn: what they say of it stays.
@@ -91,9 +99,24 @@ pub(super) fn rebuild<'b>(
             }
         }
     }
+    let models = charter.filter(|_| !platform.models.is_empty());
+    let models = models.map(|charter| models::Models {
+        cluster,
+        platform,
+        charter,
+        packs,
+        files,
+    });
+    if let Some(models) = &models {
+        needed.push_str(&models.needs());
+    }
     if !needed.is_empty() {
         out.push_str("\n## What the cluster needs\n\n");
         out.push_str(&needed);
+    }
+
+    if let Some(models) = &models {
+        out.push_str(&models.first());
     }
 
     out.push_str("\n## Build\n");
@@ -129,6 +152,11 @@ pub(super) fn rebuild<'b>(
                         out,
                         "kubectl apply --server-side --force-conflicts -f {path}"
                     );
+                }
+            }
+            for path in models::waited_for(pack.name.as_str(), cluster, files) {
+                if applied.insert(path.clone()) {
+                    out.push_str(&apply(&path));
                 }
             }
             for id in &step.checks {
@@ -222,6 +250,10 @@ pub(super) fn rebuild<'b>(
         }
     }
 
+    if let Some(models) = &models {
+        out.push_str(&models.build()?);
+    }
+
     let services = services(cluster, platform, charter, files);
     out.push_str(&services);
 
@@ -262,6 +294,8 @@ pub(super) fn rebuild<'b>(
                 "Argo CD reads this repository through the Secret `{namespace}/tenir-record-repository`. Create it with the GitHub App that may read the repository:\n\n```sh\nkubectl -n {namespace} create secret generic tenir-record-repository \\\n  --from-literal=type=git \\\n  --from-literal=url=<this repository's HTTPS URL> \\\n  --from-literal=githubAppID=<the app's ID> \\\n  --from-literal=githubAppInstallationID=<the installation's ID> \\\n  --from-file=githubAppPrivateKey=<the app's private key file>\nkubectl -n {namespace} label secret tenir-record-repository argocd.argoproj.io/secret-type=repository\n```\n\nUntil it exists, Argo CD reports that it cannot read the repository; none of the commands above depend on it. Every other credential is made on the cluster by the build itself.\n"
             );
         }
+        None if credentials.is_empty() && services.is_empty() && models.as_ref().is_some_and(models::Models::asks) => out
+            .push_str("None but the models' Secrets, which came before the build. Every other credential is made on the cluster by the build itself.\n"),
         None if !services.is_empty() => {
             out.push_str("The Secrets of the services are above, with the services.\n");
         }
