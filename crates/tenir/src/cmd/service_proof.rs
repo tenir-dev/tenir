@@ -12,6 +12,8 @@
 //! by its status, its body and its time, which is measured from the start of
 //! the request to the answer's last byte. It waits a little longer than the
 //! service may take, so that it can tell an answer that is late from none.
+//! Meanwhile it measures for how long it did not run itself ([`Pulse`]), so
+//! that a busy node of its own is never read as a slow service.
 //!
 //! It looks for the service's address once, before its first request: the
 //! address stays the same while the service is placed, and a name that is not
@@ -19,20 +21,24 @@
 //!
 //! Its last line, which is also its termination message, says what it saw. It
 //! exits with 0 when every scenario passed as often as the plan asks, with 1
-//! when one did not, and with 2 when it could not try.
+//! when one did not, and with 2 when it could not try. That holds when it is
+//! told to stop, too: what is certain by then is said, and the rest told
+//! nothing.
 
 use std::error::Error as _;
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::Context as _;
 use reqwest::Url;
 use reqwest::header::CONTENT_TYPE;
 use tenir_keeper::request_proof::{BODY_BYTES_MAX, Verdict, share_lost};
-use tenir_keeper::service_proof::{Came, Ended, ScenarioSeen, Seen, judge, line_within, verdict};
+use tenir_keeper::service_proof::{
+    Came, Ended, ScenarioSeen, Seen, Waited, judge, line_within, verdict,
+};
 use tenir_packs::render::service_plan::{ADDRESS_WITHIN_SECONDS, Plan, PlanScenario};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
@@ -50,8 +56,9 @@ const LONGER: Duration = Duration::from_millis(500);
 /// a pod that just started may need a moment.
 const LOOK_AGAIN_AFTER: Duration = Duration::from_millis(500);
 
-/// How the service's log names who asks.
-const USER_AGENT: &str = "tenir-service-proof";
+/// How often the check looks whether it still runs, and how much later than
+/// that it may come without having been held up.
+const BEAT: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct ServiceProof {
@@ -72,19 +79,21 @@ pub struct ServiceProof {
 }
 
 pub fn run(args: &ServiceProof) -> anyhow::Result<ExitCode> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let mut seen = Seen {
+        rounds: args.rounds,
+        ..Seen::default()
+    };
+    match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .context("starting the async runtime")?;
-    let seen = runtime.block_on(async {
-        let stop = super::stopped();
-        tokio::select! {
-            seen = proof(args) => seen,
-            () = stop => could_not(args, "it was stopped before it was done".to_owned()),
+    {
+        Ok(runtime) => {
+            runtime.block_on(until_stopped(args, &mut seen));
+            // Dropping the runtime would wait for a lookup that still hangs.
+            runtime.shutdown_background();
         }
-    });
-    // Dropping the runtime would wait for a lookup that still hangs.
-    runtime.shutdown_background();
+        Err(e) => seen.error = Some(format!("the check could not start: {e}")),
+    }
     let line = line_within(&seen);
     // The file is there where Kubernetes runs this, and nowhere else.
     let message = std::fs::OpenOptions::new()
@@ -100,62 +109,137 @@ pub fn run(args: &ServiceProof) -> anyhow::Result<ExitCode> {
     }))
 }
 
-/// What a check says that could not try.
-fn could_not(args: &ServiceProof, why: String) -> Seen {
-    Seen {
-        rounds: args.rounds,
-        error: Some(why),
-        ..Seen::default()
+/// Runs the check into `seen`, until it is done or told to stop. What it saw
+/// before it was stopped stays, and the rounds that are missing told nothing.
+async fn until_stopped(args: &ServiceProof, seen: &mut Seen) {
+    let stop = super::stopped();
+    let stopped = tokio::select! {
+        ended = proof(args, seen) => {
+            if let Err(why) = ended {
+                seen.error = Some(why);
+            }
+            false
+        }
+        () = stop => true,
+    };
+    if !stopped {
+        return;
+    }
+    if seen.scenarios.is_empty() {
+        seen.error = Some("it was stopped before its first request".to_owned());
+    }
+    for scenario in &mut seen.scenarios {
+        while !share_lost(scenario, seen.rounds, seen.must_pass)
+            && (scenario.rounds.len() as u32) < seen.rounds
+        {
+            scenario.add(
+                None,
+                Ended::TellsNothing("the check was stopped before its answer".to_owned()),
+            );
+        }
     }
 }
 
-async fn proof(args: &ServiceProof) -> Seen {
+/// Runs the rounds into `seen`, or says why it could not try.
+async fn proof(args: &ServiceProof, seen: &mut Seen) -> Result<(), String> {
     let started = Instant::now();
-    let ready = async {
-        let plan = read_plan(&args.plan)?;
-        let service = Service::at(&args.url, started).await?;
-        Ok::<_, String>((plan, service))
-    };
-    let (plan, service) = match ready.await {
-        Ok(ready) => ready,
-        Err(why) => return could_not(args, why),
-    };
-    let must_pass = plan.must_pass_of(args.rounds);
+    let plan = read_plan(&args.plan)?;
+    let service = Service::at(&args.url, started).await?;
     let end = started + Duration::from_secs(plan.longest_seconds(args.rounds, args.cadence));
     let scenarios: Vec<&PlanScenario> = plan.round(args.cadence).collect();
-    let mut seen: Vec<ScenarioSeen> = scenarios
+    seen.must_pass = plan.must_pass_of(args.rounds);
+    seen.scenarios = scenarios
         .iter()
         .map(|scenario| ScenarioSeen {
             name: scenario.name.to_string(),
             ..ScenarioSeen::default()
         })
         .collect();
+    let pulse = Pulse::start();
     for _ in 0..args.rounds {
-        for (scenario, seen) in scenarios.iter().zip(&mut seen) {
+        for (scenario, one) in scenarios.iter().zip(&mut seen.scenarios) {
             // A scenario that can no longer pass is not sent again: it would
             // only cost the service another request.
-            if share_lost(seen, args.rounds, must_pass) {
+            if share_lost(one, args.rounds, seen.must_pass) {
                 continue;
             }
-            // Every request fits, unless the node kept the check waiting. The
-            // Job's deadline would then take the result with it.
+            // Every request fits, unless something held the check up. It ends
+            // by itself then, and does not wait for the Job's deadline.
             if Instant::now() + Duration::from_millis(plan.request_ms()) > end {
-                seen.add(
+                one.add(
                     None,
                     Ended::TellsNothing("the check's time was over before its turn".to_owned()),
                 );
                 continue;
             }
+            let (sent, held) = (Instant::now(), pulse.held());
             let came = service.ask(scenario, plan.answer_within_ms).await;
-            let ended = judge(scenario, plan.answer_within_ms, &came);
-            seen.add(Some(&came), ended);
+            let waited = Waited {
+                ms: millis(sent.elapsed()),
+                held_ms: millis(pulse.held().saturating_sub(held)),
+            };
+            let ended = judge(scenario, plan.answer_within_ms, &came, waited);
+            one.add(Some(&came), ended);
         }
     }
-    Seen {
-        rounds: args.rounds,
-        must_pass,
-        scenarios: seen,
-        ..Seen::default()
+    Ok(())
+}
+
+/// `time` in milliseconds, up to the next one: 300.4 ms is over 300 ms.
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_micros().div_ceil(1_000)).unwrap_or(u64::MAX)
+}
+
+/// For how long the check did not run, since its node was busy or its CPU
+/// limit was reached: a task that wants to run every [`BEAT`] counts what it
+/// comes too late by.
+struct Pulse(Arc<Mutex<Beats>>);
+
+struct Beats {
+    last: Instant,
+    held: Duration,
+}
+
+impl Beats {
+    /// What is missing since the last beat. A beat that is late by less than
+    /// another one is how timers are, and no stall.
+    fn missing(&self, now: Instant) -> Duration {
+        let late = now.duration_since(self.last).saturating_sub(BEAT);
+        if late < BEAT { Duration::ZERO } else { late }
+    }
+}
+
+impl Pulse {
+    fn start() -> Self {
+        let beats = Arc::new(Mutex::new(Beats {
+            last: Instant::now(),
+            held: Duration::ZERO,
+        }));
+        let beating = Arc::downgrade(&beats);
+        tokio::spawn(async move {
+            loop {
+                sleep(BEAT).await;
+                let Some(beats) = beating.upgrade() else {
+                    return;
+                };
+                let Ok(mut beats) = beats.lock() else {
+                    return;
+                };
+                let now = Instant::now();
+                let missing = beats.missing(now);
+                beats.held += missing;
+                beats.last = now;
+            }
+        });
+        Self(beats)
+    }
+
+    /// All of it since the start, with the beat that is due by now: an answer
+    /// may be seen before the beat that comes after a stall.
+    fn held(&self) -> Duration {
+        self.0.lock().map_or(Duration::ZERO, |beats| {
+            beats.held + beats.missing(Instant::now())
+        })
     }
 }
 
@@ -189,7 +273,6 @@ impl Service {
             );
         }
         let mut client = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
@@ -245,7 +328,12 @@ impl Service {
                     body.extend_from_slice(&chunk[..chunk.len().min(room)]);
                 }
                 Ok(Ok(None)) => break,
-                Ok(Err(_)) => return Came::BrokenOff { status },
+                Ok(Err(e)) => {
+                    return match unreadable(&e) {
+                        Some(why) => Came::NotHttp(why),
+                        None => Came::BrokenOff { status },
+                    };
+                }
                 Err(_) => return Came::Unfinished { status },
             }
             // A body that never ends and never makes the check wait would
@@ -259,8 +347,7 @@ impl Service {
             status,
             body: String::from_utf8_lossy(&body).into_owned(),
             more,
-            // Up to the next millisecond: 300.4 ms is over 300 ms.
-            took_ms: u64::try_from(took.as_micros().div_ceil(1_000)).unwrap_or(u64::MAX),
+            took_ms: millis(took),
         }
     }
 }
@@ -290,21 +377,47 @@ fn no_answer(e: &reqwest::Error) -> Came {
     if e.is_builder() {
         return Came::NotSent(chain(e));
     }
-    let mut cause = e.source();
-    while let Some(inner) = cause {
-        if let Some(io) = inner.downcast_ref::<std::io::Error>()
-            && io.kind() == std::io::ErrorKind::TimedOut
-        {
-            // Nobody answered the connection for as long as the system tries.
-            return Came::Nothing;
-        }
-        cause = inner.source();
+    if let Some(why) = unreadable(e) {
+        return Came::NotHttp(why);
+    }
+    // Nobody answered the connection for as long as the system tries.
+    if causes(e).any(|cause| io_kind(cause) == Some(ErrorKind::TimedOut)) {
+        return Came::Nothing;
     }
     if e.is_connect() {
         Came::Refused
     } else {
         Came::HungUp
     }
+}
+
+/// What is wrong with an answer that HTTP does not know, in fixed words that
+/// hold nothing of it, or `None` when something else went wrong.
+fn unreadable(e: &reqwest::Error) -> Option<String> {
+    causes(e).find_map(|cause| {
+        let http = cause.downcast_ref::<hyper::Error>();
+        let of_the_head = http.is_some_and(hyper::Error::is_parse);
+        // The lengths between the parts of a body.
+        let of_the_body = matches!(
+            io_kind(cause),
+            Some(ErrorKind::InvalidData | ErrorKind::InvalidInput)
+        );
+        if of_the_head {
+            Some(cause.to_string())
+        } else {
+            of_the_body.then(|| "the parts of its body have no valid lengths".to_owned())
+        }
+    })
+}
+
+fn causes(e: &reqwest::Error) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
+    std::iter::successors(e.source(), |cause| (*cause).source())
+}
+
+fn io_kind(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorKind> {
+    cause
+        .downcast_ref::<std::io::Error>()
+        .map(std::io::Error::kind)
 }
 
 #[cfg(test)]

@@ -57,14 +57,16 @@ pub enum Judged {
 
 /// How an answer of `status` with `body`, which took `took_ms` to its last
 /// byte, is judged. What is wrong with the answer itself comes before how
-/// long it took.
-pub fn judge_answer(wanted: Wanted<'_>, status: u16, body: &str, took_ms: u64) -> Judged {
+/// long it took. Where the body goes `on` after what is given of it, only a
+/// match that does not need the end of it counts.
+pub fn judge_answer(wanted: Wanted<'_>, status: u16, body: &str, on: bool, took_ms: u64) -> Judged {
     if status != wanted.status {
         return Judged::WrongStatus;
     }
     if let Some(pattern) = wanted.pattern {
         match regex::RegexBuilder::new(pattern).multi_line(true).build() {
-            Ok(re) if re.is_match(body) => {}
+            Ok(re) if on && matches_before_the_end(&re, body) => {}
+            Ok(re) if !on && re.is_match(body) => {}
             Ok(_) => return Judged::NoMatch,
             Err(e) => return Judged::BadPattern(e.to_string()),
         }
@@ -73,6 +75,14 @@ pub fn judge_answer(wanted: Wanted<'_>, status: u16, body: &str, took_ms: u64) -
         Some(within) if took_ms > within => Judged::Late,
         _ => Judged::Passed,
     }
+}
+
+/// Whether `re` matches in `text` before its end. A match that ends there may
+/// need the end, as `total: 1$` does in the start of `total: 100`.
+fn matches_before_the_end(re: &regex::Regex, text: &str) -> bool {
+    // The first says yes to `a.*`, which a whole match carries to the end.
+    re.shortest_match(text).is_some_and(|end| end < text.len())
+        || re.find_iter(text).any(|m| m.end() < text.len())
 }
 
 /// How a request is said: its method and path.

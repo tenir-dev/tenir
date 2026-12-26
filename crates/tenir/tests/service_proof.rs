@@ -91,6 +91,22 @@ fn serve(
             }
             "/silent" => std::thread::sleep(Duration::from_secs(60)),
             "/hangs-up" => return Ok(()),
+            // It answers in good time, while the check itself is held up.
+            "/held" => {
+                std::thread::sleep(Duration::from_millis(600));
+                connection.write_all(whole("200 OK", BODY).as_bytes())?;
+            }
+            "/no-http" => {
+                return connection.write_all(format!("220 {BODY} ESMTP\r\n\r\n").as_bytes());
+            }
+            "/bad-header" => {
+                let start = format!("HTTP/1.1 200 OK\r\nbad header: {BODY}\r\n\r\n");
+                return connection.write_all(start.as_bytes());
+            }
+            "/bad-parts" => {
+                let start = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+                return connection.write_all(format!("{start}{BODY}\r\n").as_bytes());
+            }
             "/half" => {
                 let start = format!("HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\n{BODY}");
                 return connection.write_all(start.as_bytes());
@@ -205,6 +221,9 @@ fn each_way_to_answer_has_its_own_word() {
             get("silent", "/silent"),
             get("hangs-up", "/hangs-up"),
             get("half", "/half"),
+            get("no-http", "/no-http"),
+            get("bad-header", "/bad-header"),
+            get("bad-parts", "/bad-parts"),
             get("broken", "/broken"),
             get("moved", "/moved"),
             wants,
@@ -253,6 +272,14 @@ fn each_way_to_answer_has_its_own_word() {
             "GET `/half` answered 200 and broke off before the end of its answer"
         )
     );
+    for (name, why) in [
+        ("no-http", "invalid HTTP version parsed"),
+        ("bad-header", "invalid HTTP header parsed"),
+        ("bad-parts", "the parts of its body have no valid lengths"),
+    ] {
+        let said = format!("GET `/{name}` got something that is no HTTP answer: {why}");
+        assert_eq!(failure(&seen, name), (Kind::Body, said.as_str()));
+    }
     assert_eq!(
         failure(&seen, "broken"),
         (
@@ -282,7 +309,7 @@ fn each_way_to_answer_has_its_own_word() {
         )
     );
     // Each once, whatever came of it.
-    assert_eq!(shop.paths().len(), 12, "{:?}", shop.paths());
+    assert_eq!(shop.paths().len(), 15, "{:?}", shop.paths());
 }
 
 #[test]
@@ -357,10 +384,9 @@ fn a_round_of_the_schedule_leaves_out_what_is_for_proofs() {
         paid.ends_with("\r\n\r\n{\"order\":\"test-0001\"}"),
         "{paid}"
     );
-    assert!(
-        !paid.to_ascii_lowercase().contains("authorization"),
-        "{paid}"
-    );
+    for ours in ["authorization", "user-agent", "tenir"] {
+        assert!(!paid.to_ascii_lowercase().contains(ours), "{paid}");
+    }
 
     // With nothing for the schedule, it says nothing of the service.
     let (seen, status) = checked(
@@ -392,31 +418,86 @@ fn a_check_that_cannot_try_says_nothing_of_the_service() {
     assert!(shop.paths().is_empty());
 }
 
-/// Kubernetes sends SIGTERM when a node is drained or the Job's deadline is
-/// over. That is no result, and the check still says so.
-#[test]
-fn a_check_that_is_told_to_stop_says_so() {
-    let shop = Shop::open();
+/// Starts a check, and gives it once the service was asked for `path`.
+fn asked_for(shop: &Shop, plan: &Value, rounds: &str, path: &str) -> std::process::Child {
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("plan.json");
-    let mut plan = plan((1, 1), vec![get("silent", "/silent")]);
-    plan["answerWithinMs"] = json!(60_000);
     std::fs::write(&file, plan.to_string()).unwrap();
-    let child = command(&shop.url, &file, &["--rounds", "1"])
+    let child = command(&shop.url, &file, &["--rounds", rounds])
         .spawn()
         .unwrap();
     let began = std::time::Instant::now();
-    while shop.paths().is_empty() {
+    while !shop.paths().iter().any(|asked| asked == path) {
         assert!(began.elapsed() < Duration::from_secs(60), "no request");
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(5));
     }
+    child
+}
+
+fn send(signal: &str, child: &std::process::Child) {
     let id = child.id().to_string();
-    let kill = Command::new("kill").args(["-TERM", &id]).status().unwrap();
+    let kill = Command::new("kill").args([signal, &id]).status().unwrap();
     assert!(kill.success());
+}
+
+/// Kubernetes sends SIGTERM when a node is drained or the Job's deadline is
+/// over. What is certain by then is said, and the rest told nothing.
+#[test]
+fn a_check_that_is_told_to_stop_says_what_it_knows() {
+    let slow = |pass, scenarios| {
+        let mut plan = plan(pass, scenarios);
+        plan["answerWithinMs"] = json!(60_000);
+        plan
+    };
+    let shop = Shop::open();
+    let nothing_yet = slow((1, 1), vec![get("silent", "/silent")]);
+    let child = asked_for(&shop, &nothing_yet, "1", "/silent");
+    send("-TERM", &child);
     let (seen, status) = said(&child.wait_with_output().unwrap());
-    assert_eq!(status, 2);
+    assert_eq!((status, seen.error.clone()), (2, None), "{seen:?}");
+    let silent = named(&seen, "silent");
+    assert_eq!(silent.rounds, "n");
     assert_eq!(
-        seen.error.as_deref(),
-        Some("it was stopped before it was done")
+        silent.untold.as_deref(),
+        Some("the check was stopped before its answer")
+    );
+
+    // One had failed for good, whatever the others would have come to.
+    let shop = Shop::open();
+    let scenarios = vec![
+        get("broken", "/broken"),
+        get("fast", "/fast"),
+        get("silent", "/silent"),
+    ];
+    let child = asked_for(&shop, &slow((2, 2), scenarios), "2", "/silent");
+    send("-TERM", &child);
+    let (seen, status) = said(&child.wait_with_output().unwrap());
+    assert_eq!(status, 1, "{seen:?}");
+    let rounds = ["broken", "fast", "silent"].map(|name| named(&seen, name).rounds.as_str());
+    assert_eq!(rounds, ["f", "pn", "nn"]);
+}
+
+/// The answer was there in time. Only the check did not run to see it, as on
+/// a node that is too busy.
+#[test]
+fn a_check_that_was_held_up_does_not_blame_the_service() {
+    let shop = Shop::open();
+    let child = asked_for(
+        &shop,
+        &plan((1, 1), vec![get("held", "/held")]),
+        "1",
+        "/held",
+    );
+    send("-STOP", &child);
+    std::thread::sleep(Duration::from_millis(WITHIN + 700));
+    send("-CONT", &child);
+    let (seen, status) = said(&child.wait_with_output().unwrap());
+    assert_eq!(status, 2, "{seen:?}");
+    let held = named(&seen, "held");
+    assert_eq!((held.rounds.as_str(), held.longest_ms), ("n", None));
+    let why = held.untold.as_deref().unwrap();
+    assert!(
+        why.starts_with("the check itself was held up for "),
+        "{why}"
     );
 }

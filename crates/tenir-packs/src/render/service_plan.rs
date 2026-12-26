@@ -33,8 +33,8 @@ pub const BESIDE_THE_ANSWER_MS: u64 = 1_000;
 /// could not try.
 pub const ADDRESS_WITHIN_SECONDS: u64 = 10;
 
-/// How long a check's pod may take to start, its image's pull included, and
-/// to write its result.
+/// How long a check's pod may take from the creation of its Job to the start
+/// of the command: the wait for a node, and the pull of Tenir's image.
 const START_SECONDS: u64 = 300;
 
 /// What the checks of one promise send and how they judge it.
@@ -151,8 +151,14 @@ impl Plan {
             .saturating_add(ADDRESS_WITHIN_SECONDS)
     }
 
-    /// The deadline of a Job that runs `rounds` rounds. The command ends
-    /// before it, in time to say what it saw.
+    /// The deadline of a Job that runs `rounds` rounds.
+    ///
+    /// Kubernetes counts it from the start of the Job, with the wait for a
+    /// node and the pull of the image in it. The command counts
+    /// [`Self::longest_seconds`] from its own start, and does not know when
+    /// the Job began. So it ends before the deadline when its pod started
+    /// within five minutes. When the pod took longer, the deadline may end
+    /// it: Kubernetes tells it to stop, and it says what it knows by then.
     pub fn job_seconds(&self, rounds: u32, cadence: bool) -> u64 {
         self.longest_seconds(rounds, cadence)
             .saturating_add(START_SECONDS)

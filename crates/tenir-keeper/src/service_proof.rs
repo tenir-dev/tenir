@@ -47,7 +47,8 @@ const SCENARIOS_MAX: usize = 200;
 pub enum Kind {
     /// Another status than the scenario's.
     Status,
-    /// A body that does not match, or that broke off before its end.
+    /// A body that does not match or broke off before its end, or an answer
+    /// that is not HTTP and so has none.
     Body,
     /// The whole answer took longer than it may.
     Late,
@@ -61,7 +62,7 @@ impl Kind {
     fn words(self) -> &'static str {
         match self {
             Kind::Status => "it answered with another status",
-            Kind::Body => "its body was not as the scenario wants",
+            Kind::Body => "its answer could not be read, or its body was not as the scenario wants",
             Kind::Late => "its answer was late",
             Kind::Silent => "no answer came",
             Kind::Refused => "the connection was refused",
@@ -86,6 +87,8 @@ pub enum Came {
     Unfinished { status: u16 },
     /// An answer whose connection ended before the answer did.
     BrokenOff { status: u16 },
+    /// Something that no HTTP client can read: what is wrong with it.
+    NotHttp(String),
     /// Nothing, for as long as the check waits.
     Nothing,
     /// The end of the connection, in place of an answer.
@@ -94,6 +97,23 @@ pub enum Came {
     Refused,
     /// The request could not be sent, which says nothing of the service: why.
     NotSent(String),
+}
+
+/// How long a check waited for what came.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Waited {
+    pub ms: u64,
+    /// For how much of it the check itself did not run, since its node or its
+    /// CPU limit held it up.
+    pub held_ms: u64,
+}
+
+impl Waited {
+    /// Whether an answer could have been there within `within_ms`, and only
+    /// the check was too late to see it.
+    fn hides(self, within_ms: u64) -> bool {
+        self.held_ms > 0 && self.ms.saturating_sub(self.held_ms) <= within_ms
+    }
 }
 
 /// How one round of a scenario ended.
@@ -106,8 +126,27 @@ pub enum Ended {
 }
 
 /// How what came of `scenario`'s request is judged, for a service whose
-/// answers may take `within_ms`. No reason quotes an answer's body.
-pub fn judge(scenario: &PlanScenario, within_ms: u64, came: &Came) -> Ended {
+/// answers may take `within_ms`. No reason quotes an answer's body. An answer
+/// that is late or missing tells nothing where the check itself was held up
+/// for so long that the service may have been in time.
+pub fn judge(scenario: &PlanScenario, within_ms: u64, came: &Came, waited: Waited) -> Ended {
+    let timed = matches!(
+        came,
+        Came::Answer { .. } | Came::Unfinished { .. } | Came::Nothing
+    );
+    match judged(scenario, within_ms, came) {
+        Ended::Failed(Kind::Late | Kind::Silent, _) if timed && waited.hides(within_ms) => {
+            Ended::TellsNothing(format!(
+                "the check itself was held up for {}ms while it waited for {}",
+                waited.held_ms,
+                request_words(scenario.method, scenario.path.as_str())
+            ))
+        }
+        ended => ended,
+    }
+}
+
+fn judged(scenario: &PlanScenario, within_ms: u64, came: &Came) -> Ended {
     let request = request_words(scenario.method, scenario.path.as_str());
     let within = time_words(within_ms);
     let wrong_status = |status: u16| {
@@ -132,7 +171,7 @@ pub fn judge(scenario: &PlanScenario, within_ms: u64, came: &Came) -> Ended {
                 within_ms: Some(within_ms),
             };
             let pattern = || shown_within(scenario.pattern.as_deref().unwrap_or_default(), 80);
-            match judge_answer(wanted, *status, body, *took_ms) {
+            match judge_answer(wanted, *status, body, *more, *took_ms) {
                 Judged::Passed => Ended::Passed,
                 Judged::WrongStatus => wrong_status(*status),
                 Judged::NoMatch => Ended::Failed(
@@ -167,6 +206,10 @@ pub fn judge(scenario: &PlanScenario, within_ms: u64, came: &Came) -> Ended {
         Came::BrokenOff { status } => Ended::Failed(
             Kind::Body,
             format!("{request} answered {status} and broke off before the end of its answer"),
+        ),
+        Came::NotHttp(why) => Ended::Failed(
+            Kind::Body,
+            format!("{request} got something that is no HTTP answer: {why}"),
         ),
         Came::Nothing => Ended::Failed(
             Kind::Silent,
@@ -234,7 +277,9 @@ impl ScenarioSeen {
     /// Adds the next round, `came` of which was judged as `ended`.
     pub fn add(&mut self, came: Option<&Came>, ended: Ended) {
         let round = self.letters().chars().count() as u32 + 1;
-        if let Some(Came::Answer { took_ms, .. }) = came {
+        if let Some(Came::Answer { took_ms, .. }) = came
+            && !matches!(ended, Ended::TellsNothing(_))
+        {
             self.longest_ms = self.longest_ms.max(Some(*took_ms));
         }
         self.rounds.push(match ended {
@@ -278,7 +323,8 @@ pub struct Seen {
     /// Why it could not try, or was not done, when it was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// How many scenarios the line had no room for.
+    /// How many scenarios the line had no room for: none, of the
+    /// [`tenir_record::service::SCENARIOS_MAX`] that a service may have.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unsaid: u32,
     /// Whether reasons were cut to fit.
@@ -318,9 +364,9 @@ impl Seen {
 /// The line that a check prints and leaves as its termination message, within
 /// what Kubernetes keeps of one. Where it would not fit, the reasons are cut,
 /// then only the kinds of the failures are left, then the first of each
-/// scenario, then none. Every letter stays. Only where there are more
-/// scenarios than letters fit for, whole scenarios are left out and counted,
-/// those that passed first, so that the line still says what failed.
+/// scenario, then none. Every letter stays: they fit for as many scenarios as
+/// a service may have. Should there be more all the same, whole scenarios are
+/// left out and counted: those that passed first, those that failed last.
 pub fn line_within(seen: &Seen) -> String {
     let mut seen = seen.clone();
     seen.shorten(WHY_CHARS_MAX);
@@ -343,11 +389,13 @@ pub fn line_within(seen: &Seen) -> String {
     }
     loop {
         let must_pass = seen.must_pass;
-        let left_out = seen
-            .scenarios
-            .iter()
-            .rposition(|s| share(s, must_pass) == Share::Passed)
-            .or(seen.scenarios.len().checked_sub(1));
+        let left_out = [Share::Passed, Share::Undecided, Share::Failed]
+            .into_iter()
+            .find_map(|one| {
+                seen.scenarios
+                    .iter()
+                    .rposition(|s| share(s, must_pass) == one)
+            });
         if let Some(left_out) = left_out {
             seen.scenarios.remove(left_out);
             seen.unsaid += 1;
@@ -429,6 +477,11 @@ pub enum JobSaid {
 /// What `job` says, with the termination message of its pod's container, if
 /// the pod is still there. A Job counts only for the version and the promise
 /// that its labels name, which is the caller's to compare.
+///
+/// A Job that its deadline ended has failed. Kubernetes tells the command to
+/// stop, and what it knew by then counts if the pod is still there to be
+/// read: a scenario that had failed already has failed. Without it the Job
+/// says nothing of the service.
 pub fn read_job(job: &Job, message: Option<&str>) -> JobSaid {
     let seen = message.and_then(read);
     let (reason, said) = match result_of(job).state {

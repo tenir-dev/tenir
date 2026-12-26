@@ -650,7 +650,7 @@ What an answer must look like.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `body` | string | no | A regular expression that the answer's body must match. |
+| `body` | string | no | A regular expression that the answer's body must match. Only the first 64 KiB of a body are read. For a service, a match that needs the end of the text, such as one with `$`, does not count at the place where a longer body was cut. |
 | `status` | integer | yes | The HTTP status of the answer. |
 
 ### `Check`
@@ -965,7 +965,7 @@ What an answer must look like.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `body` | string | no | A regular expression that the answer's body must match. |
+| `body` | string | no | A regular expression that the answer's body must match. Only the first 64 KiB of a body are read. For a service, a match that needs the end of the text, such as one with `$`, does not count at the place where a longer body was cut. |
 | `status` | integer | yes | The HTTP status of the answer. |
 
 ### `AnswerTime`

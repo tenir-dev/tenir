@@ -546,7 +546,7 @@ pub fn judge_step(
                 // The time is how long the Job waits, and no promise.
                 within_ms: None,
             };
-            match judge_answer(wanted, last.status, body, last.after_ms) {
+            match judge_answer(wanted, last.status, body, false, last.after_ms) {
                 Judged::Passed | Judged::Late => StepVerdict::Pass,
                 Judged::WrongStatus => StepVerdict::Fail(format!(
                     "{request} answered {}, and the scenario wants {status}: {}",

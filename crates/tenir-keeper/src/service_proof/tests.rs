@@ -5,6 +5,7 @@ use serde_json::json;
 
 use super::*;
 use crate::request_proof::TERMINATION_BYTES_MAX;
+use tenir_record::service::{ROUNDS_MAX, SCENARIOS_MAX};
 
 fn scenario(pattern: Option<&str>) -> PlanScenario {
     serde_json::from_value(json!({
@@ -53,7 +54,7 @@ fn seen(must_pass: u32, scenarios: Vec<ScenarioSeen>) -> Seen {
 #[test]
 fn an_answer_passes_with_its_status_its_body_and_its_time() {
     let paid = scenario(Some("^paid$"));
-    let kind = |came: &Came| match judge(&paid, 300, came) {
+    let kind = |came: &Came| match judge(&paid, 300, came, Waited::default()) {
         Ended::Failed(kind, _) => Some(kind),
         Ended::Passed => None,
         Ended::TellsNothing(why) => panic!("{why}"),
@@ -66,6 +67,8 @@ fn an_answer_passes_with_its_status_its_body_and_its_time() {
     assert_eq!(kind(&Came::Unfinished { status: 200 }), Some(Kind::Late));
     assert_eq!(kind(&Came::Unfinished { status: 503 }), Some(Kind::Status));
     assert_eq!(kind(&Came::BrokenOff { status: 200 }), Some(Kind::Body));
+    let not_http = Came::NotHttp("invalid HTTP version parsed".to_owned());
+    assert_eq!(kind(&not_http), Some(Kind::Body));
     assert_eq!(kind(&Came::Nothing), Some(Kind::Silent));
     assert_eq!(kind(&Came::HungUp), Some(Kind::Silent));
     assert_eq!(kind(&Came::Refused), Some(Kind::Refused));
@@ -76,16 +79,76 @@ fn an_answer_passes_with_its_status_its_body_and_its_time() {
         (&paid, Came::NotSent("no such header".to_owned())),
     ] {
         assert!(matches!(
-            judge(scenario, 300, &came),
+            judge(scenario, 300, &came, Waited::default()),
             Ended::TellsNothing(_)
         ));
+    }
+}
+
+/// A stall of the check's own node is not the service's.
+#[test]
+fn what_the_check_itself_may_have_missed_tells_nothing() {
+    let one = scenario(None);
+    let ended = |came: &Came, ms, held_ms| judge(&one, 300, came, Waited { ms, held_ms });
+    let late = answer(200, "", 412);
+    assert!(matches!(
+        ended(&late, 412, 111),
+        Ended::Failed(Kind::Late, _)
+    ));
+    assert_eq!(
+        ended(&late, 412, 112),
+        Ended::TellsNothing(
+            "the check itself was held up for 112ms while it waited for POST `/pay`".to_owned()
+        )
+    );
+    for came in [Came::Nothing, Came::Unfinished { status: 200 }] {
+        assert!(matches!(ended(&came, 800, 499), Ended::Failed(..)));
+        assert!(matches!(ended(&came, 800, 500), Ended::TellsNothing(_)));
+    }
+    // What has nothing to do with time fails all the same, and what is in
+    // time passes.
+    for came in [answer(503, "", 412), Came::HungUp, Came::Refused] {
+        assert!(matches!(ended(&came, 412, 400), Ended::Failed(..)));
+    }
+    assert_eq!(ended(&answer(200, "", 300), 300, 250), Ended::Passed);
+    // A time that is not the service's is no longest answer of it.
+    let mut seen = ScenarioSeen::default();
+    seen.add(Some(&late), ended(&late, 412, 112));
+    assert_eq!((seen.rounds.as_str(), seen.longest_ms), ("n", None));
+}
+
+/// Where a body was cut, what needs its end does not match.
+#[test]
+fn a_cut_body_matches_only_before_its_end() {
+    let passes = |pattern: &str, body: &str, more: bool| {
+        let came = Came::Answer {
+            status: 200,
+            body: body.to_owned(),
+            more,
+            took_ms: 1,
+        };
+        judge(&scenario(Some(pattern)), 300, &came, Waited::default()) == Ended::Passed
+    };
+    for (pattern, cut) in [
+        // The body went on as `total: 100`.
+        ("total: 1$", false),
+        (r"total: 1\b", false),
+        (r"total: 1\z", false),
+        ("total: 1", false),
+        ("total:", true),
+        ("total.*", true),
+        ("^first$", true),
+        ("(?s)first.*", true),
+    ] {
+        assert!(passes(pattern, "first\ntotal: 1", false), "{pattern}");
+        assert_eq!(passes(pattern, "first\ntotal: 1", true), cut, "{pattern}");
     }
 }
 
 #[test]
 fn a_late_answer_is_said_with_a_time_only_when_it_was_measured() {
     let one = scenario(None);
-    let why = |came| match judge(&one, 300, &came) {
+    let why = |came| match judge(&one, 300, &came, Waited::default()) {
         Ended::Failed(_, why) => why,
         other => panic!("{other:?}"),
     };
@@ -112,7 +175,7 @@ fn a_scenario_keeps_its_longest_answer_and_the_first_failure_of_each_kind() {
         answer(502, "", 90),
         Came::Nothing,
     ] {
-        pay.add(Some(&came), judge(&one, 300, &came));
+        pay.add(Some(&came), judge(&one, 300, &came, Waited::default()));
     }
     assert_eq!((pay.rounds.as_str(), pay.longest_ms), ("pfff", Some(120)));
     let kinds: Vec<(Kind, u32)> = pay.why.iter().map(|w| (w.kind, w.round)).collect();
@@ -153,17 +216,59 @@ fn the_line_fits_and_every_letter_stays() {
         assert_eq!(back.cut, many > 1, "{many}");
         assert!(matches!(verdict(&back), Verdict::Unmet(_)));
     }
-    // More scenarios than letters fit for: what failed is still said.
-    let mut all: Vec<ScenarioSeen> = (0..150)
-        .map(|n| rounds(&format!("passes-{n}"), &"p".repeat(20), Kind::Late))
-        .collect();
-    all.push(rounds("fails", &letters, Kind::Late));
-    let line = line_within(&seen(18, all));
-    assert!(line.len() <= TERMINATION_BYTES_MAX);
-    let back = read(&line).unwrap();
-    assert!(back.unsaid > 0 && back.scenarios.iter().any(|s| s.name == "fails"));
-    assert_eq!(back.scenarios.len() + back.unsaid as usize, 151);
-    assert!(matches!(verdict(&back), Verdict::Unmet(_)));
+}
+
+/// The most that a service may have, with the longest names, all of it lost.
+#[test]
+fn nothing_is_left_out_of_a_service_s_line() {
+    let letters = "pf".repeat(ROUNDS_MAX as usize / 2);
+    let all = (0..SCENARIOS_MAX).map(|n| {
+        let mut one = rounds(&format!("{n:0>63}"), &letters, Kind::Refused);
+        one.longest_ms = Some(300_500);
+        one.untold = Some("x".repeat(300));
+        one
+    });
+    let back = read(&line_within(&seen(18, all.collect()))).unwrap();
+    assert_eq!((back.scenarios.len(), back.unsaid), (SCENARIOS_MAX, 0));
+    for one in &back.scenarios {
+        assert_eq!((one.rounds.as_str(), one.why.len()), (letters.as_str(), 1));
+    }
+}
+
+/// Should there be more all the same, what failed goes last.
+#[test]
+fn a_line_that_is_too_long_leaves_out_what_passed_first() {
+    let many = |name: &str, letter: &str, count: usize| {
+        (0..count)
+            .map(|n| rounds(&format!("{name}-{n}"), &letter.repeat(20), Kind::Late))
+            .collect::<Vec<_>>()
+    };
+    let left = |all: Vec<ScenarioSeen>| {
+        let count = all.len();
+        let line = line_within(&seen(18, all));
+        assert!(line.len() <= TERMINATION_BYTES_MAX);
+        let back = read(&line).unwrap();
+        assert_eq!(back.scenarios.len() + back.unsaid as usize, count);
+        let of = |start: &str| {
+            let all = back.scenarios.iter();
+            all.filter(|s| s.name.starts_with(start)).count()
+        };
+        (of("passed"), of("open"), of("failed"))
+    };
+    let all = |passed, open| {
+        [
+            many("failed", "f", 5),
+            many("open", "n", open),
+            many("passed", "p", passed),
+        ]
+        .concat()
+    };
+    let (passed, open, failed) = left(all(150, 5));
+    assert!(passed > 0 && passed < 150);
+    assert_eq!((open, failed), (5, 5));
+    let (passed, open, failed) = left(all(5, 150));
+    assert!(open > 0 && open < 150);
+    assert_eq!((passed, failed), (0, 5));
 }
 
 #[test]
