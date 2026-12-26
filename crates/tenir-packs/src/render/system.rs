@@ -24,7 +24,7 @@ use super::model_door::models_namespace;
 use super::waiting::Waiting;
 use super::{Generated, Marks, RenderError, patch, yaml};
 use crate::model::{Action, Pack, PlatformCheck, Shape, Step};
-use crate::needs::{KSERVE, MODEL_DOOR};
+use crate::needs::{ARGO_CD, KSERVE, MODEL_DOOR};
 use crate::{Index, mirror};
 
 /// The waves of one level of needs: a pack's needs apply before it.
@@ -557,9 +557,12 @@ pub(super) struct OnPlatform<'a> {
     installed: Vec<&'a str>,
     /// Whether the cluster can serve a model ([`serves_models`]).
     serves_models: bool,
-    /// Whether it can, and has no task and no agent placed, so that nothing
-    /// is rendered for `tenir-apps`.
-    models_alone: bool,
+    /// Whether the GitOps engine has an application for services
+    /// ([`applies_services`]).
+    serves_services: bool,
+    /// Whether the cluster serves models or services, and has no task and no
+    /// agent placed, so that nothing is rendered for `tenir-apps`.
+    nothing_for_apps: bool,
     /// The packs of every component on the platform, installed or not.
     packs: BTreeSet<&'a str>,
     /// While the cluster is empty or its first build is under way: the
@@ -590,7 +593,8 @@ impl<'a> OnPlatform<'a> {
         Self {
             installed: installed(platform, packs),
             serves_models: serves_models(platform, packs),
-            models_alone: serves_models(platform, packs)
+            serves_services: applies_services(platform),
+            nothing_for_apps: (serves_models(platform, packs) || applies_services(platform))
                 && platform.workloads.is_empty()
                 && platform.agents.is_empty(),
             packs: on,
@@ -694,6 +698,23 @@ fn serves_models(platform: &Platform, packs: &Index) -> bool {
             .components
             .iter()
             .any(|c| c.pack.as_str() == MODEL_DOOR)
+}
+
+/// The parameter of the pack `argo-cd` that says that the charter allows
+/// services, and the templates that the renderer reads it for.
+pub(super) const SERVICES_PARAMETER: &str = "services";
+pub(super) const SERVICES_RENDERS: [&str; 2] = ["projects.yaml", "applications.yaml"];
+
+/// Whether Argo CD has the project and the application of services: while the
+/// charter allows them, which Argo CD's component says, or one is placed. If
+/// they went with the last service, one commit would take its files and the
+/// application that prunes them, and its copies would go on running.
+fn applies_services(platform: &Platform) -> bool {
+    !platform.services.is_empty()
+        || platform.components.iter().any(|c| {
+            c.pack.as_str() == ARGO_CD
+                && c.parameters.get(SERVICES_PARAMETER) == Some(&Parameter::Flag(true))
+        })
 }
 
 /// The release that `other`'s upgrades last rolled pods for: the version it
@@ -1130,7 +1151,8 @@ fn context(
         "params": params,
         "installed": on.installed,
         "servesModels": on.serves_models,
-        "modelsAlone": on.models_alone,
+        "servesServices": on.serves_services,
+        "nothingForApps": on.nothing_for_apps,
         "building": on.building,
         "keeperNamespace": on.keeper,
         "models": on.models(),
