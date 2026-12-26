@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -339,10 +340,10 @@ func TestItFinishesWhatItHasBegun(t *testing.T) {
 	}
 }
 
-// A caller that keeps its connection and sends one POST after another, which
-// its client never sends twice, loses none while the shop ends: the shop tells
-// it to go before it closes the connection. The caller's next connection is no
-// matter of this copy, since by then its address leads to another one.
+// A caller that keeps one connection and sends one POST after another over it,
+// which its client never sends twice, loses none while the shop ends: the shop
+// tells it to go before it closes the connection. What the caller does next is
+// not tested: in a cluster, its address leads to another copy by then.
 func TestACallerThatKeepsItsConnectionIsToldToGo(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -350,7 +351,13 @@ func TestACallerThatKeepsItsConnectionIsToldToGo(t *testing.T) {
 	}
 	stop, ended := make(chan os.Signal, 1), make(chan error, 1)
 	go func() { ended <- serve(listener, newShop(set(t, nil)), stop) }()
-	client := http.Client{Transport: &http.Transport{}}
+	connections := 0
+	client := http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			connections++
+			return (&net.Dialer{}).DialContext(ctx, network, address)
+		},
+	}}
 	for answered := 0; ; answered++ {
 		if answered == 50 {
 			stop <- syscall.SIGTERM
@@ -364,6 +371,9 @@ func TestACallerThatKeepsItsConnectionIsToldToGo(t *testing.T) {
 		if response.Close {
 			if answered < 50 {
 				t.Errorf("it was told to go after %d answers, before the shop was told to end", answered)
+			}
+			if connections != 1 {
+				t.Errorf("it needed %d connections: the shop closed one without a word", connections)
 			}
 			break
 		}
