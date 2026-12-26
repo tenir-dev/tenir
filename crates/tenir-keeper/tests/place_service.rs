@@ -23,6 +23,7 @@ use tenir_githost::local::{GateFn, LocalHost};
 use tenir_githost::repo::{Identity, Workdir};
 use tenir_githost::{ChangeStatus, Files, Gate, GitHost};
 use tenir_keeper::adopt::Found as OnTheCluster;
+use tenir_keeper::checks::scenario::{ScenarioOutcome, ScenarioPlan, Scenarios};
 use tenir_keeper::declare::Declaration;
 use tenir_keeper::execute::{Checker, platform_files};
 use tenir_keeper::plan::{Inputs, plan};
@@ -1254,6 +1255,10 @@ async fn a_service_is_proven_once_the_one_that_it_calls_is_open() {
     world.on.later(1);
     world.on.ends(PROOF, WELL);
     world.until("checkout", ServicePhase::Serving).await;
+    // Its address is there, and what lets cart in may not be yet.
+    world.goes_on(2).await;
+    assert_eq!(world.on.started(), [PROOF]);
+    world.on.later(1);
     world.goes_on(1).await;
     let of_cart = world.proof_of("cart", 1).await;
     assert_eq!(world.on.started(), [PROOF, &of_cart]);
@@ -1315,6 +1320,7 @@ async fn a_proof_that_failed_runs_again_once_a_service_that_it_calls_opens() {
     world.on.later(1);
     world.on.ends(PROOF, WELL);
     world.until("checkout", ServicePhase::Serving).await;
+    world.on.later(1);
     world.goes_on(2).await;
     let second = world.proof_of("cart", 2).await;
     assert_eq!(world.on.started(), [&first, PROOF, &second]);
@@ -1480,6 +1486,75 @@ async fn a_hold_stops_every_change_and_the_status_goes_on() {
 /// Waits for `future` inside a test that has several threads.
 fn futures_lite<T>(future: impl Future<Output = T>) -> T {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(future))
+}
+
+/// The scenarios of a task, whose runs never end.
+struct Stuck;
+
+impl Scenarios for Stuck {
+    fn run<'a>(
+        &'a self,
+        _: &'a ScenarioPlan,
+    ) -> Pin<Box<dyn Future<Output = ScenarioOutcome> + Send + 'a>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// While the scenarios of a task run, the keeper reads nothing of the record.
+/// It still says how the service does, and changes nothing about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_goes_on_while_the_scenarios_of_a_task_run() {
+    let scenario = "kind: Scenario\nversion: v1alpha1\ngoal: It writes the report\ncheck: { output: \"Report\" }\n";
+    let path = "workloads/shop/report/scenarios/writes/scenario.yaml";
+    let mut files = text(path, scenario);
+    files.extend(text(REPORT, format!("{}pass: 1 of 1\n", task_file())));
+    let mut world = World::of(&with(&record(true), &files));
+    world.keeper.scenarios = Some(Arc::new(Stuck));
+    world.keeper.proofs.wait = std::time::Duration::from_millis(10);
+    world.hold("platform/lab/apps/", Gate::Pending);
+    // Nothing goes on beside a change that the gate still judges.
+    for _ in 0..12 {
+        world.approve_only("checkout").await;
+        world.tick().await;
+        world.on.answer(2);
+        if world.on.jobs() == [PROOF] && world.phase("checkout").await.is_some() {
+            world.on.ends(PROOF, WELL);
+        }
+        if world.phase("checkout").await == Some(ServicePhase::Serving) {
+            break;
+        }
+        if world.titles().await.iter().any(|t| t.contains("report")) {
+            let refused = Gate::Failed {
+                summary: "Not every change is allowed yet".into(),
+            };
+            world.hold("platform/lab/apps/", refused);
+        }
+    }
+    world.until("checkout", ServicePhase::Serving).await;
+    // GitHub's gate judges a change against the main that it was made on, and
+    // the local one against main as it is now, where it lacks the service.
+    world.hold("platform/lab/apps/", Gate::Passed);
+    let mut status = world.tick().await;
+    for _ in 0..12 {
+        if matches!(status, Status::Proving { .. }) {
+            break;
+        }
+        world.approve().await;
+        status = world.tick().await;
+    }
+    assert!(matches!(status, Status::Proving { .. }), "{status:?}");
+
+    world.on.later(10);
+    world.on.round("checkout", &[("browse", "p")]);
+    let status = world.tick().await;
+    assert!(matches!(status, Status::Proving { .. }), "{status:?}");
+    let said = world.line("checkout");
+    world
+        .edits(CHECKOUT, "checkEvery: 10m", "checkEvery: 5m")
+        .await;
+    world.tick().await;
+    assert!(!world.titles().await.iter().any(|t| t.contains("checkout")));
+    insta::assert_snapshot!(said);
 }
 
 /// A cluster that does not answer closes no pull request and turns nothing.

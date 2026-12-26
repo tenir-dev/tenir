@@ -228,19 +228,17 @@ where
         if self.services.on.is_none() || self.services.has_looked() {
             return;
         }
-        let read = self.record.lock().ok().and_then(|last| last.clone());
         // A tick that read nothing shows again what the last one saw, with what
         // the services are at now.
-        let record = match read {
-            Some(record) => Some(record),
-            None => self.services.last().clone().map(|(record, mut views)| {
-                views.moves.clear();
-                if let Ok(mut now) = self.views.lock() {
-                    now.get_or_insert(views);
-                }
-                record
-            }),
-        };
+        let last = self.services.last().clone();
+        if let Some((_, mut views)) = last.clone()
+            && let Ok(mut now) = self.views.lock()
+        {
+            views.moves.clear();
+            now.get_or_insert(views);
+        }
+        let read = self.record.lock().ok().and_then(|read| read.clone());
+        let record = read.or(last.map(|(record, _)| record));
         let Some(record) = record.filter(|record| self.has_services(record)) else {
             return;
         };

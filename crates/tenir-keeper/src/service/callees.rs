@@ -28,6 +28,10 @@ use super::rounds::{name, time};
 /// How long a service waits for the copies of another that it may call.
 const COMES_UP_WITHIN: Duration = Duration::from_secs(15 * 60);
 
+/// How long after its address the policy that lets the callers of a service in,
+/// and the copies behind the address, are there on every node.
+const SETTLES: Duration = Duration::from_secs(30);
+
 impl Look<'_> {
     fn placed_as(&self, w: &WorkloadRef) -> Option<&PlacedService> {
         self.platform.services.iter().find(|s| s.workload == *w)
@@ -45,10 +49,22 @@ impl Look<'_> {
         })
     }
 
-    fn is_open(&self, w: &WorkloadRef) -> bool {
+    /// Whether the record has a version of `w` serve its callers.
+    fn serves_by_the_record(&self, w: &WorkloadRef) -> bool {
         let placed = self.placed_as(w);
         let mut versions = placed.into_iter().flat_map(|s| &s.versions);
         versions.any(|v| v.phase == ServicePhase::Serving)
+    }
+
+    /// Whether the callers of `w` get an answer: the record has it serve, and
+    /// what lets them in has come to the cluster. The record decides alone
+    /// where the cluster cannot be read.
+    fn is_open(&self, w: &WorkloadRef) -> bool {
+        self.serves_by_the_record(w)
+            && match self.shown.get(&w.team) {
+                Some(Ok(_)) => self.opened_at(w).is_some_and(|at| at <= self.now),
+                Some(Err(_)) | None => true,
+            }
     }
 
     /// Whether the accepted service `w` is not open yet and Tenir still brings
@@ -64,6 +80,17 @@ impl Look<'_> {
             return false;
         }
         let placed = self.placed_as(w);
+        if self.serves_by_the_record(w) {
+            // Its address comes with the next sync, or something is wrong with
+            // that, and nobody waits for it for ever.
+            let mut versions = placed.into_iter().flat_map(|s| &s.versions);
+            let proven = versions
+                .find(|v| v.phase == ServicePhase::Serving)
+                .and_then(|v| evidence::last(self.record, self.cluster, w, &v.id))
+                .map(|proven| proven.finished);
+            let since = proven.or_else(|| self.first_seen.get(w).copied());
+            return since.is_none_or(|since| later(since, COMES_UP_WITHIN) > self.now);
+        }
         let Some((service, version)) = placed.and_then(|s| Some((s, s.versions.first()?))) else {
             let kind = WorkloadType::Service;
             let declined = |lead: &Lead| self.declined.contains(&lead.branch);
@@ -154,20 +181,26 @@ impl Look<'_> {
             let mut opened = self
                 .callees(w)
                 .filter_map(|(callee, _)| self.opened_at(callee));
-            opened.any(|at| at > last.started)
+            opened.any(|at| at > last.started && at <= self.now)
         };
         (is_of_now && !last.passed && !opened_since()).then_some(last)
     }
 
-    /// When the service `w` was opened, if it is open: its address came to the
-    /// cluster with that change.
+    /// From when the callers of `w` get an answer, if it serves: its address
+    /// came to the cluster with the change that opened it, and what lets them
+    /// in a moment later.
     fn opened_at(&self, w: &WorkloadRef) -> Option<Timestamp> {
-        if !self.is_open(w) {
+        if !self.serves_by_the_record(w) {
             return None;
         }
         let shown = self.shown.get(&w.team)?.as_ref().ok()?;
         let mut addresses = shown.addresses.iter();
         let address = addresses.find(|a| name(&a.metadata) == w.name.as_str())?;
-        address.metadata.creation_timestamp.as_ref().and_then(time)
+        let came = address
+            .metadata
+            .creation_timestamp
+            .as_ref()
+            .and_then(time)?;
+        Some(later(came, SETTLES))
     }
 }
