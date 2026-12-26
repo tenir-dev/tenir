@@ -193,6 +193,10 @@ pub enum Error {
     NoSuchChange(u64),
     #[error("pull request #{number} cannot be merged: {why}")]
     NotMergeable { number: u64, why: String },
+    /// Nothing is wrong with it: it merges once the gate has judged it, and
+    /// until then it waits.
+    #[error("pull request #{number} is not merged yet: {why}")]
+    Waits { number: u64, why: String },
     #[error("{0}")]
     Host(String),
     /// A call to GitHub that failed, in words, and whether the same call may

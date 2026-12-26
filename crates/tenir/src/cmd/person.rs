@@ -11,16 +11,18 @@ use tenir_record::values::Login;
 
 /// The person on a local record.
 pub fn local(login: Option<&str>) -> anyhow::Result<Login> {
-    let login = login.context("--as names who you are on a record on this machine")?;
+    let login = login.context("--as names who you are on a record in a folder")?;
     Login::parse(login).map_err(|e| anyhow!("--as: {e}"))
 }
 
-/// The person on GitHub, and their token. A token given with `--as` must
+/// The person on GitHub, and their token: from the sign-in made with the
+/// cluster's app, unless one is given. A token given with `--as` must
 /// be that person's: GitHub says whose it is.
 pub async fn github(
     api: &str,
     login: Option<&str>,
     token: Option<&str>,
+    whose: &super::login::Whose,
 ) -> anyhow::Result<(Login, String)> {
     match (login, token) {
         (Some(login), Some(token)) => {
@@ -36,7 +38,7 @@ pub async fn github(
         (None, Some(_)) => anyhow::bail!("--as names whose token TENIR_GITHUB_TOKEN is"),
         _ => {}
     }
-    let sign_in = super::login::identity().await?;
+    let sign_in = super::login::identity(whose).await?;
     Ok((
         Login::parse(&sign_in.login).map_err(|e| anyhow!("the sign-in's login: {e}"))?,
         sign_in.token,
@@ -67,6 +69,7 @@ async fn owner(api: &str, token: &str) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::login::Whose;
     use super::*;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -83,7 +86,13 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let found = github(&server.uri(), Some("alice"), Some("ghp_mallory_s_token")).await;
+        let found = github(
+            &server.uri(),
+            Some("alice"),
+            Some("ghp_mallory_s_token"),
+            &Whose::Current,
+        )
+        .await;
         assert!(
             found.as_ref().is_err_and(|e| e
                 .to_string()
@@ -91,9 +100,14 @@ mod tests {
             "{:?}",
             found.map(|(l, _)| l.to_string())
         );
-        let found = github(&server.uri(), Some("mallory"), Some("ghp_mallory_s_token"))
-            .await
-            .unwrap();
+        let found = github(
+            &server.uri(),
+            Some("mallory"),
+            Some("ghp_mallory_s_token"),
+            &Whose::Current,
+        )
+        .await
+        .unwrap();
         assert_eq!(found.0.as_str(), "mallory");
     }
 }

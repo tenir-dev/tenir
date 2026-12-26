@@ -163,16 +163,17 @@ pub fn instead(request: &Request, cluster: &str) -> String {
     if let Some(refused) = cannot_amend(request) {
         return refused;
     }
+    let on = format!(", with --cluster {cluster} if your computer knows several clusters");
     let how = match request {
-        Request::Decide { decision, option } => format!("tenir decide {decision} {option}"),
-        Request::Accept { workload } => format!("tenir accept {workload}"),
+        Request::Decide { decision, option } => format!("tenir decide {decision} {option}{on}"),
+        Request::Accept { workload } => format!("tenir accept {workload}{on}"),
         Request::Approve { change } => format!("approve #{change} on GitHub"),
         Request::Hold => format!("tenir hold --cluster {cluster}"),
         Request::Release => format!("tenir release --cluster {cluster}"),
         Request::Declare { image, team, name } => {
-            format!("tenir declare {image} --team {team} --name {name}")
+            format!("tenir declare {image} --team {team} --name {name}{on}")
         }
-        Request::Run { workload } => format!("tenir run {workload}"),
+        Request::Run { workload } => format!("tenir run {workload}{on}"),
         Request::NewVersion { workload, .. } | Request::Retire { workload } => {
             format!("change {workload} on GitHub")
         }

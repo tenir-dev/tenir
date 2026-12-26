@@ -15,9 +15,9 @@ use tenir_record::values::{Login, NodePath, Quantity, RegistryPath, StorageClass
 
 #[derive(Debug, clap::Args)]
 pub struct Init {
-    /// The record repository to write into.
-    #[arg(long, default_value = ".")]
-    pub repo: PathBuf,
+    /// The folder to write the record into: a clone of its repository.
+    #[arg(long, value_name = "FOLDER", default_value = ".", alias = "repo")]
+    pub dir: PathBuf,
     /// The cluster the charter is for.
     #[arg(long)]
     pub cluster: String,
@@ -328,7 +328,7 @@ pub fn files_with_report(
 pub fn run(command: &InitCommand) -> anyhow::Result<ExitCode> {
     let args = &command.init;
     for (path, content) in files_for(command)? {
-        let target = args.repo.join(&path);
+        let target = args.dir.join(&path);
         if exists(&target)? {
             println!("kept    {path}");
             continue;

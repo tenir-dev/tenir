@@ -35,7 +35,7 @@ Plain boxes are places and services, the cylinder is the record, and every arrow
 
 | Place | What runs there | What it holds |
 | --- | --- | --- |
-| A person's machine | The `tenir` command line | The person's sign-in, in `~/.config/tenir/login.json`, readable by them alone |
+| A person's machine | The `tenir` command line | The clusters that the machine knows and the person's sign-in for each of their apps, in `~/.config/tenir`, readable by them alone |
 | A person's browser | The console's pages and its one script, served by the console | A session's cookie, which names a session in the console's memory |
 | GitHub: the record repository | Tenir's and people's pull requests | The record, and the variables `TENIR_VERIFY_APP_ID` and `TENIR_VERIFY_CLIENT_ID` |
 | GitHub Actions | The gate's workflow, `tenir-verify.yml`, running Tenir's image by tag | The `tenir-verify` app's key, in the environment `tenir-verify`, which only the default branch may use |

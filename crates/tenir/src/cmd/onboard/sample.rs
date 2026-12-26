@@ -73,6 +73,8 @@ pub struct Inputs<'a> {
     pub endpoints: &'a [Endpoint],
     /// The app tenir-verify, whose check alone is the gate's.
     pub verify_app: u64,
+    /// Whose sign-in the person declares and accepts with.
+    pub whose: crate::cmd::login::Whose,
     pub say: &'a (dyn Fn(&str) + Sync),
 }
 
@@ -312,7 +314,7 @@ async fn push(inputs: &Inputs<'_>, image: &str, architecture: &str) -> anyhow::R
 /// the record's main holds its file.
 pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
     let say = inputs.say;
-    let sign_in = crate::cmd::login::identity().await?;
+    let sign_in = crate::cmd::login::identity(&inputs.whose).await?;
     let login = Login::parse(&sign_in.login).map_err(|e| anyhow!("the sign-in's login: {e}"))?;
     let team = Name::new(inputs.team).map_err(|e| anyhow!("the team {}: {e}", inputs.team))?;
     let name = Name::new(NAME).map_err(|e| anyhow!("{NAME}: {e}"))?;
@@ -322,7 +324,7 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
         .split_once('/')
         .with_context(|| format!("{:?} is not owner/name", inputs.record))?;
     let host = tenir_api::host::GitHub::new(inputs.api, inputs.record, &sign_in.token)?;
-    let github = GitHub::signed_in(inputs.api, &sign_in).await?;
+    let github = GitHub::signed_in(inputs.api, &sign_in, &inputs.whose)?;
     let branch = format!("declare/{team}/{name}");
     let path = format!("workloads/{team}/{name}/workload.yaml");
     // Accepted is what the record's main holds: a declaration that merged
@@ -403,7 +405,7 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<String> {
         card_holds: &*card_check,
     };
     // The wait below is long, and the build before it can have been too.
-    let sign_in = crate::cmd::login::identity().await?;
+    let sign_in = crate::cmd::login::identity(&inputs.whose).await?;
     let accepted = tenir_githost::github::accept_as_person_waiting(
         inputs.api,
         owner,

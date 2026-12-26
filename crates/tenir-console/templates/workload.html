@@ -44,7 +44,7 @@
       <button type="submit">Accept, in your own name</button>
     </form>
     {%- elif mine %}
-    <p class="why-not">Accepting is done in your own name, which is off in this console: run <code>tenir accept {{ workload }}</code>, or approve and merge its pull request on GitHub.</p>
+    <p class="why-not">Accepting is done in your own name, which is off in this console: run <code>tenir accept {{ workload }}</code>, with <code>--cluster {{ shell.cluster }}</code> if your computer knows several clusters, or approve and merge its pull request on GitHub.</p>
     {%- else %}
     <p class="why-not">Accepting it is its team's to do.</p>
     {%- endif %}

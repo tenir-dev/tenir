@@ -194,15 +194,16 @@ fn unreachable_line() -> String {
 
 /// What to do instead, where Slack does not act in a person's name.
 fn by_hand(request: &Request, cluster: &str) -> String {
+    let several = format!("\nIf your computer knows several clusters, add --cluster {cluster}.");
     let instead = match request {
         Request::Declare { image, team, name } => format!(
-            "A declaration is its team's to make. A member of {team} runs: tenir declare {image} --team {team} --name {name}"
+            "A declaration is its team's to make. A member of {team} runs: tenir declare {image} --team {team} --name {name}{several}"
         ),
         Request::Decide { decision, option } => format!(
-            "An answer is its owner's own. Answer on GitHub, or run: tenir decide {decision} {option}"
+            "An answer is its owner's own. Answer on GitHub, or run: tenir decide {decision} {option}{several}"
         ),
         Request::Accept { workload } => format!(
-            "Accepting is its team's own. Approve its pull request on GitHub, or run: tenir accept {workload}"
+            "Accepting is its team's own. Approve its pull request on GitHub, or run: tenir accept {workload}{several}"
         ),
         Request::Approve { change } => {
             format!("An approval is a person's own. Approve #{change} on GitHub.")
@@ -412,7 +413,10 @@ mod tests {
         }
     }
 
-    static NO_LISTING: std::sync::LazyLock<Listing> = std::sync::LazyLock::new(Listing::default);
+    static NO_LISTING: std::sync::LazyLock<Listing> = std::sync::LazyLock::new(|| Listing {
+        cluster: "lab".into(),
+        ..Listing::default()
+    });
 
     /// A request asked for in a thread, whose own message is the one at
     /// `at`.
@@ -953,7 +957,7 @@ mod tests {
         let said = desk.take(taken(&decide, false)).await;
         assert_eq!(
             said,
-            "An answer is its owner's own. Answer on GitHub, or run: tenir decide 20261120t070003-notes-memory raise\nOps have not let Slack act in a person's name on this cluster."
+            "An answer is its owner's own. Answer on GitHub, or run: tenir decide 20261120t070003-notes-memory raise\nIf your computer knows several clusters, add --cluster lab.\nOps have not let Slack act in a person's name on this cluster."
                 .into()
         );
         let declare = Request::Declare {

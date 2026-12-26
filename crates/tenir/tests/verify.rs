@@ -332,7 +332,7 @@ fn text_is_the_default_and_unknown_revisions_exit_with_two() {
             "alice",
         ],
     );
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(66));
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
         stderr.contains("reading the head revision no-such-branch"),

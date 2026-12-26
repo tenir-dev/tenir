@@ -16,9 +16,9 @@ use tenir_record::Snapshot;
 
 #[derive(Debug, clap::Args)]
 pub struct Follows {
-    /// The record repository.
-    #[arg(long, default_value = ".")]
-    pub repo: PathBuf,
+    /// The folder that holds the record: a clone of its repository.
+    #[arg(long, value_name = "FOLDER", default_value = ".", alias = "repo")]
+    pub dir: PathBuf,
     /// The release the gate's workflow names. The answer is never older.
     #[arg(long, value_name = "VERSION")]
     pub at_least: String,
@@ -80,9 +80,10 @@ pub fn judging_release(
 }
 
 pub fn run(args: &Follows) -> anyhow::Result<ExitCode> {
+    super::on::folder(&args.dir)?;
     println!(
         "{}",
-        judging_release(&args.repo, &args.at_least, &args.revisions)?
+        judging_release(&args.dir, &args.at_least, &args.revisions)?
     );
     Ok(ExitCode::SUCCESS)
 }

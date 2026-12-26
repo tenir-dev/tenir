@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use tenir_api::said::Said;
 use tenir_record::values::Timestamp;
 
-use super::on::On;
+use super::on::Anywhere;
 
 #[derive(Debug, clap::Args)]
 pub struct Decide {
@@ -20,20 +20,18 @@ pub struct Decide {
     /// The option to take.
     pub option: String,
     #[command(flatten)]
-    pub on: On,
+    pub at: Anywhere,
 }
 
 pub fn run(args: &Decide) -> anyhow::Result<ExitCode> {
-    let session = args.on.session()?;
-    let record = session.record()?;
+    let session = args.at.session()?;
     let change = tenir_api::actions::decide(
-        &record,
+        &session.record,
         &session.login,
         &args.id,
         &args.option,
         Timestamp::now(),
     )?;
-    let said = Said::decide(&record, &args.id, &args.option);
-    println!("{}", session.open(change, &said)?);
-    Ok(ExitCode::SUCCESS)
+    let said = Said::decide(&session.record, &args.id, &args.option);
+    session.open(change, &said)
 }

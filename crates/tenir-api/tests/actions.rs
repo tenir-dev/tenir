@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
-use tenir_api::actions::{self, PinTo};
+use tenir_api::actions::{self, Edit, PinTo};
+use tenir_api::said::WaitsAlready;
 use tenir_api::{Refused, host};
 use tenir_githost::local::LocalHost;
 use tenir_githost::repo::Identity;
@@ -147,9 +148,8 @@ fn each_action_makes_the_pull_request_the_cli_made() {
         decided.title,
         "Decide 20261120-growth-memory: raise-allocation"
     );
-    let held = actions::hold(&record, &ops).unwrap();
-    // A branch of its own: the kind, the person, then when.
-    assert!(held.branch.starts_with("hold/avery/"), "{}", held.branch);
+    let held = actions::hold(&record, &ops).unwrap().change().unwrap();
+    assert_eq!(held.branch, "hold/lab/avery");
     assert_eq!(held.title, "Hold lab");
     let text = String::from_utf8(held.files["charter/lab.yaml"].clone().unwrap()).unwrap();
     assert!(text.contains("state: held"));
@@ -163,7 +163,10 @@ fn each_action_makes_the_pull_request_the_cli_made() {
             reason: None,
         },
     )
+    .unwrap()
+    .change()
     .unwrap();
+    assert_eq!(pinned.branch, "pin/lab/ax/avery");
     assert_eq!(pinned.title, "Pin ax at 68877621f9e2 until 2027-01-31");
     let retired = actions::retire(&record, &alice, &notes).unwrap();
     assert_eq!(retired.branch, "retire/growth/release-notes/alice");
@@ -265,6 +268,8 @@ async fn a_second_action_of_the_same_kind_opens_its_own_pull_request() {
         } else {
             actions::hold(&record, &ops)
         }
+        .unwrap()
+        .change()
         .unwrap();
         let opened = host::open_local(&host, "avery", change).await;
         assert!(
@@ -276,8 +281,72 @@ async fn a_second_action_of_the_same_kind_opens_its_own_pull_request() {
     assert!(after.charters[&Name::new("lab").unwrap()].is_held());
 }
 
-/// Two actions of one kind by one person, the first still waiting for its
-/// gate, are two pull requests: the second does not rewrite the first.
+/// What the charter says already opens nothing, and says what is so: a hold
+/// of a held cluster, a release of one that is not, the same pin again.
+#[tokio::test]
+async fn what_is_so_already_opens_nothing() {
+    let dir = TempDir::new().unwrap();
+    let files = files().into_iter().map(|(k, v)| (k, Some(v))).collect();
+    let host = LocalHost::create(
+        dir.path(),
+        &files,
+        "tenir[bot]",
+        Identity {
+            name: "tenir[bot]".into(),
+            email: "tenir@example.test".into(),
+        },
+        Box::new(|_| Gate::Passed),
+    )
+    .unwrap();
+    let ops = login("avery");
+    let already = |asked: Edit| match asked {
+        Edit::Already(so) => so,
+        Edit::Change(change) => panic!("it opens {}", change.title),
+    };
+    let pin = |version: &str, until: Option<&str>| PinTo {
+        component: "ax".into(),
+        version: version.into(),
+        until: until.map(str::to_owned),
+        reason: None,
+    };
+    let record = host::local_record(&host).await.unwrap();
+    assert_eq!(
+        already(actions::release(&record, &ops).unwrap()),
+        "Tenir is not held on lab, so there is nothing to release."
+    );
+    let hold = actions::hold(&record, &ops).unwrap().change().unwrap();
+    host::open_local(&host, "avery", hold).await.unwrap();
+    let record = host::local_record(&host).await.unwrap();
+    let kept = pin("68877621f9e2", Some("2027-01-31"));
+    let pinned = actions::pin(&record, &ops, &kept).unwrap();
+    host::open_local(&host, "avery", pinned.change().unwrap())
+        .await
+        .unwrap();
+    let record = host::local_record(&host).await.unwrap();
+    assert_eq!(
+        already(actions::hold(&record, &ops).unwrap()),
+        "Tenir is held on lab already."
+    );
+    assert_eq!(
+        already(actions::pin(&record, &ops, &pin("68877621f9e2", Some("2027-01-31"))).unwrap()),
+        "ax is pinned at 68877621f9e2 until 2027-01-31 already."
+    );
+    // The same version for good, or another version, is another pin.
+    for other in [pin("68877621f9e2", None), pin("1a2b3c4d5e6f", None)] {
+        let error = actions::pin(&record, &ops, &other).unwrap_err().to_string();
+        assert!(
+            error.starts_with("ax is pinned at 68877621f9e2 until 2027-01-31, not at")
+                && error.ends_with("change or delete that pin in charter/lab.yaml first"),
+            "{error}"
+        );
+    }
+    // Whoever may not hold it is told so, held or not.
+    let error = actions::hold(&record, &login("alice")).unwrap_err();
+    assert!(error.downcast_ref::<Refused>().is_some(), "{error:#}");
+}
+
+/// Another pin of a component while the first waits for its gate opens
+/// nothing beside it, and leaves the first as its reviewers saw it.
 #[tokio::test]
 async fn a_second_action_leaves_the_first_pull_request_as_it_was() {
     let dir = TempDir::new().unwrap();
@@ -295,26 +364,22 @@ async fn a_second_action_leaves_the_first_pull_request_as_it_was() {
     .unwrap();
     let ops = login("avery");
     let record = host::local_record(&host).await.unwrap();
-    let pin = |version: &str| PinTo {
-        component: "ax".into(),
-        version: version.into(),
-        until: None,
-        reason: None,
+    let pin = |version: &str| {
+        let to = PinTo {
+            component: "ax".into(),
+            version: version.into(),
+            until: None,
+            reason: None,
+        };
+        actions::pin(&record, &ops, &to).unwrap().change().unwrap()
     };
-    let first = host
-        .open_change_as(
-            actions::pin(&record, &ops, &pin("68877621f9e2")).unwrap(),
-            "avery",
-        )
-        .unwrap();
+    let first = host.open_change_as(pin("68877621f9e2"), "avery").unwrap();
     let head = host.change(&first).await.unwrap().head;
-    let second = host
-        .open_change_as(
-            actions::pin(&record, &ops, &pin("1a2b3c4d5e6f")).unwrap(),
-            "avery",
-        )
-        .unwrap();
-    assert_ne!(first.branch, second.branch, "each has its own branch");
+    for (version, same) in [("68877621f9e2", true), ("1a2b3c4d5e6f", false)] {
+        let error = host::open_only_local(&host, "avery", pin(version)).unwrap_err();
+        let waits = error.downcast_ref::<WaitsAlready>().unwrap();
+        assert_eq!((waits.number, waits.same), (first.number, same), "{waits}");
+    }
     assert_eq!(
         host.change(&first).await.unwrap().head,
         head,

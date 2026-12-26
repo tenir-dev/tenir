@@ -151,7 +151,7 @@ pub fn files(
         volume,
     } = named;
     let args = Init {
-        repo: ".".into(),
+        dir: ".".into(),
         cluster: cluster.to_owned(),
         ops: vec![login.to_owned()],
         bot: format!("{}[bot]", plan::app_names(owner).tenir),
@@ -250,7 +250,7 @@ pub async fn make(
             answer.body
         }
         200 => anyhow::bail!(
-            "{full} is there already, and this onboarding did not make it: choose another name with --repository"
+            "{full} is there already, and this onboarding did not make it: choose another name with --record"
         ),
         404 => {
             let owner = github.get(&format!("/users/{}", inputs.owner)).await?;
@@ -331,7 +331,7 @@ pub async fn make(
     // fast-forward, which GitHub refuses.
     if there && !holds_only_the_initial_commit(github, &full, &branch, inputs.cluster).await? {
         anyhow::bail!(
-            "{full} is there and holds no charter of {}: choose another name with --repository: {NO_OTHER_FILES}",
+            "{full} is there and holds no charter of {}: choose another name with --record: {NO_OTHER_FILES}",
             inputs.cluster
         );
     }

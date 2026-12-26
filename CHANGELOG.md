@@ -22,8 +22,47 @@ All notable changes to Tenir are recorded here. The format follows [Keep a Chang
 - The gate refuses a charter that leaves the CPU tier of a placed model no room in memory, and names the least that is enough, and a model whose source is a volume that Tenir makes for a model's files. As the rest of models, it waits until they are ready.
 - Tenir can plan what models run on, before a charter can allow one: cert-manager, KServe, the door in front of models and Prometheus, using what the cluster already has of them and never changing it ([Packs](docs/reference/packs.md)). What holds one of them up holds models alone: tasks, agents and Tenir's own upgrade go on. `tenir copy-images` takes `--charter`, for the images that only models need. Nothing is installed for models until they are ready.
 - `tenir preflight --charter` will check a charter's GPUs against the cluster before a charter can allow models: the labels of the nodes, how many GPUs, how much CPU and memory they have, the memory of a GPU, and NVIDIA's driver. It also checks for an amd64 node, a network plugin that enforces NetworkPolicies, and the StorageClass of the models' files. Where one is wrong, it names the field to change ([`tenir preflight`](docs/reference/cli.md#tenir-preflight)).
+- **One machine knows several clusters** ([#291](https://github.com/tenir-dev/tenir/issues/291)). `tenir onboard` adds a cluster to those this machine knows, each with its record, its keeper and its sign-in. `--cluster <name>` names one for `status`, `run`, `runs`, `accept`, `decide`, `declare`, `retire`, `login` and `logout`, with nothing set up again. `tenir use <name>` makes it the one that a command goes to when it names none, and `tenir whoami` lists them all. The CLI reference has [the rule](docs/reference/cli.md#which-cluster-a-command-goes-to).
+
+### Changed
+
+- **An exit status says the same on every command** ([#283](https://github.com/tenir-dev/tenir/issues/283)): `0` done, `1` failed, `2` waits on a person, `64` a command line that does not parse, and `66` nothing to judge could be read. A script that goes by a status should be read against this table; [the CLI reference](docs/reference/cli.md#exit-statuses) has the statuses of each command.
+
+  | When | Up to 0.9.0 | Now |
+  | --- | --- | --- |
+  | A command fails, such as a keeper that does not answer or a record that cannot be read | `2` | `1` |
+  | `hold`, `pin`, `release`, `decide` or `retire` opened your pull request on GitHub, and nothing changes until a person merges it | `0` | `2` |
+  | `decide` or `retire` is asked again while that pull request is open | `2` | `2` |
+  | `hold`, `pin` or `release` is asked again while that pull request is open | `0`, with another pull request | `2`, and nothing is opened |
+  | `hold` or `release` asks for what `main` says already | `0`, with a pull request that changes nothing | `0`, and nothing is opened |
+  | `pin` asks for the pin that `main` has already | `2` | `0` |
+  | `declare` finds the same declaration open already | `2` | `0` |
+  | `accept` cannot accept the pull request | `2` | `1` |
+  | `accept` got no verdict of the gate in time | `2` | `2` |
+  | `accept --no-wait`, with no verdict yet | `0` | `2` |
+  | `verify` cannot read the revisions, `preflight` the cluster or `check-wrap` an image | `2` | `66` |
+  | `render` cannot read the record | `2` | `1` |
+
+  A record's own copy of the gate's workflow needs no change: it takes `1` of `tenir verify` as a change not allowed, and every other failure as a change it could not read, as before.
+- **Each kind of value has one name on every command** ([#289](https://github.com/tenir-dev/tenir/issues/289)). The names before go on working, and say once, on standard error, what to type instead.
+
+  | Command | Up to 0.9.0 | Now |
+  | --- | --- | --- |
+  | `accept`, `decide`, `declare`, `hold`, `pin`, `release`, `retire` | `--repo <owner/name>` | `--record <owner/name>` |
+  | the same | `--local <folder>` | `--dir <folder>` |
+  | `init`, `render`, `verify`, `starts`, `follows` | `--repo <folder>` | `--dir <folder>` |
+  | `install` | `--repository <address>` | `--record <owner/name>`, or the address |
+  | `slack`, `console` | `--repository <address>` | `--record <address>` |
+  | `onboard` | `--repository <name>` | `--record <owner/name>`, or the name |
+  | `onboard` | `--until <step>` | `--stop-after <step>` |
+
+  `verify`, `starts` and `follows` keep `--repo` for good, and say nothing of it: each record's own copy of the gate's workflow calls it. `pin --until <day>` stays.
+- **Onboarding a second cluster no longer moves the commands to it.** Up to 0.9.0, a command that named no cluster went to the last one onboarded; now it stays with the first until `tenir use` moves it, and the end of the onboarding says so. On a machine that has onboarded several already, the last one onboarded stays the current one. `tenir onboard down` needs `--cluster` on such a machine, and `tenir logout` signs out of every cluster unless `--cluster` names one.
+- A command that changes something says on standard error, before it acts, which cluster and record it acts on and as whom. `tenir status <workload>` names the cluster on its second line, and `tenir runs` on its first. A command that means one cluster stops when the keeper that answers keeps another, or when the record has no charter for it.
 
 ### Fixed
+
+- `tenir hold`, `release` and `pin` open nothing when `main` already says what they ask for, from the command line, Slack and the console alike: "Tenir is held on lab already." `hold` and `release` opened an empty pull request, which stayed for someone to close, and `pin` failed ([#397](https://github.com/tenir-dev/tenir/issues/397)). While a hold waits in an open pull request, they go on saying that the cluster is not held yet.
 
 - `tenir preflight --charter` judges only the packs that the workload types in the charter's `mayRun` need: a charter that allows agents and no tasks is no longer refused for AX's volume or for its nodes' architecture, and AX's room is not counted. The registry is still judged for every type, since Tenir copies each one's images there.
 - A first build that cannot work says why, in the cluster's own words. While a step waits, `tenir status` and `tenir onboard` name the one thing that explains the wait, such as a volume refused for a quota, a pod that fits on no node, an image that cannot be pulled or a container that keeps crashing, with what to do about it; the pull request that undoes the build, and its decision, open with the same words, where they said only that Argo CD did not finish the step's wave ([#361](https://github.com/tenir-dev/tenir/issues/361)). `tenir preflight` reports a volume that a database will ask for as `unknown`, not `met`, since Tenir cannot know whether the quota on the cluster's disks allows it, and names `--database-volume-size`, the flag that asks for less; its last line names every requirement it could not check. `tenir onboard discover` shows the volume's size among the choices ([#295](https://github.com/tenir-dev/tenir/issues/295)).
