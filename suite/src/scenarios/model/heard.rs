@@ -54,8 +54,9 @@ struct Kept {
     missed: Vec<String>,
     /// Argo CD applied the keeper's right to read what models run on.
     may_read: bool,
-    /// What the cluster let the keeper start: a fetch, or a proof.
-    started: BTreeSet<&'static str>,
+    /// What the cluster let the keeper start: a fetch or a proof, and which
+    /// Jobs by name.
+    started: BTreeSet<String>,
 }
 
 /// What was refused or not answered, whichever keeper asked.
@@ -110,13 +111,22 @@ impl Refusals {
 
     /// The rights to start a fetch and a proof come with the team's namespace,
     /// a moment after the model is placed. Until the first start of each that
-    /// works, the cluster may refuse it.
-    fn start(&self, what: &'static str, answer: &Result<(), String>) {
+    /// works, the cluster may refuse it. The guard on a right names the
+    /// versions that the record places, so it is behind for a moment after each
+    /// new one: it may refuse a Job until it let that Job through once. A guard
+    /// that stays behind is in the status, which says that the cluster refuses.
+    fn start(&self, what: &'static str, job: &str, answer: &Result<(), String>) {
         match answer {
-            Err(why) if is_forbidden(why) && !self.kept().started.contains(what) => return,
+            Err(why) if is_forbidden(why) => {
+                let of = if why.contains(GUARD) { job } else { what };
+                if !self.kept().started.contains(of) {
+                    return;
+                }
+            }
             Err(_) => {}
             Ok(()) => {
-                self.kept().started.insert(what);
+                let started = [what.to_owned(), job.to_owned()];
+                self.kept().started.extend(started);
             }
         }
         self.read(what, answer);
@@ -151,6 +161,9 @@ impl Refusals {
         }
     }
 }
+
+/// What Kubernetes calls a guard, when one refuses something.
+const GUARD: &str = "ValidatingAdmissionPolicy";
 
 const STARTS_A_FETCH: &str = "starting the fetch of a model's files";
 const STARTS_A_PROOF: &str = "starting a part of a model's proof";
@@ -204,7 +217,8 @@ impl<T: OnCluster> OnCluster for Through<T> {
     fn start<'a>(&'a self, team: &'a Name, job: &'a Job) -> Answer<'a, ()> {
         Box::pin(async move {
             let answer = self.asks.start(team, job).await;
-            self.refusals.start(starts(job), &answer);
+            let name = job.metadata.name.as_deref().unwrap_or_default();
+            self.refusals.start(starts(job), name, &answer);
             answer
         })
     }
@@ -335,15 +349,30 @@ mod tests {
     #[test]
     fn a_job_may_be_refused_until_its_right_is_there() {
         let refusals = Refusals::default();
-        refusals.start(STARTS_A_FETCH, &no(NO_RIGHT));
+        let fetch = |job, answer| refusals.start(STARTS_A_FETCH, job, &answer);
+        fetch("fetch-1", no(NO_RIGHT));
         assert_eq!(refusals.fatal(), None);
-        refusals.start(STARTS_A_FETCH, &Ok(()));
+        fetch("fetch-1", Ok(()));
         // The right to start a proof is another one.
-        refusals.start(STARTS_A_PROOF, &no(NO_RIGHT));
+        refusals.start(STARTS_A_PROOF, "proof-1", &no(NO_RIGHT));
         assert_eq!(refusals.fatal(), None);
-        refusals.start(STARTS_A_FETCH, &no(NO_RIGHT));
+        // The right is there for every fetch.
+        fetch("fetch-2", no(NO_RIGHT));
         let why = refusals.fatal().expect("a refusal");
         assert!(why.ends_with(NO_RIGHT), "{why}");
+    }
+
+    #[test]
+    fn a_guard_may_refuse_a_job_until_it_knows_its_version() {
+        const BEHIND: &str = "ApiError: jobs.batch is forbidden: ValidatingAdmissionPolicy 'tenir-keeper-fetch-support' denied request";
+        let refusals = Refusals::default();
+        let fetch = |job, answer| refusals.start(STARTS_A_FETCH, job, &answer);
+        fetch("fetch-1", Ok(()));
+        fetch("fetch-2", no(BEHIND));
+        fetch("fetch-2", Ok(()));
+        assert_eq!(refusals.fatal(), None);
+        fetch("fetch-1", no(BEHIND));
+        assert!(refusals.fatal().is_some());
     }
 
     #[test]
