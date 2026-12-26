@@ -4280,6 +4280,7 @@ dependencies = [
  "jiff 1.1.1",
  "k8s-openapi",
  "kube",
+ "rcgen",
  "reqwest",
  "rustls",
  "serde",
@@ -4300,6 +4301,7 @@ dependencies = [
  "tenir-sessions",
  "tenir-substrate",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
 ]
 
