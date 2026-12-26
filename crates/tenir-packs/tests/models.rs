@@ -671,7 +671,7 @@ fn the_door_in_front_of_models() {
 }
 
 /// The same platform, where the task growth/triage names the model that lists
-/// it, and support/assistant has dropped the task growth/nightly.
+/// it, and support/support-assistant has dropped the task growth/nightly.
 fn called_by_a_task(files: &mut BTreeMap<String, Vec<u8>>) {
     platform(files, |text| {
         let image = |digit: &str| format!("ghcr.io/acme/triage@sha256:{}", digit.repeat(64));
