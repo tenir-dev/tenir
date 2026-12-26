@@ -34,6 +34,10 @@ pub struct NodeForModels {
     /// be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<Requests>,
+    /// What all its pods request. `None` when the pods could not be read, and
+    /// in observations saved before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested: Option<Requests>,
     /// How many of its GPUs pods hold. `None` when the pods could not be
     /// read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,6 +64,7 @@ pub(super) fn node(node: &Node) -> NodeForModels {
             .collect(),
         gpus: allocatable.map_or(0, gpus),
         system: None,
+        requested: None,
         gpus_taken: None,
     }
 }
@@ -71,6 +76,8 @@ pub(super) fn with_pods(read: &mut NodeForModels, name: &str, pods: &[Pod]) {
         .filter(|pod| pod.spec.as_ref().and_then(|s| s.node_name.as_deref()) == Some(name))
         .collect();
     read.system = Some(system(&here));
+    let all: Vec<Pod> = here.iter().map(|&pod| pod.clone()).collect();
+    read.requested = Some(requests(&all));
     read.gpus_taken = Some(here.iter().map(|pod| gpus_of(pod)).sum());
 }
 
@@ -206,6 +213,8 @@ mod tests {
         with_pods(&mut read, "gpu-1", &pods);
         let asked = read.system.expect("the pods");
         assert_eq!((asked.pods, asked.cpu_millis), (3, 300));
+        let all = read.requested.expect("the pods");
+        assert_eq!((all.pods, all.cpu_millis), (4, 6_300));
         assert_eq!(read.gpus_taken, Some(2));
         with_pods(&mut read, "gpu-2", &pods);
         assert_eq!(read.gpus_taken, Some(0));

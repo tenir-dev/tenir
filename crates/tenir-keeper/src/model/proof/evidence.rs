@@ -484,7 +484,7 @@ fn judged(
             // Only the lowest stage judges the version. A later one finds how
             // much it bears, and has done so when the class misses.
             if n > 0 && !kept {
-                evidence.push_str(": more than it bears");
+                evidence.push_str(BEYOND);
             }
             checks.push(CheckRecord {
                 name: match done.alone {
@@ -622,6 +622,9 @@ fn cost_said(gpu_seconds: u64) -> String {
     )
 }
 
+/// What follows the numbers of a stage at which a class missed its promise.
+const BEYOND: &str = ": more than it bears";
+
 /// The GPU time that a proof's entry says it cost, in seconds: what the
 /// week's limit counts. None for an entry that does not say.
 pub fn gpu_seconds_of(entry: &ChangelogEntry) -> Option<u64> {
@@ -633,4 +636,27 @@ pub fn gpu_seconds_of(entry: &ChangelogEntry) -> Option<u64> {
         }
     }
     all
+}
+
+/// The highest load, in hundredths of a call a minute, at which a proof's entry
+/// says that `class` kept its promise, sent alone. None for an entry that does
+/// not say.
+pub fn carried(entry: &ChangelogEntry, class: &Name) -> Option<u64> {
+    let of_class = entry.steps.iter().filter(|step| step.id == *class);
+    let stages = of_class.flat_map(|step| &step.checks).filter(|check| {
+        let kept = check.result == CheckResult::Passed && !check.evidence.ends_with(BEYOND);
+        kept && check.name.starts_with("stage ")
+    });
+    let rate = stages.filter_map(|check| {
+        let (rate, _) = check.evidence.split_once(" a minute")?;
+        let (whole, part) = rate.split_once('.').unwrap_or((rate, ""));
+        let part: u64 = format!("{part:0<2}").parse().ok()?;
+        Some(whole.parse::<u64>().ok()?.saturating_mul(100) + part)
+    });
+    rate.max()
+}
+
+/// `7.5 calls a minute`, of a load in hundredths.
+pub fn a_minute(load: u64) -> String {
+    format!("{} calls a minute", hundredths(load))
 }

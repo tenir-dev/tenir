@@ -158,8 +158,8 @@ pub struct Inputs<'a> {
     /// The repository the gate's workflow pulls Tenir's image from.
     pub image_repository: &'a str,
     /// The registry Tenir pushes wrapped images to, which the gate reads
-    /// the declared images from.
-    pub registry: &'a str,
+    /// the declared images from; `None` where nothing is wrapped.
+    pub registry: Option<&'a str>,
     pub say: &'a (dyn Fn(&str) + Sync),
 }
 
@@ -319,8 +319,10 @@ async fn sign_in_waits(
     if asks_sign_in(image_home, Some(image.clone())).await {
         asking.push(format!("Tenir's image {image}"));
     }
-    if asks_sign_in(inputs.registry, None).await {
-        asking.push(format!("the registry {}", inputs.registry));
+    if let Some(registry) = inputs.registry
+        && asks_sign_in(registry, None).await
+    {
+        asking.push(format!("the registry {registry}"));
     }
     if asking.is_empty() {
         return Ok(None);

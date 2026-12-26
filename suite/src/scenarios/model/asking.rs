@@ -272,6 +272,9 @@ pub struct Journal {
     ended: Vec<Ended>,
     /// What the caller has of an answer that is not whole.
     why: BTreeMap<String, String>,
+    /// The versions that nobody may be answered by for a while, by their names,
+    /// each with when that began and when it was over.
+    away: Vec<(String, f64, Option<f64>)>,
 }
 
 impl Journal {
@@ -325,6 +328,33 @@ impl Journal {
             _ => anyhow::bail!("it is none of the three kinds"),
         }
         Ok(())
+    }
+
+    /// The version may not answer what is asked from now on. The last look is
+    /// what counts as now: whatever the record says since was not asked then.
+    fn goes_away(&mut self, version: &str) {
+        let is_away =
+            |(of, _, until): &(String, f64, Option<f64>)| of == version && until.is_none();
+        if !self.away.iter().any(is_away) {
+            self.away.push((version.to_owned(), self.now, None));
+        }
+    }
+
+    /// It may again.
+    fn comes_back(&mut self, version: &str) {
+        let now = self.now;
+        for (of, _, until) in &mut self.away {
+            if of == version {
+                until.get_or_insert(now);
+            }
+        }
+    }
+
+    /// Whether the version may not answer what was asked at `at`.
+    fn is_away(&self, version: &str, at: f64) -> bool {
+        self.away.iter().any(|(of, from, until)| {
+            of == version && at > *from && until.is_none_or(|until| at < until)
+        })
     }
 
     /// Whose answer it was, of the versions with these names.
@@ -418,6 +448,9 @@ impl Journal {
                 Fate::Lost => wrong.push(format!(
                     "nobody answered {id}, asked {at:.0} s after the first request, within {took:.2} s; {}",
                     had()
+                )),
+                Fate::Whole if self.is_away(&of, ended.asked) => wrong.push(format!(
+                    "{id}, asked {at:.0} s after the first request, was answered by {of}, which no caller may reach at that time"
                 )),
                 Fate::Whole if of == STRANGER || of == NOBODY => wrong.push(format!(
                     "{id} was answered by {of} ({:?}), and only {versions:?} may",
@@ -582,7 +615,20 @@ impl<'a> Asking<'a> {
 
     /// From now on this version may answer too.
     pub fn may_answer(&mut self, version: Answers) {
-        self.versions.push(version);
+        self.journal.comes_back(&version.name);
+        if !self.versions.contains(&version) {
+            self.versions.push(version);
+        }
+    }
+
+    /// The platform has the versions with these names and no others: the others
+    /// may not answer before they are let in again ([`Self::may_answer`]).
+    pub fn only_these(&mut self, names: &[String]) {
+        for version in &self.versions {
+            if !names.contains(&version.name) {
+                self.journal.goes_away(&version.name);
+            }
+        }
     }
 
     /// Reads what is new, and fails when a request was lost, cut, answered by
@@ -818,6 +864,24 @@ mod tests {
             assert!(said.starts_with("a.1 was answered by"), "{said}");
             assert!(said.contains("which serves the weights"), "{said}");
         }
+    }
+
+    /// A version that went away may not answer before it is let in again, also
+    /// when it answered callers before.
+    #[test]
+    fn a_version_that_went_away_may_not_answer() {
+        let lines = steady(3) + &answer("a.1", 101.0, 105.0, NEW);
+        let mut journal = read(106.0, &lines);
+        assert_eq!(journal.wrong(&both()), Vec::<String>::new());
+        let mut at = |now: f64, does: fn(&mut Journal, &str)| {
+            journal.now = now;
+            does(&mut journal, NEW);
+            journal.now = 106.0;
+            journal.wrong(&both()).join("\n")
+        };
+        let said = at(100.5, Journal::goes_away);
+        assert!(said.starts_with("a.1, asked "), "{said}");
+        assert_eq!(at(100.9, Journal::comes_back), "");
     }
 
     /// Once nobody asks any more, the long answers end long after the short

@@ -672,8 +672,15 @@ fn the_entry_that_lets_a_version_s_callers_in() {
     let cost: u64 = placed.ran().iter().map(|r| r.gpu_seconds).sum();
     assert_eq!(gpu_seconds_of(&read), Some(cost));
     assert!(cost > 0);
+    // So does what each class was proven to carry: the stage that was too much
+    // for it does not.
+    let carries = |entry: &ChangelogEntry, class: &str| carried(entry, &Name::new(class).unwrap());
+    assert_eq!(carries(&read, "chat"), Some(370));
+    assert_eq!(carries(&read, "batch"), Some(230));
+    assert_eq!(carries(&read, "draft"), None);
     let mut silent = read;
     silent.steps.clear();
+    assert_eq!(carries(&silent, "chat"), None);
     assert_eq!(gpu_seconds_of(&silent), None);
 }
 

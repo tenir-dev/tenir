@@ -1,0 +1,9 @@
+# Only the version that answered them before has a proof to answer them again.
+base: models-leaving
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed }
+errors: ["from serving, with a weight of 100, to leaving"]

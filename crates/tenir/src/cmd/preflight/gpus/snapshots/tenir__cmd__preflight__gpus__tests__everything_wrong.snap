@@ -18,9 +18,9 @@ Requirements
   not met  small/gpu-memory: a GPU of gpu-small has 22.5 GiB, and the charter says 24.0 GiB: set gpus.small.memory to 23034Mi. Source: NVIDIA, GPU feature discovery, nvidia.com/gpu.memory
   not met  small/gpu-driver: a model's server needs NVIDIA's driver 580.65.06 or newer, and gpu-small has 570.86.15: update it there. Source: NVIDIA, CUDA 13.0 release notes: "CUDA 13.0 GA >=580.65.06"
   met      small/gpu-share: the teams may hold 6 GPUs, and the nodes have 1 now, 0 of them taken by pods. A model that needs more waits for another node. Source: the charter's allocations
-  unknown  starting/gpu-nodes: gpu-starting is not ready yet: run preflight again in a few minutes. Source: Kubernetes, Schedule GPUs
+  unknown  starting/gpu-nodes: gpu-starting is not ready yet: try again in a few minutes. Source: Kubernetes, Schedule GPUs
   not met  models/amd64-node: no node is amd64: add one, since the load generator that measures a model runs on amd64 alone. Source: the load generator's image in the kserve pack
-  unknown  models/network-policy: no network plugin that Tenir knows to enforce NetworkPolicies runs here: check yours. Where none does, nothing keeps other pods from a model's server. Source: Kubernetes, Network Policies, Prerequisites
+  unknown  models/network-policy: no network plugin that Tenir knows to enforce NetworkPolicies runs here: check yours, among what kubectl get daemonsets --all-namespaces lists. Where none does, nothing keeps other pods from a model's server. Source: Kubernetes, Network Policies, Prerequisites
   not met  models/storage-class: the cluster has no StorageClass standard-rwx: name a class of ReadWriteMany volumes in checkpoints.storageClass, or leave it out. Source: the charter's checkpoints.storageClass
   met      platform/room: 6160m CPU and 26.6 GiB are free, the platform needs 390m CPU and 1.1 GiB: 100m CPU and 300 MiB for kserve, 100m CPU and 256 MiB for prometheus, and 190m CPU and 576 MiB for tenir. Source: KServe v0.21.0, helm-chart-kserve-llmisvc-resources-v0.21.0.tgz: the controller's requests. A model's own pods come on top. Tenir, packs/prometheus/templates/prometheus.yaml: what its one pod requests. Tenir, docs/reference/upstream.md, Agent Substrate's requests as Tenir installs it
 

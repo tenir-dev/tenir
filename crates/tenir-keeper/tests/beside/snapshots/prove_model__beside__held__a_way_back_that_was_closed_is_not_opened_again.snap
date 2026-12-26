@@ -1,0 +1,27 @@
+---
+source: crates/tenir-keeper/tests/beside/held.rs
+expression: "format!(\"{}\\n\\n{entry}\", held.way.told(&held.newer))"
+---
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat has missed its promise since <time> UTC: too few of its calls got the first token in time. Its version <newer> answers every new call. Version <older> stays up beside it without callers, so that they can go back, and still holds 1 `nvidia-h100-80gb`. Tenir takes the older one away at <time> UTC. Its new version <newer> does not keep what version <older> kept. chat is promised its times for 99% of its calls. With version <newer>, 90% of its 49920 calls got the first token within 1s, and 100% got the next ones within 50ms each, from <time> to <time> UTC. With version <older>, 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each, from <time> to <time> UTC. #5, which sends every call back to version <older>, was closed without a merge, so version <newer> stays. Until then someone can still open it again
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its version <newer> answers every new call. Version <older> stays up beside it without callers, so that they can go back, and still holds 1 `nvidia-h100-80gb`. Tenir takes the older one away at <time> UTC, and sends the calls back to it before that if version <newer> does worse
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat has missed its promise since <time> UTC: too few of its calls got the first token in time. Its version <newer> answers every new call. Version <older> stays up beside it without callers, so that they can go back, and still holds 1 `nvidia-h100-80gb`. Tenir takes the older one away at <time> UTC. Its new version <newer> does not keep what version <older> kept. chat is promised its times for 99% of its calls. With version <newer>, 90% of its 49920 calls got the first token within 1s, and 100% got the next ones within 50ms each, from <time> to <time> UTC. With version <older>, 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each, from <time> to <time> UTC. #5, which sends every call back to version <older>, was closed without a merge, so version <newer> stays. Until then someone can still open it again
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat has missed its promise since <time> UTC: too few of its calls got the first token in time. Its version <newer> answers every new call. Version <older> stays up beside it without callers, so that they can go back, and still holds 1 `nvidia-h100-80gb`. Tenir takes the older one away once it has judged the last calls of version <newer>
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. chat has missed its promise since <time> UTC: too few of its calls got the first token in time. Its version <newer> answers every new call. Version <older> stays up beside it without callers, so that they can go back, and still holds 1 `nvidia-h100-80gb`. Tenir takes the older one away in #6
+
+# Pull requests
+Send the callers of growth/answers on lab back to its version <older>
+Take version <older> of growth/answers off lab
+
+Move the callers of growth/answers from version <older> to version <newer>
+The file of growth/answers asked for version <newer>, and it answers every call by now. Version <older> stayed up without callers for <long>, on 1 `nvidia-h100-80gb`. Version <newer> did worse than it. #5, which was to send the callers back, was closed without a merge, so version <newer> stays. This keeper was told to hold it for 1 hour and 38 minutes, where Tenir holds one for 2 hours
+Done
+- Passed proof: growth/answers@<newer> keeps what growth/answers promises to the class chat, alone at its lowest load, as the entry prove-growth-answers-<newer>-1 has it
+- Passed calls-100: 100 of 100 calls go to version <newer>, which has 1 copy
+- Failed hold: Version <older> stayed up without callers for <long>, on 1 `nvidia-h100-80gb`. Version <newer> did worse than it. #5, which was to send the callers back, was closed without a merge, so version <newer> stays. This keeper was told to hold it for 1 hour and 38 minutes, where Tenir holds one for 2 hours
+  - Failed promises: From <time> to <time> UTC. chat is promised its times for 99% of its calls. With version <newer>, 90% of its 47040 calls got the first token within 1s, and 100% got the next ones within 50ms each, from <time> to <time> UTC. With version <older>, 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each, from <time> to <time> UTC
+  - Failed promises: From <time> to <time> UTC. chat is promised its times for 99% of its calls. With version <newer>, 90% of its 47040 calls got the first token within 1s, and 100% got the next ones within 50ms each, from <time> to <time> UTC. With version <older>, 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each, from <time> to <time> UTC
+- Passed away: Version <older> goes, and 1 `nvidia-h100-80gb` is free again

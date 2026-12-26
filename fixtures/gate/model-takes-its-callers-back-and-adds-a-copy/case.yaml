@@ -1,0 +1,9 @@
+# Nor does a copy more of the version that they go back to.
+base: models-leaving
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed }
+errors: ["moves version 34942485 of growth/answers from serving, with a weight of 100, to leaving"]
