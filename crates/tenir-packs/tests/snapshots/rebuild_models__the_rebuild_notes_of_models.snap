@@ -1,0 +1,117 @@
+---
+source: crates/tenir-packs/tests/rebuild_models.rs
+expression: "&notes[from..]"
+---
+## What the cluster needs
+
+- Kubernetes 1.33 to 1.37. (kubernetes-version: cert-manager, Supported Releases (https://cert-manager.io/docs/releases/): 1.21 on Kubernetes 1.33 to 1.36. On 1.37, which it does not name, Tenir's own run of a model on v1.37.0, 2026-12-25 (github.com/tenir-dev/tenir/actions/runs/51840262501))
+- The nodes have 100m of CPU and 300Mi of memory to spare. (room: KServe v0.21.0, helm-chart-kserve-llmisvc-resources-v0.21.0.tgz: the controller's requests. A model's own pods come on top)
+- Nodes with the labels `cloud.google.com/gke-accelerator=nvidia-h100-80gb` have 4 GPUs (`nvidia.com/gpu`) to spare: for support/support-assistant.
+- The storage class `standard-rwx` makes volumes that several nodes write to (ReadWriteMany): 192Gi for support/support-assistant.
+- Prometheus answers at `http://prometheus.monitoring.svc:9090`, as the charter says. The models serve without it, and nothing measures them.
+- The API server's `issuer` is `https://kubernetes.default.svc.cluster.local`: `kubectl get --raw /.well-known/openid-configuration` shows it. The door in front of the models refuses every caller whose token has another one. A new cluster of a cloud often has another. Then first run `sed -i.old 's|https://kubernetes.default.svc.cluster.local|<the new issuer>|g' platform/lab/serving/model-door/config.yaml platform/lab/serving/model-door/door.yaml`.
+
+## Before the build
+
+The models' namespaces come first. Parts of the build act in them, and would wait for them.
+
+```sh
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/model-door/namespace.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/system/tenir-models-support/models.yaml
+```
+
+Then the Secrets, which this repository never holds. Put in your own values:
+
+- `hf-token` reads the models' files. Leave it out if none of them asks for a sign-in.
+
+```sh
+kubectl -n tenir-models-support create secret generic hf-token --from-literal=HF_TOKEN=<its value>
+```
+
+## Build
+
+### cert-manager v1.21.4 (cert-manager pack)
+
+```sh
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/cert-manager/cert-manager.yaml
+kubectl wait --for=condition=Established --timeout=5m crd/certificaterequests.cert-manager.io crd/certificates.cert-manager.io crd/challenges.acme.cert-manager.io crd/clusterissuers.cert-manager.io crd/issuers.cert-manager.io crd/orders.acme.cert-manager.io
+kubectl -n cert-manager wait --for=create --timeout=15m deployment/cert-manager && kubectl -n cert-manager rollout status deployment/cert-manager --timeout=15m
+kubectl -n cert-manager wait --for=create --timeout=15m deployment/cert-manager-cainjector && kubectl -n cert-manager rollout status deployment/cert-manager-cainjector --timeout=15m
+kubectl -n cert-manager wait --for=create --timeout=15m deployment/cert-manager-webhook && kubectl -n cert-manager rollout status deployment/cert-manager-webhook --timeout=15m
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/cert-manager/webhook-check.yaml
+kubectl -n cert-manager wait --for=condition=Complete --timeout=30m job/cert-manager-webhook-check
+```
+
+### kserve v0.21.0 (kserve pack)
+
+```sh
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/kserve/namespace.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/kserve/llminferenceserviceconfigs.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/kserve/llminferenceservices.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/kserve/inference-kinds.yaml
+kubectl wait --for=condition=Established --timeout=5m crd/inferenceobjectives.llm-d.ai crd/inferencepools.inference.networking.k8s.io crd/llminferenceserviceconfigs.serving.kserve.io crd/llminferenceservices.serving.kserve.io
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/kserve/rights.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/kserve/controller.yaml
+kubectl -n kserve wait --for=create --timeout=15m deployment/llmisvc-controller-manager && kubectl -n kserve rollout status deployment/llmisvc-controller-manager --timeout=15m
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/kserve/webhook-check.yaml
+kubectl -n kserve wait --for=condition=Complete --timeout=30m job/kserve-webhook-check
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/kserve/preset.yaml
+kubectl -n kserve wait --for=create --timeout=15m deployment/llmisvc-controller-manager && kubectl -n kserve rollout status deployment/llmisvc-controller-manager --timeout=15m
+```
+
+### model-door v1.38.9 (model-door pack)
+
+```sh
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/model-door/namespace.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/model-door/certificate.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/model-door/config.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/model-door/door.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/serving/model-door/network-policy.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/models/door/door-routes.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/models/door/network-policy.yaml
+kubectl -n tenir-models wait --for=condition=Complete --timeout=30m job/door-ca
+kubectl -n tenir-models wait --for=create --timeout=15m deployment/door && kubectl -n tenir-models rollout status deployment/door --timeout=15m
+```
+
+## Models
+
+The files of each model first, which can take hours, and then its server, so that no GPU waits for a download. Nobody is answered before the server has read them.
+
+If a fetch ends in an error, the line before it says why. Mend that, delete the Job (`kubectl -n <namespace> delete job <name>`) and start it again with the same command: it goes on from what is there.
+
+### support/support-assistant
+
+```sh
+kubectl apply --server-side --force-conflicts -f platform/lab/system/tenir-models-support/fetch.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/models/support/support-assistant/checkpoints.yaml
+printf '%s' '{"apiVersion":"batch/v1","kind":"Job","metadata":{"labels":{"app.kubernetes.io/managed-by":"tenir","tenir.dev/job":"model-fetch","tenir.dev/model":"support-assistant","tenir.dev/team":"support"},"name":"support-assistant-fetch-9c925d64d727","namespace":"tenir-models-support"},"spec":{"activeDeadlineSeconds":43200,"backoffLimit":3,"podFailurePolicy":{"rules":[{"action":"FailJob","onExitCodes":{"containerName":"fetch","operator":"In","values":[78]}},{"action":"Ignore","onPodConditions":[{"status":"True","type":"DisruptionTarget"}]}]},"podReplacementPolicy":"Failed","template":{"metadata":{"labels":{"app.kubernetes.io/managed-by":"tenir","tenir.dev/job":"model-fetch","tenir.dev/model":"support-assistant","tenir.dev/team":"support"}},"spec":{"automountServiceAccountToken":false,"containers":[{"args":["model-fetch","--source","hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5","--into","/checkpoints/9c925d64d727","--keep","9c925d64d727"],"env":[{"name":"HF_TOKEN","valueFrom":{"secretKeyRef":{"key":"HF_TOKEN","name":"hf-token","optional":true}}}],"image":"ghcr.io/tenir-dev/tenir:0.9.0","name":"fetch","resources":{"limits":{"memory":"4Gi"},"requests":{"cpu":"1","memory":"4Gi"}},"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"readOnlyRootFilesystem":true},"volumeMounts":[{"mountPath":"/checkpoints","name":"checkpoints"}]}],"enableServiceLinks":false,"restartPolicy":"Never","securityContext":{"fsGroup":10001,"fsGroupChangePolicy":"OnRootMismatch","runAsGroup":10001,"runAsNonRoot":true,"runAsUser":10001,"seccompProfile":{"type":"RuntimeDefault"}},"serviceAccountName":"tenir-fetch","volumes":[{"name":"checkpoints","persistentVolumeClaim":{"claimName":"support-assistant-checkpoints"}}]}}}}' | kubectl apply --server-side --force-conflicts -f -
+until kubectl -n tenir-models-support get job support-assistant-fetch-9c925d64d727 -o jsonpath='{.status.conditions[*].type}' | grep -qE 'Complete|Fail'; do sleep 10; done; kubectl -n tenir-models-support logs job/support-assistant-fetch-9c925d64d727 --tail=1; kubectl -n tenir-models-support wait --for=condition=Complete --timeout=1m job/support-assistant-fetch-9c925d64d727
+kubectl apply --server-side --force-conflicts -f platform/lab/models/support/support-assistant/5e4673b0-router.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/models/support/support-assistant/5e4673b0-server.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/models/support/support-assistant/fa78ff25-router.yaml
+kubectl apply --server-side --force-conflicts -f platform/lab/models/support/support-assistant/fa78ff25-server.yaml
+kubectl -n tenir-models-support wait --for=create --timeout=15m deployment/support-assistant-5e4673b0-kserve && kubectl -n tenir-models-support wait --for=jsonpath='{.status.readyReplicas}' --timeout=2h deployment/support-assistant-5e4673b0-kserve
+kubectl -n tenir-models-support wait --for=create --timeout=15m deployment/support-assistant-5e4673b0-router && kubectl -n tenir-models-support wait --for=jsonpath='{.status.readyReplicas}' --timeout=15m deployment/support-assistant-5e4673b0-router
+kubectl -n tenir-models-support wait --for=create --timeout=15m deployment/support-assistant-fa78ff25-kserve && kubectl -n tenir-models-support wait --for=jsonpath='{.status.readyReplicas}' --timeout=2h deployment/support-assistant-fa78ff25-kserve
+kubectl -n tenir-models-support wait --for=create --timeout=15m deployment/support-assistant-fa78ff25-router && kubectl -n tenir-models-support wait --for=jsonpath='{.status.readyReplicas}' --timeout=15m deployment/support-assistant-fa78ff25-router
+```
+
+### Their callers
+
+The models answer the callers that they had, at the addresses that they had:
+
+- `https://door.tenir-models.svc/support/support-assistant/v1`: growth/triage, pod:support-apps/assistant, pod:helpdesk/portal
+
+The door's certificate has a new authority. Give each pod that calls it this one in place of the old one:
+
+```sh
+kubectl -n tenir-models get configmap door-ca -o jsonpath='{.data.ca\.crt}'
+```
+
+Tenir, once it runs here again, goes on with these models as they are, and proves none of them anew.
+
+Left out, since nobody is let in to it yet: support/triage. Tenir goes on with it once it runs here again.
+
+## Credentials the record does not hold
+
+None but the models' Secrets, which came before the build. Every other credential is made on the cluster by the build itself.

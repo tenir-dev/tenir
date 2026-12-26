@@ -296,6 +296,38 @@ pub fn fetch_job(fetch: &Fetch<'_>) -> Result<Job, String> {
     .map_err(|e| format!("the fetch's Job is none: {e}"))
 }
 
+/// The Job of [`fetch_job`] for a person who brings a model back without Tenir
+/// (`REBUILD.md`). None where nothing fetches the version's files.
+///
+/// It is the same Job under the same name, so a keeper that comes back while it
+/// runs takes it for its own. Whether the files ask for a sign-in is not in the
+/// record: where the charter names a Secret for that, this one has its keys as
+/// far as they are there, and says itself when it needs one that is not.
+pub(super) fn by_hand(
+    model: &PlacedModel,
+    version: &ModelVersion,
+    charter: &Charter,
+    tenir_image: &str,
+) -> Result<Option<Value>, String> {
+    if !charter.fetches(&version.source) {
+        return Ok(None);
+    }
+    let secret = charter.checkpoints.as_ref();
+    let job = fetch_job(&Fetch {
+        model,
+        version,
+        charter,
+        tenir_image,
+        signs_in: secret.is_some_and(|c| c.read_secret.is_some()),
+    })?;
+    let mut job = serde_json::to_value(job).map_err(|e| e.to_string())?;
+    let keys = job.pointer_mut("/spec/template/spec/containers/0/env");
+    for key in keys.and_then(Value::as_array_mut).into_iter().flatten() {
+        key["valueFrom"]["secretKeyRef"]["optional"] = json!(true);
+    }
+    Ok(Some(job))
+}
+
 /// The folder that a source is fetched into, as the fetch's pod sees it.
 fn into(source: &ModelSource) -> Option<String> {
     Some(format!("{FETCH_DIR}/{}", checkpoint_folder(source)?))

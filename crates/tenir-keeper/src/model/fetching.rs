@@ -20,6 +20,10 @@
 //!   to the team's next model that could, and comes again after it.
 //! - A Job is over once it has `FailureTarget`, and its pod may still be
 //!   there. Nothing else is fetched into that volume until the pod is gone.
+//! - The files of a version that runs are fetched again when its server waits
+//!   for them: on a cluster that was built again, the record says that the
+//!   version serves, and its volume is empty. A Job that a person started for
+//!   that, as `REBUILD.md` says, is this one, and goes on.
 //! - A Job that failed is deleted only once its reason was read and the next
 //!   one may start: until then the cluster is where that reason is kept.
 
@@ -34,9 +38,9 @@ use tenir_cluster::gitops::GitOpsEngine;
 use tenir_githost::{GitHost, Revision};
 use tenir_packs::render::door::tenir_image;
 use tenir_packs::render::model::checkpoints_claim;
-use tenir_packs::render::model_door::models_namespace;
+use tenir_packs::render::model_door::{models_namespace, version_name};
 use tenir_packs::render::model_fetch::{
-    FETCH_DEADLINE_SECONDS, Fetch, fetch_guard, fetch_job, keys_needed,
+    FETCH_DEADLINE_SECONDS, Fetch, fetch_guard, fetch_job, fetch_name, keys_needed,
 };
 use tenir_record::Name;
 use tenir_record::changelog::CheckRecord;
@@ -131,6 +135,29 @@ pub(super) struct Files {
     pub busy: BTreeSet<WorkloadRef>,
     /// The models whose fetches could not be read now. They are in `busy` too.
     pub unread: BTreeSet<WorkloadRef>,
+    /// The versions that run, and whose volume has lost their files.
+    pub again: BTreeMap<(WorkloadRef, String), Again>,
+}
+
+/// How it goes with files that are fetched again for a version that runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Again {
+    /// What the status says of that.
+    pub says: String,
+    /// They come, or may still, without anybody who changes something first.
+    pub goes: bool,
+}
+
+impl Again {
+    /// `says` is what the status says of a fetch, as of a first one.
+    fn of(says: &str, goes: bool) -> Self {
+        let (first, rest) = says.split_at(says.chars().next().map_or(0, char::len_utf8));
+        let first = first.to_uppercase();
+        let says = format!(
+            "its volume does not hold its files, and Tenir fetches them again. {first}{rest}"
+        );
+        Self { says, goes }
+    }
 }
 
 /// How a Job is over.
@@ -767,10 +794,49 @@ const STARTS: &str = "the fetch of its files is starting";
 
 const HOW_FAR_UNSAID: &str = "its files are being fetched. The cluster does not say now how far that is, and Tenir asks again by itself";
 
+/// The versions of `model` that run and whose files its volume does not hold:
+/// a server of theirs waits for them, or a Job among `jobs` fetches them by now.
+async fn lost<'m>(
+    on: &dyn OnCluster,
+    charter: &Charter,
+    model: &'m PlacedModel,
+    jobs: &[Job],
+) -> Vec<&'m ModelVersion> {
+    let now = jiff::Timestamp::now();
+    // A version that comes may share its files, and their fetch, with one that
+    // runs.
+    let mut versions = model.versions.iter();
+    let one_comes = versions.any(|v| v.phase == ModelPhase::Fetching);
+    let runs = |v: &&ModelVersion| model.runs(v) && charter.fetches(&v.source);
+    let mut lost = Vec::new();
+    for version in model.versions.iter().filter(runs) {
+        let called = version_name(model, version);
+        let pods = on.pods_of(&model.team, &called).await;
+        let waits = pods.is_ok_and(|pods| server::lacks_its_files(&pods, &called, now));
+        let fetch = fetch_name(model, version);
+        let goes = |job: &&Job| end(job).is_none() && job.metadata.deletion_timestamp.is_none();
+        let mut jobs = jobs.iter().filter(goes);
+        if waits || (!one_comes && jobs.any(|job| job.metadata.name == fetch)) {
+            lost.push(version);
+        }
+    }
+    lost
+}
+
+/// Whether `job` brought every file so long ago that a server would have seen
+/// them by now.
+fn is_long_done(job: &Job) -> bool {
+    let ended = job.status.as_ref().and_then(|s| s.completion_time.as_ref());
+    let ended: Option<jiff::Timestamp> = ended.and_then(|at| at.0.to_string().parse().ok());
+    ended.is_some_and(|at| since(at) >= server::SEEN_WITHIN)
+}
+
 /// What comes after a fetch that failed.
 struct After {
     /// The Job may go, and the next one start.
     again: bool,
+    /// Nobody has to change anything first.
+    passes: bool,
     says: String,
 }
 
@@ -806,7 +872,7 @@ where
         for team in teams {
             let models = platform.models.iter().filter(|m| m.team == *team);
             let models: Vec<&PlacedModel> = models.collect();
-            let fetching = |model: &PlacedModel| {
+            let comes = |model: &PlacedModel| {
                 let mut versions = model.versions.iter();
                 versions
                     .find(|v| v.phase == ModelPhase::Fetching)
@@ -822,13 +888,32 @@ where
                     for model in models {
                         files.busy.insert(model.workload());
                         files.unread.insert(model.workload());
-                        if fetching(model).is_some() {
+                        if comes(model).is_some() {
                             said.insert(model.workload(), HOW_FAR_UNSAID.to_owned());
+                        }
+                        for version in lost(on, charter, model, &[]).await {
+                            let version = (model.workload(), version.id.clone());
+                            let again = Again::of(HOW_FAR_UNSAID, true);
+                            files.again.insert(version, again);
                         }
                     }
                     continue;
                 }
             };
+            let mut all_lost: BTreeMap<&Name, Vec<&ModelVersion>> = BTreeMap::new();
+            for model in models.iter().copied().filter(|m| stays(m)) {
+                let lost = lost(on, charter, model, &seen.jobs).await;
+                if !lost.is_empty() {
+                    all_lost.insert(&model.name, lost);
+                }
+            }
+            // Callers wait for the files of a version that runs, and nobody
+            // yet for those of one that comes.
+            let fetching = |model: &PlacedModel| {
+                let lost = all_lost.get(&model.name).and_then(|lost| lost.first());
+                lost.map(|v| (*v).clone()).or_else(|| comes(model))
+            };
+            let mut stuck: BTreeSet<&Name> = BTreeSet::new();
             // The models whose fetch has its part of the team's quota now.
             let mut active: BTreeSet<String> = seen
                 .jobs
@@ -880,7 +965,7 @@ where
                     self.delete_fetch(on, team, job).await;
                 }
             }
-            for model in models {
+            for model in models.iter().copied() {
                 let workload = model.workload();
                 let still_on = self.placing.still_on(on, &workload, &seen.there.pods).await;
                 let of = |meta: &ObjectMeta| of_model(meta) == model.name.as_str();
@@ -945,6 +1030,10 @@ where
                             }
                             Some(End::Done) => {
                                 self.placing.has_come(&workload);
+                                // The volume was emptied after it.
+                                if all_lost.contains_key(&model.name) && is_long_done(job) {
+                                    self.delete_fetch(on, team, job).await;
+                                }
                                 files.there.insert((workload, version.id.clone()));
                                 "its files are there, and its server starts next".to_owned()
                             }
@@ -961,6 +1050,9 @@ where
                                         other.as_deref(),
                                     )
                                     .await;
+                                if !after.passes {
+                                    stuck.insert(&model.name);
+                                }
                                 // The Job is where its reason is kept.
                                 if after.again && other.is_none() {
                                     self.delete_fetch(on, team, job).await;
@@ -1005,6 +1097,37 @@ where
                 }
                 active.insert(model.name.to_string());
                 let says = (self.placing).goes(&workload, Going::Starts, self.apply_within);
+                said.insert(workload, says);
+            }
+            for model in models {
+                let Some(lost) = all_lost.get(&model.name) else {
+                    continue;
+                };
+                let (workload, first) = (model.workload(), lost[0]);
+                let says = said.remove(&workload);
+                let says = says.unwrap_or_else(|| STARTS.to_owned());
+                let shares = |v: &ModelVersion| fetch_name(model, v) == fetch_name(model, first);
+                let after = format!("its files are fetched after those of version {}", first.id);
+                for version in lost {
+                    let again = if shares(version) {
+                        Again::of(&says, !stuck.contains(&model.name))
+                    } else {
+                        Again::of(&after, true)
+                    };
+                    files
+                        .again
+                        .insert((workload.clone(), version.id.clone()), again);
+                }
+                let Some(next) = comes(model) else {
+                    continue;
+                };
+                if !shares(&next) {
+                    said.insert(workload, after);
+                    continue;
+                }
+                if files.there.contains(&(workload.clone(), first.id.clone())) {
+                    files.there.insert((workload.clone(), next.id.clone()));
+                }
                 said.insert(workload, says);
             }
         }
@@ -1124,6 +1247,7 @@ where
             };
             return After {
                 again: false,
+                passes: passes(reason, failed.as_ref().map(|f| f.kind)),
                 says: says(&then),
             };
         }
@@ -1135,6 +1259,7 @@ where
             memory.entry(workload.clone()).or_default().signs_in = true;
             return After {
                 again: true,
+                passes: true,
                 says: "its files ask for a sign-in by now, and Tenir fetches them again with the token that the charter names".into(),
             };
         }
@@ -1162,6 +1287,7 @@ where
         };
         After {
             again: changed || waited,
+            passes,
             says: says(&then),
         }
     }

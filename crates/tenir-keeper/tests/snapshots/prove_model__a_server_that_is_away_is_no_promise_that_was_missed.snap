@@ -22,4 +22,4 @@ Unmet: serves its callers on lab at `https://door.tenir-models.svc/growth/answer
 Unmet: it is open to its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and nobody gets an answer now: its server is not on the cluster. Ops look at whether Argo CD has applied `tenir-models`, which brings it
 
 # it starts
-Unmet: it is open to its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and nobody gets an answer now: its files are there, and its server is starting. Tenir does not repair a model that serves yet. If that lasts, ops look at `answers-<version>` in the namespace `tenir-models-growth`
+Unmet: it is open to its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and nobody gets an answer now: its server is starting. Tenir does not repair a model that serves yet. If that lasts, ops look at `answers-<version>` in the namespace `tenir-models-growth`

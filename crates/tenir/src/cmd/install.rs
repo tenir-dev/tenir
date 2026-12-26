@@ -390,9 +390,11 @@ pub fn uninstall(args: &Install) -> anyhow::Result<String> {
          #   tenir-install's agent-substrate-installer for Agent Substrate's install\n\
          #   and upgrade Jobs. Delete it, and the tenir-install namespace, once\n\
          #   nothing will install or upgrade Agent Substrate again.\n\
-         # - Where the platform has KServe: KServe, the models in tenir-models-<team>,\n\
-         #   the door in front of them in tenir-models, and the Prometheus and the\n\
-         #   cert-manager that Tenir installed for them.\n\
+         # - Where the platform has KServe: the models in tenir-models-<team>, which\n\
+         #   keep answering their callers and keep their GPUs; the door in front of\n\
+         #   them in tenir-models; and KServe, and the cert-manager, the Prometheus\n\
+         #   and the KEDA that Tenir installed for them. Keep cert-manager: it renews\n\
+         #   the door's certificate.\n\
          {argo_stays}\n\
          # - The grants the platform gave the keeper's account, tenir-keeper-egress-log\n\
          #   and the trial access in the worker pool's namespace. They name an account\n\

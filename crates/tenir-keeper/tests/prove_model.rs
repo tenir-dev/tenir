@@ -51,6 +51,7 @@ use tenir_record::{Decision, Name, Snapshot};
 
 mod beside;
 mod numbers;
+mod rebuilt;
 mod shape;
 
 use numbers::Numbers;
@@ -234,6 +235,8 @@ struct OnIt {
     fails: BTreeMap<String, Shown>,
     /// The fetches, each of which is over at once, where they are followed.
     fetches: Option<Vec<Value>>,
+    /// A fetch goes on until its test ends it.
+    fetch_runs: bool,
 }
 
 /// Ten minutes for each Job, from three hours ago on.
@@ -382,14 +385,16 @@ fn done(plan: &Plan, began: usize, kept: u64) -> Done {
 
 impl OnCluster for OnLab {
     fn fetches<'a>(&'a self, _: &'a Name) -> Answer<'a, Fetches> {
-        let jobs = self.has().fetches.clone().unwrap_or_default();
-        let jobs = serde_json::from_value(Value::Array(jobs)).unwrap();
-        Box::pin(async {
-            Ok(Fetches {
-                jobs,
-                ..Fetches::default()
-            })
-        })
+        let there = self.has();
+        let jobs = there.fetches.clone().unwrap_or_default();
+        let mut found = Fetches {
+            jobs: serde_json::from_value(Value::Array(jobs)).unwrap(),
+            ..Fetches::default()
+        };
+        let pods = there.pods.iter();
+        let pods = pods.filter(|p| p["metadata"]["labels"]["tenir.dev/job"] == "model-fetch");
+        found.there.pods = serde_json::from_value(pods.cloned().collect()).unwrap();
+        Box::pin(async { Ok(found) })
     }
 
     fn proofs<'a>(&'a self, _: &'a Name) -> Answer<'a, Fetches> {
@@ -409,6 +414,11 @@ impl OnCluster for OnLab {
 
     fn pods_of<'a>(&'a self, _: &'a Name, name: &'a str) -> Answer<'a, Vec<Pod>> {
         let there = self.has();
+        // The server that is away, where it has a pod.
+        let away = there.away.iter().map(|shown| shown.there.pods.clone());
+        if let Some(pods) = away.into_iter().find(|pods| !pods.is_empty()) {
+            return Box::pin(async { Ok(pods) });
+        }
         let pod = |name: &str, created: Timestamp, started: Timestamp| {
             json!({
                 "metadata": {
@@ -488,11 +498,15 @@ impl OnCluster for OnLab {
         let mut there = self.has();
         let mut job = serde_json::to_value(job).unwrap();
         let name = job["metadata"]["name"].as_str().unwrap().to_owned();
+        let runs = there.fetch_runs;
         if job["metadata"]["labels"]["tenir.dev/job"] == "model-fetch"
             && let Some(fetches) = &mut there.fetches
         {
             job["metadata"]["creationTimestamp"] = json!(minute(0));
-            job["status"] = json!({ "succeeded": 1 });
+            job["metadata"]["uid"] = json!(jiff::Timestamp::now().to_string());
+            if !runs {
+                job["status"] = json!({ "succeeded": 1 });
+            }
             fetches.push(job);
             return Box::pin(async { Ok(()) });
         }

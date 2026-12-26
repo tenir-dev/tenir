@@ -286,6 +286,8 @@ tenir hold --cluster lab
 
 `tenir hold` opens a pull request that sets the charter's `state` to `held`. Until you merge it, Tenir is not held, and the command says so with the link and ends with status 2, since it waits on you. On a cluster that is held already, it says so and opens nothing. Once it has merged, the keeper makes no change at all, and the gate fails every pull request from Tenir, approved or not. The merge runs the gate again for every open pull request. Scheduled runs go on. A change under way stays at the step it had reached.
 
+A model that serves goes on serving, and a pod of it that is lost comes back: nothing of that is the keeper's. What the keeper does with a model waits. A version that is being proven, or that callers were moving to, holds its GPUs until you release the cluster. No files are fetched again for a model whose volume is lost.
+
 ```bash
 tenir release --cluster lab
 ```
