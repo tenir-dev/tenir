@@ -23,7 +23,7 @@ use tenir_record::model::{ModelVersion, PlacedModel};
 use tenir_record::snapshot::WorkloadDir;
 use tenir_record::traffic::Slo;
 use tenir_record::values::Timestamp;
-use tenir_record::{Decision, Id, Name};
+use tenir_record::{Decision, Id, Name, Snapshot};
 
 use super::super::live::{
     Against, Answered, Asked, Between, Blind, IN_A_ROW, Looked, OfClass, Seen as Hour, Span, Stood,
@@ -41,6 +41,17 @@ use crate::{Keeper, RecordSource};
 /// Within how long Prometheus reads each pod again, so that it has the last
 /// calls of a proof that was over before.
 const READ_AGAIN: jiff::SignedDuration = jiff::SignedDuration::from_mins(1);
+
+/// From when on the numbers of `version` are of its callers.
+pub(in crate::model) fn open_since(
+    record: &Snapshot,
+    cluster: &Name,
+    model: &PlacedModel,
+    version: &ModelVersion,
+) -> Option<Timestamp> {
+    let proven = asked::proven_at(record, cluster, model, version)?;
+    Some(Timestamp::from_jiff(proven.as_jiff() + READ_AGAIN))
+}
 
 /// A share in hundredths of a percent.
 fn percent(share: u32) -> String {
@@ -760,7 +771,7 @@ enum Turn {
 }
 
 impl Known<'_> {
-    fn turn(&self, record: &tenir_record::Snapshot) -> Result<Turn, String> {
+    fn turn(&self, record: &Snapshot) -> Result<Turn, String> {
         let classes = self.classes();
         let otherwise = if self.looked.whole {
             Turn::Nothing
@@ -948,8 +959,7 @@ where
         };
         // Until then its own proof is in the numbers. Its callers come in a
         // while later still, once that is merged and at the door.
-        let proven = asked::proven_at(from.record, &self.cluster, model, version);
-        let since = proven.map(|at| Timestamp::from_jiff(at.as_jiff() + READ_AGAIN));
+        let since = open_since(from.record, &self.cluster, model, version);
         let of = Asked::of(model, |_| since)?;
         let workload = model.workload();
         let is_open = questions.iter().any(|question| question.asked.is_open());
