@@ -323,6 +323,12 @@ pub struct Held {
 }
 
 impl Held {
+    /// Whether an answer is on its way.
+    pub fn is_asking(&self) -> bool {
+        let asking = self.asking.as_ref();
+        asking.is_some_and(|asking| !asking.is_finished())
+    }
+
     /// The parts of `hold` that are judged, and why the next one is not, where
     /// Prometheus does not answer. It never waits for an answer: a part that is
     /// over by `now` is asked for beside the tick.

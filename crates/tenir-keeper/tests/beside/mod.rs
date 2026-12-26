@@ -135,7 +135,18 @@ impl Way {
             }
         }
         self.holds().await;
+        self.hears().await;
         says
+    }
+
+    /// Whatever this tick asked Prometheus is answered before the next one, so
+    /// that no text hangs on which answer came first.
+    async fn hears(&self) {
+        let began = std::time::Instant::now();
+        while self.world.keeper.placing.is_asking() {
+            assert!(began.elapsed() < Duration::from_secs(60), "no answer");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     async fn ticks(&mut self, n: usize) {

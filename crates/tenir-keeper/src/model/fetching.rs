@@ -432,6 +432,16 @@ impl Placing {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether what a tick asked Prometheus beside it is still on its way: the
+    /// next tick may not have it. A test waits for that, so that what it reads
+    /// does not hang on how fast the answers come.
+    #[doc(hidden)]
+    pub fn is_asking(&self) -> bool {
+        let memory = self.memory();
+        let mut models = memory.values();
+        models.any(|of| of.watch.is_asking() || of.hold.is_asking())
+    }
+
     /// For how long the cluster has lacked what a sync of Argo CD's brings
     /// `workload` next, now included.
     pub(super) fn misses(&self, workload: &WorkloadRef) -> Duration {
