@@ -1,0 +1,10 @@
+# A service that may have more copies runs two at the least.
+base: services
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "and a service that may have 4 runs 2, so that one can be replaced while another answers: raise atLeast to 2"
+expect:
+  - { change: "workload shop/cart placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }

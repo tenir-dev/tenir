@@ -1,0 +1,10 @@
+# A promise that no file asks for is refused.
+base: services
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "version a49eb7ec of shop/checkout differs from its accepted file and the charter in answerWithin: "
+expect:
+  - { change: "workload shop/checkout replaced on lab: promise", outcome: allowed, class: workload-same-version }

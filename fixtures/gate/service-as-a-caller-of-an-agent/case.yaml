@@ -1,0 +1,8 @@
+# An agent asks its callers for a token that a service has not.
+base: services
+servicesServed: true
+author: carol
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/digest-bot changed: serve", outcome: refused, why: "serve.callers lists shop/checkout, which is a service, and calling an agent from a service is not built: take it out of serve.callers" }

@@ -1,0 +1,8 @@
+# How many copies there may be is the team's to say, also inside the share.
+base: services
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/checkout changed: allocation.atOnce", outcome: needs, class: workload-new-version, from: [team shop], why: "a new version of a workload is its owner's to accept" }

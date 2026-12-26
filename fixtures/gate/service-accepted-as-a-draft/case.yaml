@@ -1,0 +1,8 @@
+# Without scenarios a service is a draft: it can be accepted, and it serves.
+base: services
+servicesServed: true
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload shop/stock declared", outcome: allowed, class: workload-new-version }

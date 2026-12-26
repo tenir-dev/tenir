@@ -1,0 +1,10 @@
+# Nothing is placed that the record does not hold.
+base: services
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "places shop/stock, which the record does not hold"
+expect:
+  - { change: "workload shop/stock placed on lab", outcome: allowed }

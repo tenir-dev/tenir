@@ -1,0 +1,10 @@
+# The draft period of the charter is over. A task's draft would be retired, and a service that callers use is not.
+base: services-draft
+servicesServed: true
+remove:
+  - workloads/shop/checkout/workload.yaml
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/checkout removed", outcome: needs, from: [team shop], why: "only its team retires a workload" }

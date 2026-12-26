@@ -1,0 +1,7 @@
+# The last copy is gone, and so are the policies. Whoever was asked is not asked again.
+base: services-leaving
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "service shop/checkout noted on lab: leaving", outcome: allowed, why: "Tenir's own notes in platform.yaml" }

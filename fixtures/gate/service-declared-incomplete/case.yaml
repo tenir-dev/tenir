@@ -1,0 +1,8 @@
+# What is missing is told with the lines to write.
+base: services
+servicesServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/stock declared", outcome: refused, why: 'not ready to accept: it still needs an image pinned by digest, an allocation, a ready path (serve.ready), how long an answer may take (serve.answerWithin), a caller (serve.callers). Write it in workloads/shop/stock/workload.yaml, such as `image: <registry>/<name>@sha256:<digest>`, `serve: { ready: /healthz, callers: ["namespace:<namespace>"], answerWithin: 500ms }` and `allocation: { cpu: 250m, memory: 256Mi, atOnce: 4 }`' }

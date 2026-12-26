@@ -1,0 +1,8 @@
+# What the file changed is no other version: the entry follows it, and the copies restart, so that a caller that was taken out keeps no connection.
+base: services-changed
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "workload shop/checkout replaced on lab: atMost, atOnce, callers, checkEvery, hosts, promise, restart", outcome: allowed, class: workload-same-version }

@@ -1,0 +1,8 @@
+# The first service of a team brings a namespace of its own, which goes to ops.
+base: services-accepted
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/checkout placed on lab, with its new team", outcome: needs, class: team, from: [ops], why: "authority.team is ask" }

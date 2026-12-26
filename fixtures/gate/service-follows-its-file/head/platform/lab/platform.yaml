@@ -1,0 +1,35 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.10.0
+services:
+  - workload: shop/checkout
+    callers: [shop/cart, "namespace:web"]
+    atOnce: 8
+    checkEvery: 5m
+    versions:
+      - id: a49eb7ec
+        image: ghcr.io/acme/shop/checkout@sha256:9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e
+        port: 8080
+        ready: /healthz
+        settings: { LOG_LEVEL: info }
+        credentials: [{ name: shop-stripe, env: STRIPE_KEY, key: token }]
+        hosts: [api.stripe.com]
+        cpu: 500m
+        memory: 512Mi
+        promise:
+          answerWithin: 250ms
+          pass: 4 of 5
+          scenarios:
+            browse:
+              request: { method: GET, path: /items }
+              check: { answer: { status: 200 } }
+            pay:
+              during: proof
+              request: { method: POST, path: /pay, body: '{"order":"test-0001"}' }
+              check: { answer: { status: 200, body: '"paid":\s*true' } }
+        atLeast: 2
+        atMost: 8
+        phase: serving
+        restart: 1
+    placedAt: 2026-11-20T14:00:00Z

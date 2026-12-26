@@ -1,0 +1,8 @@
+# Only the new caller goes to ops.
+base: services
+servicesServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/checkout changed: serve", outcome: needs, from: [ops], why: "callers beyond what the charter lets call shop's services: namespace:warehouse; authority.reach is ask" }

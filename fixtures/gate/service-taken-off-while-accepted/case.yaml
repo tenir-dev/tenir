@@ -1,0 +1,10 @@
+# A service that its team still wants is not taken off.
+base: services
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "takes shop/checkout off, and the record still accepts it: its team retires it first, by removing workloads/shop/checkout/, and then Tenir takes it off"
+expect:
+  - { change: "workload shop/checkout taken off lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }

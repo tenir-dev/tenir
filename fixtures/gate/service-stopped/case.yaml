@@ -1,0 +1,8 @@
+# So is a version that cannot run and is stopped.
+base: services-proving
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "service shop/checkout noted on lab: stopped", outcome: allowed, why: "Tenir's own notes in platform.yaml" }

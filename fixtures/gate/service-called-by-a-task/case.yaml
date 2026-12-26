@@ -1,0 +1,8 @@
+# Nothing on the cluster tells one task from another when it calls.
+base: services
+servicesServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/stock declared", outcome: refused, why: "serve.callers lists shop/stock-report, which is a task, and calling a service from a task is not built: take it out of serve.callers" }

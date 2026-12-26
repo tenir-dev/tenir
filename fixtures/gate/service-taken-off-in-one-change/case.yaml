@@ -1,0 +1,9 @@
+# All of it at once would cut off a copy that ends its last answers.
+base: services-retired
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "takes shop/checkout off in one change, and its copies would lose their ways out while they end their last answers: the change writes leaving: true and takes its versions out, and the next one takes the entry away"
+expect:
+  - { change: "workload shop/checkout taken off lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }

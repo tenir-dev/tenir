@@ -12,6 +12,7 @@ mod model;
 pub mod models;
 pub mod placement;
 pub mod report;
+pub mod service;
 pub mod services;
 pub mod settings;
 pub mod start;

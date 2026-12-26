@@ -1,0 +1,57 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.10.0
+services:
+  - workload: shop/checkout
+    callers: [shop/cart, "namespace:partners", "namespace:web"]
+    atOnce: 6
+    checkEvery: 10m
+    versions:
+      - id: a49eb7ec
+        image: ghcr.io/acme/shop/checkout@sha256:9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e
+        port: 8080
+        ready: /healthz
+        settings: { LOG_LEVEL: info }
+        credentials: [{ name: shop-stripe, env: STRIPE_KEY, key: token }]
+        hosts: [api.partners.example, api.stripe.com]
+        cpu: 500m
+        memory: 512Mi
+        promise:
+          answerWithin: 300ms
+          pass: 4 of 5
+          scenarios:
+            browse:
+              request: { method: GET, path: /items }
+              check: { answer: { status: 200 } }
+            pay:
+              during: proof
+              request: { method: POST, path: /pay, body: '{"order":"test-0001"}' }
+              check: { answer: { status: 200, body: '"paid":\s*true' } }
+        atLeast: 2
+        atMost: 4
+        phase: held
+      - id: 736c1c0e
+        image: ghcr.io/acme/shop/checkout@sha256:4be1a6d04be1a6d04be1a6d04be1a6d04be1a6d04be1a6d04be1a6d04be1a6d0
+        port: 8080
+        ready: /healthz
+        settings: { LOG_LEVEL: info }
+        credentials: [{ name: shop-stripe, env: STRIPE_KEY, key: token }]
+        hosts: [api.partners.example, api.stripe.com]
+        cpu: "1"
+        memory: 512Mi
+        promise:
+          answerWithin: 200ms
+          pass: 4 of 5
+          scenarios:
+            browse:
+              request: { method: GET, path: /items }
+              check: { answer: { status: 200 } }
+            pay:
+              during: proof
+              request: { method: POST, path: /pay, body: '{"order":"test-0001"}' }
+              check: { answer: { status: 200, body: '"paid":\s*true' } }
+        atLeast: 4
+        atMost: 4
+        phase: serving
+    placedAt: 2026-11-20T14:00:00Z
