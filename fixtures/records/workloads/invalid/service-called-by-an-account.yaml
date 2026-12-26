@@ -1,0 +1,7 @@
+# expect: serve.callers[0] | not by one account of it: write namespace:web
+kind: Workload
+version: v1alpha1
+type: service
+team: shop
+image: ghcr.io/acme/shop/checkout:1.4
+serve: { callers: ["pod:web/frontend"] }

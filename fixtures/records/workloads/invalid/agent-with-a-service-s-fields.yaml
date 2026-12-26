@@ -1,0 +1,11 @@
+# expect: settings | only a service has settings: take them out of this agent
+# expect: serve.port | only a service has it: take port out of this agent
+# expect: serve.checkEvery | only a service has it: take checkEvery out of this agent
+# expect: serve.answerWithin | is 300ms, and only a service counts in thousandths of a second: write whole seconds, such as 2s
+kind: Workload
+version: v1alpha1
+type: agent
+team: growth
+image: ghcr.io/acme/agents/release-helper:1.0
+serve: { port: 8080, checkEvery: 10m, answerWithin: 300ms }
+settings: { LOG_LEVEL: info }

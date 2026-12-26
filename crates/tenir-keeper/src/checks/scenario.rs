@@ -939,6 +939,7 @@ mod tests {
             version: Version::V1alpha1,
             goal: Some("Write the notes".into()),
             messages: None,
+            during: None,
             settings: Default::default(),
             runs,
             request: None,

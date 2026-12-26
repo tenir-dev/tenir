@@ -109,6 +109,14 @@ pub fn is_environment_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Whether `key` can be a key of a Kubernetes Secret: letters, digits, `-`,
+/// `_` and `.`, and not dots alone.
+pub fn is_secret_key(key: &str) -> bool {
+    key.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && key.bytes().any(|b| b != b'.')
+}
+
 /// Why a variable of the object-store plugin's environment may not have
 /// this name, which the charter and a ConfigMap hold in the clear: one that
 /// looks like a credential belongs in the Secret the charter names, and one
@@ -341,6 +349,71 @@ string_schema!(
     Duration,
     "^([0-9]+[smhd])+$",
     "A length of time such as 90s, 10m, 72h or 1h30m."
+);
+
+/// How long one answer of a service may take, such as `300ms`, `2s` or
+/// `1m30s`: a [`Duration`] that also counts in thousandths of a second.
+#[derive(Debug, Clone)]
+pub struct AnswerTime {
+    text: String,
+    millis: u64,
+}
+
+impl AnswerTime {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let not = || format!("{text:?} is not a time such as 300ms, 2s or 1m30s");
+        let long = || format!("{text:?} is too long");
+        let mut millis: u64 = 0;
+        let mut rest = text;
+        while !rest.is_empty() {
+            let digits = rest.find(|c: char| !c.is_ascii_digit()).ok_or_else(not)?;
+            let count: u64 = rest[..digits].parse().map_err(|_| not())?;
+            rest = &rest[digits..];
+            // `ms` first: it begins as minutes do.
+            let (unit, after) = [
+                ("ms", 1),
+                ("s", 1_000),
+                ("m", 60_000),
+                ("h", 3_600_000),
+                ("d", 86_400_000),
+            ]
+            .into_iter()
+            .find_map(|(letters, unit)| Some((unit, rest.strip_prefix(letters)?)))
+            .ok_or_else(not)?;
+            millis = count
+                .checked_mul(unit)
+                .and_then(|more| millis.checked_add(more))
+                .ok_or_else(long)?;
+            rest = after;
+        }
+        if text.is_empty() {
+            return Err(not());
+        }
+        Ok(Self {
+            text: text.to_owned(),
+            millis,
+        })
+    }
+
+    pub fn millis(&self) -> u64 {
+        self.millis
+    }
+}
+
+impl PartialEq for AnswerTime {
+    fn eq(&self, other: &Self) -> bool {
+        self.millis == other.millis
+    }
+}
+
+impl Eq for AnswerTime {}
+
+text_value!(AnswerTime);
+string_deserialize!(AnswerTime);
+string_schema!(
+    AnswerTime,
+    "^([0-9]+(ms|[smhd]))+$",
+    "How long one answer may take, such as 300ms, 2s or 1m30s."
 );
 
 /// A calendar date written as `YYYY-MM-DD`.

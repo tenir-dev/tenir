@@ -899,6 +899,9 @@ fn caller_words(caller: &tenir_record::agent::Caller) -> String {
         tenir_record::agent::Caller::Pod { namespace, account } => {
             format!("pods of {namespace}/{account}")
         }
+        tenir_record::agent::Caller::Namespace(namespace) => {
+            format!("every pod of {namespace}")
+        }
     }
 }
 

@@ -1,0 +1,6 @@
+# expect: team | is 49 characters: the name of a team with services has at most 48
+kind: Workload
+version: v1alpha1
+type: service
+team: ttttttttttttttttttttttttttttttttttttttttttttttttt
+image: ghcr.io/acme/shop/checkout:1.4

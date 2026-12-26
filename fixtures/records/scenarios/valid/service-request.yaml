@@ -1,0 +1,7 @@
+# An order is paid before a version takes calls, and never by the checks after.
+kind: Scenario
+version: v1alpha1
+goal: A paid order answers with its receipt
+during: proof
+request: { method: POST, path: /pay, body: '{"order":"test-0001"}' }
+check: { answer: { status: 200, body: '"paid":\s*true' } }

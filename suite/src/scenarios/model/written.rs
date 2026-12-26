@@ -205,6 +205,7 @@ pub fn platform(
         models,
         retired_models: Vec::new(),
         former_callers: Vec::new(),
+        services: Vec::new(),
     })
 }
 

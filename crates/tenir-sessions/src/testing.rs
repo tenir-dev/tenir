@@ -204,6 +204,7 @@ pub(crate) fn verified(caller: &Caller) -> VerifiedCaller {
             actor: None,
         })
         .unwrap(),
+        Caller::Namespace(_) => unreachable!("no token names a namespace alone"),
     }
 }
 
