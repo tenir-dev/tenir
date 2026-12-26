@@ -212,6 +212,7 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         // a cluster of their own kind (suite/cluster/models-up.sh).
         "model-served" => model_served::run(cluster).await,
         "model-first" => model_first::run(cluster).await,
+        "model-refused" => model_first::refused::run(cluster).await,
         // Not among ALL: it needs a person in a Slack channel.
         "slack-live" => slack_live::run(cluster).await,
         // Not among ALL, so that a full run needs no Chrome: a release's
