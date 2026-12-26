@@ -87,6 +87,13 @@ impl Workdir {
         self.git(&["fetch", "-q", "--prune", "origin"]).map(drop)
     }
 
+    /// Fetches the last head of pull request `number`, which GitHub keeps when
+    /// its branch is gone.
+    pub fn fetch_pull(&self, number: u64) -> Result<(), Error> {
+        let head = format!("refs/pull/{number}/head");
+        self.git(&["fetch", "-q", "origin", &head]).map(drop)
+    }
+
     /// Starts `branch` at the remote's `from`, replacing any local branch of that name.
     pub fn branch_from(&self, branch: &str, from: &str) -> Result<(), Error> {
         self.git(&["checkout", "-q", "-B", branch, &format!("origin/{from}")])
