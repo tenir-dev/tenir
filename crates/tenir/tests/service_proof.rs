@@ -469,12 +469,12 @@ fn a_check_that_is_told_to_stop_says_what_it_knows() {
         get("fast", "/fast"),
         get("silent", "/silent"),
     ];
-    let child = asked_for(&shop, &slow((2, 2), scenarios), "2", "/silent");
+    let child = asked_for(&shop, &slow((3, 3), scenarios), "3", "/silent");
     send("-TERM", &child);
     let (seen, status) = said(&child.wait_with_output().unwrap());
     assert_eq!(status, 1, "{seen:?}");
     let rounds = ["broken", "fast", "silent"].map(|name| named(&seen, name).rounds.as_str());
-    assert_eq!(rounds, ["f", "pn", "nn"]);
+    assert_eq!(rounds, ["f", "pnn", "nnn"]);
 }
 
 /// The answer was there in time. Only the check did not run to see it, as on
