@@ -213,8 +213,10 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
         // The number of the proof is the name's last part, and the record does
         // not say it. The labels are of the list, so nothing in them is an
         // expression's.
+        // Kubernetes compiles a list only when all of it has one type, which it
+        // knows of a text and of no field of a Job: hence each `string()`.
         format!(
-            "[{labels_of_job}['{CHECKS_LABEL}'], {labels_of_job}['{VERSION_LABEL}'], {labels_of_job}['{PROMISE_LABEL}'], {spec}.volumes[0].configMap.name, string(object.spec.activeDeadlineSeconds)] + {spec}.containers[0].args in [{}] && object.metadata.name.matches('^' + {labels_of_job}['{CHECKS_LABEL}'] + '-' + {labels_of_job}['{VERSION_LABEL}'] + '-proof-[1-9][0-9]{{0,2}}$')",
+            "[string({labels_of_job}['{CHECKS_LABEL}']), string({labels_of_job}['{VERSION_LABEL}']), string({labels_of_job}['{PROMISE_LABEL}']), string({spec}.volumes[0].configMap.name), string(object.spec.activeDeadlineSeconds)] + {spec}.containers[0].args in [{}] && object.metadata.name.matches('^' + {labels_of_job}['{CHECKS_LABEL}'] + '-' + {labels_of_job}['{VERSION_LABEL}'] + '-proof-[1-9][0-9]{{0,2}}$')",
             proofs.into_iter().collect::<Vec<_>>().join(", ")
         )
     };

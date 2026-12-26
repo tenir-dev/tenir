@@ -144,6 +144,8 @@ fn another(platform: &mut Platform, workload: &str, callers: &[&str]) {
     service.workload = WorkloadRef::parse(workload).unwrap();
     service.callers = callers.iter().map(|c| Caller::parse(c).unwrap()).collect();
     service.at_once = 2;
+    service.versions.truncate(1);
+    service.versions[0].phase = ServicePhase::Serving;
     let version = &mut service.versions[0];
     version.image = ImageRef::parse(&format!(
         "ghcr.io/acme/{workload}@sha256:{}",

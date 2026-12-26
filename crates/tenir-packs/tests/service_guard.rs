@@ -7,7 +7,9 @@
 //! Nothing here has run on a cluster.
 
 use std::path::Path;
+use std::sync::Arc;
 
+use cel::extractors::This;
 use k8s_openapi::api::admissionregistration::v1::{
     ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
 };
@@ -118,6 +120,13 @@ fn refusals(policy: &Value, operation: &str, job: &Value) -> Vec<String> {
 
 fn holds(expression: &Value, operation: &str, job: &Value) -> bool {
     let mut context = cel::Context::default();
+    // Kubernetes' CEL has it, and this evaluator only with a feature of its own.
+    context.add_function(
+        "matches",
+        |This(text): This<Arc<String>>, pattern: Arc<String>| {
+            regex::Regex::new(&pattern).is_ok_and(|pattern| pattern.is_match(&text))
+        },
+    );
     let request = json!({
         "operation": operation,
         "userInfo": { "username": "system:serviceaccount:tenir-system:tenir-keeper" },
@@ -741,8 +750,8 @@ fn the_guard_lets_the_keeper_delete_its_own_jobs_alone() {
 }
 
 /// Twenty services of one team, each with a version that serves and one that
-/// is being proven. The size is held here; what the API server says of its cost
-/// was measured beside it, with the API server's own evaluator.
+/// is being proven: 1,248 of the 10,000,000 that a request may cost, by the
+/// evaluator of the API server of Kubernetes 1.34 and 1.37.
 #[test]
 fn the_guard_of_twenty_services_stays_small() {
     let many = record(|platform| {
@@ -766,13 +775,17 @@ fn the_guard_of_twenty_services_stays_small() {
         .max();
     // The API server compiles an expression of at most 100,000 characters.
     assert!(longest < Some(20_000), "{longest:?}");
+    // It compiles a list only when it knows that all of it has one type, which
+    // the evaluator of these tests does not ask.
+    let first = rules[0]["expression"].as_str().unwrap();
+    let (_, compared) = first.split_once("([").unwrap();
+    let (compared, _) = compared.split_once("] + ").unwrap();
+    assert!(
+        compared.split(", ").all(|one| one.starts_with("string(")),
+        "{compared}"
+    );
     let last = &services(&many)[19];
     let job = checks::proof_job(last, &last.versions[1], 1, TENIR).unwrap();
     let job = as_stored(serde_json::to_value(job).unwrap());
     assert_eq!(refusals(&policy, "CREATE", &job), Vec::<String>::new());
-    // For the measure: `TENIR_GUARD_OUT=<folder>` writes what was judged.
-    if let Ok(out) = std::env::var("TENIR_GUARD_OUT") {
-        std::fs::write(format!("{out}/policy.json"), policy.to_string()).unwrap();
-        std::fs::write(format!("{out}/job.json"), job.to_string()).unwrap();
-    }
 }

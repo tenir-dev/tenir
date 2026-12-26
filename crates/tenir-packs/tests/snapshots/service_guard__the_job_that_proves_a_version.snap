@@ -1,0 +1,71 @@
+---
+source: crates/tenir-packs/tests/service_guard.rs
+expression: yaml
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: tenir
+    tenir.dev/checks: checkout
+    tenir.dev/job: service-proof
+    tenir.dev/promise: f3bf997c
+    tenir.dev/team: shop
+    tenir.dev/version: 52fae77b
+  name: checkout-52fae77b-proof-3
+  namespace: tenir-services-shop
+spec:
+  activeDeadlineSeconds: 317
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/managed-by: tenir
+        tenir.dev/checks: checkout
+        tenir.dev/job: service-proof
+        tenir.dev/promise: f3bf997c
+        tenir.dev/team: shop
+        tenir.dev/version: 52fae77b
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - args:
+        - service-proof
+        - --url
+        - http://checkout-candidate.tenir-services-shop.svc
+        - --plan
+        - /plan/plan.json
+        - --rounds
+        - "5"
+        image: >-
+          ghcr.io/tenir-dev/tenir:0.9.0@sha256:1111111111111111111111111111111111111111111111111111111111111111
+        name: check
+        resources:
+          limits:
+            memory: 128Mi
+          requests:
+            cpu: 50m
+            memory: 64Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        volumeMounts:
+        - mountPath: /plan
+          name: plan
+          readOnly: true
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: tenir-scenario
+      volumes:
+      - configMap:
+          name: checkout-scenarios-f3bf997c
+        name: plan
