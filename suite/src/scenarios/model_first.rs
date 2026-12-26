@@ -110,7 +110,6 @@ use tenir_keeper::for_models::{ClusterForModels, asked};
 use tenir_keeper::model::live::ENOUGH;
 use tenir_keeper::model::on_cluster::Cluster as ModelsOnCluster;
 use tenir_keeper::model::reads::ClusterReads;
-use tenir_keeper::plan::Inputs;
 use tenir_keeper::runs::ClusterRuns;
 use tenir_keeper::state::Shared;
 use tenir_packs::render::model_door::models_namespace;
@@ -132,6 +131,7 @@ use super::model::watch::{Load, Trace, pods, watched};
 use super::model::words::{
     State, Told, Words, as_told, asks_again, fails, is_of, part_of_the_proof, passes,
 };
+use super::model::written::{CHARTER, FOR_MODELS, NOT_FOR_MODELS, inputs, present};
 use super::model::{self, Callers, Served, minutes, proof};
 use super::task::{endpoints, run as command, tenir};
 use crate::cluster::{Cluster, wait_until};
@@ -139,10 +139,12 @@ use crate::keeper::{tick_once, waited_for_ops};
 use crate::record::{self, IN_CLUSTER_URL, Record};
 use crate::{images, packs as suite_packs};
 
-// The scenario beside it that begins with a model that serves. Not a doc
+// The scenarios beside it that begin with a model that serves. Not a doc
 // comment: the links in the module's own would then be looked up here.
 #[path = "model_refused.rs"]
 pub(super) mod refused;
+#[path = "model_switch.rs"]
+pub(super) mod switch;
 
 const TEAM: &str = "support";
 const MODEL: &str = "qwen3";
@@ -153,8 +155,6 @@ const PERSON: &str = "sam";
 const OPS: &str = "avery";
 const BOT: &str = "tenir[bot]";
 const CALLER: &str = "pod:support-apps/assistant";
-
-const CHARTER: &str = "charter/lab.yaml";
 
 /// The class of volumes for models' files, and where its volume is on the
 /// node (`suite/cluster/models-up.sh`).
@@ -260,12 +260,6 @@ const COUNTS_AFTER: Duration = Duration::from_secs(65);
 /// The longest that the whole proof may take here: three times what its Jobs
 /// are reckoned to take.
 const PROOF_WITHIN: u64 = 70;
-
-/// What agents alone need: none of its images is copied.
-const NOT_FOR_MODELS: [&str; 4] = ["agent-substrate", "worker-pool", "ax", "door"];
-
-/// The components of the platform that only models need.
-const FOR_MODELS: [&str; 4] = ["cert-manager", "kserve", "model-door", "prometheus"];
 
 /// How long the keeper waits between two looks when nothing moves.
 const PAUSE: Duration = Duration::from_secs(1);
@@ -680,13 +674,6 @@ fn record_files() -> anyhow::Result<Files> {
     );
     files.insert(CHARTER.to_owned(), Some(charter.into_bytes()));
     Ok(files)
-}
-
-fn present(files: &Files) -> BTreeMap<String, Vec<u8>> {
-    files
-        .iter()
-        .filter_map(|(path, bytes)| Some((path.clone(), bytes.clone()?)))
-        .collect()
 }
 
 /// What `tenir declare` and the scenario ask of a team's file.
@@ -1844,15 +1831,6 @@ fn shared_with(keeper: &SuiteKeeper<'_, '_>) -> Shared {
         shared.asks_models_through(on.clone());
     }
     shared
-}
-
-/// What `tenir keeper` starts with: it carries Tenir itself, whose rights
-/// the record then holds and Argo CD applies.
-fn inputs() -> anyhow::Result<Inputs> {
-    Ok(Inputs {
-        also: vec!["tenir".into()],
-        ..common::inputs()?
-    })
 }
 
 /// The record's charter as a file, for `tenir install`.

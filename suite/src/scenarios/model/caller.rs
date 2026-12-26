@@ -164,7 +164,8 @@ impl<'a> Caller<'a> {
         })
     }
 
-    fn sh(&self, script: &str, arguments: &[&str]) -> anyhow::Result<String> {
+    /// What a script prints that the pod's shell runs, stopped after 90 s.
+    pub(super) fn sh(&self, script: &str, arguments: &[&str]) -> anyhow::Result<String> {
         let mut args = vec![
             "-n",
             &self.namespace,
@@ -261,6 +262,24 @@ impl<'a> Caller<'a> {
         }
     }
 
+    /// The address, the header and the body of a request for a streamed answer
+    /// of so many pieces.
+    pub(super) fn request(address: &str, model: &str, class: &str, pieces: usize) -> [String; 3] {
+        let body = json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": "Where is my order?" }],
+            "max_tokens": pieces,
+            "ignore_eos": true,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        });
+        [
+            format!("https://{}/{address}/v1/chat/completions", model_door::HOST),
+            format!("{}: {class}", model_door::CLASS_HEADER),
+            body.to_string(),
+        ]
+    }
+
     /// What `script` prints that asks, with [`ASK`], for streamed answers of so
     /// many pieces.
     fn runs(
@@ -271,17 +290,7 @@ impl<'a> Caller<'a> {
         class: &str,
         pieces: usize,
     ) -> anyhow::Result<String> {
-        let url = format!("https://{}/{address}/v1/chat/completions", model_door::HOST);
-        let class = format!("{}: {class}", model_door::CLASS_HEADER);
-        let body = json!({
-            "model": model,
-            "messages": [{ "role": "user", "content": "Where is my order?" }],
-            "max_tokens": pieces,
-            "ignore_eos": true,
-            "stream": true,
-            "stream_options": { "include_usage": true },
-        })
-        .to_string();
+        let [url, class, body] = Self::request(address, model, class, pieces);
         let out = self.sh(script, &[&url, &class, &body])?;
         self.trace.seen(
             &format!("answers/{:03}-{}.txt", self.trace.next(), self.name),
@@ -388,7 +397,7 @@ fn pod_with_curl(namespace: &str, runs_as: &str, name: &str) -> Value {
                 "command": ["sleep", "86400"],
                 "resources": {
                     "requests": { "cpu": "10m", "memory": "16Mi" },
-                    "limits": { "memory": "64Mi" },
+                    "limits": { "memory": "128Mi" },
                 },
                 "securityContext": {
                     "allowPrivilegeEscalation": false,
