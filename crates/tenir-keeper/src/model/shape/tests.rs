@@ -1,7 +1,6 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use tenir_record::traffic::Tokens;
 use tenir_record::values::Timestamp;
 
 use super::super::live::Between;
@@ -20,6 +19,18 @@ fn sent(calls: u64, shortest: f64, half: f64, longest: f64) -> Lengths {
         shortest: exactly(shortest),
         half: exactly(half),
         longest: exactly(longest),
+    }
+}
+
+/// So many calls of which only that is known, as the steps of a histogram give
+/// it.
+fn known(calls: u64, half: (f64, f64), longest: (f64, f64)) -> Lengths {
+    let of = |(least, most)| Between { least, most };
+    Lengths {
+        calls,
+        shortest: of((1.0, half.1)),
+        half: of(half),
+        longest: of(longest),
     }
 }
 
@@ -44,7 +55,6 @@ fn day(ago: i64, prompts: &[(&str, Lengths)]) -> Day {
         to: at(ago),
         estimated: !one,
         answers: one.then(|| all(400, 310.0)),
-        cached: one.then_some(1_450.0),
         prompts,
     }
 }
@@ -76,6 +86,11 @@ fn shape(fields: &str) -> Shape {
     traffic.get("chat").unwrap().shape.clone()
 }
 
+/// The same on both days.
+fn days(of: &[(&str, Lengths)]) -> [Day; 2] {
+    [day(0, of), day(1, of)]
+}
+
 fn says(fields: &str) -> (f64, f64) {
     let says = told::Says::of(&shape(fields));
     (says.half, says.longest)
@@ -96,42 +111,61 @@ fn a_shape_says_how_long_the_prompts_are() {
 /// Both days are off by 30% or more, the same way, over 100 calls or more.
 #[test]
 fn the_edges_of_the_margin() {
-    let file = shape("prompt: 2000, output: 300");
     let class = Name::new("chat").unwrap();
-    let is = |last: Lengths, before: Lengths| {
-        is(
-            &class,
-            &file,
-            &[day(0, &[("chat", last)]), day(1, &[("chat", before)])],
-        )
+    let of = |fields: &str, last: Lengths, before: Lengths| {
+        let days = [day(0, &[("chat", last)]), day(1, &[("chat", before)])];
+        is(&class, &shape(fields), &days)
     };
-    let off = |n| matches!(is(all(100, n), all(100, n)), Is::Off(_));
+    let number = "prompt: 2000, output: 300";
+    let off = |n| matches!(of(number, all(100, n), all(100, n)), Is::Off(_));
     assert!(off(2_600.0) && off(1_400.0));
     assert!(!off(2_599.0) && !off(1_401.0));
-    assert_eq!(is(all(100, 2_599.0), all(100, 1_401.0)), Is::AsTheFile);
-    // The longest alone.
-    let long = sent(100, 1_900.0, 2_000.0, 2_600.0);
-    assert_eq!(is(long, long), Is::Off(long));
+    let near = of(number, all(100, 2_599.0), all(100, 1_401.0));
+    assert_eq!(near, Is::AsTheFile);
     // One call less, on either day.
-    let enough = all(100, 9_000.0);
-    let few = all(99, 9_000.0);
-    assert_eq!(is(few, enough), Is::Unclear);
-    assert_eq!(is(enough, few), Is::Unclear);
+    let (enough, few) = (all(100, 9_000.0), all(99, 9_000.0));
+    assert_eq!(of(number, few, enough), Is::Unclear);
+    assert_eq!(of(number, enough, few), Is::Unclear);
     // One odd day, and two that are off in ways of their own.
-    assert_eq!(is(enough, all(100, 2_000.0)), Is::Unclear);
-    assert_eq!(is(enough, all(100, 900.0)), Is::Unclear);
-    // What the edges of the histogram alone make is no difference.
-    let mut wide = enough;
-    wide.half.least = 2_001.0;
-    wide.longest.least = 2_001.0;
-    assert_eq!(is(wide, wide), Is::AsTheFile);
+    assert_eq!(of(number, enough, all(100, 2_000.0)), Is::Unclear);
+    assert_eq!(of(number, enough, all(100, 900.0)), Is::Unclear);
     // One day is not two.
     let one = [day(0, &[("chat", enough)])];
-    assert_eq!(told::is(&class, &file, &one), Is::Unclear);
+    assert_eq!(is(&class, &shape(number), &one), Is::Unclear);
+
+    // A number says no more than the half, and a range its ends.
+    let long = sent(100, 1_900.0, 2_000.0, 30_000.0);
+    assert_eq!(of(number, long, long), Is::AsTheFile);
+    let range = "prompt: 1000-3000, output: 300";
+    assert!(matches!(of(range, long, long), Is::Off(_)));
+    let low = sent(100, 1_000.0, 1_100.0, 3_000.0);
+    assert_eq!(of(range, low, low), Is::AsTheFile);
 }
 
-fn next(fields: &str, sent: &Lengths, beside: Beside) -> Option<String> {
-    let next = proposed(&shape(fields), sent, beside, MOST)?;
+/// A file that the bounds hold is right, however wide they are, whatever the
+/// long prompts are.
+#[test]
+fn a_file_that_may_be_right_stays() {
+    let wide = known(4_000, (2_001.0, 5_000.0), (10_001.0, 20_000.0));
+    let turn = |fields: &str, days: &[Day]| turn(&chat(fields), None, &[], days, MOST);
+    let days = days(&[("chat", wide)]);
+    for prompt in [2_400, 2_001, 5_000, 1_600, 7_000] {
+        let fields = format!("prompt: {prompt}, output: 300");
+        assert_eq!(turn(&fields, &days), Turn::Nothing, "{prompt}");
+    }
+    // Two classes that send the same, at 4.5 and at 2 bytes a token: each of
+    // them seems 38% off, and an estimate cannot tell that.
+    let main = traffic(&classes(&[
+        ("chat", "prompt: 2000, output: 300"),
+        ("code", "prompt: 2000, output: 300"),
+    ]));
+    let seem = [("chat", all(200, 2_769.0)), ("code", all(200, 1_231.0))];
+    let seem = [day(0, &seem), day(1, &seem)];
+    assert_eq!(super::turn(&main, None, &[], &seem, MOST), Turn::Nothing);
+}
+
+fn next(fields: &str, sent: Lengths, answers: Option<Lengths>) -> Option<String> {
+    let next = proposed(&shape(fields), &sent, answers.as_ref(), 30, MOST)?;
     let shared = next.shared_prefix;
     let shared = shared.map_or_else(String::new, |n| format!(", sharedPrefix: {n}"));
     Some(format!(
@@ -140,84 +174,82 @@ fn next(fields: &str, sent: &Lengths, beside: Beside) -> Option<String> {
     ))
 }
 
-/// A number stays one, a range stays one, and both are as a person writes them.
+/// A number stays one and a range stays one. Each takes the bound that is nearer
+/// to the file, as a person writes it, and what is not wrong stays.
 #[test]
-fn what_is_proposed_keeps_the_form() {
-    let none = Beside::default();
-    let of = |fields: &str, sent: Lengths| next(fields, &sent, none).unwrap();
+fn what_is_proposed_is_known() {
+    let of = |fields, sent| next(fields, sent, None);
+    let is = |fields, sent, to: &str| assert_eq!(of(fields, sent).as_deref(), Some(to));
     let number = "prompt: 2000, output: 300";
-    assert_eq!(of(number, all(200, 9_137.0)), "prompt: 9100, output: 300");
-    assert_eq!(of(number, all(200, 87.0)), "prompt: 87, output: 300");
-    // A number is the length of the half.
-    let long = sent(200, 100.0, 4_000.0, 30_000.0);
-    assert_eq!(of(number, long), "prompt: 4000, output: 300");
-    let range = "prompt: 1000-3000, output: 300";
-    let even = sent(200, 5_080.0, 9_000.0, 12_920.0);
-    assert_eq!(of(range, even), "prompt: 5000-13000, output: 300");
-    // Most are short and some are long, which no range says: its middle holds.
-    let long = sent(200, 500.0, 4_000.0, 30_000.0);
-    assert_eq!(of(range, long), "prompt: 430-7600, output: 300");
-    // They are all alike.
-    assert_eq!(
-        of(range, all(200, 5_000.0)),
-        "prompt: 4500-5500, output: 300"
+    let up = known(200, (8_170.0, 10_000.0), (9_000.0, 10_000.0));
+    is(number, up, "prompt: 8100, output: 300");
+    let down = known(200, (5_001.0, 9_960.0), (9_000.0, 9_960.0));
+    is(
+        "prompt: 20000, output: 300",
+        down,
+        "prompt: 10000, output: 300",
     );
+
+    let range = "prompt: 1000-3000, output: 300";
+    let up = known(200, (4_000.0, 6_000.0), (20_001.0, 30_000.0));
+    is(range, up, "prompt: 1000-20000, output: 300");
+    is(
+        range,
+        sent(200, 5_080.0, 9_000.0, 12_920.0),
+        "prompt: 5000-12000, output: 300",
+    );
+    // They are all alike, which no range says.
+    is(range, all(200, 5_000.0), "prompt: 1000-5000, output: 300");
+    assert_eq!(of("prompt: 4000-9000, output: 300", all(200, 900.0)), None);
 }
 
-/// Beside the prompts, only what the numbers tell and what has to fit moves.
+/// Beside the prompt, an answer moves by the same rule, and a shared start only
+/// where it has to.
 #[test]
 fn what_is_proposed_of_the_rest() {
-    let both = |answer, cached| Beside {
-        answer: Some(answer),
-        cached: Some(cached),
-    };
     let fields = "prompt: 2000, sharedPrefix: 1500, output: 300";
-    let sent = all(200, 9_000.0);
-    let of = |beside| next(fields, &sent, beside).unwrap();
-    let as_it_is = "prompt: 9000, sharedPrefix: 1500, output: 300";
-    assert_eq!(of(Beside::default()), as_it_is);
-    assert_eq!(of(both(389.0, 1_949.0)), as_it_is);
-    let moved = "prompt: 9000, sharedPrefix: 7000, output: 450";
-    assert_eq!(of(both(447.0, 7_020.0)), moved);
-    // A cache that had nothing is no start of no length.
-    assert_eq!(of(both(300.0, 0.0)), as_it_is);
+    let long = all(200, 9_000.0);
+    let answers = |least, most| Some(known(200, (least, most), (least, most)));
+    let of = |answers| next(fields, long, answers).unwrap();
+    let same = "prompt: 9000, sharedPrefix: 1500, output: 300";
+    assert_eq!(of(None), same);
+    assert_eq!(of(answers(201.0, 500.0)), same);
+    assert_eq!(of(answers(389.0, 5_000.0)), same);
+    let moved = "prompt: 9000, sharedPrefix: 1500, output: 510";
+    assert_eq!(of(answers(511.0, 5_000.0)), moved);
     // A shorter prompt has a shorter start.
-    let short = next(fields, &all(200, 800.0), Beside::default());
-    assert_eq!(
-        short.unwrap(),
-        "prompt: 800, sharedPrefix: 600, output: 300"
-    );
+    let short = next(fields, all(200, 800.0), None);
+    let short = short.unwrap();
+    assert_eq!(short, "prompt: 800, sharedPrefix: 600, output: 300");
+    // Of a conversation nobody knows whether its turns are what is wrong, and
+    // answers alone are no reason to ask.
+    let talk = "prompt: 2000, sharedPrefix: 1500, output: 300, turns: 9, gap: 60s";
+    assert_eq!(next(talk, all(200, 20_000.0), None), None);
+    assert_eq!(next(fields, all(200, 2_000.0), answers(900.0, 900.0)), None);
 }
 
-/// The first prompt of a conversation is the one whose turns are as long as
-/// those that came.
+/// By no file that Tenir proposes does a version refuse what the one before it
+/// answered, and the model that serves goes on being what its team accepted.
 #[test]
-fn a_conversation_is_proposed_by_its_turns() {
-    let fields = "prompt: 2000, sharedPrefix: 1500, output: 300, turns: 9, gap: 60s";
-    let sent = sent(200, 3_000.0, 13_200.0, 25_000.0);
-    let proposed = proposed(&shape(fields), &sent, Beside::default(), MOST).unwrap();
-    assert_eq!(proposed.prompt, Tokens::Exactly(3_600));
-    let says = told::Says::of(&proposed);
-    assert!((says.half - 13_200.0).abs() < 400.0, "{says:?}");
-    assert_eq!(proposed.conversation, shape(fields).conversation);
-    // Shorter than the start that they share: with these turns that cannot be.
-    assert_eq!(next(fields, &all(200, 900.0), Beside::default()), None);
-}
-
-/// The model that serves goes on being what its team accepted.
-#[test]
-fn no_call_is_proposed_that_the_version_does_not_take() {
-    let of = |fields: &str, sent: Lengths| {
-        proposed(&shape(fields), &sent, Beside::default(), MOST).unwrap()
-    };
-    let long = of("prompt: 2000, output: 300", all(200, 32_700.0));
-    assert_eq!(long.prompt, Tokens::Exactly(32_000));
-    let long = of(
-        "prompt: 2000-3000, output: 300",
-        sent(200, 20_000.0, 26_000.0, 32_700.0),
-    );
-    assert_eq!(long.prompt, Tokens::Between(20_000, 32_000));
-    assert!(long.longest_call() <= u128::from(MOST));
+fn no_call_gets_too_long_by_a_proposal() {
+    // A team wrote its longest prompt, and half of them are far shorter.
+    let file = "prompt: 8000, output: 300";
+    let sent = known(200, (1_001.0, 2_000.0), (5_001.0, 10_000.0));
+    assert_eq!(next(file, sent, None), None);
+    let main = chat(file);
+    let days = days(&[("chat", sent)]);
+    assert_eq!(turn(&main, None, &[], &days, MOST), Turn::Nothing);
+    // The card says it.
+    let model = model(&main, &days);
+    let card = words::card(&off(&model), &days[0]).unwrap();
+    assert!(card.value.contains("1,000 to 2,000"), "{}", card.value);
+    // A longer call than now is none that the next version refuses instead.
+    let sent = known(200, (2_700.0, 5_000.0), (20_001.0, 30_000.0));
+    let up = next("prompt: 2000, output: 300", sent, None).unwrap();
+    assert_eq!(up, "prompt: 2700, output: 300");
+    // The version that serves does not take these.
+    let sent = all(200, 32_700.0);
+    assert_eq!(next("prompt: 2000, output: 900", sent, None), None);
 }
 
 /// What a team accepts asks for nothing more, whatever the lengths are.
@@ -226,64 +258,107 @@ fn what_was_accepted_is_not_asked_about_again() {
     let fields = [
         "prompt: 2000, sharedPrefix: 1500, output: 300",
         "prompt: 1000-3000, output: 300",
-        "prompt: 2000, sharedPrefix: 1500, output: 300, turns: 9, gap: 60s",
+        "prompt: 20000-30000, output: 300",
     ];
     let lengths = [
         all(200, 12_345.0),
         all(200, 700.0),
         sent(200, 100.0, 4_000.0, 30_000.0),
         sent(200, 8_000.0, 9_000.0, 9_100.0),
+        known(200, (2_700.0, 5_000.0), (20_001.0, 30_000.0)),
+        known(200, (501.0, 1_000.0), (501.0, 1_000.0)),
     ];
+    let mut asked = 0;
     for fields in fields {
         for sent in &lengths {
-            let days = [day(0, &[("chat", *sent)]), day(1, &[("chat", *sent)])];
-            let Turn::Proposes(next) = turn(&chat(fields), None, &days, MOST) else {
+            let days = days(&[("chat", *sent)]);
+            let main = chat(fields);
+            let Turn::Proposes(next) = turn(&main, None, &[], &days, MOST) else {
                 continue;
             };
+            asked += 1;
             let class = &next[0].0;
             let text = workload(&classes(&[("chat", fields)]));
             let now = shape(fields);
             let accepted = file::with_shapes(&text, &[(class, &now, &next[0].1)]).unwrap();
             let accepted = traffic_of(&accepted).unwrap();
-            assert_eq!(
-                turn(&accepted, None, &days, MOST),
-                Turn::Nothing,
-                "{fields}, {sent:?}"
-            );
+            let again = turn(&accepted, None, &[], &days, MOST);
+            assert_eq!(again, Turn::Nothing, "{fields}, {sent:?}");
         }
     }
+    assert!(asked >= 9, "{asked}");
 }
 
 /// Which way an open one goes.
 #[test]
 fn an_open_one_follows_the_numbers() {
-    let days = |n: f64| {
-        [
-            day(0, &[("chat", all(200, n))]),
-            day(1, &[("chat", all(200, n))]),
-        ]
-    };
-    let (main, open) = (
-        chat("prompt: 2000, output: 300"),
-        chat("prompt: 9000, output: 300"),
-    );
-    let turn = |days: &[Day]| turn(&main, Some(&open), days, MOST);
-    assert_eq!(turn(&days(9_900.0)), Turn::Nothing);
-    assert!(matches!(turn(&days(12_000.0)), Turn::Proposes(_)));
-    assert!(matches!(turn(&days(5_000.0)), Turn::Proposes(_)));
-    assert_eq!(turn(&days(2_100.0)), Turn::Closes);
+    let class = Name::new("chat").unwrap();
+    let to = |n: u32| (class.clone(), shape(&format!("prompt: {n}, output: 300")));
+    let main = chat("prompt: 2000, output: 300");
+    let open = [to(9_000)];
+    let turn = |days: &[Day], declined: &[_]| turn(&main, Some(&open), declined, days, MOST);
+    let of = |n: f64| days(&[("chat", all(200, n))]);
+    assert_eq!(turn(&of(9_900.0), &[]), Turn::Nothing);
+    assert!(matches!(turn(&of(12_000.0), &[]), Turn::Proposes(_)));
+    assert!(matches!(turn(&of(5_000.0), &[]), Turn::Proposes(_)));
+    assert_eq!(turn(&of(2_100.0), &[]), Turn::Closes);
+    // They come back to what was declined before.
+    assert_eq!(turn(&of(12_000.0), &[to(11_000)]), Turn::Closes);
     // One day is back, few came, or nothing is known.
     let mixed = [
         day(0, &[("chat", all(200, 2_000.0))]),
         day(1, &[("chat", all(200, 9_000.0))]),
     ];
-    assert_eq!(turn(&mixed), Turn::Nothing);
+    assert_eq!(turn(&mixed, &[]), Turn::Nothing);
     let few = [
         day(0, &[("chat", all(9, 2_000.0))]),
         day(1, &[("chat", all(200, 2_000.0))]),
     ];
-    assert_eq!(turn(&few), Turn::Nothing);
-    assert_eq!(turn(&[]), Turn::Nothing);
+    assert_eq!(turn(&few, &[]), Turn::Nothing);
+    assert_eq!(turn(&[], &[]), Turn::Nothing);
+}
+
+/// What was declined of one class is not asked for beside another.
+#[test]
+fn a_class_that_was_declined_stays_out() {
+    let main = traffic(&classes(&[
+        ("chat", "prompt: 2000, output: 300"),
+        ("code", "prompt: 2000, output: 300"),
+    ]));
+    let days = days(&[("chat", all(200, 9_000.0)), ("code", all(200, 5_000.0))]);
+    let to = |class: &str, n: u32| {
+        let shape = shape(&format!("prompt: {n}, output: 300"));
+        (Name::new(class).unwrap(), shape)
+    };
+    let (chat, code) = (to("chat", 9_000), to("code", 5_000));
+    let turn = |declined: &[_]| turn(&main, None, declined, &days, MOST);
+    assert_eq!(turn(&[]), Turn::Proposes(vec![chat.clone(), code.clone()]));
+    // Near enough to be the same one.
+    assert_eq!(
+        turn(&[to("chat", 8_000)]),
+        Turn::Proposes(vec![code.clone()])
+    );
+    assert_eq!(turn(&[to("chat", 8_000), code.clone()]), Turn::Nothing);
+    // It moved as far again as an estimate has to.
+    let moved = Turn::Proposes(vec![chat, code]);
+    assert_eq!(turn(&[to("chat", 5_000)]), moved);
+    // Beside an open one it changes nothing.
+    let open = [to("code", 5_000)];
+    let turn = super::turn(&main, Some(&open), &[to("chat", 9_000)], &days, MOST);
+    assert_eq!(turn, Turn::Nothing);
+}
+
+/// A pull request that is closed since the team wrote one shape itself is no
+/// answer about the other one.
+#[test]
+fn an_edit_is_an_answer_about_its_class_alone() {
+    let class = |name: &str| Name::new(name).unwrap();
+    let (chat, code) = (class("chat"), class("code"));
+    let edited = words::edited(&class("growth"), &[&chat]);
+    assert!(!words::leaves_open(&edited, &chat));
+    assert!(words::leaves_open(&edited, &code));
+    let back = words::back(&days(&[("chat", all(200, 2_000.0))]));
+    assert!(!words::leaves_open(&back, &code));
 }
 
 /// The file changes in its numbers alone, however its team wrote it.
@@ -322,23 +397,17 @@ fn a_file_keeps_all_that_its_team_wrote() {
 #[test]
 fn the_text_for_one_class() {
     let main = chat("prompt: 2000, sharedPrefix: 1500, output: 200");
-    let sent = sent(4_812, 700.0, 8_930.0, 21_400.0);
-    let days = [
-        day(0, &[("chat", sent)]),
-        day(1, &[("chat", all(5_003, 9_200.0))]),
-    ];
+    let last = known(4_812, (8_170.0, 10_000.0), (10_001.0, 20_000.0));
+    let before = known(5_003, (8_640.0, 10_000.0), (10_001.0, 20_000.0));
+    let days = [day(0, &[("chat", last)]), day(1, &[("chat", before)])];
     insta::assert_snapshot!(text(&main, &days));
 }
 
-/// The same with three classes, two of which are off: one is a conversation,
-/// the other a range.
+/// The same with three classes, two of which change.
 #[test]
 fn the_text_for_one_class_among_several() {
     let main = traffic(&classes(&[
-        (
-            "chat",
-            "prompt: 2000, sharedPrefix: 1500, output: 300, turns: 9, gap: 60s",
-        ),
+        ("chat", "prompt: 2000, output: 300"),
         (
             "documents",
             "prompt: 4000-20000, sharedPrefix: 3000, output: 300",
@@ -347,8 +416,14 @@ fn the_text_for_one_class_among_several() {
     ]));
     let of = |calls| {
         [
-            ("chat", sent(calls, 3_000.0, 13_200.0, 25_000.0)),
-            ("documents", sent(130, 1_500.0, 2_600.0, 9_000.0)),
+            (
+                "chat",
+                known(calls, (3_810.0, 7_700.0), (7_700.0, 15_400.0)),
+            ),
+            (
+                "documents",
+                known(130, (960.0, 1_930.0), (3_850.0, 7_700.0)),
+            ),
             ("search", all(9_000, 510.0)),
         ]
     };
@@ -356,30 +431,46 @@ fn the_text_for_one_class_among_several() {
     insta::assert_snapshot!(text(&main, &days));
 }
 
-/// The title, the text, the sentence that closes it, and the card's line.
-fn text(main: &Traffic, days: &[Day]) -> String {
-    let Turn::Proposes(next) = turn(main, None, days, MOST) else {
-        panic!("it proposes something")
-    };
-    let workload = WorkloadRef::parse("growth/answers").unwrap();
-    let path = path_of(&workload);
-    let next: Vec<(&Name, &Shape, &Shape)> = next
-        .iter()
-        .map(|(class, next)| (class, shape_of(main, class).unwrap(), next))
-        .collect();
-    let model = Serves {
-        workload: workload.clone(),
-        traffic: main,
+/// Where the version cuts the numbers, the text says so.
+#[test]
+fn calls_that_are_refused_are_named() {
+    let main = chat("prompt: 2000, output: 200");
+    let most = f64::from(MOST);
+    let days = days(&[("chat", known(200, (9_000.0, 10_000.0), (20_001.0, most)))]);
+    let text = text(&main, &days);
+    assert!(text.contains("refuses a call over 32,768 tokens"), "{text}");
+}
+
+fn model<'a>(traffic: &'a Traffic, days: &[Day]) -> Serves<'a> {
+    Serves {
+        workload: WorkloadRef::parse("growth/answers").unwrap(),
+        traffic,
         most: MOST,
         days: days.to_vec(),
         may_ask: true,
+    }
+}
+
+/// The title, the text, the sentence that closes it, and the card's line.
+fn text(main: &Traffic, days: &[Day]) -> String {
+    let Turn::Proposes(next) = turn(main, None, &[], days, MOST) else {
+        panic!("it proposes something")
     };
-    let off = off(&model);
-    let card = words::card(&off, &days[0]);
+    let model = model(main, days);
+    let path = path_of(&model.workload);
+    let card = words::card(&off(&model), &days[0]).unwrap();
+    assert!(card.value.split(' ').count() < 25, "{}", card.value);
+    let changes = off(&model).into_iter().filter_map(|off| {
+        let next = find(&next, off.class)?;
+        Some(Change { off, next })
+    });
+    let changes: Vec<Change<'_>> = changes.collect();
+    let answers = answers(days);
+    let answers = answers.as_ref();
+    let body = words::body(&model.workload, &path, main, &changes, days, answers, MOST);
     format!(
-        "{}\n\n{}\n\n# When it is over\n{CLOSED_BY_TENIR}: {}\n\n# The card\n{}: {}",
-        words::title(&workload),
-        words::body(&workload, &path, &off, &next, days),
+        "{}\n\n{body}\n\n# When it is over\n{CLOSED_BY_TENIR}: {}\n\n# The card\n{}: {}",
+        words::title(&model.workload),
         words::back(days),
         card.label,
         card.value

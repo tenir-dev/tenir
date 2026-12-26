@@ -13,20 +13,21 @@
 //!
 //! What accepting it does is to change that file. Nothing that serves is held to
 //! its shapes, so the model stays kept and stays as it is, and its next proof
-//! sends such calls. For that the longest call of a shape is never longer than
-//! the version takes.
+//! sends such calls. A version that is placed later takes its longest call from
+//! them, and the text says how long that is.
 //!
 //! What was proposed is read from the pull requests of one branch for each
 //! model, and written down nowhere, so a keeper that starts again repeats
 //! nothing:
 //!
 //! - One that is open is made again when the numbers moved by the same margin,
-//!   and closed when they no longer ask for it, or when the team changed the
-//!   shape on main.
-//! - One that somebody pushed to is theirs. It merges once it is approved, and is
-//!   not made again.
-//! - One that the team closed holds for [`QUIET_DAYS`], unless the numbers moved
-//!   by the margin from what it proposed. A change of the team's own does too.
+//!   and closed when they no longer ask for it, or when the team changed one of
+//!   its shapes on main.
+//! - One to which somebody else pushed is theirs. It merges once it is approved,
+//!   and is not made again.
+//! - One that was closed, by the team or by Tenir, holds for [`QUIET_DAYS`]: a
+//!   class gets none of the shapes again that it was closed with, nor one that is
+//!   not off those by the margin.
 //!
 //! Nothing is proposed while the model is not kept, a question about it is open,
 //! or something of it is being changed.
@@ -44,33 +45,40 @@ use tenir_packs::render::model_proof::load::unprovable;
 use tenir_record::model::{ModelPhase, PlacedModel};
 use tenir_record::parse::from_yaml;
 use tenir_record::traffic::{Shape, Traffic};
-use tenir_record::values::WorkloadRef;
+use tenir_record::values::{Timestamp, WorkloadRef};
 use tenir_record::workload::Workload;
 use tenir_record::{Name, RecordPath};
 
 use super::live::Asked;
-use super::live::lengths::{Day, Days};
-use super::place::{Seen, accepts, short};
+use super::live::lengths::{Day, Days, Lengths};
+use super::place::{Seen, accepts};
 use super::proving::{From, open_since};
 use crate::branch::CLOSED_BY_TENIR;
 use crate::execute::Checker;
 use crate::in_turn::May;
 use crate::{Error, Keeper, RecordSource, Status};
-use told::{Beside, Is, are_apart, is, proposed};
-use words::Off;
+use told::{Is, are_apart, is, margin, proposed};
+use words::{Change, Off};
 
 /// The kind of these changes, which their branches begin with.
 const SHAPE: &str = "shape-model/";
-/// For how many days a team that closed one is asked no more.
+/// For how many days one that was closed is not proposed again.
 const QUIET_DAYS: i64 = 30;
+
+/// Some classes, each with the shape that a pull request gives it.
+type Shapes = Vec<(Name, Shape)>;
+
+/// The last day that is over, and the pull request that is open.
+type At = (Option<Timestamp>, Option<u64>);
 
 /// What the keeper remembers of what the callers of one model send.
 #[derive(Debug, Default)]
 pub(super) struct Sent {
     days: Days,
-    /// The numbers and the file for which its team was found to have decided
-    /// already, so that the host is asked once.
-    settled: Option<String>,
+    /// The shapes that were declined, so that the host is asked once.
+    declined: Option<(At, Shapes)>,
+    /// A head that nobody but Tenir pushed.
+    ours: Option<Revision>,
 }
 
 /// A model that serves, and what its callers sent.
@@ -91,70 +99,67 @@ enum Turn {
     /// The one that is open is over.
     Closes,
     /// These classes get these shapes.
-    Proposes(Vec<(Name, Shape)>),
+    Proposes(Shapes),
 }
 
 fn shape_of<'a>(traffic: &'a Traffic, class: &Name) -> Option<&'a Shape> {
     traffic.get(class.as_str()).map(|class| &class.shape)
 }
 
+fn find<'a>(shapes: &'a [(Name, Shape)], class: &Name) -> Option<&'a Shape> {
+    let found = shapes.iter().find(|(name, _)| name == class);
+    found.map(|(_, shape)| shape)
+}
+
+/// The answers on all of `days` of a model with one class.
+fn answers(days: &[Day]) -> Option<Lengths> {
+    let answers: Option<Vec<Lengths>> = days.iter().map(|day| day.answers).collect();
+    answers?.into_iter().reduce(Lengths::and)
+}
+
 /// What `days`, from the last one, say of a model whose file has `traffic`.
-/// `open` is the file of the pull request that is open.
-fn turn(traffic: &Traffic, open: Option<&Traffic>, days: &[Day], most: u32) -> Turn {
-    let Some(last) = days.first() else {
+/// `open` are the shapes of the pull request that is open, and `declined` those
+/// that are not asked about again.
+fn turn(
+    traffic: &Traffic,
+    open: Option<&[(Name, Shape)]>,
+    declined: &[(Name, Shape)],
+    days: &[Day],
+    most: u32,
+) -> Turn {
+    let Some(by) = days.first().map(margin) else {
         return Turn::Nothing;
     };
     let mut next = Vec::new();
     for (class, of) in traffic.iter() {
-        let now = &of.shape;
-        match is(class, now, days) {
+        match is(class, &of.shape, days) {
             Is::Off(sent) => {
-                let shape = proposed(now, &sent, Beside::of(last, now), most);
-                // What the file cannot say better is not asked about again.
-                let shape = shape.filter(|shape| words::is_worth(now, shape));
+                let shape = proposed(&of.shape, &sent, answers(days).as_ref(), by, most);
+                let shape = shape.filter(|shape| {
+                    let mut declined = declined.iter().filter(|(name, _)| name == class);
+                    declined.all(|(_, declined)| are_apart(declined, shape, by))
+                });
                 next.extend(shape.map(|shape| (class.clone(), shape)));
             }
             // What is proposed for it stands until the numbers tell.
-            Is::Unclear if open.is_some_and(|open| shape_of(open, class) != Some(now)) => {
+            Is::Unclear if open.is_some_and(|open| find(open, class).is_some()) => {
                 return Turn::Nothing;
             }
             Is::Unclear | Is::AsTheFile => {}
         }
     }
-    let Some(open) = open else {
-        return if next.is_empty() {
-            Turn::Nothing
-        } else {
-            Turn::Proposes(next)
-        };
+    let has_moved = |open: &[(Name, Shape)]| {
+        traffic.iter().any(|(class, now)| {
+            let of = |shapes| find(shapes, class).unwrap_or(&now.shape);
+            are_apart(of(open), of(&next), by)
+        })
     };
-    if next.is_empty() {
-        return Turn::Closes;
+    match open {
+        None if next.is_empty() => Turn::Nothing,
+        Some(_) if next.is_empty() => Turn::Closes,
+        Some(open) if !has_moved(open) => Turn::Nothing,
+        _ => Turn::Proposes(next),
     }
-    if moved(traffic, open, &next) {
-        Turn::Proposes(next)
-    } else {
-        Turn::Nothing
-    }
-}
-
-/// Whether `next` says something else by the margin than `open` proposed for a
-/// file with `traffic`.
-fn moved(traffic: &Traffic, open: &Traffic, next: &[(Name, Shape)]) -> bool {
-    traffic.iter().any(|(class, of)| {
-        let shape = next.iter().find(|(name, _)| name == class);
-        let shape = shape.map_or(&of.shape, |(_, shape)| shape);
-        shape_of(open, class).is_none_or(|open| are_apart(open, shape))
-    })
-}
-
-/// Whether two files give their classes the same shapes.
-fn have_the_same(one: &Traffic, other: &Traffic) -> bool {
-    let of = |traffic: &Traffic| -> Vec<(Name, Shape)> {
-        let classes = traffic.iter();
-        classes.map(|(n, c)| (n.clone(), c.shape.clone())).collect()
-    };
-    of(one) == of(other)
 }
 
 fn traffic_of(text: &str) -> Option<Traffic> {
@@ -207,7 +212,7 @@ where
             if let (Some(last), false) = (model.days.first(), off.is_empty())
                 && let Some(gets) = seen.gets.get_mut(&model.workload)
             {
-                gets.card.push(words::card(&off, last));
+                gets.card.extend(words::card(&off, last));
             }
         }
         if acted || matches!(may, May::Look(_)) {
@@ -283,6 +288,11 @@ where
             let mut sent = self.placing.sent(&workload);
             let known = sent.days.look(&prometheus, &asked, version.max_model_len);
             days = known.await.to_vec();
+            if let Some(why) = sent.days.blind() {
+                self.say_once(format!(
+                    "how long the calls of {workload} are cannot be read: {why}"
+                ));
+            }
             self.placing.sends(&workload, sent);
         }
         Some(Serves {
@@ -300,22 +310,110 @@ where
         run(&history, &["show", &format!("{at}:{path}")]).ok()
     }
 
+    /// The shapes that the pull request at `head` changes, each as it was and as
+    /// it is there.
+    async fn shapes_of(
+        &self,
+        main: &Revision,
+        head: &Revision,
+        path: &str,
+    ) -> Result<Vec<(Name, Shape, Shape)>, Error> {
+        let history = self.source.history().await?;
+        let made_on = run(&history, &["merge-base", &main.0, &head.0]);
+        let was = match &made_on {
+            Ok(made_on) => self.file_at(made_on.trim(), path).await,
+            Err(_) => None,
+        };
+        let is = self.file_at(&head.0, path).await;
+        let (was, is) = (was.as_deref(), is.as_deref());
+        let Some((was, is)) = was.and_then(traffic_of).zip(is.and_then(traffic_of)) else {
+            return Ok(Vec::new());
+        };
+        let both = was.iter().filter_map(|(class, was)| {
+            let is = shape_of(&is, class).filter(|is| **is != was.shape)?;
+            Some((class.clone(), was.shape.clone(), is.clone()))
+        });
+        Ok(both.collect())
+    }
+
+    /// The shapes that nobody is asked about again, since a pull request with
+    /// them was closed not long ago. `open` is the number of the one that is open.
+    async fn declined(
+        &self,
+        main: &Revision,
+        model: &Serves<'_>,
+        branch: &str,
+        open: Option<u64>,
+    ) -> Result<Shapes, Error> {
+        let at = (model.days.first().map(|day| day.to), open);
+        let sent = self.placing.sent(&model.workload);
+        let known = sent.declined.clone();
+        self.placing.sends(&model.workload, sent);
+        if let Some((_, declined)) = known.filter(|(of, _)| *of == at) {
+            return Ok(declined);
+        }
+        let quiet = jiff::SignedDuration::from_hours(QUIET_DAYS * 24);
+        let since = Timestamp::from_jiff(crate::now().as_jiff() - quiet);
+        let path = path_of(&model.workload);
+        let mut declined = Vec::new();
+        for closed in self.host.declined_since(branch, &since).await? {
+            let said = self.host.comments(&closed.change).await?;
+            let ours = said.iter().filter(|c| c.author == closed.author);
+            let mut why = ours
+                .map(|c| c.body.as_str())
+                .filter(|said| said.starts_with(CLOSED_BY_TENIR));
+            let why = why.next_back();
+            for (class, _, shape) in self.shapes_of(main, &closed.head, &path).await? {
+                if !why.is_some_and(|why| words::leaves_open(why, &class)) {
+                    declined.push((class, shape));
+                }
+            }
+        }
+        let mut sent = self.placing.sent(&model.workload);
+        sent.declined = Some((at, declined.clone()));
+        self.placing.sends(&model.workload, sent);
+        Ok(declined)
+    }
+
+    /// Whether nobody but Tenir pushed the head of `open`.
+    async fn is_ours(&self, model: &Serves<'_>, open: &ChangeStatus) -> Result<bool, Error> {
+        let sent = self.placing.sent(&model.workload);
+        let known = sent.ours.as_ref() == Some(&open.head);
+        self.placing.sends(&model.workload, sent);
+        if known {
+            return Ok(true);
+        }
+        let pushers = self.host.pushers(&open.change).await?;
+        let is_ours = pushers.is_some_and(|all| {
+            let mut all = all.iter();
+            all.all(|by| by.eq_ignore_ascii_case(&open.author))
+        });
+        if is_ours {
+            let mut sent = self.placing.sent(&model.workload);
+            sent.ours = Some(open.head.clone());
+            self.placing.sends(&model.workload, sent);
+        }
+        Ok(is_ours)
+    }
+
     /// The change that gives `model` the shapes of `next`, or nothing where its
     /// file does not take them, or a proof could not send such calls.
     fn change_of(
         &self,
-        text: &str,
+        from: &From<'_>,
         model: &Serves<'_>,
         next: &[(Name, Shape)],
         branch: &str,
     ) -> Option<NewChange> {
-        let next = next.iter().filter_map(|(class, next)| {
+        let (workload, path) = (&model.workload, path_of(&model.workload));
+        let bytes = from.record.files.get(&path)?;
+        let text = String::from_utf8(bytes.clone()).ok()?;
+        let shapes = next.iter().filter_map(|(class, next)| {
             let now = shape_of(model.traffic, class)?;
             (now != next).then_some((class, now, next))
         });
-        let next: Vec<(&Name, &Shape, &Shape)> = next.collect();
-        let (workload, path) = (&model.workload, path_of(&model.workload));
-        let text = file::with_shapes(text, &next);
+        let shapes: Vec<(&Name, &Shape, &Shape)> = shapes.collect();
+        let text = file::with_shapes(&text, &shapes);
         let text = text
             .filter(|text| traffic_of(text).is_some_and(|traffic| unprovable(&traffic).is_none()));
         let Some(text) = text else {
@@ -324,54 +422,49 @@ where
             ));
             return None;
         };
-        let off = off(model).into_iter();
-        let off: Vec<Off<'_>> = off
-            .filter(|of| next.iter().any(|(class, ..)| *class == of.class))
-            .collect();
+        let changes = off(model).into_iter().filter_map(|off| {
+            let next = find(next, off.class)?;
+            Some(Change { off, next })
+        });
+        let changes: Vec<Change<'_>> = changes.collect();
         Some(NewChange {
             branch: branch.to_owned(),
             title: words::title(workload),
-            body: words::body(workload, &path, &off, &next, &model.days),
+            body: words::body(
+                workload,
+                &path,
+                model.traffic,
+                &changes,
+                &model.days,
+                answers(&model.days).as_ref(),
+                model.most,
+            ),
             files: Files::from([(path, Some(text.into_bytes()))]),
         })
     }
 
-    /// The text of the file of `model` on main.
-    fn text_of(from: &From<'_>, model: &Serves<'_>) -> Option<String> {
-        let bytes = from.record.files.get(&path_of(&model.workload))?;
-        String::from_utf8(bytes.clone()).ok()
-    }
-
     /// Opens a pull request for `model` from `branch`, where the numbers lead to
-    /// one and its team has not decided about it already.
+    /// one that was not declined.
     async fn proposes(
         &self,
         from: &From<'_>,
         model: &Serves<'_>,
         branch: String,
     ) -> Result<Option<Status>, Error> {
-        if !model.may_ask {
+        let turn = |declined: &[_]| turn(model.traffic, None, declined, &model.days, model.most);
+        if !model.may_ask || turn(&[]) == Turn::Nothing {
             return Ok(None);
         }
-        let Turn::Proposes(next) = turn(model.traffic, None, &model.days, model.most) else {
+        let declined = self.declined(from.head, model, &branch, None).await?;
+        let Turn::Proposes(next) = turn(&declined) else {
             return Ok(None);
         };
-        let text = Self::text_of(from, model);
-        let change = text.and_then(|text| self.change_of(&text, model, &next, &branch));
-        let Some(change) = change else {
+        let Some(change) = self.change_of(from, model, &next, &branch) else {
             return Ok(None);
         };
-        let of = short(&(model.days.first().map(|day| day.to), model.traffic));
-        let mut sent = self.placing.sent(&model.workload);
-        if sent.settled.as_ref() != Some(&of) {
-            let decided = self.is_decided(model, &branch, &next).await;
-            sent.settled = matches!(decided, Ok(true)).then(|| of.clone());
-            self.placing.sends(&model.workload, sent);
-            if decided? {
-                return Ok(None);
-            }
-        } else {
-            self.placing.sends(&model.workload, sent);
+        // One that the list of those that are open does not have yet.
+        let last = self.host.find_change(&branch).await?;
+        if last.is_some_and(|last| last.state == State::Open) {
             return Ok(None);
         }
         // What an earlier one left behind.
@@ -381,57 +474,14 @@ where
         let title = change.title.clone();
         let opened = self.host.open_change(change).await?;
         self.forget_open();
+        // It may be closed on this very day.
+        let mut sent = self.placing.sent(&model.workload);
+        sent.declined = None;
+        self.placing.sends(&model.workload, sent);
         Ok(Some(Status::Opened {
             change: opened.number,
             title,
         }))
-    }
-
-    /// Whether the team has closed the last pull request from `branch`, or has
-    /// written a shape of its own instead, not long ago, and `next` is still what
-    /// that one proposed.
-    async fn is_decided(
-        &self,
-        model: &Serves<'_>,
-        branch: &str,
-        next: &[(Name, Shape)],
-    ) -> Result<bool, Error> {
-        let Some(last) = self.host.find_change(branch).await? else {
-            return Ok(false);
-        };
-        match last.state {
-            State::Open => return Ok(true),
-            State::Merged => return Ok(false),
-            State::Closed => {}
-        }
-        if self.host.made_on_main(&last).await? == Some(false) {
-            return Ok(false);
-        }
-        let said = self.host.comments(&last.change).await?;
-        let mut ours = said
-            .iter()
-            .filter(|c| c.author == last.author && c.body.starts_with(CLOSED_BY_TENIR));
-        if ours
-            .next_back()
-            .is_some_and(|c| !c.body.contains(words::EDITED))
-        {
-            return Ok(false);
-        }
-        let quiet = jiff::SignedDuration::from_hours(QUIET_DAYS * 24);
-        let is_over = last
-            .closed_at
-            .is_some_and(|at| crate::now().as_jiff().duration_since(at.as_jiff()) >= quiet);
-        if is_over {
-            return Ok(false);
-        }
-        let path = path_of(&model.workload);
-        let then = self.file_at(&last.head.0, &path).await;
-        let then = then.and_then(|text| traffic_of(&text));
-        let moved = |then: &Traffic| {
-            let mut next = next.iter();
-            next.any(|(class, next)| shape_of(then, class).is_none_or(|t| are_apart(t, next)))
-        };
-        Ok(!then.is_some_and(|then| moved(&then)))
     }
 
     /// Carries `open`, the pull request for `model`, one step on.
@@ -443,32 +493,45 @@ where
         open: &ChangeStatus,
     ) -> Result<Option<Status>, Error> {
         let path = path_of(&model.workload);
-        let (Some(text), Some(theirs)) = (
-            Self::text_of(from, model),
-            self.file_at(&open.head.0, &path).await,
-        ) else {
+        let is_ours = self.is_ours(model, open).await?;
+        let shapes = self.shapes_of(from.head, &open.head, &path).await?;
+        if is_ours && shapes.is_empty() {
+            // It cannot be read now.
             return Ok(None);
-        };
-        let Some(proposed) = traffic_of(&theirs) else {
-            return Ok(None);
-        };
-        // Of one that somebody pushed to, nothing is Tenir's to change.
-        let is_ours = self.is_one_commit(from.head, &open.head).await;
-        if is_ours && self.team_edited(from, model, open, &path).await? {
-            let why = words::edited(&model.workload.team);
-            return self.close_shape(open, &why).await.map(|()| None);
         }
-        let turn = turn(model.traffic, Some(&proposed), &model.days, model.most);
-        if is_ours && turn == Turn::Closes && model.may_ask {
+        // Of one that somebody else pushed to, nothing is Tenir's to change.
+        let mut next = Turn::Nothing;
+        if is_ours {
+            let edited = shapes.iter().filter(|(class, was, _)| {
+                // The team's own word about this class.
+                shape_of(model.traffic, class) != Some(was)
+            });
+            let edited: Vec<&Name> = edited.map(|(class, ..)| class).collect();
+            if !edited.is_empty() {
+                let why = words::edited(&model.workload.team, &edited);
+                return self.close_shape(open, &why).await.map(|()| None);
+            }
+        }
+        let shapes: Shapes = shapes.into_iter().map(|(n, _, is)| (n, is)).collect();
+        if is_ours && model.may_ask {
+            let turn = |declined: &[_]| {
+                let (traffic, days) = (model.traffic, &model.days);
+                turn(traffic, Some(&shapes), declined, days, model.most)
+            };
+            next = turn(&[]);
+            if matches!(next, Turn::Proposes(_)) {
+                let number = Some(open.change.number);
+                let branch = &open.change.branch;
+                next = turn(&self.declined(from.head, model, branch, number).await?);
+            }
+        }
+        if next == Turn::Closes {
             let why = words::back(&model.days);
             return self.close_shape(open, &why).await.map(|()| None);
         }
         // As it is proposed now, on main as that is now.
         let as_it_is = || {
-            let next = proposed.iter();
-            let next: Vec<(Name, Shape)> =
-                next.map(|(n, c)| (n.clone(), c.shape.clone())).collect();
-            let mut change = self.change_of(&text, model, &next, &open.change.branch)?;
+            let mut change = self.change_of(from, model, &shapes, &open.change.branch)?;
             // Its text stays, with the numbers that it was made by.
             change.body = String::new();
             Some(change)
@@ -478,7 +541,12 @@ where
             let files = if is_ours {
                 as_it_is().map(|change| change.files)
             } else {
-                Some(Files::from([(path, Some(theirs.into_bytes()))]))
+                let mut files = Files::new();
+                for path in open.paths.iter().chain(&open.moved_from) {
+                    let theirs = self.file_at(&open.head.0, path).await;
+                    files.insert(path.clone(), theirs.map(String::into_bytes));
+                }
+                Some(files)
             };
             let Some(files) = files else {
                 return Ok(None);
@@ -492,10 +560,8 @@ where
                 revision: revision.0,
             }));
         }
-        let again = match turn {
-            Turn::Proposes(next) if is_ours && model.may_ask => {
-                self.change_of(&text, model, &next, &open.change.branch)
-            }
+        let again = match next {
+            Turn::Proposes(next) => self.change_of(from, model, &next, &open.change.branch),
             _ => None,
         };
         let renews = again.is_some();
@@ -527,35 +593,6 @@ where
             change: open.change.number,
             title,
         }))
-    }
-
-    /// Whether the shapes on main are others than those that `open` was made
-    /// from.
-    async fn team_edited(
-        &self,
-        from: &From<'_>,
-        model: &Serves<'_>,
-        open: &ChangeStatus,
-        path: &str,
-    ) -> Result<bool, Error> {
-        let history = self.source.history().await?;
-        let Ok(made_on) = run(&history, &["merge-base", &from.head.0, &open.head.0]) else {
-            return Ok(false);
-        };
-        let then = self.file_at(made_on.trim(), path).await;
-        let then = then.and_then(|text| traffic_of(&text));
-        Ok(then.is_some_and(|then| !have_the_same(&then, model.traffic)))
-    }
-
-    /// Whether the pull request at `at` has the one commit alone that Tenir makes
-    /// each of these from. Of any other, somebody wrote a part.
-    async fn is_one_commit(&self, main: &Revision, at: &Revision) -> bool {
-        let Ok(history) = self.source.history().await else {
-            return false;
-        };
-        let range = format!("{}..{}", main.0, at.0);
-        let count = run(&history, &["rev-list", "--count", "--no-merges", &range]);
-        count.is_ok_and(|count| count.trim() == "1")
     }
 
     /// Says `why` on `change`, in one sentence, and closes it.

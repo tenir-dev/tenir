@@ -181,7 +181,6 @@ fn a_cause_is_asked_once_and_both_forms_are_one_list() {
         author: "tenir[bot]".into(),
         approvals: Vec::new(),
         merged_at: None,
-        closed_at: None,
     };
     let items = list(&record, &lab(), std::slice::from_ref(&waiting));
     assert_eq!(items.len(), 2);

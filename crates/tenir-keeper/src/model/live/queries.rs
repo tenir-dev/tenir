@@ -60,11 +60,6 @@ pub const PROMPTS: &str = "vllm:request_prompt_tokens_bucket";
 pub const PROMPTS_SUM: &str = "vllm:request_prompt_tokens_sum";
 /// The sum of the lengths of [`LENGTHS`].
 pub const LENGTHS_SUM: &str = "vllm:request_generation_tokens_sum";
-/// How many tokens of the prompts a server looked for in its cache, how many
-/// it found there, and how many of the rest in the tier beside it.
-pub const LOOKED_UP: &str = "vllm:prefix_cache_queries_total";
-pub const FOUND: &str = "vllm:prefix_cache_hits_total";
-pub const FOUND_BESIDE: &str = "vllm:external_prefix_cache_hits_total";
 /// How large the calls are for which the router chose a pod, in bytes. Its own
 /// count of their tokens is wrong for a streamed answer.
 pub const SIZES: &str = "llm_d_epp_request_size_bytes_bucket";
@@ -267,19 +262,10 @@ pub fn of_servers(namespace: &str, versions: &[&str], names: &[&str], back: Dura
     )
 }
 
-/// The lengths that the servers of `versions` counted, once a minute, and what
-/// they found in their caches. It names nobody who called.
+/// The lengths that the servers of `versions` counted, once a minute. It names
+/// nobody who called.
 pub fn of_lengths(namespace: &str, versions: &[&str], back: Duration) -> String {
-    let names = [
-        UP,
-        PROMPTS,
-        PROMPTS_SUM,
-        LENGTHS,
-        LENGTHS_SUM,
-        LOOKED_UP,
-        FOUND,
-        FOUND_BESIDE,
-    ];
+    let names = [UP, PROMPTS, PROMPTS_SUM, LENGTHS, LENGTHS_SUM];
     let servers = [
         ("namespace", one_of(&[namespace])),
         ("version", one_of(versions)),
@@ -375,16 +361,7 @@ mod tests {
         let docs = include_str!("../../../../../docs/reference/packs.md");
         let kept = docs.split("- **Keep these too**").nth(1).unwrap();
         let kept = kept.split("- **Keep the labels**").next().unwrap();
-        for name in [
-            PROMPTS,
-            PROMPTS_SUM,
-            LENGTHS_SUM,
-            LOOKED_UP,
-            FOUND,
-            FOUND_BESIDE,
-            SIZES,
-            SIZES_SUM,
-        ] {
+        for name in [PROMPTS, PROMPTS_SUM, LENGTHS_SUM, SIZES, SIZES_SUM] {
             assert!(kept.contains(&format!("`{name}`")), "{name}");
         }
     }

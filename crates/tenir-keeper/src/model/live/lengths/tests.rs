@@ -104,7 +104,7 @@ fn page(pod: &str, (from, to): (i64, i64), all: &[Of<'_>]) -> Vec<Series> {
 
 /// A server that had answered `before` by the time the day began, each one of
 /// the lengths of `sent` with an answer of 300 tokens, and then those `times`
-/// over until `to`. It found half of each prompt in its cache.
+/// over until `to`.
 fn server(pod: &str, (from, to): (i64, i64), before: u64, sent: &[u32], times: u64) -> Vec<Series> {
     let done = move |at: i64| if at >= to { before + times } else { before };
     let sum: u64 = sent.iter().map(|l| u64::from(*l)).sum();
@@ -125,9 +125,6 @@ fn server(pod: &str, (from, to): (i64, i64), before: u64, sent: &[u32], times: u
         &[("__name__", queries::LENGTHS_SUM)],
         300 * sent.len() as u64,
     );
-    add(&[("__name__", queries::LOOKED_UP)], sum);
-    add(&[("__name__", queries::FOUND)], sum / 4);
-    add(&[("__name__", queries::FOUND_BESIDE)], sum / 4);
     series.extend(page(pod, (from, to), &[]));
     series
 }
@@ -169,7 +166,6 @@ fn a_model_with_one_class_has_all_from_its_server() {
     assert!(prompts.half.least <= 2_000.0 && 2_000.0 <= prompts.half.most);
     let answers = day.answers.unwrap();
     assert!(answers.half.least <= 300.0 && 300.0 <= answers.half.most);
-    assert_eq!(day.cached, Some(1_250.0));
 }
 
 /// What a process counted goes on from nothing in the next one, and a pod that
@@ -196,7 +192,7 @@ fn a_class_among_several_is_an_estimate() {
     let routers = router(&[(100, 8_000, 100), (90, 2_000, 300)]);
     let day = count(&asked(3), LONGEST, servers.clone(), routers, END).unwrap();
     assert!(day.estimated);
-    assert_eq!((day.answers, day.cached), (None, None));
+    assert_eq!(day.answers, None);
     let of = |class: usize| day.prompts[class].1;
     let (chat, documents) = (of(0).unwrap(), of(1).unwrap());
     assert_eq!((chat.calls, documents.calls), (100, 300));

@@ -5,11 +5,12 @@
 //! against what its callers do.
 //!
 //! A server counts the tokens of each prompt and of each answer, all classes
-//! together. So a model with one class has its lengths from there. A router
+//! together. So a model with one class has its lengths from there, and calls that
+//! named no class are among them. A router
 //! knows the class of a call and how many bytes it has. Where there are several
 //! classes, those are turned into tokens by what a byte came to over all calls
 //! of that day, which is an estimate ([`Day::estimated`]). How long the answers
-//! of one class are, and what the cache had of its prompts, is not known then.
+//! of one class are is not known then.
 //!
 //! A histogram says only between which two edges a length is, and those are far
 //! apart. The sum of all lengths narrows that down, and what is left is given
@@ -47,6 +48,23 @@ pub struct Lengths {
     pub longest: Between<f64>,
 }
 
+impl Lengths {
+    /// All that a length can be of these calls or of those of `other`, another
+    /// day's.
+    pub fn and(self, other: Self) -> Self {
+        let either = |one: Between<f64>, other: Between<f64>| Between {
+            least: one.least.min(other.least),
+            most: one.most.max(other.most),
+        };
+        Self {
+            calls: self.calls + other.calls,
+            shortest: either(self.shortest, other.shortest),
+            half: either(self.half, other.half),
+            longest: either(self.longest, other.longest),
+        }
+    }
+}
+
 /// What the callers of a model sent on a day.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Day {
@@ -59,8 +77,6 @@ pub struct Day {
     pub estimated: bool,
     /// The answers of a model with one class.
     pub answers: Option<Lengths>,
-    /// How many tokens of a prompt the cache of such a model had, on average.
-    pub cached: Option<f64>,
 }
 
 /// How many of some calls were how long.
@@ -140,13 +156,14 @@ impl Histogram {
         Between { least: most, most }
     }
 
-    /// The same in tokens, of which one of these is `each`.
-    fn lengths(&self, each: f64) -> Lengths {
+    /// The same in tokens, of which one of these is `each`, and no call has more
+    /// than `most`.
+    fn lengths(&self, each: f64, most: f64) -> Lengths {
         let at = |percent| {
             let of = self.at(percent);
             Between {
-                least: of.least * each,
-                most: of.most * each,
+                least: (of.least * each).min(most),
+                most: (of.most * each).min(most),
             }
         };
         Lengths {
@@ -228,21 +245,11 @@ fn count(
         prompts: Vec::new(),
         estimated: false,
         answers: None,
-        cached: None,
     };
     if let [(class, ..)] = asked.classes.as_slice() {
         let answers = servers.histogram(is(queries::LENGTHS), is(queries::LENGTHS_SUM), most);
-        let looked_up = servers.sum(is(queries::LOOKED_UP));
-        let found =
-            |series: &Series| [queries::FOUND, queries::FOUND_BESIDE].contains(&series.name());
-        let found = float(servers.sum(found).min(looked_up));
-        // One that was put back looks for its prompt again.
-        day.cached = all
-            .as_ref()
-            .filter(|_| looked_up > 0)
-            .map(|all| all.mean() * found / float(looked_up));
-        day.answers = answers.map(|answers| answers.lengths(1.0));
-        day.prompts = vec![(class.clone(), all.map(|all| all.lengths(1.0)))];
+        day.answers = answers.map(|answers| answers.lengths(1.0, most));
+        day.prompts = vec![(class.clone(), all.map(|all| all.lengths(1.0, most)))];
         return Ok(day);
     }
     day.estimated = true;
@@ -268,17 +275,8 @@ fn count(
     day.prompts = classes
         .map(|(class, _, priority)| {
             let of_it = each.and_then(|each| {
-                let of_it = sizes(Some(*priority), most / each)?.lengths(each);
-                let within = |of: Between<f64>| Between {
-                    least: of.least.min(most),
-                    most: of.most.min(most),
-                };
-                Some(Lengths {
-                    calls: of_it.calls,
-                    shortest: within(of_it.shortest),
-                    half: within(of_it.half),
-                    longest: within(of_it.longest),
-                })
+                let of_it = sizes(Some(*priority), most / each)?;
+                Some(of_it.lengths(each, most))
             });
             (class.clone(), of_it)
         })
@@ -340,11 +338,16 @@ pub struct Days {
     of: Option<(Asked, u32)>,
     asking: Option<JoinHandle<Result<Vec<Day>, Blind>>>,
     began: Option<Instant>,
-    sees: bool,
+    /// Why it could not see, the last time it asked.
+    blind: Option<Why>,
     days: Vec<Day>,
 }
 
 impl Days {
+    pub fn blind(&self) -> Option<&Why> {
+        self.blind.as_ref()
+    }
+
     /// The last days that are over, from the last one, as Prometheus last had
     /// them. It never waits for an answer. The version that serves takes calls of
     /// up to `longest` tokens.
@@ -361,13 +364,13 @@ impl Days {
         if self.asking.as_ref().is_some_and(JoinHandle::is_finished)
             && let Some(asking) = self.asking.take()
         {
-            let said = asking.await;
-            self.sees = matches!(said, Ok(Ok(_)));
-            if let Ok(Ok(days)) = said {
-                self.days = days;
+            match asking.await {
+                Ok(Ok(days)) => (self.days, self.blind) = (days, None),
+                Ok(Err(blind)) => self.blind = Some(blind.why),
+                Err(_) => {}
             }
         }
-        let wait = if self.sees {
+        let wait = if self.blind.is_none() {
             AGAIN_AFTER
         } else {
             BLIND_AGAIN_AFTER

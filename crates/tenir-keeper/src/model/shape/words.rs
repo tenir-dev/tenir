@@ -6,14 +6,14 @@
 //! many calls, and nothing of what a call says or whose it is.
 
 use tenir_record::Name;
-use tenir_record::traffic::{Shape, Tokens};
-use tenir_record::values::{Timestamp, WorkloadRef};
+use tenir_record::traffic::{Shape, Tokens, Traffic};
+use tenir_record::values::WorkloadRef;
 
+use super::super::live::Between;
 use super::super::live::lengths::{Day, Lengths};
-use super::super::live::{ENOUGH, OFF_BY};
 use super::super::refusal::grouped;
 use super::QUIET_DAYS;
-use super::told::{Beside, Says, are_apart, middle, round};
+use super::told::{Says, Told, at_least, at_most, margin, told};
 use crate::state::CardLine;
 
 /// What was found of a class whose shape is off.
@@ -23,13 +23,28 @@ pub struct Off<'a> {
     pub sent: Lengths,
 }
 
-fn day(at: &Timestamp) -> String {
-    at.as_jiff().strftime("%Y-%m-%d").to_string()
+/// A class that gets another shape.
+pub struct Change<'a> {
+    pub off: Off<'a>,
+    pub next: &'a Shape,
 }
 
-/// A length that was measured.
-fn about(n: f64) -> String {
-    format!("about {}", grouped(round(n).into()))
+/// Those days, the first one first.
+fn days(of: &[Day]) -> String {
+    let days = of.iter().rev().map(|day| {
+        let from = day.from.as_jiff();
+        from.strftime("%Y-%m-%d").to_string()
+    });
+    days.collect::<Vec<_>>().join(" and ")
+}
+
+/// A length that was measured, as far as it is known.
+fn known(of: Between<f64>) -> String {
+    let (least, most) = (at_most(of.least), at_least(of.most));
+    if least == most {
+        return grouped(least.into());
+    }
+    format!("{} to {}", grouped(least.into()), grouped(most.into()))
 }
 
 /// A length that the file gives.
@@ -42,67 +57,62 @@ pub fn title(workload: &WorkloadRef) -> String {
     format!("Set the shape of {workload} to what its callers send")
 }
 
-/// The card's line about what callers send.
-pub fn card(off: &[Off<'_>], last: &Day) -> CardLine {
-    let classes = off.iter().map(|of| {
-        let says = Says::of(of.now);
-        format!(
-            "{}: half of the prompts have up to {} tokens and 99 in 100 up to {}, over {} calls, where its file says {} and {}",
-            of.class,
-            about(middle(of.sent.half)),
-            about(middle(of.sent.longest)),
-            grouped(of.sent.calls),
-            exact(says.half),
-            exact(says.longest),
-        )
+/// The card's line about what callers send: of the class that differs most.
+pub fn card(off: &[Off<'_>], last: &Day) -> Option<CardLine> {
+    let all = off.iter().flat_map(|of| {
+        let told = told(of.now, &of.sent).into_iter();
+        told.map(|told| (of.class, told))
     });
-    let classes: Vec<String> = classes.collect();
-    let estimate = if last.estimated { ", an estimate" } else { "" };
-    CardLine {
+    // How many times the one is the other.
+    let apart = |of: &Told| (of.sent.least / of.said).max(of.said / of.sent.most);
+    let (class, most) = all.max_by(|(_, a), (_, b)| apart(a).total_cmp(&apart(b)))?;
+    Some(CardLine {
         label: "what callers send".to_owned(),
-        value: format!("{} ({}{estimate})", classes.join("; "), day(&last.from)),
-    }
+        value: format!(
+            "{} prompts of {class} have at most {} tokens{}, and the file says {}",
+            if most.is_half {
+                "half of the"
+            } else {
+                "99 in 100"
+            },
+            known(most.sent),
+            if last.estimated {
+                " by an estimate"
+            } else {
+                ""
+            },
+            exact(most.said),
+        ),
+    })
 }
 
-/// `chat`, held against the file.
-fn table(of: &Off<'_>, last: &Day) -> String {
-    let says = Says::of(of.now);
-    let mut rows = vec![
-        (
-            "Half of the prompts have up to",
-            exact(says.half),
-            middle(of.sent.half),
-        ),
-        (
-            "99 in 100 prompts have up to",
-            exact(says.longest),
-            middle(of.sent.longest),
-        ),
-    ];
-    let beside = Beside::of(last, of.now);
-    if let Some(answer) = beside.answer {
-        rows.push((
-            "Half of the answers have up to",
-            exact(of.now.output.into()),
-            answer,
-        ));
+/// The rows about one class.
+fn rows(of: &Change<'_>, last: &Day, answers: Option<&Lengths>) -> String {
+    let (now, sent, next) = (of.off.now, &of.off.sent, of.next);
+    let says = Says::of(now);
+    let mut rows = Vec::new();
+    if now.prompt.shortest() != next.prompt.shortest() && matches!(now.prompt, Tokens::Between(..))
+    {
+        rows.push(("1 in 100 prompts has", says.shortest, sent.shortest));
     }
-    if let (Some(shared), Some(cached)) = (of.now.shared_prefix, beside.cached) {
-        rows.push((
-            "The start that prompts share, by what the cache had of one",
-            exact(shared.into()),
-            cached,
-        ));
+    rows.push(("Half of the prompts have", says.half, sent.half));
+    rows.push(("99 in 100 prompts have", says.longest, sent.longest));
+    if let Some(answers) = answers.filter(|_| now.output != next.output) {
+        rows.push(("Half of the answers have", now.output.into(), answers.half));
     }
-    let rows = rows
-        .into_iter()
-        .map(|(what, file, sent)| format!("| {what} | {file} tokens | {} tokens |\n", about(sent)));
-    format!(
-        "| Class `{}` | By the file | Sent on {} |\n| --- | --- | --- |\n{}",
-        of.class,
-        day(&last.from),
-        rows.collect::<String>()
-    )
+    let class = if last.estimated {
+        format!("`{}`, {} calls: ", of.off.class, grouped(sent.calls))
+    } else {
+        String::new()
+    };
+    let rows = rows.into_iter().map(|(what, file, sent)| {
+        format!(
+            "| {class}{what} at most | {} tokens | {} tokens |\n",
+            exact(file),
+            known(sent)
+        )
+    });
+    rows.collect()
 }
 
 /// `` `prompt: 2000` becomes `prompt: 9100` ``, for each field that changes.
@@ -124,129 +134,111 @@ fn changes(now: &Shape, next: &Shape) -> String {
     fields.join(", ")
 }
 
-/// What is an estimate, and what the numbers do not tell.
-fn limits(next: &[(&Name, &Shape, &Shape)], off: &[Off<'_>], last: &Day) -> Vec<String> {
-    let mut says = vec![
-        "Prometheus counts lengths in steps, so each one is known between two bounds. The middle of the two is given here, and Tenir proposes a change only when both are off."
-            .to_owned(),
-    ];
-    if last.estimated {
-        says.push(
-            "The lengths are an estimate: the prompts of one class among several are counted in bytes, and turned into tokens by what a byte came to over all calls of the model that day."
-                .to_owned(),
-        );
-        says.push(
-            "`output` stays as it is written: nothing counts how long the answers of one class are, nor what the cache had of its prompts."
-                .to_owned(),
-        );
-    }
-    for (class, now, next) in next {
-        let mut of_it = Vec::new();
-        if now.shared_prefix.is_some() {
-            let beside = Beside::of(last, now);
-            of_it.push(match (now.shared_prefix == next.shared_prefix, beside.cached) {
-                (true, Some(_)) => None,
-                (true, None) => Some("`sharedPrefix` stays as it is written, since no number tells it"),
-                (false, Some(_)) => {
-                    Some("`sharedPrefix` is an estimate, since a cache also has whole prompts that came before")
-                }
-                (false, None) => Some(
-                    "no number tells `sharedPrefix`, and it has to be shorter than the prompt, so it keeps its share of that",
-                ),
-            });
-        }
-        if now.conversation.is_some() {
-            of_it.push(Some(
-                "`turns` and `gap` stay as they are written, since no number tells them, and `prompt` is the first of a conversation whose turns come to these lengths",
-            ));
-        }
-        let longest = off.iter().find(|of| of.class == *class);
-        let longest = longest.map(|of| middle(of.sent.longest));
-        let is_said = Says::of(next).longest;
-        if longest.is_some_and(|l| (l - is_said).abs() * 100.0 >= is_said * f64::from(OFF_BY)) {
-            of_it.push(Some(match next.prompt {
-                Tokens::Exactly(_) => {
-                    "`prompt` is one number, so it matches the half and cannot match the longest ones too: a range would come closer"
-                }
-                Tokens::Between(..) => {
-                    "a proof sends each length of a range equally often, so no range matches both the half and the longest of these, and this one matches the half"
-                }
-            }));
-        }
-        let of_it: Vec<&str> = of_it.into_iter().flatten().collect();
-        if !of_it.is_empty() {
-            says.push(format!("For `{class}`, {}.", of_it.join("; ")));
-        }
-    }
-    says
-}
-
-/// The text of the pull request that writes `next` into `path`: of each class
-/// its shape now and the next one. `days` are from the last one.
+/// The text of the pull request that writes `next` into `path`, where the file
+/// has `traffic`. The version that serves takes `most` tokens. `of` are the days,
+/// from the last one, and `answers` those of a model with one class.
 pub fn body(
     workload: &WorkloadRef,
     path: &str,
-    off: &[Off<'_>],
-    next: &[(&Name, &Shape, &Shape)],
-    days: &[Day],
+    traffic: &Traffic,
+    next: &[Change<'_>],
+    of: &[Day],
+    answers: Option<&Lengths>,
+    most: u32,
 ) -> String {
-    let Some(last) = days.first() else {
+    let Some(last) = of.first() else {
         return String::new();
     };
-    let tables: Vec<String> = off.iter().map(|of| table(of, last)).collect();
-    let calls = |day: &Day| {
-        let of_it = off.iter().filter_map(|of| {
-            let (_, sent) = day.prompts.iter().find(|(class, _)| class == of.class)?;
-            Some(format!(
-                "{} of `{}`",
-                grouped(sent.as_ref()?.calls),
-                of.class
-            ))
-        });
-        format!("{}: {}", day_of(day), of_it.collect::<Vec<_>>().join(", "))
+    let by = margin(last);
+    let days = days(of);
+    // Of a model with one class, the calls that named none are among them.
+    let found = if last.estimated {
+        format!(
+            "By an estimate from the size of each call, the prompts that callers sent `{workload}` on {days} (UTC) were {by}% or more off what its file says."
+        )
+    } else {
+        let calls: u64 = next.iter().map(|of| of.off.sent.calls).sum();
+        format!(
+            "The prompts of the {} calls that `{workload}` got on {days} (UTC) were {by}% or more off what its file says.",
+            grouped(calls)
+        )
     };
-    let calls: Vec<String> = days.iter().map(calls).collect();
-    let changes = next
+    let rows = next.iter().map(|of| rows(of, last, answers));
+    let changes = next.iter().map(|of| {
+        let (class, changes) = (of.off.class, changes(of.off.now, of.next));
+        format!("- `traffic.{class}.shape`: {changes}\n")
+    });
+
+    // The longest call of the file as it is proposed.
+    let longest = traffic.iter().map(|(class, now)| {
+        let next = next.iter().find(|of| of.off.class == class);
+        let shape = next.map_or(&now.shape, |of| of.next);
+        shape.longest_call()
+    });
+    let longest = u64::try_from(longest.max().unwrap_or_default()).unwrap_or(u64::MAX);
+    let mut limits = Vec::new();
+    if next
         .iter()
-        .map(|(class, now, next)| format!("- `traffic.{class}.shape`: {}\n", changes(now, next)));
-    let limits = limits(next, off, last);
-    let limits = limits.iter().map(|says| format!("- {says}\n"));
+        .any(|of| of.off.sent.longest.most >= most.into())
+    {
+        limits.push(format!(
+            "The version that serves refuses a call over {} tokens, and nothing here counts those.",
+            grouped(most.into())
+        ));
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let is_longer = |of: &Change<'_>| of.off.sent.longest.least > longest as f64;
+    if next.iter().any(is_longer) {
+        limits.push("Callers also send longer calls than the next version would take.".to_owned());
+    }
+    if next
+        .iter()
+        .any(|of| of.off.now.shared_prefix != of.next.shared_prefix)
+    {
+        limits.push(
+            "Nothing counts `sharedPrefix`: it gets shorter so that it fits in the prompt."
+                .to_owned(),
+        );
+    }
+    limits.truncate(2);
+    let mut limits = limits.join("\n");
+    if !limits.is_empty() {
+        limits.push_str("\n\n");
+    }
     format!(
-        "What callers send `{workload}` is not what its file says, and a proof is only as good as the calls that it sends. The prompts were off by {OFF_BY}% or more on two full days in a row.\n\n{}\nThe calls counted (UTC): {}. Under {ENOUGH} on a day, Tenir proposes nothing.\n\nThis changes `{path}` and nothing else:\n\n{}\nWhat the numbers cannot tell:\n\n{}\n**What accepting does.** It changes the file alone. The model serves on as it is: no new version, no restart and no proof come of it. The next proof of the model sends calls of this shape.\n\nSomebody in {} approves this pull request, and Tenir merges it. If the team closes it, Tenir proposes no shape for {QUIET_DAYS} days, unless what callers send moves by {OFF_BY}% again. What the team writes into the file itself stays.",
-        tables.join("\n"),
-        calls.join("; "),
+        "{found} A proof sends what the file says, so it should say what callers send.\n\n| | By the file | Sent |\n| --- | --- | --- |\n{}\nThis changes `{path}`:\n\n{}\n{limits}**What accepting does.** Only the file changes: the model serves on as it is, and its next proof sends these calls. By this file the next version takes calls of up to {} tokens, prompt and answer together, and the one that serves takes {}.\n\nSomebody in {} approves this pull request, and Tenir merges it. If you close it, Tenir does not ask again for {QUIET_DAYS} days, unless the calls move by {by}% again.",
+        rows.collect::<String>(),
         changes.collect::<String>(),
-        limits.collect::<String>(),
+        grouped(longest),
+        grouped(most.into()),
         workload.team,
     )
 }
 
-fn day_of(of: &Day) -> String {
-    day(&of.from)
-}
-
 /// Why Tenir closes its pull request, after its own mark.
-pub fn back(days: &[Day]) -> String {
-    let days: Vec<String> = days.iter().rev().map(day_of).collect();
+pub fn back(of: &[Day]) -> String {
     format!(
-        "what callers sent on {} asks for no other shape than the file has.",
-        days.join(" and ")
+        "what callers sent on {} no longer asks for this change.",
+        days(of)
     )
 }
 
-/// The part of that sentence by which a keeper that starts again knows that the
-/// team has decided.
-pub const EDITED: &str = "has changed the shape in the file itself";
+/// The end of that sentence when the team has written another shape. The
+/// classes that it names are those that the team has decided about.
+const EDITED: &str = "in the file itself.";
 
-pub fn edited(team: &Name) -> String {
-    format!("{team} {EDITED}.")
+pub fn edited(team: &Name, classes: &[&Name]) -> String {
+    let classes: Vec<String> = classes.iter().map(|class| format!("`{class}`")).collect();
+    let classes = classes.join(" and ");
+    format!("{team} has changed the shape of {classes} {EDITED}")
+}
+
+/// Whether a pull request that Tenir closed with `said` leaves `class` open,
+/// since the team wrote the shape of another one.
+pub fn leaves_open(said: &str, class: &Name) -> bool {
+    said.ends_with(EDITED) && !said.contains(&format!("`{class}`"))
 }
 
 pub fn gone(workload: &WorkloadRef) -> String {
     format!("{workload} is not accepted any more, or does not serve.")
-}
-
-/// Whether two shapes differ enough to ask a team about.
-pub fn is_worth(now: &Shape, next: &Shape) -> bool {
-    are_apart(now, next)
 }
