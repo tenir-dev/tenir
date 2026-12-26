@@ -9,9 +9,9 @@
 # The scenarios whose names start with `model-` have a cluster of their own
 # kind, with nothing for agents (suite/cluster/models-up.sh), so a run names
 # them alone. A run that names nothing leaves them out: Tenir ships with
-# models off, and model-first asks for a checkout that
-# suite/cluster/models-on.sh has changed. Whatever is named with it then runs
-# with models on too. Each of them starts on an empty
+# models off, and model-first and model-refused ask for a checkout that
+# suite/cluster/models-on.sh has changed. Whatever is named with them then
+# runs with models on too. Each of them starts on an empty
 # cluster, so several in one run get one each, after the other: what was built
 # and the registry with its images are used again.
 set -euo pipefail

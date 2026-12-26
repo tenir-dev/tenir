@@ -251,6 +251,8 @@ mod tests {
         let fast = Times {
             first: 0.3,
             each: 0.02,
+            asked: 0.0,
+            ended: 0.7,
         };
         let slow = Times { first: 1.2, ..fast };
         let mut had = vec![fast; 119];

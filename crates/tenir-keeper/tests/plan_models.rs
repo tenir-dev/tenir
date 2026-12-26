@@ -49,12 +49,14 @@ fn seen() -> Seen {
     Seen {
         cert_manager: There::Nothing,
         kserve: There::Nothing,
+        keda: There::Nothing,
         router_kinds: Vec::new(),
         default_storage_class: Some("standard".into()),
         no_application: Vec::new(),
         unpinned: Vec::new(),
         namespaces: Vec::new(),
         served: Served::Read(Vec::new()),
+        scaled: Served::default(),
     }
 }
 
@@ -293,6 +295,133 @@ fn the_kinds_a_cluster_brought_without_kserve_are_named_at_the_install_and_kept_
         }),
     );
     assert!(parameters(&upgrade, "kserve").is_empty());
+}
+
+/// The namespace that the cluster's own KServe is in is not in the way of it:
+/// Tenir installs none there.
+#[test]
+fn a_kserve_in_the_namespace_that_tenir_s_would_take_is_used() {
+    let plan = planned(
+        &accepted(),
+        &inputs(Seen {
+            kserve: There::Usable {
+                version: "v0.21.0".into(),
+                namespace: "kserve".into(),
+            },
+            namespaces: vec!["kserve".into()],
+            ..seen()
+        }),
+    );
+    assert!(plan.blocked.is_empty(), "{:#?}", plan.blocked);
+    assert_eq!(
+        installs(&plan)[2..],
+        ["cert-manager", "model-door", "prometheus"]
+    );
+}
+
+/// No model may have more than one copy, so nothing is planned of KEDA and
+/// nothing is said of it, whatever the cluster has.
+#[test]
+fn a_model_with_one_copy_brings_no_keda_and_minds_none() {
+    let expected = planned(&accepted(), &inputs(seen()));
+    assert_eq!(installs(&expected).len(), 6);
+    assert!(!installs(&expected).contains(&"keda"));
+    for keda in [
+        There::Usable {
+            version: "2.17.2".into(),
+            namespace: "scaling".into(),
+        },
+        There::Unusable("another answers for the external metrics".into()),
+    ] {
+        let there = inputs(Seen {
+            keda,
+            namespaces: vec!["keda".into()],
+            ..seen()
+        });
+        assert_eq!(planned(&accepted(), &there), expected);
+        let after = planned(&running(), &there);
+        assert!(
+            after.is_empty() && after.blocked.is_empty() && after.held.is_empty(),
+            "{after:#?}"
+        );
+    }
+}
+
+/// Tenir's KEDA goes once no model may have more than one copy, whether models
+/// are left or not, and only after what it holds of them.
+#[test]
+fn a_keda_that_no_model_needs_leaves_after_what_it_scaled() {
+    let mut record = running();
+    let mut keda = record.platforms[&lab()]
+        .component("prometheus")
+        .unwrap()
+        .clone();
+    let pin = Index::builtin().unwrap();
+    keda.version = pin.get("keda").unwrap().pin.version().to_owned();
+    keda.name = Name::new("keda").unwrap();
+    keda.pack = Name::new("keda").unwrap();
+    let platform = record.platforms.get_mut(&lab()).unwrap();
+    platform.components.push(keda);
+    let scaled = |scaled: Served| inputs(Seen { scaled, ..seen() });
+    let with = |names: &[&str]| {
+        scaled(Served::Read(
+            names.iter().map(ToString::to_string).collect(),
+        ))
+    };
+    // Another's, which Tenir's does not watch, holds nothing.
+    for inputs in [with(&[]), with(&["shop/queue"])] {
+        let plan = planned(&record, &inputs);
+        assert_eq!(names(&plan, Phase::Remove), ["keda"]);
+        assert!(plan.blocked.is_empty(), "{:#?}", plan.blocked);
+    }
+    let plan = planned(&record, &with(&["shop/queue", "tenir-models-growth/chat"]));
+    assert_eq!(names(&plan, Phase::Remove), Vec::<&str>::new());
+    assert_eq!(
+        said(&plan),
+        "The removal of KEDA waits until Argo CD has deleted the last ScaledObject of a model, and tenir-models-growth/chat is still there"
+    );
+    let plan = planned(&record, &scaled(Served::Unread("503".into())));
+    assert_eq!(names(&plan, Phase::Remove), Vec::<&str>::new());
+    assert!(
+        said(&plan).contains("could not read whether a ScaledObject of a model is still"),
+        "{}",
+        said(&plan)
+    );
+    // With the last model it goes first.
+    record.workloads.clear();
+    assert_eq!(
+        names(&planned(&record, &with(&[])), Phase::Remove),
+        ["keda", "prometheus", "model-door", "kserve"]
+    );
+}
+
+/// Once the cluster's KEDA scales no model, Tenir's Prometheus lets it in no
+/// more, by a settings change of its own.
+#[test]
+fn a_prometheus_shuts_out_a_keda_that_scales_nothing() {
+    let mut record = running();
+    for component in &mut record.platforms.get_mut(&lab()).unwrap().components {
+        if component.name.as_str() == "prometheus" {
+            component
+                .parameters
+                .insert("kedaNamespace".into(), Parameter::Text("scaling".into()));
+        }
+    }
+    let plan = planned(&record, &inputs(seen()));
+    let [settings] = plan.settings.as_slice() else {
+        panic!("{:#?}", plan.settings);
+    };
+    assert_eq!(settings.component.name.as_str(), "prometheus");
+    assert!(settings.component.parameters.is_empty());
+    let steps: Vec<&str> = settings.steps.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(steps, ["prometheus"]);
+    assert!(
+        plan.summary
+            .iter()
+            .any(|l| l.contains("Its network policy lets in the keeper alone")),
+        "{:#?}",
+        plan.summary
+    );
 }
 
 #[test]

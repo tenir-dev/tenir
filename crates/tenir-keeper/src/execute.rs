@@ -631,6 +631,7 @@ fn without(component: &str) -> &'static str {
         "cert-manager" => {
             " Without cert-manager nobody's certificate is renewed, and each ends on its date. Its namespace and its kinds stay."
         }
+        "keda" => " Without KEDA each model keeps the copies that it has. Its kinds stay.",
         _ => "",
     }
 }

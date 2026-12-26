@@ -14,7 +14,7 @@ use tenir_packs::render::{ArgoCd, Generated, render, render_with, step_objects};
 use tenir_record::class::UndoKind;
 use tenir_record::{Name, Snapshot};
 
-const FOUR: [&str; 4] = ["cert-manager", "kserve", "model-door", "prometheus"];
+const FIVE: [&str; 5] = ["cert-manager", "keda", "kserve", "model-door", "prometheus"];
 const PROJECTS: &str = "platform/lab/system/argo-cd/projects.yaml";
 const APPLICATIONS: &str = "platform/lab/system/argo-cd/applications.yaml";
 
@@ -184,7 +184,7 @@ fn applied(tree: &Generated) -> bool {
     there
 }
 
-/// The four packs that a platform without models leaves out are those of
+/// The five packs that a platform without models leaves out are those of
 /// `serving/`, and nothing of theirs is in `system/`.
 #[test]
 fn what_models_run_on_is_in_a_tree_of_its_own() {
@@ -197,9 +197,9 @@ fn what_models_run_on_is_in_a_tree_of_its_own() {
     let mut only = tenir_packs::needs::only_for_models(&index);
     only.sort_unstable();
     assert_eq!(serving, only);
-    assert_eq!(serving, FOUR);
+    assert_eq!(serving, FIVE);
 
-    let tree = with(&FOUR, MODEL);
+    let tree = with(&FIVE, MODEL);
     let trees: BTreeSet<String> = tree
         .files
         .keys()
@@ -207,12 +207,12 @@ fn what_models_run_on_is_in_a_tree_of_its_own() {
             let path = path.to_string();
             let (tree, rest) = path.strip_prefix("platform/lab/")?.split_once('/')?;
             let component = rest.split('/').next()?;
-            (FOUR.contains(&component)).then(|| format!("{tree}/{component}"))
+            (FIVE.contains(&component)).then(|| format!("{tree}/{component}"))
         })
         .collect();
     assert_eq!(
         trees.into_iter().collect::<Vec<_>>(),
-        FOUR.map(|c| format!("serving/{c}"))
+        FIVE.map(|c| format!("serving/{c}"))
     );
 }
 
@@ -224,8 +224,8 @@ const ON_THEIR_WAY_OUT: [(&str, &str, &str); 0] = [];
 /// The project admits each kind that the rendered files hold, in each of
 /// their namespaces, and no other but those on their way out.
 #[test]
-fn its_project_admits_what_the_four_bring_and_nothing_else() {
-    let tree = with(&FOUR, MODEL);
+fn its_project_admits_what_the_five_bring_and_nothing_else() {
+    let tree = with(&FIVE, MODEL);
     let mut wide = BTreeSet::new();
     let mut within = BTreeSet::new();
     let mut spaces = BTreeSet::new();
@@ -296,7 +296,7 @@ fn its_project_admits_what_the_four_bring_and_nothing_else() {
 /// The application applies `serving/` alone, and no other application does.
 #[test]
 fn its_application_applies_its_tree_and_no_other_does() {
-    let tree = with(&FOUR, MODEL);
+    let tree = with(&FIVE, MODEL);
     let application =
         find(&tree, APPLICATIONS, "Application", "tenir-serving").expect("the application");
     assert_eq!(
@@ -352,10 +352,10 @@ fn its_application_applies_its_tree_and_no_other_does() {
 fn every_application_is_admitted_by_its_project() {
     let mut shapes: Vec<(String, Generated)> = vec![
         ("none of the four".into(), with(&[], "")),
-        ("all of the four".into(), with(&FOUR, "")),
-        ("all of the four and a model".into(), with(&FOUR, MODEL)),
+        ("all of the four".into(), with(&FIVE, "")),
+        ("all of the four and a model".into(), with(&FIVE, MODEL)),
     ];
-    for component in FOUR {
+    for component in FIVE {
         shapes.push((format!("{component} alone"), with(&[component], "")));
         let change = removal(component);
         shapes.push((
@@ -460,8 +460,8 @@ fn a_failed_wave_is_not_retried_while_the_platform_is_built() {
             .get("retry")
             .cloned()
     };
-    let built = with(&FOUR, "");
-    let mut building = files(&FOUR.map(|c| (c, "")), "");
+    let built = with(&FIVE, "");
+    let mut building = files(&FIVE.map(|c| (c, "")), "");
     let platform = building.get_mut("platform/lab/platform.yaml").unwrap();
     let text = String::from_utf8(platform.clone()).unwrap();
     *platform = text
@@ -487,7 +487,7 @@ fn a_failed_wave_is_not_retried_while_the_platform_is_built() {
 #[test]
 fn it_comes_with_the_first_of_the_four() {
     assert!(!applied(&with(&[], "")));
-    for component in FOUR {
+    for component in FIVE {
         let first = packs().get(component).unwrap().steps.install[0].id.clone();
         let change = format!("{{ phase: install, step: {first}, entry: install-{component}-v1 }}");
         assert!(
@@ -503,7 +503,7 @@ fn it_comes_with_the_first_of_the_four() {
 /// delete the objects. The keeper ends the step once it has.
 #[test]
 fn a_removal_s_step_takes_the_files_and_leaves_the_application() {
-    for component in FOUR {
+    for component in FIVE {
         let change = removal(component);
         let tree = rendered(files(&[(component, &change)], ""));
         assert!(applied(&tree), "{component}");
@@ -531,7 +531,7 @@ fn a_removal_s_step_takes_the_files_and_leaves_the_application() {
         rendered(files(&components, ""))
     };
     assert!(
-        applications(&with(&FOUR, ""))
+        applications(&with(&FIVE, ""))
             .0
             .contains(&"tenir-models".to_owned())
     );
@@ -546,7 +546,7 @@ fn a_removal_s_step_takes_the_files_and_leaves_the_application() {
             .contains(&"tenir-models".to_owned())
     );
     assert_ne!(
-        under(&with(&FOUR, ""), "platform/lab/models/door/"),
+        under(&with(&FIVE, ""), "platform/lab/models/door/"),
         [] as [Value; 0]
     );
     assert_eq!(

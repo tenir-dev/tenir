@@ -33,7 +33,7 @@ registry=kind-registry
 [[ "${network}" == kind ]] || registry="${network}-registry"
 port="${KIND_REGISTRY_PORT:-5001}"
 # The newest Kubernetes that KServe's pack allows (packs/kserve/pack.yaml).
-node_image=kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+node_image=kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
 registry_image=registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
 gpus=4
 if [[ -n "${TENIR_SUITE_ISSUER:-}" ]]; then

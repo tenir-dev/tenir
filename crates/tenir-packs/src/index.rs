@@ -392,6 +392,7 @@ mod tests {
                 "ax",
                 "cert-manager",
                 "door",
+                "keda",
                 "kserve",
                 "model-door",
                 "prometheus",
