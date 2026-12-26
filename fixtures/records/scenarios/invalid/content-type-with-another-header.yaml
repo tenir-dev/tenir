@@ -1,0 +1,6 @@
+# expect: request.contentType | write one such as text/csv
+kind: Scenario
+version: v1alpha1
+goal: Answer
+request: { method: POST, path: /x, body: a, contentType: "text/csv\r\nAuthorization: a" }
+check: { answer: { status: 200 } }

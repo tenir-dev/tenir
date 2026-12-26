@@ -66,7 +66,7 @@ use crate::name::Name;
 use crate::parse::Errors;
 use crate::traffic::{PlacedClass, check_classes};
 use crate::values::{Date, ModelSource, Quantity, WorkloadRef};
-use crate::workload::{Workload, callers_once};
+use crate::workload::{Workload, callers_once, no_namespaces};
 
 mod switch;
 
@@ -248,6 +248,7 @@ impl RetiredModel {
 
     pub(crate) fn validate(&self, errors: &mut Errors, field: &str) {
         callers_once(errors, &format!("{field}.callers"), &self.callers);
+        no_namespaces(errors, &format!("{field}.callers"), &self.callers);
     }
 }
 
@@ -562,6 +563,7 @@ impl PlacedModel {
             );
         }
         callers_once(errors, &format!("{field}.callers"), &self.callers);
+        no_namespaces(errors, &format!("{field}.callers"), &self.callers);
         check_classes(
             errors,
             &format!("{field}.classes"),

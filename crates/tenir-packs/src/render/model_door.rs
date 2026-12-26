@@ -465,6 +465,8 @@ pub fn config_with(
                 callers.insert(namespace.to_string());
             }
             Caller::Workload(_) => gateway = substrate.map(str::to_owned),
+            // Only a service has such a caller: the record refuses a model's.
+            Caller::Namespace(_) => {}
         }
     }
     for model in &models {
@@ -1337,6 +1339,8 @@ fn principal(caller: &Caller, workloads: bool) -> Option<Value> {
                 "value": { "string_match": { "safe_regex": { "regex": subject } } },
             } })
         }),
+        // No token names a namespace alone.
+        Caller::Namespace(_) => None,
     }
 }
 

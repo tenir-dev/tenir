@@ -1,0 +1,6 @@
+# expect: request.headers | unknown field `headers`
+kind: Scenario
+version: v1alpha1
+goal: Answer
+request: { path: /x, headers: { Authorization: a } }
+check: { answer: { status: 200 } }

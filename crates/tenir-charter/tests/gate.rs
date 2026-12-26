@@ -6,11 +6,11 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
-use tenir_charter::evaluate::verdict_as_if_models_were_served;
-use tenir_charter::{Outcome, Report, Request, Revision, Step, verdict, verdict_of_steps};
+use tenir_charter::evaluate::{verdict_as_if_models_were_served, verdict_as_if_served};
+use tenir_charter::{Outcome, Report, Request, Revision, Step, verdict_of_steps};
 use tenir_packs::Index;
 use tenir_packs::render::ArgoCd;
-use tenir_record::charter::{Authority, AuthorityClass};
+use tenir_record::charter::{Authority, AuthorityClass, WorkloadType};
 use tenir_record::{Name, RecordError, Snapshot};
 
 #[derive(Deserialize)]
@@ -44,6 +44,9 @@ struct Case {
     /// served one, which only a test can ask for.
     #[serde(default, rename = "modelsServed")]
     models_served: bool,
+    /// The same of a service. A case may say both.
+    #[serde(default, rename = "servicesServed")]
+    services_served: bool,
 }
 
 fn judged_at() -> String {
@@ -114,12 +117,14 @@ fn run(name: &str) -> (Case, Report) {
         !(case.pushers_unknown && case.pushed.is_some()),
         "{name}: pushed and pushersUnknown"
     );
-    let judge = if case.models_served {
-        verdict_as_if_models_were_served
-    } else {
-        verdict
-    };
-    let report = judge(
+    let served: Vec<WorkloadType> = [
+        (case.models_served, WorkloadType::Model),
+        (case.services_served, WorkloadType::Service),
+    ]
+    .into_iter()
+    .filter_map(|(served, kind)| served.then_some(kind))
+    .collect();
+    let report = verdict_as_if_served(
         Revision {
             snapshot: &base,
             errors: &base_errors,
@@ -137,6 +142,7 @@ fn run(name: &str) -> (Case, Report) {
                 .unwrap_or_else(|e| panic!("{name}/case.yaml: now: {e}")),
         },
         &packs,
+        &served,
     );
     (case, report)
 }

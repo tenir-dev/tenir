@@ -30,7 +30,7 @@ pub fn refusals(head: &Snapshot) -> Vec<RecordError> {
         .iter()
         .filter(|(_, dir)| match dir.workload.workload_type {
             WorkloadType::Model => true,
-            WorkloadType::Task | WorkloadType::Agent => false,
+            WorkloadType::Task | WorkloadType::Agent | WorkloadType::Service => false,
         })
         .map(|(w, _)| {
             let path = RecordPath::Workload {

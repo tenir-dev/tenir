@@ -1368,7 +1368,7 @@ where
             // and tries again, as for a task.
             let is_agent = match dir.workload.workload_type {
                 WorkloadType::Agent => true,
-                WorkloadType::Task | WorkloadType::Model => false,
+                WorkloadType::Task | WorkloadType::Model | WorkloadType::Service => false,
             };
             if is_agent {
                 // What the keeper takes of the image stays within an
@@ -3324,6 +3324,7 @@ where
                 models: Vec::new(),
                 retired_models: Vec::new(),
                 former_callers: Vec::new(),
+                services: Vec::new(),
             })
     }
 
