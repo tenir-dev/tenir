@@ -8303,6 +8303,7 @@ async fn a_cluster_for_models_ends_in_a_charter_of_its_gpus() {
     let registry = registry().await;
     let mut responses = responses_without_the_platform();
     let nodes = &mut responses["/api/v1/nodes"]["items"];
+    nodes[0]["status"]["nodeInfo"]["architecture"] = json!("amd64");
     let mut gpu = nodes[0].clone();
     gpu["metadata"] = json!({ "name": "gpu-1", "labels": {
         "cloud.google.com/gke-accelerator": "nvidia-l4",
@@ -8313,7 +8314,6 @@ async fn a_cluster_for_models_ends_in_a_charter_of_its_gpus() {
         json!([{ "key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule" }]);
     gpu["status"]["allocatable"] =
         json!({ "cpu": "7910m", "memory": "30Gi", "nvidia.com/gpu": "1" });
-    gpu["status"]["nodeInfo"]["architecture"] = json!("amd64");
     nodes.as_array_mut().expect("nodes").push(gpu);
     let cluster = cluster_answering(responses).await;
     let host = Host::new(&cluster);
@@ -8321,16 +8321,16 @@ async fn a_cluster_for_models_ends_in_a_charter_of_its_gpus() {
     let named = format!("localhost:{}/tenir", registry.address().port());
     let seen = |args: &[&str]| {
         let output = host.tenir(&[args, &["--api", &api]].concat());
-        let text = both(&output)
-            .replace(&named, "<registry>")
+        let text = format!(
+            "$ tenir {}\nexit {:?}\n{}",
+            args.join(" "),
+            output.status.code(),
+            both(&output)
+        );
+        text.replace(&named, "<registry>")
             .replace(&api, "<api>")
             .replace(&host.machine.dir.path().display().to_string(), "<machine>")
-            .replace(env!("CARGO_PKG_VERSION"), "<version>");
-        format!(
-            "$ tenir {}\nexit {:?}\n{text}",
-            args[..2].join(" "),
-            output.status.code()
-        )
+            .replace(env!("CARGO_PKG_VERSION"), "<version>")
     };
     let first = [
         "onboard",
@@ -8348,6 +8348,7 @@ async fn a_cluster_for_models_ends_in_a_charter_of_its_gpus() {
         &first[..],
         &["onboard", "next"],
         &["onboard", "--yes", "--stop-after", "record"],
+        &["onboard", "status"],
     ] {
         screens += "\n";
         screens += &seen(args);

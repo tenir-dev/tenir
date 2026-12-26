@@ -1,0 +1,99 @@
+---
+source: crates/tenir/tests/onboard.rs
+expression: screens
+---
+$ tenir onboard discover --for models --context k3s-lab --registry <registry>
+exit Some(0)
+GitHub
+  found    gh is signed in to github.com as alice.
+  found    gh's token has repo, read:org and workflow.
+  found    The record's owner is alice, your account.
+  found    alice's plan has rulesets on private repositories, as read on alice/notes.
+  missing  alice/tenir-record is not there yet.
+           next: the step record creates it, private
+  missing  The apps tenir-verify-alice and tenir-alice are not made yet.
+           next: the steps verify-app and tenir-app make them, with a click each on GitHub
+Cluster
+  found    The cluster is the context k3s-lab of your kubeconfig.
+  found    nvidia-l4: 1 node with 1 GPU. A GPU has 23034Mi, and 7 CPU and 30Gi of memory go with it.
+  unknown  tenir preflight on k3s-lab: 11 met, 0 not met, 3 unknown: Tenir could not check prometheus/default-storage-class, kserve/one-there and models/network-policy, so check each yourself.
+           next: prometheus/default-storage-class: a volume of 10Gi will be asked for, from standard (provisioner rancher.io/local-path), the default StorageClass, and Tenir cannot know whether the quota on the cluster's disks allows it. If it does not, the volume is refused and the platform is not built: have the quota raised
+                 kserve/one-there: whether the cluster has a cert-manager or a KServe could not be read: its webhook configurations: 404 Failed to parse error data: 
+                 models/network-policy: no network plugin that Tenir knows to enforce NetworkPolicies runs here: check yours. Where none does, nothing keeps other pods from a model's server
+Registry
+  found    Tenir pushes the images it builds to <registry>. Anyone may pull from it.
+
+The plan to a first model on tenir: 14 steps, 0 done, 4 of those left are clicks on GitHub.
+   1. choose The record's owner: alice.
+   2. choose The record repository: alice/tenir-record, private.
+   3. choose The cluster: k3s-lab, a context of your kubeconfig, named tenir in the record.
+   4. choose The first team: growth, with you in it.
+   5. tenir  Read the cluster tenir through its context, and judge what it offers against what this release's packs need, with the registry <registry> and the Secrets you made for it.
+   6. tenir  Create alice/tenir-record, private, and commit its first files: the charter of tenir with team growth and its share, and the gate's workflow.
+   7. click  Create the app tenir-verify-alice on GitHub, on the page this opens.
+   8. click  Install tenir-verify-alice on alice/tenir-record alone.
+   9. click  Create Tenir's app tenir-alice on GitHub, on the page this opens.
+  10. click  Install and authorise tenir-alice on alice/tenir-record alone. The same click signs you in.
+  11. tenir  Pin Tenir's own image by its digest, and when you name a mirror, check that it holds every image this release's packs pin.
+  12. tenir  Set up the gate on alice/tenir-record: its variables, the environment tenir-verify with the key, the Actions permissions, and the ruleset tenir-gate where the owner's plan allows one; then a test pull request shows that the check comes from tenir-verify-alice, on GitHub's runners.
+  13. tenir  Install Tenir on the cluster tenir, as you, through the context k3s-lab: Argo CD, the keeper and its Secrets. Then wait for the keeper.
+  14. tenir  Keep the record's name, Tenir's app's Client ID and its client secret's file, the tenir-verify app's ID and the keeper's address beside your sign-in, in context.json.
+Next: step 1, owner.
+
+State: <machine>/tenir/onboard/tenir.json, not written yet.
+tenir onboard runs these steps in order, and stops at the first that this release cannot run yet.
+
+$ tenir onboard --for models --context k3s-lab --registry <registry>
+exit Some(2)
+tenir onboard: the cluster tenir, the record alice/tenir-record; 0 of 14 steps done.
+   1. done   The record's owner: alice.
+   2. done   The record repository: alice/tenir-record, private.
+   3. done   The cluster: k3s-lab, a context of your kubeconfig, named tenir in the record.
+   4. done   The first team: growth, with you in it.
+       Reading the cluster tenir through the context k3s-lab with tenir preflight.
+       nvidia-l4: 1 node with 1 GPU. A GPU has 23034Mi, and 7 CPU and 30Gi of memory go with it.
+       Team growth's models may hold 1 GPU of nvidia-l4. To change that: allocations.growth.gpus in charter/tenir.yaml.
+       Tenir knows no StorageClass here whose volumes many nodes can mount, so a model's server downloads the model itself, while it holds its GPU.
+   5. done   Read the cluster tenir through its context, and judge what it offers against what this release's packs need, with the registry <registry> and the Secrets you made for it.
+Step 6 of 14, record (by tenir): Create alice/tenir-record, private, and commit its first files: the charter of tenir with team growth and its share, and the gate's workflow.
+  It waits on you: it asks first: Create the private repository alice/tenir-record on GitHub, with the charter of tenir as its first commit? Run tenir onboard --yes once you agree.
+  Then run tenir onboard again.
+The steps done are kept in <machine>/tenir/onboard/tenir.json; tenir onboard goes on from there.
+
+$ tenir onboard next
+exit Some(2)
+Step 6 of 14, record (by tenir): Create alice/tenir-record, private, and commit its first files: the charter of tenir with team growth and its share, and the gate's workflow.
+  Why: Every change to the platform is a pull request on the record, which the gate judges.
+  It waits on your word: Create the private repository alice/tenir-record on GitHub, with the charter of tenir as its first commit?
+  Then run: tenir onboard --yes
+
+$ tenir onboard --yes --stop-after record
+exit Some(0)
+tenir onboard: the cluster tenir, the record alice/tenir-record; 5 of 14 steps done.
+       Creating the private repository alice/tenir-record.
+       Committing 4 files to alice/tenir-record: charter/tenir.yaml, .github/workflows/tenir-verify.yml, CODEOWNERS, README.md.
+   6. done   Create alice/tenir-record, private, and commit its first files: the charter of tenir with team growth and its share, and the gate's workflow.
+Done up to the step record, as asked. tenir onboard goes on from there.
+
+$ tenir onboard status
+exit Some(2)
+Onboarding tenir: 6 of 14 steps done.
+   1. done   owner          The record's owner: alice.
+   2. done   repository     The record repository: alice/tenir-record, private.
+   3. done   cluster        The cluster: k3s-lab, a context of your kubeconfig, named tenir in the record.
+   4. done   team           The first team: growth, with you in it.
+   5. done   preflight      Read the cluster tenir through its context, and judge what it offers against what this release's packs need, with the registry <registry> and the Secrets you made for it.
+   6. done   record         Create alice/tenir-record, private, and commit its first files: the charter of tenir with team growth and its share, and the gate's workflow.
+   7. next   verify-app     Create the app tenir-verify-alice on GitHub, on the page this opens.
+   8. to do  verify-install Install tenir-verify-alice on alice/tenir-record alone.
+   9. to do  tenir-app      Create Tenir's app tenir-alice on GitHub, on the page this opens.
+  10. to do  tenir-install  Install and authorise tenir-alice on alice/tenir-record alone. The same click signs you in.
+  11. to do  images         Pin Tenir's own image by its digest, and when you name a mirror, check that it holds every image this release's packs pin.
+  12. to do  gate           Set up the gate on alice/tenir-record: its variables, the environment tenir-verify with the key, the Actions permissions, and the ruleset tenir-gate where the owner's plan allows one; then a test pull request shows that the check comes from tenir-verify-alice, on GitHub's runners.
+  13. to do  install        Install Tenir on the cluster tenir, as you, through the context k3s-lab: Argo CD, the keeper and its Secrets. Then wait for the keeper.
+  14. to do  context        Keep the record's name, Tenir's app's Client ID and its client secret's file, the tenir-verify app's ID and the keeper's address beside your sign-in, in context.json.
+
+Step 7 of 14, verify-app (by click): Create the app tenir-verify-alice on GitHub, on the page this opens.
+  Why: It posts the gate's check, tenir/verify, and nothing else. Its key goes to the record's protected environment alone.
+  It waits on your click on GitHub's page, which tenir onboard opens in your browser, or whose address on this machine it prints
+  Then run: tenir onboard

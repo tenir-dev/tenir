@@ -1133,6 +1133,7 @@ fn text(report: &Report<'_>) -> String {
                     let _ = writeln!(out, "{indent}fix: {fix}");
                 }
                 (Some(fix), _) => {
+                    let fix = finding::hanging(fix, indent.len() + "next: ".len());
                     let _ = writeln!(out, "{indent}next: {fix}");
                 }
                 (None, _) => {}
