@@ -1,0 +1,60 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+# What KEDA's operator and its metrics server do for a model: they read its
+# ScaledObject, its Deployment and its pods, keep one autoscaler for it, and set
+# how many copies the Deployment has. The rights are to be bound in each namespace
+# that holds models, by a RoleBinding there, and nowhere else but in KEDA's own.
+# They watch every kind below in every namespace that WATCH_NAMESPACE names, and
+# do not start until they may, so the binding comes with the namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: tenir-keda-models
+rules:
+  # The ConfigMaps are those that the containers of a Deployment take their
+  # environment from.
+  - apiGroups: [""]
+    resources: [configmaps, pods]
+    verbs: [get, list, watch]
+  - apiGroups: ["", events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments/scale]
+    verbs: [get, update]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [eventing.keda.sh]
+    resources: [cloudeventsources]
+    verbs: [get, list, watch]
+  - apiGroups: [keda.sh]
+    resources: [scaledjobs, triggerauthentications]
+    verbs: [get, list, watch]
+  - apiGroups: [keda.sh]
+    resources: [scaledobjects]
+    verbs: [get, list, patch, update, watch]
+  - apiGroups: [keda.sh]
+    resources: [scaledobjects/finalizers]
+    verbs: [update]
+  - apiGroups: [keda.sh]
+    resources: [scaledobjects/status]
+    verbs: [get, patch, update]
+---
+# What they watch while the platform has no model.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tenir-keda-models
+  namespace: keda
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: tenir-keda-models
+subjects:
+  - kind: ServiceAccount
+    name: keda-operator
+    namespace: keda

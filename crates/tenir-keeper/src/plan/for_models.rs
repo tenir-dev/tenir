@@ -2,17 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! What models run on, in the plan: cert-manager, KServe, the door in front
-//! of models and a Prometheus.
+//! of models and a Prometheus, and KEDA once a model may have more than one
+//! copy.
 //!
-//! The plan installs only what the cluster lacks. A cert-manager or a KServe
-//! that someone else brought is used as it is, and then it is no component
-//! of the platform. Where one of the four can neither be used nor installed,
+//! The plan installs only what the cluster lacks. A cert-manager, a KServe or a
+//! KEDA that someone else brought is used as it is, and then it is no component
+//! of the platform. Where one of the first four can neither be used nor installed,
 //! none of the others is installed either, and the plan says why once: half
-//! of them serve no model.
+//! of them serve no model. KEDA holds none of them: without it a model is
+//! served and keeps the copies that it has.
 //!
 //! They leave when no workload needs them. KServe is what deletes a model's
 //! objects, so it stays until the last one is gone, and cert-manager stays
-//! until Tenir's KServe and Tenir's door in front of models are gone. Tenir
+//! until Tenir's KServe and Tenir's door in front of models are gone. KEDA stays
+//! until nothing in the models' namespaces is left for it to let go. Tenir
 //! does not look for certificates that others have from it: the removal says
 //! that nothing renews them any more ([`super::removal_words`]).
 
@@ -21,7 +24,7 @@ use std::collections::BTreeMap;
 use tenir_cluster::for_models::{Seen, Served, There};
 use tenir_packs::Index;
 use tenir_packs::needs::{
-    self, ARGO_CD, CERT_MANAGER, KSERVE, MODEL_DOOR, Needs, PROMETHEUS, TENIR,
+    self, ARGO_CD, CERT_MANAGER, KEDA, KSERVE, MODEL_DOOR, Needs, PROMETHEUS, TENIR,
 };
 use tenir_record::charter::{Charter, WorkloadType};
 use tenir_record::platform::{Parameter, Platform};
@@ -68,6 +71,15 @@ pub(super) struct Planned {
     pub no_model: Option<String>,
 }
 
+/// Whether a model of `cluster`, accepted or placed, may have more than one copy
+/// at a time, so that its load decides how many it has. Only then is there
+/// anything for KEDA to do, and the plan wants it. Nothing in a record says so of
+/// a model yet, `replicas` included, which is a number that Tenir sets: so none
+/// may.
+pub(super) fn more_than_one_copy(_record: &Snapshot, _cluster: &Name) -> bool {
+    false
+}
+
 /// Whether `pack` is one of those that models run on.
 pub(crate) fn is_for_models(pack: &str) -> bool {
     needs::as_if_models_were_served(WorkloadType::Model).contains(&pack)
@@ -93,6 +105,7 @@ pub(crate) fn called(pack: &str) -> &str {
         KSERVE => "KServe",
         MODEL_DOOR => "the door in front of models",
         PROMETHEUS => "Tenir's Prometheus",
+        KEDA => "KEDA",
         other => other,
     }
 }
@@ -210,8 +223,16 @@ pub(super) fn planned(
     if found.is_empty() {
         return planned;
     }
+    let mut parameters = reaches_prometheus(platform, facts, needs);
+    for (pack, found) in &mut found {
+        if let (PROMETHEUS, Pack::Wanted((_, _, its))) = (*pack, found) {
+            its.append(&mut parameters);
+        }
+    }
     let application = no_application(record, cluster, packs, charter, inputs);
     let mut why: Vec<String> = Vec::new();
+    // Why KEDA is not installed: it holds nothing but itself.
+    let mut no_keda: Option<String> = None;
     // What ops declined stays in the plan, which is where the status finds
     // how to take the decline back.
     let mut asked: Vec<&str> = Vec::new();
@@ -225,7 +246,9 @@ pub(super) fn planned(
             if matches!(found, Pack::Wanted(_)) && pin_free(pack, packs, charter, inputs) {
                 asked.push(pack);
             }
-            if !why.contains(&reason) {
+            if *pack == KEDA {
+                no_keda = Some(sentences(&[reason]));
+            } else if !why.contains(&reason) {
                 why.push(reason);
             }
         }
@@ -234,15 +257,25 @@ pub(super) fn planned(
     let holds = !why.is_empty();
     let why = sentences(&why);
     for (pack, found) in found {
+        let held = match &no_keda {
+            Some(why) if pack == KEDA => Some(why),
+            _ => holds.then_some(&why),
+        };
         match found {
-            Pack::Wanted(component) if has(pack) || !holds || asked.contains(&pack) => {
+            Pack::Theirs => {}
+            Pack::Wanted(component) if has(pack) || held.is_none() || asked.contains(&pack) => {
                 planned.wanted.push(component);
             }
-            Pack::Theirs => {}
             Pack::Wanted(_) | Pack::Held(_) => {
-                planned.held.insert(pack.to_owned(), why.clone());
+                let why = held.cloned().unwrap_or_default();
+                planned.held.insert(pack.to_owned(), why);
             }
         }
+    }
+    if let Some(why) = no_keda {
+        planned.blocked.push(format!(
+            "No model gets more copies or fewer as its load changes, since KEDA does that. {why}."
+        ));
     }
     if holds {
         planned.blocked.push(format!(
@@ -256,6 +289,35 @@ pub(super) fn planned(
         ));
     }
     planned
+}
+
+/// The parameter with which Tenir's Prometheus lets in a KEDA that the cluster
+/// has from someone else, while one scales models. It stays as it is while that
+/// one is broken or could not be read. Tenir's own needs none: it is let in once
+/// it is installed.
+fn reaches_prometheus(
+    platform: Option<&Platform>,
+    facts: Option<&ForModels>,
+    needs: &Needs,
+) -> BTreeMap<String, Parameter> {
+    let component = |pack: &str| {
+        let components = platform.map_or(&[][..], |p| p.components.as_slice());
+        components.iter().find(|c| c.pack.as_str() == pack)
+    };
+    if !needs.contains(KEDA) || component(KEDA).is_some() {
+        return BTreeMap::new();
+    }
+    let namespace = match facts.and_then(ForModels::seen).map(|seen| &seen.keda) {
+        Some(There::Usable { namespace, .. }) => Some(Parameter::Text(namespace.clone())),
+        Some(There::Nothing | There::Tenirs) => None,
+        Some(There::Unusable(_)) | None => {
+            component(PROMETHEUS).and_then(|c| c.parameters.get(super::KEDA_NAMESPACE).cloned())
+        }
+    };
+    namespace
+        .map(|namespace| (super::KEDA_NAMESPACE.to_owned(), namespace))
+        .into_iter()
+        .collect()
 }
 
 /// Whether no pin holds `pack` at another version than this release's.
@@ -297,6 +359,9 @@ fn one(
                 }
                 KSERVE => "Models are served by KServe.",
                 MODEL_DOOR => "Models are called through this door.",
+                KEDA => {
+                    "A model may have more than one copy, and KEDA sets how many it has by its load."
+                }
                 _ => {
                     "Tenir judges a model by its numbers, and the charter names no Prometheus of the cluster."
                 }
@@ -305,9 +370,16 @@ fn one(
         ))
     };
     // A namespace of one of these goes with everything in it when Tenir
-    // removes the pack.
+    // removes the pack. One that the cluster's own is in is not Tenir's to
+    // take: that one is used.
+    let theirs = |seen: &Seen| match pack {
+        KSERVE => matches!(seen.kserve, There::Usable { .. } | There::Unusable(_)),
+        KEDA => matches!(seen.keda, There::Usable { .. } | There::Unusable(_)),
+        _ => false,
+    };
     if !has
         && let Some(ForModels::Read(seen) | ForModels::Old(seen, _)) = facts
+        && !theirs(seen)
         && let Some(namespace) = has_its_namespace(pack, seen)
     {
         return Pack::Held(taken_namespace(pack, namespace));
@@ -341,6 +413,7 @@ fn one(
     let (there, what) = match pack {
         CERT_MANAGER => (&seen.cert_manager, "cert-manager"),
         KSERVE => (&seen.kserve, "KServe"),
+        KEDA => (&seen.keda, "KEDA"),
         _ => {
             return match seen.default_storage_class {
                 Some(_) => wanted(BTreeMap::new()),
@@ -370,6 +443,7 @@ fn namespace_of(pack: &str) -> Option<&'static str> {
         KSERVE => Some("kserve"),
         MODEL_DOOR => Some("tenir-models"),
         PROMETHEUS => Some("tenir-prometheus"),
+        KEDA => Some("keda"),
         _ => None,
     }
 }
@@ -484,15 +558,27 @@ pub(super) fn stays(pack: &str, platform: &Platform, inputs: &Inputs) -> Option<
         KSERVE => ("KServe", false),
         // Someone else's models do not go through Tenir's door.
         MODEL_DOOR => ("the door in front of models", true),
+        // Tenir's watches the models' namespaces alone, and holds no other
+        // ScaledObject.
+        KEDA => ("KEDA", true),
         _ => return None,
+    };
+    let last = if pack == KEDA {
+        "ScaledObject of a model"
+    } else {
+        "model"
     };
     let unread = |why: &str| {
         Some(Some(format!(
-            "The removal of {what} waits: the keeper could not read whether a model is still on the cluster ({why}), and it reads it again at each tick"
+            "The removal of {what} waits: the keeper could not read whether a {last} is still on the cluster ({why}), and it reads it again at each tick"
         )))
     };
     let models = match &inputs.for_models {
-        Some(ForModels::Read(seen) | ForModels::Old(seen, _)) => match &seen.served {
+        Some(ForModels::Read(seen) | ForModels::Old(seen, _)) => match if pack == KEDA {
+            &seen.scaled
+        } else {
+            &seen.served
+        } {
             Served::Read(models) => models,
             Served::Unread(why) => return unread(why),
         },
@@ -505,7 +591,7 @@ pub(super) fn stays(pack: &str, platform: &Platform, inputs: &Inputs) -> Option<
     let mut said = Vec::new();
     if !tenirs.is_empty() {
         said.push(format!(
-            "until Argo CD has deleted the last model, and {} {} still there",
+            "until Argo CD has deleted the last {last}, and {} {} still there",
             listed(&tenirs),
             if tenirs.len() == 1 { "is" } else { "are" }
         ));
@@ -537,4 +623,199 @@ fn listed(names: &[&String]) -> String {
         shown.push(format!("{} more", names.len() - MOST));
     }
     crate::build::and_list(&shown)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::plan::{Issuer, KEDA_NAMESPACE};
+
+    fn lab() -> Name {
+        Name::new("lab").unwrap()
+    }
+
+    /// A record with one accepted model, on a platform with nothing on it.
+    fn accepted() -> Snapshot {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees/models-accepted");
+        let (mut record, errors) = Snapshot::from_dir(&root).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        record
+            .workloads
+            .retain(|_, dir| dir.workload.workload_type == WorkloadType::Model);
+        record
+    }
+
+    fn seen(keda: There) -> Seen {
+        Seen {
+            cert_manager: There::Nothing,
+            kserve: There::Nothing,
+            keda,
+            router_kinds: Vec::new(),
+            default_storage_class: Some("standard".into()),
+            no_application: Vec::new(),
+            unpinned: Vec::new(),
+            namespaces: Vec::new(),
+            served: Served::default(),
+            scaled: Served::default(),
+        }
+    }
+
+    fn usable() -> There {
+        There::Usable {
+            version: "2.17.2".into(),
+            namespace: "scaling".into(),
+        }
+    }
+
+    /// The plan of models of which one may have more than one copy.
+    fn scaling(record: &Snapshot, facts: ForModels) -> Planned {
+        let inputs = Inputs {
+            keeper_image: "ghcr.io/tenir-dev/tenir:0.3.0".into(),
+            keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
+            record_repository: "https://github.com/acme/record.git".into(),
+            default_storage_class: Some("standard".into()),
+            gitops_present: false,
+            today: None,
+            also: Vec::new(),
+            registry_endpoints: Vec::new(),
+            registry_read: false,
+            issuer: Issuer::default(),
+            for_models: Some(facts),
+        };
+        let needs = Needs::by(needs::as_if_models_were_served, [WorkloadType::Model]);
+        let packs = Index::builtin().unwrap();
+        let charter = &record.charters[&lab()];
+        planned(record, &lab(), &packs, charter, &inputs, &needs)
+    }
+
+    fn wanted(planned: &Planned) -> Vec<&str> {
+        planned.wanted.iter().map(|(pack, _, _)| *pack).collect()
+    }
+
+    fn lets_in(planned: &Planned) -> Option<&Parameter> {
+        let (_, _, parameters) = planned
+            .wanted
+            .iter()
+            .find(|(pack, _, _)| *pack == PROMETHEUS)
+            .expect("Tenir's Prometheus");
+        parameters.get(KEDA_NAMESPACE)
+    }
+
+    const FOUR: [&str; 4] = [CERT_MANAGER, KSERVE, MODEL_DOOR, PROMETHEUS];
+
+    /// Neither a model that is accepted nor one that is placed can say that it
+    /// may have more, and `replicas` does not say it.
+    #[test]
+    fn no_model_may_have_more_than_one_copy_yet() {
+        let mut record = accepted();
+        assert!(!more_than_one_copy(&record, &lab()));
+        let model = serde_json::json!({
+            "team": "growth", "name": "answers", "servedName": "answers",
+            "volumeSize": "192Gi", "callers": ["pod:helpdesk/portal"],
+            "classes": [{
+                "name": "chat", "slo": { "ttft": "1s", "tpot": "50ms", "goodput": "99%" },
+            }],
+            "versions": [{
+                "id": "5e4673b0",
+                "source": "hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5",
+                "gpu": { "type": "nvidia-h100-80gb", "count": 1 },
+                "maxModelLen": 131072, "router": "blind", "replicas": 4, "weight": 100,
+                "phase": "serving",
+            }],
+        });
+        let platform = record.platforms.get_mut(&lab()).unwrap();
+        platform.models = vec![serde_json::from_value(model).unwrap()];
+        assert!(!more_than_one_copy(&record, &lab()));
+    }
+
+    #[test]
+    fn a_model_that_may_have_more_copies_brings_keda_after_the_rest() {
+        let planned = scaling(&accepted(), ForModels::Read(Box::new(seen(There::Nothing))));
+        assert_eq!(wanted(&planned), [&FOUR[..], &[KEDA]].concat());
+        // Tenir's own is let in by its install, and needs no parameter.
+        assert_eq!(lets_in(&planned), None);
+        assert!(planned.held.is_empty() && planned.blocked.is_empty());
+    }
+
+    #[test]
+    fn the_cluster_s_keda_is_used_and_let_in() {
+        let mut there = seen(usable());
+        // Its own namespace may be the one that Tenir's would take.
+        there.namespaces = vec!["keda".into()];
+        let planned = scaling(&accepted(), ForModels::Read(Box::new(there)));
+        assert_eq!(wanted(&planned), FOUR);
+        assert_eq!(lets_in(&planned), Some(&Parameter::Text("scaling".into())));
+        assert!(planned.held.is_empty() && planned.blocked.is_empty());
+    }
+
+    /// While it is broken or could not be read it stays let in, and one that is
+    /// gone does not.
+    #[test]
+    fn a_keda_that_is_let_in_stays_so_until_it_is_gone() {
+        let mut record = accepted();
+        let version = Index::builtin().unwrap();
+        let version = version.get(PROMETHEUS).unwrap().pin.version();
+        let prometheus = serde_json::json!({
+            "name": PROMETHEUS, "pack": PROMETHEUS, "version": version,
+            "reason": "Models need it.", "parameters": { KEDA_NAMESPACE: "scaling" },
+        });
+        let platform = record.platforms.get_mut(&lab()).unwrap();
+        platform.components = vec![serde_json::from_value(prometheus).unwrap()];
+        let scaling_ns = Parameter::Text("scaling".into());
+        for (facts, expected) in [
+            (
+                ForModels::Read(Box::new(seen(There::Unusable("it is down".into())))),
+                Some(&scaling_ns),
+            ),
+            (ForModels::Unread("503".into()), Some(&scaling_ns)),
+            (ForModels::Read(Box::new(seen(There::Nothing))), None),
+        ] {
+            assert_eq!(lets_in(&scaling(&record, facts)), expected);
+        }
+    }
+
+    /// Without KEDA a model is served and keeps its copies: it holds nothing
+    /// else, and says why it is not there.
+    #[test]
+    fn a_keda_that_cannot_come_holds_itself_alone() {
+        let mut taken = seen(There::Nothing);
+        taken.namespaces = vec!["keda".into()];
+        for (seen, why) in [
+            (
+                seen(There::Unusable("another answers for it".into())),
+                "Another answers for it",
+            ),
+            (
+                taken,
+                "The cluster has a namespace keda that Tenir did not make",
+            ),
+            (
+                seen(There::Tenirs),
+                "Tenir's own KEDA, which the record no longer has",
+            ),
+        ] {
+            let planned = scaling(&accepted(), ForModels::Read(Box::new(seen)));
+            assert_eq!(wanted(&planned), FOUR);
+            assert_eq!(planned.held.keys().collect::<Vec<_>>(), [KEDA]);
+            assert!(planned.held[KEDA].starts_with(why), "{:#?}", planned.held);
+            assert_eq!(planned.no_model, None);
+            let [line] = planned.blocked.as_slice() else {
+                panic!("{:#?}", planned.blocked);
+            };
+            assert!(
+                line.starts_with("No model gets more copies or fewer as its load changes")
+                    && line.contains(why),
+                "{line}"
+            );
+        }
+        // Where the others are held, nothing of it comes either.
+        let mut broken = seen(There::Nothing);
+        broken.kserve = There::Unusable("the cluster's KServe is too old".into());
+        let planned = scaling(&accepted(), ForModels::Read(Box::new(broken)));
+        assert!(wanted(&planned).is_empty());
+        assert_eq!(planned.held.len(), 5);
+    }
 }

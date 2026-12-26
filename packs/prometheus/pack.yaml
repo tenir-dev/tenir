@@ -24,6 +24,16 @@ after: [model-door]
 images:
   # Upstream's image without a shell. It runs as the user 65532.
   prometheus: quay.io/prometheus/prometheus:v3.17.0-distroless@sha256:733d21052814f68f8d65a336342f7f6e946a9c0575cf5a61da8a5f81dec9dba7
+parameters:
+  # The namespace of a KEDA that the cluster has from someone else and that
+  # scales Tenir's models. Its operator is let in, as Tenir's own is once that one
+  # is installed. The keeper fills it from the cluster while a model may have more
+  # than one copy.
+  - name: kedaNamespace
+    from: cluster.keda
+    shape: name
+    default: ""
+    change: { class: reach, undo: revert }
 requires:
   - id: default-storage-class
     source: "Prometheus v3.17.0, docs/storage.md, Operational aspects: a local, POSIX-compliant filesystem, so not NFS. Tenir, packs/prometheus/templates/prometheus.yaml: a 10Gi ReadWriteOnce volume without a storage class"

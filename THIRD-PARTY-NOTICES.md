@@ -48,6 +48,10 @@ SOFTWARE.
 
 The files under `packs/kserve/upstream/` are what three charts of KServe v0.21.0's release render, from <https://github.com/kserve/kserve>, unchanged and split by object. `packs/kserve/templates/inference-kinds.yaml` holds two custom resource definitions from the same charts, without their empty status: `InferencePool`, of the Gateway API Inference Extension, <https://github.com/kubernetes-sigs/gateway-api-inference-extension>, and `InferenceObjective`, of llm-d, <https://github.com/llm-d>. All are licensed under the Apache License, Version 2.0; `packs/kserve/LICENSE` holds KServe's copy. `packs/kserve/pack.yaml` names each chart and its checksum. The images they name are KServe's, pulled from Docker Hub, and llm-d's build of vLLM, pulled from `ghcr.io/llm-d`.
 
+## KEDA's manifest
+
+The files under `packs/keda/upstream/` are the `keda-2.21.2-core.yaml` of KEDA v2.21.2's release, from <https://github.com/kedacore/keda>, unchanged and split by object, without its `Namespace` and its ClusterRoles `keda:edit` and `keda:view`. It is licensed under the Apache License, Version 2.0; `packs/keda/LICENSE` holds upstream's copy. The images it names are KEDA's own, pulled from `ghcr.io/kedacore`.
+
 ## AX's manifests and API definitions
 
 From AX, <https://github.com/google/ax>, at the commit the AX pack pins:
@@ -79,7 +83,7 @@ Tenir's pack workflows build these images from upstream source and publish them,
 | `ax-server`, `ax-task-runner`, `ax-cli`, `ax-runner-layer` | AX at the pinned commit (`.github/workflows/pack-ax.yml`) | Apache-2.0 | `/usr/local/share/licenses/ax/LICENSE` |
 | `agent-substrate-installer` | `ate-setup` and `kubectl-ate` from Agent Substrate v1.0.1 (`packs/agent-substrate/installer/Dockerfile`) | Apache-2.0 | `/usr/local/share/licenses/agent-substrate/LICENSE` |
 
-Their base images, pinned by digest in the Dockerfiles (Alpine Linux and the Python image), and the images the packs pull unchanged from their publishers (Agent Substrate's, Argo CD's, PostgreSQL's, cert-manager's, KServe's, llm-d's, Envoy's, Prometheus's), keep their own licences.
+Their base images, pinned by digest in the Dockerfiles (Alpine Linux and the Python image), and the images the packs pull unchanged from their publishers (Agent Substrate's, Argo CD's, PostgreSQL's, cert-manager's, KServe's, llm-d's, Envoy's, Prometheus's, KEDA's), keep their own licences.
 
 ## The Apache License, Version 2.0
 
