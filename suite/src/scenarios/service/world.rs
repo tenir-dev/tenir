@@ -36,6 +36,7 @@ use super::super::model::argo::{self, settled};
 use super::super::model::watch::Trace;
 use super::super::model::written::inputs;
 use super::super::task::{endpoints, run as command, tenir};
+use super::{Faults, moment};
 use crate::cluster::Cluster;
 use crate::keeper::tick_once;
 use crate::record::{self, Record};
@@ -48,8 +49,7 @@ const BOT: &str = "tenir[bot]";
 const PAUSE: Duration = Duration::from_secs(1);
 /// How many times in a row a tick may fail.
 const IN_A_ROW: u32 = 5;
-/// What a line of the status says of a service that a proof leaves closed,
-/// which ends a scenario that expects it to pass.
+/// What a line of the status says of a service that a proof leaves closed.
 const FAILED: &str = "its scenarios did not pass";
 
 /// A line of `tenir status`, without the service's name.
@@ -125,8 +125,7 @@ pub struct World<'c> {
     /// The titles of Tenir's pull requests that the gate left to ops, by their
     /// numbers.
     pub asked: BTreeMap<u64, String>,
-    /// What is wrong and does not keep the scenario from going on.
-    pub faults: BTreeSet<String>,
+    faults: &'c Faults<'c>,
     errors: BTreeSet<String>,
     /// How many ticks in a row failed.
     failed: u32,
@@ -136,6 +135,7 @@ impl<'c> World<'c> {
     pub async fn start(
         cluster: &'c Cluster,
         trace: &'c Trace,
+        faults: &'c Faults<'c>,
         record: Record,
         follows: &[&str],
     ) -> anyhow::Result<World<'c>> {
@@ -162,7 +162,7 @@ impl<'c> World<'c> {
             told: String::new(),
             opened: Vec::new(),
             asked: BTreeMap::new(),
-            faults: BTreeSet::new(),
+            faults,
             errors: BTreeSet::new(),
             failed: 0,
         })
@@ -260,9 +260,11 @@ impl<'c> World<'c> {
         match &status {
             Status::Opened { change, title } => {
                 self.opened.push((*change, title.clone()));
-                self.keeps(*change).await?;
+                self.faults.note(self.keeps(*change).await);
             }
-            Status::Rebuilt { change, .. } => self.keeps(*change).await?,
+            Status::Rebuilt { change, .. } => {
+                self.faults.note(self.keeps(*change).await);
+            }
             _ => {}
         }
         self.whom_it_asks().await?;
@@ -297,7 +299,10 @@ impl<'c> World<'c> {
                 continue;
             };
             let Some(line) = Line::of(&said, &workload) else {
-                bail!("the status of {workload} does not begin as it should: {said}");
+                let what = "does not begin as it should";
+                self.faults
+                    .add(format!("the status of {workload} {what}: {said}"));
+                continue;
             };
             if self.line(&workload) == line {
                 continue;
@@ -311,9 +316,8 @@ impl<'c> World<'c> {
             let version = placed.as_ref().and_then(|s| s.versions.first());
             let proven = version.is_some_and(|v| self.has_passed(&workload, &v.id));
             if let Some(why) = untrue(&line, version.map(|v| v.phase), proven) {
-                self.faults.insert(format!("{why}: \"{words}\""));
+                self.faults.add(format!("{why}: \"{words}\""));
             }
-            ensure!(!line.says(FAILED), "the status says: {words}");
             self.lines.entry(workload).or_default().push(line);
         }
         Ok(())
@@ -340,10 +344,8 @@ impl<'c> World<'c> {
                 .iter()
                 .map(|c| format!("#{} \"{}\"", c.change.number, c.title))
                 .collect();
-            let said = format!("ops are asked at once in {}", titles.join(" and "));
-            if self.faults.insert(said.clone()) {
-                self.trace.say(format!("FAULT: {said}"));
-            }
+            self.faults
+                .add(format!("ops are asked at once in {}", titles.join(" and ")));
         }
         for change in waiting {
             let number = change.change.number;
@@ -412,19 +414,20 @@ impl<'c> World<'c> {
             files,
         };
         let change = self.keeper.host.open_change_as(change, person)?;
-        self.keeps(change.number).await?;
+        self.faults.note(self.keeps(change.number).await);
         let status = self.keeper.host.change(&change).await?;
         self.trace.say(format!(
             "{person} opens #{}: {title}\n{}",
             change.number,
-            self.judged(&status)?
+            self.judged(&status).unwrap_or_else(|e| format!("{e:#}"))
         ));
-        ensure!(
-            status.gate == Gate::Passed,
-            "the gate does not let {person} merge #{}: {:?}",
-            change.number,
-            status.gate
-        );
+        if status.gate != Gate::Passed {
+            self.faults.add(format!(
+                "the gate does not let {person} merge #{} alone: {:?}",
+                change.number, status.gate
+            ));
+            self.keeper.host.approve(&change, OPS)?;
+        }
         self.keeper.host.merge(&change).await?;
         self.trace
             .say(format!("{person} merges #{}", change.number));
@@ -466,6 +469,7 @@ impl<'c> World<'c> {
             if began.elapsed() > limit {
                 let limit = limit.as_secs();
                 let now = self.now();
+                moment(self.cluster, self.trace);
                 return Err(anyhow!(
                     "{what}: not within {limit} s. The keeper is at {status:?}, and {now}"
                 ));
@@ -474,6 +478,27 @@ impl<'c> World<'c> {
         let took = began.elapsed().as_secs();
         self.trace.say(format!("REACHED in {took} s: {what}"));
         Ok(())
+    }
+
+    /// Ticks until a version of the service serves its callers, or its proof
+    /// says that it does not come to that.
+    pub async fn until_it_serves(&mut self, workload: &str, limit: Duration) -> anyhow::Result<()> {
+        self.until(&format!("{workload} serves"), limit, |w| {
+            let line = w.line(workload);
+            ensure!(
+                !line.says(FAILED),
+                "{workload} does not come to serve: {}",
+                line.because
+            );
+            w.serves(workload)
+        })
+        .await
+    }
+
+    pub fn serves(&self, workload: &str) -> anyhow::Result<bool> {
+        let placed = self.placed(workload)?;
+        let mut versions = placed.iter().flat_map(|s| &s.versions);
+        Ok(versions.any(|v| v.phase == ServicePhase::Serving))
     }
 
     /// Waits until Argo CD holds main as it is now, applied and healthy. The

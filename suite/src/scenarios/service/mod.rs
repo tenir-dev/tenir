@@ -15,7 +15,9 @@ pub mod caller;
 pub mod world;
 
 use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
 
+use anyhow::bail;
 use serde_json::Value;
 
 use super::model::minutes;
@@ -26,29 +28,70 @@ use crate::cluster::Cluster;
 /// agents too, which has nothing to apply there.
 pub const APPLICATIONS: [&str; 3] = ["tenir-system", "tenir-apps", "tenir-services"];
 
+/// What is wrong and does not keep a scenario from going on. A run takes half
+/// an hour before its first step, so it shows as much as it can, and ends as
+/// failed with all of this.
+pub struct Faults<'t> {
+    trace: &'t Trace,
+    all: Mutex<Vec<String>>,
+}
+
+impl Faults<'_> {
+    /// Notes what is wrong, once.
+    pub fn add(&self, what: impl Into<String>) {
+        let what = what.into();
+        let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
+        if !all.contains(&what) {
+            self.trace.say(format!("FAULT: {what}"));
+            all.push(what);
+        }
+    }
+
+    /// Notes why there is no outcome, if there is none.
+    pub fn note<T>(&self, outcome: anyhow::Result<T>) -> Option<T> {
+        outcome.map_err(|e| self.add(format!("{e:#}"))).ok()
+    }
+
+    fn told(&self) -> Vec<String> {
+        let all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
+        all.clone()
+    }
+}
+
 /// Runs a scenario of services under this name, and keeps what it saw whether
-/// it passes or not.
+/// it passes or not. It passes when it came to its end without a fault.
 pub async fn watched(
     cluster: &Cluster,
     name: &str,
-    scenario: impl AsyncFnOnce(&Trace) -> anyhow::Result<()>,
+    scenario: impl AsyncFnOnce(&Trace, &Faults<'_>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let trace = Trace::start(cluster, name)?;
-    let outcome = scenario(&trace).await;
+    let faults = Faults {
+        trace: &trace,
+        all: Mutex::default(),
+    };
+    let outcome = scenario(&trace, &faults).await;
+    let mut wrong = faults.told();
     if let Err(e) = &outcome {
-        trace.say(format!("FAILED: {e:#}"));
+        wrong.push(format!("and it could not go on: {e:#}"));
         moment(cluster, &trace);
+    }
+    for (n, what) in wrong.iter().enumerate() {
+        trace.say(format!("WRONG {} of {}: {what}", n + 1, wrong.len()));
     }
     trace.part("what is kept of the run");
     trace.collect(cluster);
     trace.times();
-    outcome
+    if !wrong.is_empty() {
+        bail!("{} things are wrong: {}", wrong.len(), wrong.join("; "));
+    }
+    Ok(())
 }
 
 /// How the cluster is now, in the run's own output: Argo CD's applications,
 /// and of each team's services the pods, the checks, the policies and what
 /// Kubernetes said last. The values of Secrets are in none of it.
-fn moment(cluster: &Cluster, trace: &Trace) {
+pub fn moment(cluster: &Cluster, trace: &Trace) {
     let mut all = String::new();
     let mut look = |what: &str, args: &[&str], last: usize| {
         let said = cluster.kubectl_within(args, minutes(1));

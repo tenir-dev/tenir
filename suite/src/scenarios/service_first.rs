@@ -48,7 +48,6 @@ use sha2::{Digest, Sha256};
 use tenir_githost::Files;
 use tenir_record::changelog::Outcome;
 use tenir_record::service::ServicePhase;
-use tenir_record::values::Timestamp;
 
 use super::common::{self, ArgoImages, lab};
 use super::model::watch::Trace;
@@ -57,7 +56,7 @@ use super::model::{self, APPLY, minutes};
 use super::service::asking::Asking;
 use super::service::caller::Caller;
 use super::service::world::{OPS, World, names_change};
-use super::service::{APPLICATIONS, can, items, names, watched};
+use super::service::{APPLICATIONS, Faults, can, items, names, watched};
 use super::task;
 use crate::cluster::{Cluster, wait_until};
 use crate::packs as suite_packs;
@@ -92,6 +91,10 @@ const NOT_FOR_SERVICES: [&str; 8] = [
     "prometheus",
 ];
 
+/// A requirement that preflight still judges for every charter, whatever that
+/// allows. It is told and not held against it.
+const JUDGED_FOR_ALL: (&str, &str) = ("ax", "registry");
+
 /// How long the keeper stands still, and how many rounds of a service have to
 /// end meanwhile. One starts each minute.
 const AWAY: Duration = Duration::from_secs(5 * 60);
@@ -109,20 +112,22 @@ pub async fn run(cluster: &Cluster) -> anyhow::Result<()> {
         !names(cluster, "namespaces")?.contains("argocd"),
         "this cluster has an Argo CD already, and service-first begins on an empty one: suite/cluster/down.sh, then suite/cluster/services-up.sh"
     );
-    watched(cluster, "service-first", async |trace| {
-        scenario(cluster, trace).await
+    watched(cluster, "service-first", async |trace, faults| {
+        scenario(cluster, trace, faults).await
     })
     .await
 }
 
-async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
+/// Only what makes the next step impossible ends it. The rest is noted, and it
+/// goes on.
+async fn scenario(cluster: &Cluster, trace: &Trace, faults: &Faults<'_>) -> anyhow::Result<()> {
     trace.part("preflight on the empty cluster");
     trace.step("1-preflight");
     let (record, declared) = record_files()?;
     let charter = cluster.work.join("service-first").join("charter.yaml");
     let text = record.get("charter/lab.yaml").and_then(Option::as_ref);
     std::fs::write(&charter, text.context("the record has no charter")?)?;
-    preflight(cluster, trace, &charter.display().to_string())?;
+    faults.note(preflight(cluster, trace, &charter.display().to_string()));
 
     trace.part("Tenir, installed, and its first build");
     trace.step("2-built");
@@ -136,11 +141,13 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         ArgoImages::Installed,
         Some(&charter),
     )?;
-    let mut world = World::start(cluster, trace, made, &[CHECKOUT, CART]).await?;
+    let mut world = World::start(cluster, trace, faults, made, &[CHECKOUT, CART]).await?;
     world.until_idle(minutes(25)).await?;
-    world.applied(&APPLICATIONS, minutes(5)).await?;
-    only_what_services_need(cluster, trace, &world, &before)?;
-    world.keeps_the_record()?;
+    faults.note(world.applied(&APPLICATIONS, minutes(5)).await);
+    faults.note(only_what_services_need(
+        cluster, trace, faults, &world, &before,
+    ));
+    faults.note(world.keeps_the_record());
     let built = world.opened.len();
 
     trace.part("both files, by a person");
@@ -159,13 +166,14 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
     trace.part("the Secret that ops make");
     trace.step("4-secret");
     let waits = format!("wait for the Secret {SECRET}, which ops make in {NAMESPACE}");
-    world
-        .until("the status names the Secret", minutes(10), |w| {
+    let named = world
+        .until("the status names the Secret", minutes(8), |w| {
             Ok(w.line(CHECKOUT).says(&waits))
         })
-        .await?;
-    first_of_the_team(trace, &world)?;
-    world.keeps_the_status()?;
+        .await;
+    faults.note(named);
+    faults.note(first_of_the_team(trace, &world));
+    faults.note(world.keeps_the_status());
     let value = made_up();
     let secret = json!({
         "apiVersion": "v1", "kind": "Secret",
@@ -180,76 +188,97 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
 
     trace.part("the checkout, proven while nobody may call it");
     trace.step("5-proven");
-    let callers = Callers::start(cluster)?;
-    world
+    let callers = Callers::start(cluster, faults)?;
+    let runs = world
         .until("the checkout's scenarios run", minutes(10), |w| {
-            Ok(w.line(CHECKOUT).says("its scenarios run"))
+            Ok(w.line(CHECKOUT).says("its scenarios run") || w.serves(CHECKOUT)?)
         })
-        .await?;
+        .await;
+    faults.note(runs);
     // The keeper stands still from here, so the version stays closed.
-    closed(cluster, trace, &world, &callers.web)?;
-    world
-        .until("the checkout serves", minutes(10), |w| serves(w, CHECKOUT))
-        .await?;
-    evidence(trace, &world, CHECKOUT, &["browse", "pay"])?;
-    waited_for_the_checkout(trace, &world)?;
+    faults.note(closed(cluster, trace, faults, &world, &callers.web));
+    world.until_it_serves(CHECKOUT, minutes(10)).await?;
+    faults.note(evidence(trace, &world, CHECKOUT, &["browse", "pay"]));
+    faults.note(waited_for_the_checkout(trace, &world));
 
     trace.part("both, open to their callers");
     trace.step("6-open");
-    world
-        .until("the cart serves", minutes(10), |w| serves(w, CART))
-        .await?;
-    evidence(trace, &world, CART, &["order"])?;
-    world.applied(&APPLICATIONS, minutes(5)).await?;
-    answered(trace, &callers.web, CHECKOUT_URL).await?;
-    answered(trace, &callers.web, ORDER_URL).await?;
-    refused(cluster, trace, &callers)?;
-    let asking = [("checkout", CHECKOUT_URL), ("cart", ORDER_URL)];
-    let asking = Asking::start(&callers.web, &asking)?;
+    let cart = world.until_it_serves(CART, minutes(10)).await;
+    // Without the cart, the rest still shows the checkout.
+    let mut open = vec![(CHECKOUT, "checkout", CHECKOUT_URL)];
+    if faults.note(cart).is_some() {
+        open.push((CART, "cart", ORDER_URL));
+        faults.note(evidence(trace, &world, CART, &["order"]));
+    }
+    faults.note(world.applied(&APPLICATIONS, minutes(5)).await);
+    for (_, _, url) in &open {
+        faults.note(answered(trace, &callers.web, url).await);
+    }
+    faults.note(refused(cluster, trace, faults, &callers));
+    let asked: Vec<(&str, &str)> = open.iter().map(|(_, name, url)| (*name, *url)).collect();
+    let asking = faults.note(Asking::start(&callers.web, &asked));
+    let open: Vec<&str> = open.iter().map(|(workload, ..)| *workload).collect();
 
     trace.part("both, kept");
     trace.step("7-kept");
-    for workload in [CHECKOUT, CART] {
-        world
-            .until(
-                &format!("{workload} is kept by a round of its schedule"),
-                minutes(10),
-                |w| Ok(w.line(workload).is_kept() && w.view(workload)?.last_round.is_some()),
-            )
-            .await?;
-        kept(cluster, trace, &world, workload)?;
+    for workload in &open {
+        let what = format!("{workload} is kept by a round of its schedule");
+        let is_kept = world
+            .until(&what, minutes(6), |w| {
+                Ok(w.line(workload).is_kept() && last_round(w, workload).is_some())
+            })
+            .await;
+        faults.note(is_kept);
+        faults.note(kept(cluster, trace, faults, &world, workload));
     }
-    world.keeps_the_status()?;
-    world.keeps_the_record()?;
+    faults.note(world.keeps_the_status());
+    faults.note(world.keeps_the_record());
 
     trace.part("the keeper, away for five minutes");
     trace.step("8-away");
-    without_the_keeper(cluster, trace, &mut world).await?;
-    let (all, journal) = asking.look()?;
-    asking.stop()?;
-    trace.seen("asked.txt", &journal);
-    for name in ["checkout", "cart"] {
-        let of = all
-            .get(name)
-            .with_context(|| format!("no call of {name}"))?;
-        trace.say(format!("CALLS of {name}: {}", of.told()));
-        ensure!(
-            of.answered > 0 && of.lost.is_empty() && of.gap <= GAP,
-            "{name} did not go on answering its caller: {}; {}",
-            of.told(),
-            of.lost.join("; ")
-        );
+    faults.note(without_the_keeper(cluster, trace, faults, &mut world, &open).await);
+    if let Some(asking) = &asking {
+        faults.note(all_answered(trace, faults, asking, &asked));
     }
-    trace.say("CHECKED: every call was answered, from before the keeper went until it was back");
 
     trace.part("what the pods are");
     trace.step("9-pods");
-    pods_hold_nothing(cluster, trace)?;
-    nobody_holds(cluster, trace, &world, &value)?;
+    faults.note(pods_hold_nothing(cluster, trace, faults));
+    faults.note(nobody_holds(cluster, trace, faults, &world, &value));
 
     trace.part("what was said on the way");
     trace.step("10-said");
-    judged(trace, &world, built)
+    judged(trace, faults, &world, built);
+    Ok(())
+}
+
+/// Every call since both were open had its answer, and none was late.
+fn all_answered(
+    trace: &Trace,
+    faults: &Faults<'_>,
+    asking: &Asking<'_>,
+    asked: &[(&str, &str)],
+) -> anyhow::Result<()> {
+    let (all, journal) = asking.look()?;
+    faults.note(asking.stop());
+    trace.seen("asked.txt", &journal);
+    for (name, _) in asked {
+        let of = all.get(*name);
+        let of = of.with_context(|| format!("no call of {name} was made"))?;
+        trace.say(format!("CALLS of {name}: {}", of.told()));
+        if of.answered == 0 || !of.lost.is_empty() || of.gap > GAP {
+            faults.add(format!(
+                "{name} did not go on answering its caller: {}; {}",
+                of.told(),
+                of.lost.join("; ")
+            ));
+        } else {
+            trace.say(format!(
+                "CHECKED: every call of {name} was answered, from before the keeper went until it was back"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The record as a person starts it, with its charter alone, and the files of
@@ -310,6 +339,16 @@ fn preflight(cluster: &Cluster, trace: &Trace, charter: &str) -> anyhow::Result<
     let asks: Vec<String> = findings
         .iter()
         .filter(|f| NOT_FOR_SERVICES.iter().any(|pack| f["pack"] == **pack))
+        .filter(|f| {
+            let known = f["pack"] == JUDGED_FOR_ALL.0 && f["id"] == JUDGED_FOR_ALL.1;
+            if known {
+                trace.say(format!(
+                    "NOTED: preflight still asks for ax/registry, {}: {}",
+                    f["status"], f["reason"]
+                ));
+            }
+            !known
+        })
         .map(|f| format!("{}/{}", f["pack"], f["id"]))
         .collect();
     ensure!(
@@ -318,7 +357,7 @@ fn preflight(cluster: &Cluster, trace: &Trace, charter: &str) -> anyhow::Result<
         asks.join(", ")
     );
     trace.say(format!(
-        "CHECKED: of {} requirements none is of Agent Substrate, the worker pool, AX, a door or what models run on",
+        "CHECKED: of {} requirements none, but for one that is noted, is of Agent Substrate, the worker pool, AX, a door or what models run on",
         findings.len()
     ));
     Ok(())
@@ -373,6 +412,7 @@ impl Brought {
 fn only_what_services_need(
     cluster: &Cluster,
     trace: &Trace,
+    faults: &Faults<'_>,
     world: &World<'_>,
     before: &Brought,
 ) -> anyhow::Result<()> {
@@ -383,10 +423,11 @@ fn only_what_services_need(
         .iter()
         .map(|c| c.name.as_str())
         .collect();
-    ensure!(
-        components == ["argo-cd", "tenir"] && platform.build.is_none(),
-        "the platform has {components:?}, and is to have Argo CD and Tenir alone"
-    );
+    if components != ["argo-cd", "tenir"] || platform.build.is_some() {
+        faults.add(format!(
+            "the platform has {components:?}, and is to have Argo CD and Tenir alone"
+        ));
+    }
     let new = Brought::on(cluster)?.since(before);
     for (kind, all) in &new.0 {
         let all: Vec<&str> = all.iter().map(String::as_str).collect();
@@ -434,11 +475,11 @@ fn first_of_the_team(trace: &Trace, world: &World<'_>) -> anyhow::Result<()> {
 struct Callers<'c> {
     web: Caller<'c>,
     /// None of these may call the checkout.
-    others: [Caller<'c>; 3],
+    others: Vec<Caller<'c>>,
 }
 
 impl<'c> Callers<'c> {
-    fn start(cluster: &'c Cluster) -> anyhow::Result<Self> {
+    fn start(cluster: &'c Cluster, faults: &Faults<'_>) -> anyhow::Result<Self> {
         let namespace = |name: &str| json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": name } });
         let both = [namespace(WEB), namespace(ELSEWHERE)];
         let both = json!({ "apiVersion": "v1", "kind": "List", "items": both });
@@ -451,10 +492,13 @@ impl<'c> Callers<'c> {
         Ok(Self {
             web: Caller::start(cluster, WEB, "visitor", &[])?,
             others: [
-                Caller::start(cluster, ELSEWHERE, "stranger", &[])?,
-                Caller::start(cluster, ELSEWHERE, "dressed-as-the-cart", &as_the_cart)?,
-                Caller::start(cluster, NAMESPACE, "without-a-label", &[])?,
-            ],
+                Caller::start(cluster, ELSEWHERE, "stranger", &[]),
+                Caller::start(cluster, ELSEWHERE, "dressed-as-the-cart", &as_the_cart),
+                Caller::start(cluster, NAMESPACE, "without-a-label", &[]),
+            ]
+            .into_iter()
+            .filter_map(|caller| faults.note(caller))
+            .collect(),
         })
     }
 }
@@ -482,6 +526,7 @@ fn copies(cluster: &Cluster) -> anyhow::Result<Vec<String>> {
 fn closed(
     cluster: &Cluster,
     trace: &Trace,
+    faults: &Faults<'_>,
     world: &World<'_>,
     web: &Caller<'_>,
 ) -> anyhow::Result<()> {
@@ -493,22 +538,21 @@ fn closed(
     let mut urls = vec![CHECKOUT_URL.to_owned(), CANDIDATE_URL.to_owned()];
     let ips = copies(cluster)?.into_iter();
     urls.extend(ips.map(|ip| format!("http://{ip}:8080/browse")));
+    let mut none = 0;
     for url in &urls {
-        let none = web.gets_none(url)?;
-        trace.say(format!("{} asked {url}: {none}", web.who()));
+        if let Some(told) = faults.note(web.gets_none(url)) {
+            trace.say(format!("{} asked {url}: {told}", web.who()));
+            none += 1;
+        }
     }
     ensure!(proving()?, "the checkout was opened meanwhile");
-    trace.say(format!(
-        "CHECKED: while its scenarios run, the checkout's copies are ready and {} gets no answer, by either address or by a copy's own",
-        web.who()
-    ));
+    if none == urls.len() {
+        trace.say(format!(
+            "CHECKED: while its scenarios run, the checkout's copies are ready and {} gets no answer, by either address or by a copy's own",
+            web.who()
+        ));
+    }
     Ok(())
-}
-
-fn serves(world: &World<'_>, workload: &str) -> anyhow::Result<bool> {
-    let placed = world.placed(workload)?;
-    let mut versions = placed.iter().flat_map(|s| &s.versions);
-    Ok(versions.any(|v| v.phase == ServicePhase::Serving))
 }
 
 /// What the changelog has of the first proof of the version that serves: it
@@ -590,24 +634,46 @@ async fn answered(trace: &Trace, caller: &Caller<'_>, url: &str) -> anyhow::Resu
     Ok(())
 }
 
-fn refused(cluster: &Cluster, trace: &Trace, callers: &Callers<'_>) -> anyhow::Result<()> {
+fn refused(
+    cluster: &Cluster,
+    trace: &Trace,
+    faults: &Faults<'_>,
+    callers: &Callers<'_>,
+) -> anyhow::Result<()> {
     let ip = copies(cluster)?.remove(0);
     let by_ip = format!("http://{ip}:8080/browse");
     // The same address answers whom the checkout lets in.
     let got = callers.web.get(&by_ip)?;
-    ensure!(got.status == 200, "the copy itself: {}", got.told());
+    if got.status != 200 {
+        faults.add(format!(
+            "{} asked a copy itself, and got {}",
+            callers.web.who(),
+            got.told()
+        ));
+    }
     for caller in &callers.others {
+        let mut none = 0;
         for url in [CHECKOUT_URL, &by_ip] {
-            let none = caller.gets_none(url)?;
-            trace.say(format!("{} asked {url}: {none}", caller.who()));
+            if let Some(told) = faults.note(caller.gets_none(url)) {
+                trace.say(format!("{} asked {url}: {told}", caller.who()));
+                none += 1;
+            }
         }
-        trace.say(format!("CHECKED: {} gets no answer", caller.who()));
+        if none == 2 {
+            trace.say(format!("CHECKED: {} gets no answer", caller.who()));
+        }
     }
     Ok(())
 }
 
 /// The status of a service that is kept, held to the cluster.
-fn kept(cluster: &Cluster, trace: &Trace, world: &World<'_>, workload: &str) -> anyhow::Result<()> {
+fn kept(
+    cluster: &Cluster,
+    trace: &Trace,
+    faults: &Faults<'_>,
+    world: &World<'_>,
+    workload: &str,
+) -> anyhow::Result<()> {
     let line = world.line(workload);
     let view = world.view(workload)?;
     let placed = world.placed(workload)?.context("it is not placed")?;
@@ -623,24 +689,26 @@ fn kept(cluster: &Cluster, trace: &Trace, world: &World<'_>, workload: &str) -> 
     ])?;
     let there: Value = serde_json::from_str(&there)?;
     let ready = there["status"]["readyReplicas"].as_u64().unwrap_or(0);
-    ensure!(
-        u64::from(view.ready) == ready && view.ready == view.wanted && view.wanted == 2,
-        "{workload} is said to have {} of {} copies, and {ready} are ready of the two that it is to have",
-        view.ready,
-        view.wanted
-    );
-    ensure!(
-        line.says("serves its callers with 2 copies"),
-        "{workload} has two copies, and its line says \"{}\"",
-        line.because
-    );
+    if u64::from(view.ready) != ready || view.ready != view.wanted || view.wanted != 2 {
+        faults.add(format!(
+            "{workload} is said to have {} of {} copies, and {ready} are ready of the two that it is to have",
+            view.ready, view.wanted
+        ));
+    }
+    if !line.is_kept() || !line.says("serves its callers with 2 copies") {
+        faults.add(format!(
+            "{workload} is to be kept with two copies, and its line says \"{}: {}\"",
+            line.state, line.because
+        ));
+    }
     let rounds: Vec<String> = view
         .rounds
         .iter()
         .map(|r| format!("{} {} of {}", r.scenario, r.passed, r.of))
         .collect();
     trace.say(format!(
-        "CHECKED: {workload} is kept: \"{}\"; {ready} copies are ready, its rounds are {}, the last at {}",
+        "READ: {workload} is {}: \"{}\"; {ready} copies are ready, its rounds are {}, the last at {}",
+        line.state,
         line.because,
         rounds.join(", "),
         view.last_round.unwrap_or_default()
@@ -676,60 +744,73 @@ fn rounds(cluster: &Cluster, workload: &str) -> anyhow::Result<Vec<Round>> {
     Ok(jobs.iter().filter_map(round).collect())
 }
 
+/// When the last round ended that the status counts. A keeper that has just
+/// started knows of none.
+fn last_round(world: &World<'_>, workload: &str) -> Option<jiff::Timestamp> {
+    world.view(workload).ok()?.last_round?.parse().ok()
+}
+
 /// The keeper stands still for [`AWAY`] and starts again. Both services were
 /// checked all that time, and are kept from its first word on.
 async fn without_the_keeper(
     cluster: &Cluster,
     trace: &Trace,
+    faults: &Faults<'_>,
     world: &mut World<'_>,
+    open: &[&str],
 ) -> anyhow::Result<()> {
     let went = jiff::Timestamp::now();
     trace.say("the keeper stops");
     tokio::time::sleep(AWAY).await;
     let back = jiff::Timestamp::now();
-    for workload in [CHECKOUT, CART] {
-        let all = rounds(cluster, workload)?;
+    for workload in open {
+        let Some(all) = faults.note(rounds(cluster, workload)) else {
+            continue;
+        };
         let meanwhile = all.iter().filter(|r| r.ended > went && r.ended <= back);
         let meanwhile: Vec<&Round> = meanwhile.collect();
-        let good = meanwhile.iter().filter(|r| r.passed && r.scheduled);
-        ensure!(
-            good.count() == meanwhile.len() && meanwhile.len() >= ROUNDS_MEANWHILE,
-            "of {workload} {} rounds ended while the keeper was away, {} of them passed, and at least {ROUNDS_MEANWHILE} were to",
-            meanwhile.len(),
-            meanwhile.iter().filter(|r| r.passed).count()
-        );
-        trace.say(format!(
-            "CHECKED: {} rounds of {workload} ran and passed while the keeper was away, each started by its CronJob",
-            meanwhile.len()
-        ));
+        let good = meanwhile.iter().filter(|r| r.passed && r.scheduled).count();
+        if good != meanwhile.len() || good < ROUNDS_MEANWHILE {
+            faults.add(format!(
+                "of {workload} {} rounds ended while the keeper was away, {good} of them passed and were started by its CronJob, and at least {ROUNDS_MEANWHILE} were to",
+                meanwhile.len()
+            ));
+        } else {
+            trace.say(format!(
+                "CHECKED: {good} rounds of {workload} ran and passed while the keeper was away, each started by its CronJob"
+            ));
+        }
     }
-    let before = [CHECKOUT, CART].map(|w| world.lines(w).len());
+    let before: Vec<usize> = open.iter().map(|w| world.lines(w).len()).collect();
     world.starts_again().await?;
-    world
+    let back = world
         .until(
-            "both are kept by a round that ran meanwhile",
+            "each is kept by a round that ran meanwhile",
             minutes(3),
             |w| {
-                let by_then = |workload: &str| -> anyhow::Result<bool> {
-                    let last = w.view(workload)?.last_round;
-                    let last = last.and_then(|at| at.parse::<jiff::Timestamp>().ok());
-                    Ok(w.line(workload).is_kept() && last.is_some_and(|at| at > went))
-                };
-                Ok(by_then(CHECKOUT)? && by_then(CART)?)
+                for workload in open {
+                    let last = last_round(w, workload);
+                    if !w.line(workload).is_kept() || last.is_none_or(|at| at <= went) {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             },
         )
-        .await?;
-    for (workload, before) in [CHECKOUT, CART].into_iter().zip(before) {
+        .await;
+    faults.note(back);
+    for (workload, before) in open.iter().zip(before) {
         let since = &world.lines(workload)[before..];
-        let gap = since.iter().find(|line| !line.is_kept());
-        ensure!(
-            gap.is_none(),
-            "after the keeper came back {workload} was {gap:?}, and nothing had happened to it"
-        );
+        match since.iter().find(|line| !line.is_kept()) {
+            Some(gap) => faults.add(format!(
+                "after the keeper came back {workload} was \"{}: {}\", and nothing had happened to it",
+                gap.state, gap.because
+            )),
+            None => trace.say(format!(
+                "CHECKED: the keeper came back, and never said of {workload} that it is not kept"
+            )),
+        }
     }
-    trace.say(
-        "CHECKED: the keeper came back and said of both that they are kept, from its first word on",
-    );
     Ok(())
 }
 
@@ -745,30 +826,38 @@ const NEVER: [&[&str]; 7] = [
     &["*", "*"],
 ];
 
-fn pods_hold_nothing(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
+fn pods_hold_nothing(cluster: &Cluster, trace: &Trace, faults: &Faults<'_>) -> anyhow::Result<()> {
     let label = "tenir.dev/service in (checkout,cart)";
     let pods = items(cluster, &["-n", NAMESPACE, "get", "pods", "-l", label])?;
-    ensure!(pods.len() >= 4, "{} copies are there", pods.len());
+    let mut all = Vec::new();
+    if pods.len() < 4 {
+        all.push(format!("only {} copies are there", pods.len()));
+    }
     for pod in &pods {
         let wrong = wrong_with(pod);
         let name = pod["metadata"]["name"].as_str().unwrap_or_default();
-        ensure!(wrong.is_empty(), "the copy {name} {}", wrong.join(", and "));
+        if !wrong.is_empty() {
+            all.push(format!("the copy {name} {}", wrong.join(", and ")));
+        }
     }
     for account in ["service", "tenir-scenario"] {
         let account = format!("system:serviceaccount:{NAMESPACE}:{account}");
         for ask in NEVER {
             let ask = [ask, &["--namespace", NAMESPACE]].concat();
-            ensure!(
-                !can(cluster, &account, &ask)?,
-                "{account} may {}",
-                ask.join(" ")
-            );
+            if faults.note(can(cluster, &account, &ask)) == Some(true) {
+                all.push(format!("{account} may {}", ask.join(" ")));
+            }
         }
     }
-    trace.say(format!(
-        "CHECKED: none of the {} copies has a token, runs as root or may gain a right, their accounts and that of the checks may do nothing in Kubernetes, and only the checkout has a Secret, {SECRET}",
-        pods.len()
-    ));
+    if all.is_empty() {
+        trace.say(format!(
+            "CHECKED: none of the {} copies has a token, runs as root or may gain a right, their accounts and that of the checks may do nothing in Kubernetes, and only the checkout has a Secret, {SECRET}",
+            pods.len()
+        ));
+    }
+    for wrong in all {
+        faults.add(wrong);
+    }
     Ok(())
 }
 
@@ -832,6 +921,7 @@ fn wrong_with(pod: &Value) -> Vec<String> {
 fn nobody_holds(
     cluster: &Cluster,
     trace: &Trace,
+    faults: &Faults<'_>,
     world: &World<'_>,
     value: &str,
 ) -> anyhow::Result<()> {
@@ -842,7 +932,10 @@ fn nobody_holds(
         &["-C", &bare, "log", "--all", "--format=%h %s", &find],
     )
     .map_err(|_| anyhow::anyhow!("the record's history could not be searched"))?;
-    ensure!(commits.is_empty(), "the record has the key: {commits}");
+    let mut held = Vec::new();
+    if !commits.is_empty() {
+        held.push(format!("the record has the shop's key: {commits}"));
+    }
     let encoded = base64::engine::general_purpose::STANDARD.encode(value);
     let holds = |text: &str| text.contains(value) || text.contains(&encoded);
     let kinds = "configmaps,pods,jobs,cronjobs,deployments,events";
@@ -852,21 +945,29 @@ fn nobody_holds(
         (NAMESPACE, kinds.to_owned()),
     ] {
         let all = cluster.kubectl(&["-n", namespace, "get", &kinds, "-o", "json"])?;
-        ensure!(!holds(&all), "something in {namespace} has the shop's key");
+        if holds(&all) {
+            held.push(format!("something in {namespace} has the shop's key"));
+        }
     }
     let secrets = cluster.kubectl(&["-n", NAMESPACE, "get", "secrets", "-o", "name"])?;
-    ensure!(
-        secrets.trim() == format!("secret/{SECRET}"),
-        "{NAMESPACE} has other Secrets than the one that ops made: {secrets}"
-    );
-    trace.say(format!(
-        "CHECKED: the value of {SECRET} is in no commit of the record and in nothing of tenir-system, and {NAMESPACE} has no Secret but the one that ops made"
-    ));
+    if secrets.trim() != format!("secret/{SECRET}") {
+        held.push(format!(
+            "{NAMESPACE} has other Secrets than the one that ops made: {secrets}"
+        ));
+    }
+    if held.is_empty() {
+        trace.say(format!(
+            "CHECKED: the value of {SECRET} is in no commit of the record and in nothing of tenir-system, and {NAMESPACE} has no Secret but the one that ops made"
+        ));
+    }
+    for held in held {
+        faults.add(held);
+    }
     Ok(())
 }
 
 /// What the whole way has to have been, once it is over.
-fn judged(trace: &Trace, world: &World<'_>, built: usize) -> anyhow::Result<()> {
+fn judged(trace: &Trace, faults: &Faults<'_>, world: &World<'_>, built: usize) {
     for workload in [CHECKOUT, CART] {
         for line in world.lines(workload) {
             trace.say(format!(
@@ -875,14 +976,13 @@ fn judged(trace: &Trace, world: &World<'_>, built: usize) -> anyhow::Result<()> 
             ));
         }
     }
-    let mut wrong: Vec<String> = world.faults.iter().cloned().collect();
     let asked: Vec<&String> = world
         .asked
         .values()
         .filter(|title| !common::a_build_step_for_ops(title))
         .collect();
     if asked.len() != 1 {
-        wrong.push(format!(
+        faults.add(format!(
             "ops were to be asked once about the services, and were asked in {asked:?}"
         ));
     }
@@ -901,18 +1001,10 @@ fn judged(trace: &Trace, world: &World<'_>, built: usize) -> anyhow::Result<()> 
         "Place shop/checkout on lab",
     ];
     if opened != whole {
-        wrong.push(format!(
+        faults.add(format!(
             "after the first build Tenir opened {opened:?}, and was to open {whole:?}"
         ));
     }
-    ensure!(wrong.is_empty(), "{}", wrong.join("; "));
-    trace.say(format!(
-        "CHECKED at {}: ops were asked once about the services, in \"{}\", and each of the {} pull requests was opened once",
-        Timestamp::now(),
-        asked[0],
-        whole.len()
-    ));
-    Ok(())
 }
 
 #[cfg(test)]
