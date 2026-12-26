@@ -12,11 +12,12 @@ use std::fmt::Write as _;
 
 use tenir_record::charter::Charter;
 use tenir_record::platform::{Component, Parameter, Phase, Platform};
+use tenir_record::service::PlacedService;
 use tenir_record::values::Quantity;
 use tenir_record::{Name, RecordPath};
 
-use super::RenderError;
 use super::system::{checks, level};
+use super::{RenderError, service};
 use crate::Index;
 use crate::model::{Check, Claim, Pack, PlatformCheckKind, WorkloadKind};
 use crate::sizing::{MIB_MILLIS, cores, mebibytes};
@@ -221,6 +222,9 @@ pub(super) fn rebuild<'b>(
         }
     }
 
+    let services = services(cluster, platform, charter, files);
+    out.push_str(&services);
+
     out.push_str("\n## Credentials the record does not hold\n\n");
     let mut credentials: Vec<String> = Vec::new();
     for placed in &platform.workloads {
@@ -258,12 +262,90 @@ pub(super) fn rebuild<'b>(
                 "Argo CD reads this repository through the Secret `{namespace}/tenir-record-repository`. Create it with the GitHub App that may read the repository:\n\n```sh\nkubectl -n {namespace} create secret generic tenir-record-repository \\\n  --from-literal=type=git \\\n  --from-literal=url=<this repository's HTTPS URL> \\\n  --from-literal=githubAppID=<the app's ID> \\\n  --from-literal=githubAppInstallationID=<the installation's ID> \\\n  --from-file=githubAppPrivateKey=<the app's private key file>\nkubectl -n {namespace} label secret tenir-record-repository argocd.argoproj.io/secret-type=repository\n```\n\nUntil it exists, Argo CD reports that it cannot read the repository; none of the commands above depend on it. Every other credential is made on the cluster by the build itself.\n"
             );
         }
+        None if !services.is_empty() => {
+            out.push_str("The Secrets of the services are above, with the services.\n");
+        }
         None if credentials.is_empty() => {
             out.push_str("None: every credential is made on the cluster by the build itself.\n")
         }
         None => {}
     }
     Ok(out)
+}
+
+/// How the services come up again, when one is placed: the namespace of each
+/// team, the Secrets that ops make there, then each service's objects, and what
+/// to wait for. The keeper's right to prove a version is left out, as the
+/// keeper is.
+fn services(
+    cluster: &Name,
+    platform: &Platform,
+    charter: Option<&Charter>,
+    files: &BTreeMap<RecordPath, Vec<u8>>,
+) -> String {
+    let mut out = String::new();
+    let mut teams: BTreeMap<&Name, Vec<&PlacedService>> = BTreeMap::new();
+    for placed in platform.services.iter().filter(|s| !s.versions.is_empty()) {
+        teams.entry(&placed.workload.team).or_default().push(placed);
+    }
+    if teams.is_empty() {
+        return out;
+    }
+    out.push_str("\n## Services\n\nEach team's services are plain Kubernetes objects in a namespace of the team's own. They need Kubernetes 1.34 or later, and a network plugin that enforces NetworkPolicies: without one, any pod can call them and they reach everything. An autoscaler does nothing until the cluster serves the metrics API, `metrics.k8s.io`.\n");
+    let apply = |out: &mut String, under: &str| {
+        for path in files.keys().map(ToString::to_string) {
+            if path.starts_with(under) {
+                let _ = writeln!(
+                    out,
+                    "kubectl apply --server-side --force-conflicts -f {path}"
+                );
+            }
+        }
+    };
+    for (team, services) in teams {
+        let namespace = service::services_namespace(team);
+        let _ = write!(
+            out,
+            "\n### The services of {team}\n\nThe namespace, which is closed until a policy opens something:\n\n```sh\n"
+        );
+        apply(
+            &mut out,
+            &format!("platform/{cluster}/system/{namespace}/namespace.yaml"),
+        );
+        out.push_str("```\n");
+        let secrets = service::secrets(services.iter().copied(), charter);
+        if !secrets.is_empty() {
+            out.push_str("\nThe Secrets that the record does not hold, which ops make. A copy waits until its credential is there, and an image that asks for a sign-in is not pulled without its Secret:\n\n```sh\n");
+            for (secret, keys) in &secrets {
+                if keys.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "kubectl -n {namespace} create secret docker-registry {secret} --docker-server=<the registry> --docker-username=<the user> --docker-password=<the password>"
+                    );
+                    continue;
+                }
+                let _ = write!(out, "kubectl -n {namespace} create secret generic {secret}");
+                for key in keys {
+                    let _ = write!(out, " --from-literal={key}=<the credential>");
+                }
+                out.push('\n');
+            }
+            out.push_str("```\n");
+        }
+        out.push_str("\nThe services, and the wait until their copies answer:\n\n```sh\n");
+        apply(&mut out, &format!("platform/{cluster}/services/{team}/"));
+        for placed in services {
+            for version in placed.versions.iter().filter(|v| !v.stopped) {
+                let _ = writeln!(
+                    out,
+                    "kubectl -n {namespace} rollout status deployment/{} --timeout=10m",
+                    service::version_name(placed, version)
+                );
+            }
+        }
+        out.push_str("```\n");
+    }
+    out
 }
 
 /// The part of the notes under `heading`, with it, up to the next heading.

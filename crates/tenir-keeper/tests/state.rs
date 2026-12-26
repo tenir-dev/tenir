@@ -514,6 +514,7 @@ async fn a_workload_s_words_follow_its_pull_request_s_gate() {
             card: Vec::new(),
             change: None,
             decisions: Vec::new(),
+            service: None,
         }],
         components: Vec::new(),
         moves: Vec::new(),

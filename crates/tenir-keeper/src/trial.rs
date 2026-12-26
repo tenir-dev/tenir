@@ -1188,43 +1188,14 @@ impl ClusterTrials {
     /// closed, and its binding, which denies. Without it the keeper's right
     /// to create Jobs there is not used.
     async fn agent_trial_guard(&self, team: &tenir_record::Name) -> Result<(), String> {
-        use k8s_openapi::api::admissionregistration::v1::{
-            ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
-        };
         let name = tenir_packs::render::session_driver::trial_guard(team);
         let namespace = tenir_record::agent::runs_namespace(team);
-        let missing = |what: String| {
+        let there = crate::guarded::is_there(&self.reader, &name).await;
+        there.map_err(|what| {
             format!(
                 "the guard that lets the keeper start only the trial's own Job in {namespace} is not on the cluster: {what}"
             )
-        };
-        let policy = self
-            .reader
-            .get::<ValidatingAdmissionPolicy>(&name)
-            .await
-            .map_err(|e| missing(format!("Tenir could not read its policy {name}: {e}")))?
-            .ok_or_else(|| missing(format!("no admission policy {name}")))?;
-        let spec = policy.spec.unwrap_or_default();
-        if spec.failure_policy.as_deref().is_some_and(|f| f != "Fail") {
-            return Err(missing(format!("its policy {name} does not fail closed")));
-        }
-        if spec.validations.unwrap_or_default().is_empty() {
-            return Err(missing(format!("its policy {name} holds no rule")));
-        }
-        let binding = self
-            .reader
-            .get::<ValidatingAdmissionPolicyBinding>(&name)
-            .await
-            .map_err(|e| missing(format!("Tenir could not read its binding {name}: {e}")))?
-            .ok_or_else(|| missing(format!("no binding {name} of its policy")))?;
-        let spec = binding.spec;
-        let denies = spec.validation_actions.iter().any(|a| a == "Deny");
-        if spec.policy_name != name || !denies {
-            return Err(missing(format!(
-                "its binding {name} does not deny what its policy refuses"
-            )));
-        }
-        Ok(())
+        })
     }
 
     /// Deletes the trial Jobs of declaration `number` in `team`'s runs

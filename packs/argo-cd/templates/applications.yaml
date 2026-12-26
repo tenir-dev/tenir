@@ -61,7 +61,7 @@ spec:
   source:
     repoURL: {{ params.recordRepository | tojson }}
     targetRevision: {{ params.revision | tojson }}
-{%- if modelsAlone %}
+{%- if nothingForApps %}
     # Without a task or an agent the record has no apps/, and Argo CD cannot
     # compare an application whose path is missing. So the path is the
     # cluster's directory, which is always there, and only what is under apps/
@@ -82,7 +82,7 @@ spec:
     automated:
       prune: true
       selfHeal: true
-{%- if modelsAlone %}
+{%- if nothingForApps %}
       # The last task leaves nothing to apply. Without this, Argo CD refuses
       # to prune everything, and what it had applied would stay.
       allowEmpty: true
@@ -184,6 +184,61 @@ spec:
       backoff: { duration: 30s, factor: 2, maxDuration: 10m }
 ---
 {%- endif %}
+{%- if servesServices %}
+{#- The services' application is apart from tenir-apps, whose project admits no
+    Deployment. All services share it, so none of them may hold up another: a
+    sync that is tried again takes the newest commit, and one that takes a
+    version away does not wait for its copies to end, which can take minutes. It
+    has no finalizer, so what it applied stays when it goes. It starts at the
+    record's branch, and the keeper pins it at its next tick, as it does the
+    others: until then it applies what is on the branch, judged or not, within
+    what its project admits. #}
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: tenir-services
+  namespace: {{ params.namespace }}
+spec:
+  project: tenir-services
+  source:
+    repoURL: {{ params.recordRepository | tojson }}
+    targetRevision: {{ params.revision | tojson }}
+    # Without a service the record has no services/, and Argo CD cannot compare
+    # an application whose path is missing. So the path is the cluster's
+    # directory, which is always there, and only what is under services/ counts.
+    path: platform/{{ cluster }}
+    directory:
+      recurse: true
+      include: services/**
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: tenir-services-default
+  # The record names the count of a version's copies, and where the autoscaler
+  # wrote another, that one stays. A count that somebody sets by hand has
+  # another manager, and Argo CD puts the record's back.
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      managedFieldsManagers: [kube-controller-manager]
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+      # The last service leaves nothing to apply. Without this, Argo CD refuses
+      # to prune everything, and that service would stay.
+      allowEmpty: true
+    syncOptions:
+      - ApplyOutOfSyncOnly=true
+      - RespectIgnoreDifferences=true
+      - PrunePropagationPolicy=background
+    # The namespace of a team's first service comes with tenir-system, which may
+    # be later. It is tried without end, since each try takes the newest commit.
+    retry:
+      limit: -1
+      refresh: true
+      backoff: { duration: 10s, factor: 2, maxDuration: 3m }
+---
+{%- endif %}
 # The keeper's one right in Argo CD's namespace: to pin Tenir's
 # applications to the commit it accepted.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -194,7 +249,7 @@ metadata:
 rules:
   - apiGroups: [argoproj.io]
     resources: [applications]
-    resourceNames: [tenir-system, tenir-apps{% if serving %}, tenir-serving{% endif %}{% if servesModels %}, tenir-models{% endif %}]
+    resourceNames: [tenir-system, tenir-apps{% if serving %}, tenir-serving{% endif %}{% if servesModels %}, tenir-models{% endif %}{% if servesServices %}, tenir-services{% endif %}]
     verbs: [patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

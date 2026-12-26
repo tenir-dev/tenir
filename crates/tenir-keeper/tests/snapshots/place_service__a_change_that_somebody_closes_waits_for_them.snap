@@ -1,0 +1,6 @@
+---
+source: crates/tenir-keeper/tests/place_service.rs
+expression: "said.join(\"\\n\")"
+---
+unmet: accepted; Tenir places it on lab after "Change argo-cd's settings on lab", which was closed without a merge: Every change of the plan waits on it. #1 was closed without a merge. To let Tenir go on, reopen it. If GitHub cannot, because its branch was deleted, use "Restore branch" on the pull request first.
+unmet: accepted; Tenir is placing it on lab in #3
