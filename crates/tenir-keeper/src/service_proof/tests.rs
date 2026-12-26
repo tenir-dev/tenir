@@ -149,7 +149,8 @@ fn the_line_fits_and_every_letter_stays() {
         assert!(line.len() <= TERMINATION_BYTES_MAX, "{}", line.len());
         let back = read(&line).unwrap();
         assert_eq!((back.scenarios.len(), back.unsaid), (many, 0));
-        assert!(back.cut && back.scenarios.iter().all(|s| s.rounds == letters));
+        assert!(back.scenarios.iter().all(|s| s.rounds == letters));
+        assert_eq!(back.cut, many > 1, "{many}");
         assert!(matches!(verdict(&back), Verdict::Unmet(_)));
     }
     // More scenarios than letters fit for: what failed is still said.
