@@ -623,10 +623,19 @@ where
         let done = self
             .move_models(record, head, platform, &open, &may, &mut seen)
             .await;
+        let has_acted = !matches!(&done, Ok(status) if !status.as_ref().is_some_and(acted));
+        let shaped = self.shapes(&from, &may, has_acted, &mut seen).await;
         let on_its_way = seen.on_its_way.take();
         let why = on_its_way.as_ref().and_then(|w| seen.said.get(w)).cloned();
         self.say_models(record, seen.said, seen.gets);
-        Ok(done?.or_else(|| {
+        // What fails or waits there holds up nothing else.
+        let shaped = shaped.unwrap_or_else(|why| {
+            self.say_once(format!(
+                "the shapes of the models were not looked at: {why}"
+            ));
+            None
+        });
+        Ok(shaped.or(done?).or_else(|| {
             Some(Status::Materialising {
                 workload: on_its_way?.to_string(),
                 why: why?,

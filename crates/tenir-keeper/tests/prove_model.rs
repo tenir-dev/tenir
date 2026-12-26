@@ -50,6 +50,7 @@ use tenir_record::values::{Login, Timestamp, WorkloadRef};
 use tenir_record::{Decision, Name, Snapshot};
 
 mod numbers;
+mod shape;
 
 use numbers::Numbers;
 

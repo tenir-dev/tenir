@@ -53,6 +53,7 @@ use super::place::Said;
 use super::reading::{FRESH_FOR, Read, Reading};
 use super::reads::{Reads, Wanted};
 use super::server::{self, Before, Last};
+use super::shape::Sent;
 use crate::checks::platform::{PullWait, judge, kubelet_cause};
 use crate::checks::waits::{self, Cause, Seen, quote};
 use crate::execute::Checker;
@@ -99,6 +100,8 @@ struct Memory {
     door: Option<Instant>,
     /// What its callers get, hour by hour.
     watch: Watch,
+    /// What they send, day by day.
+    sent: Sent,
 }
 
 /// What the keeper saw of a server's ends, of which the cluster keeps the last
@@ -444,6 +447,17 @@ impl Placing {
     pub(super) fn watches(&self, workload: &WorkloadRef, watch: Watch) {
         let mut memory = self.memory();
         memory.entry(workload.clone()).or_default().watch = watch;
+    }
+
+    /// What is known of what its callers send, as [`Self::watch`].
+    pub(super) fn sent(&self, workload: &WorkloadRef) -> Sent {
+        let mut memory = self.memory();
+        std::mem::take(&mut memory.entry(workload.clone()).or_default().sent)
+    }
+
+    pub(super) fn sends(&self, workload: &WorkloadRef, sent: Sent) {
+        let mut memory = self.memory();
+        memory.entry(workload.clone()).or_default().sent = sent;
     }
 
     /// Every pod of the door does now.

@@ -41,6 +41,7 @@ pub mod day;
 #[cfg(test)]
 mod days;
 mod hour;
+pub mod lengths;
 mod prometheus;
 mod queries;
 #[cfg(test)]
@@ -59,6 +60,10 @@ pub use watch::{IN_A_ROW, Looked, Trouble, Watch};
 pub const WINDOW: Duration = Duration::from_secs(3_600);
 /// The fewest calls of a class that say anything of it.
 pub const ENOUGH: u64 = 100;
+/// By how many percent the lengths of the prompts are other than the file says
+/// before Tenir proposes others to the team. So much moves the load at which a
+/// version no longer keeps its promise.
+pub const OFF_BY: u32 = 30;
 /// How long Prometheus may have read nothing of a pod before Tenir says that
 /// it cannot see it, in thousandths of a second. It is as long as Prometheus
 /// itself takes a value for the present one.

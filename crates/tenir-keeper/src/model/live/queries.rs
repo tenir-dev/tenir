@@ -54,6 +54,22 @@ pub const LENGTHS: &str = "vllm:request_generation_tokens_bucket";
 /// left.
 pub const FAILED: &str = "vllm:request_success_total";
 
+/// The lengths of the prompts that a server answered, all classes together, in
+/// tokens: one count for each call that ended, and the sum of them.
+pub const PROMPTS: &str = "vllm:request_prompt_tokens_bucket";
+pub const PROMPTS_SUM: &str = "vllm:request_prompt_tokens_sum";
+/// The sum of the lengths of [`LENGTHS`].
+pub const LENGTHS_SUM: &str = "vllm:request_generation_tokens_sum";
+/// How many tokens of the prompts a server looked for in its cache, how many
+/// it found there, and how many of the rest in the tier beside it.
+pub const LOOKED_UP: &str = "vllm:prefix_cache_queries_total";
+pub const FOUND: &str = "vllm:prefix_cache_hits_total";
+pub const FOUND_BESIDE: &str = "vllm:external_prefix_cache_hits_total";
+/// How large the calls are for which the router chose a pod, in bytes. Its own
+/// count of their tokens is wrong for a streamed answer.
+pub const SIZES: &str = "llm_d_epp_request_size_bytes_bucket";
+pub const SIZES_SUM: &str = "llm_d_epp_request_size_bytes_sum";
+
 /// Those that go up and down. The rest are counters, which only start again.
 pub const LEVELS: &[&str] = &[IN_FLIGHT];
 
@@ -251,6 +267,50 @@ pub fn of_servers(namespace: &str, versions: &[&str], names: &[&str], back: Dura
     )
 }
 
+/// The lengths that the servers of `versions` counted, once a minute, and what
+/// they found in their caches. It names nobody who called.
+pub fn of_lengths(namespace: &str, versions: &[&str], back: Duration) -> String {
+    let names = [
+        UP,
+        PROMPTS,
+        PROMPTS_SUM,
+        LENGTHS,
+        LENGTHS_SUM,
+        LOOKED_UP,
+        FOUND,
+        FOUND_BESIDE,
+    ];
+    let servers = [
+        ("namespace", one_of(&[namespace])),
+        ("version", one_of(versions)),
+        ("pod", Is::Unlike(routers(versions))),
+    ];
+    format!("{}[{}s:60s]", these(&names, &servers), whole_seconds(back))
+}
+
+/// How large the calls of each class were that came to the routers of
+/// `versions` under the model's `names`, once a minute.
+///
+/// The series have no name: one with `le` is of [`SIZES`], and one without it of
+/// [`SIZES_SUM`]. A router has them for each caller, which nobody asks for here.
+pub fn of_sizes(namespace: &str, versions: &[&str], names: &[String], back: Duration) -> String {
+    let routers = || {
+        vec![
+            ("namespace", one_of(&[namespace])),
+            ("version", one_of(versions)),
+            ("pod", Is::Like(routers(versions))),
+        ]
+    };
+    let mut of_it = routers();
+    of_it.push(("model_name", Is::OneOf(names.to_vec())));
+    format!(
+        "({} or sum without (model_name, target_model_name, fairness_id) ({}))[{}s:60s]",
+        these(&[UP], &routers()),
+        these(&[SIZES, SIZES_SUM], &of_it),
+        whole_seconds(back),
+    )
+}
+
 fn one_of(these: &[&str]) -> Is {
     Is::OneOf(these.iter().map(|this| (*this).to_owned()).collect())
 }
@@ -278,6 +338,8 @@ mod tests {
             of_the_door("support", &one, hour),
             of_servers("tenir-models-support", &one, &[LENGTHS, FAILED], hour),
             of_a_model("support/assistant", hour),
+            of_lengths("tenir-models-support", &one, hour),
+            of_sizes("tenir-models-support", &one, &names, hour),
         ];
         insta::assert_snapshot!(asked.join("\n"));
     }
@@ -302,6 +364,26 @@ mod tests {
             CUT,
             PAST,
             UP,
+        ] {
+            assert!(kept.contains(&format!("`{name}`")), "{name}");
+        }
+    }
+
+    /// The same for the numbers by which a shape is held to what callers send.
+    #[test]
+    fn the_docs_name_every_number_that_a_shape_is_read_from() {
+        let docs = include_str!("../../../../../docs/reference/packs.md");
+        let kept = docs.split("- **Keep these too**").nth(1).unwrap();
+        let kept = kept.split("- **Keep the labels**").next().unwrap();
+        for name in [
+            PROMPTS,
+            PROMPTS_SUM,
+            LENGTHS_SUM,
+            LOOKED_UP,
+            FOUND,
+            FOUND_BESIDE,
+            SIZES,
+            SIZES_SUM,
         ] {
             assert!(kept.contains(&format!("`{name}`")), "{name}");
         }

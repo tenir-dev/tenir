@@ -25,6 +25,10 @@ const REFUSED: &str = "90";
 
 type Time = Vec<(jiff::Timestamp, jiff::Timestamp)>;
 
+/// What the callers send in the day that ends then: of each class, by its
+/// priority, how many tokens a prompt has and how many calls there are.
+type Sends = Box<dyn Fn(jiff::Timestamp) -> Vec<(i32, u32, u64)> + Send>;
+
 /// What it says, and when.
 #[derive(Default)]
 pub struct Says {
@@ -56,6 +60,8 @@ pub struct Says {
     pub nonsense_for: Option<jiff::Timestamp>,
     /// It has no number of any pod.
     pub empty: bool,
+    /// Without it nobody counted how long a call is.
+    pub sends: Option<Sends>,
 }
 
 #[derive(Clone, Default)]
@@ -176,6 +182,81 @@ impl Says {
     }
 }
 
+/// The edges of a server for tokens, and those of a router for bytes.
+const TOKENS: [u32; 15] = [
+    1, 2, 5, 10, 20, 50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 20_000, 50_000,
+];
+const BYTES: [u32; 12] = [
+    64, 128, 256, 512, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768, 65_536, 131_072,
+];
+/// How many bytes of a call are a token of its prompt.
+const BYTES_EACH: u32 = 4;
+
+impl Says {
+    /// The lengths of the day until `end`: as the servers count them in tokens,
+    /// or as the routers do in bytes. All calls come in its last ten minutes.
+    fn sent(&self, end: jiff::Timestamp, of_routers: bool) -> Value {
+        let sends = self.sends.as_ref().map(|sends| sends(end));
+        let sends = sends.unwrap_or_default();
+        let mut series = Vec::new();
+        let mut add = |labels: &[(&str, &str)], all: u64| {
+            let pod = json!({
+                "pod": if of_routers { "router" } else { "server" },
+                "version": format!("answers-{}", self.version),
+            });
+            let mut metric = pod.as_object().unwrap().clone();
+            metric.extend(labels.iter().map(|(k, v)| ((*k).to_owned(), json!(v))));
+            let samples = (0..=145).rev().map(|n| {
+                let at = end - jiff::SignedDuration::from_mins(10 * n);
+                let value = if n == 0 || labels[0].1 == "up" {
+                    all
+                } else {
+                    0
+                };
+                json!([at.as_second(), value.to_string()])
+            });
+            series.push(json!({ "metric": metric, "values": samples.collect::<Vec<_>>() }));
+        };
+        add(&[("__name__", "up")], 1);
+        let edges: &[u32] = if of_routers { &BYTES } else { &TOKENS };
+        // Of each name, or priority, the lengths that it counts.
+        let mut of: Vec<(&str, String, Vec<(u32, u64)>)> = Vec::new();
+        if of_routers {
+            for (priority, tokens, calls) in &sends {
+                let bytes = vec![(tokens * BYTES_EACH, *calls)];
+                of.push(("priority", priority.to_string(), bytes));
+            }
+        } else {
+            let prompts = sends.iter().map(|(_, tokens, calls)| (*tokens, *calls));
+            let answers = sends.iter().map(|(_, _, calls)| (300, *calls));
+            let name = |of: &str| format!("vllm:request_{of}_tokens");
+            of.push(("__name__", name("prompt"), prompts.collect()));
+            of.push(("__name__", name("generation"), answers.collect()));
+        }
+        for (label, is, lengths) in of {
+            let named = |end: &str| match label {
+                "priority" => is.clone(),
+                _ => format!("{is}{end}"),
+            };
+            let within = |edge: u32| lengths.iter().filter(move |(length, _)| *length <= edge);
+            for edge in edges {
+                let calls = within(*edge).map(|(_, calls)| calls).sum();
+                add(
+                    &[(label, &named("_bucket")), ("le", &format!("{edge}.0"))],
+                    calls,
+                );
+            }
+            let calls = lengths.iter().map(|(_, calls)| calls).sum();
+            add(&[(label, &named("_bucket")), ("le", "+Inf")], calls);
+            let sum = lengths
+                .iter()
+                .map(|(length, calls)| u64::from(*length) * calls);
+            add(&[(label, &named("_sum"))], sum.sum());
+        }
+        json!({ "status": "success", "data": { "resultType": "matrix", "result": series } })
+    }
+}
+
 impl Respond for Numbers {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let says = self.says();
@@ -198,6 +279,10 @@ impl Respond for Numbers {
         let end = Timestamp::parse(&of("time").unwrap()).unwrap().as_jiff();
         if says.fails_for == Some(end) {
             return ResponseTemplate::new(503);
+        }
+        let of_routers = query.contains("request_size_bytes");
+        if of_routers || query.contains("request_prompt_tokens") {
+            return ResponseTemplate::new(200).set_body_json(says.sent(end, of_routers));
         }
         let answer = if query.contains("ttft") {
             ROUTERS

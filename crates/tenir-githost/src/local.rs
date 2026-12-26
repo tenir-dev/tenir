@@ -58,6 +58,9 @@ struct Pull {
     /// When it was merged, once it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merged_at: Option<Timestamp>,
+    /// When it was closed, merged or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed_at: Option<Timestamp>,
     /// The commit its merge made on the main branch, once it is merged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merged_as: Option<Revision>,
@@ -299,6 +302,7 @@ impl LocalHost {
         let _held = self.lock.lock().expect("the lock");
         let mut pull = self.load(change.number)?;
         pull.state = State::Closed;
+        pull.closed_at = Some(Timestamp::now());
         self.save(&pull)
     }
 
@@ -327,6 +331,7 @@ impl LocalHost {
             }
         }
         pull.state = State::Open;
+        pull.closed_at = None;
         self.run(&mut pull)?;
         self.save(&pull)
     }
@@ -430,6 +435,7 @@ impl LocalHost {
             author: author.to_owned(),
             pushed: vec![author.to_owned()],
             merged_at: None,
+            closed_at: None,
             merged_as: None,
             verdict: None,
             head: None,
@@ -685,6 +691,7 @@ impl LocalHost {
             paths: seen.changed.paths,
             moved_from: seen.changed.moved_from,
             merged_at: pull.merged_at,
+            closed_at: pull.closed_at,
         })
     }
 }
@@ -870,6 +877,7 @@ impl GitHost for LocalHost {
         self.work.push(MAIN)?;
         pull.state = State::Merged;
         pull.merged_at = Some(Timestamp::now());
+        pull.closed_at = pull.merged_at;
         pull.merged_as = Some(merged.clone());
         self.save(&pull)?;
         // Main moved, so GitHub's workflow judges every open pull request
@@ -897,6 +905,7 @@ impl GitHost for LocalHost {
             )));
         }
         pull.state = State::Closed;
+        pull.closed_at = Some(Timestamp::now());
         self.save(&pull)
     }
 

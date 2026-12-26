@@ -25,9 +25,9 @@ use super::{Asked, Blind, Judged, Pods, Prometheus, Seen, Stood, Verdict, Why, a
 
 /// How long an answer is used before Prometheus is asked again: an hour's
 /// numbers change little in it.
-const AGAIN_AFTER: Duration = Duration::from_secs(300);
+pub(super) const AGAIN_AFTER: Duration = Duration::from_secs(300);
 /// How soon it is asked again when Tenir could not see.
-const BLIND_AGAIN_AFTER: Duration = Duration::from_secs(60);
+pub(super) const BLIND_AGAIN_AFTER: Duration = Duration::from_secs(60);
 
 /// How many hours of the clock are looked at, the last ones.
 const BACK: i64 = 24;
@@ -39,7 +39,7 @@ pub const IN_A_ROW: usize = 2;
 const LEAST: i64 = 60_000;
 /// How long after an hour is over Prometheus surely has all of it, in
 /// thousandths of a second.
-const SETTLES: i64 = 60_000;
+pub(super) const SETTLES: i64 = 60_000;
 
 /// What was found of one model.
 #[derive(Debug, Clone, PartialEq, Eq)]

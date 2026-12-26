@@ -125,6 +125,10 @@ pub struct ChangeStatus {
     /// merged change has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged_at: Option<Timestamp>,
+    /// When it was closed, merged or not. Only a change that is no longer open
+    /// has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<Timestamp>,
 }
 
 /// The files that a pull request changes.

@@ -350,6 +350,9 @@ impl GitHub {
             merged_at: pull["merged_at"]
                 .as_str()
                 .and_then(|at| Timestamp::parse(at).ok()),
+            closed_at: pull["closed_at"]
+                .as_str()
+                .and_then(|at| Timestamp::parse(at).ok()),
         })
     }
 }

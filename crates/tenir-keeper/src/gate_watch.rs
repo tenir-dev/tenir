@@ -366,6 +366,7 @@ mod tests {
             paths: Vec::new(),
             moved_from: Vec::new(),
             merged_at: None,
+            closed_at: None,
         }
     }
 

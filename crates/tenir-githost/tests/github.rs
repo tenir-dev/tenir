@@ -201,7 +201,8 @@ async fn reads_when_a_merged_change_merged() {
         "success",
         json!({
             "number": 3, "state": "closed", "merged": true,
-            "merged_at": "2026-11-25T13:40:14Z", "title": "Install AX",
+            "merged_at": "2026-11-25T13:40:14Z", "closed_at": "2026-11-25T13:40:15Z",
+            "title": "Install AX",
             "head": { "sha": "abc123", "ref": "tenir/ax" },
         }),
     )
@@ -211,6 +212,10 @@ async fn reads_when_a_merged_change_merged() {
     assert_eq!(
         status.merged_at.map(|at| at.to_string()).as_deref(),
         Some("2026-11-25T13:40:14Z")
+    );
+    assert_eq!(
+        status.closed_at.map(|at| at.to_string()).as_deref(),
+        Some("2026-11-25T13:40:15Z")
     );
 }
 
@@ -2647,6 +2652,7 @@ fn made(base: &str) -> tenir_githost::ChangeStatus {
         paths: Vec::new(),
         moved_from: Vec::new(),
         merged_at: None,
+        closed_at: None,
     }
 }
 
