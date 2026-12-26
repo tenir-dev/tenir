@@ -19,6 +19,8 @@ use tenir_record::values::Quantity;
 
 use super::and;
 
+pub(crate) mod found;
+
 const MIB: u128 = 1 << 20;
 
 /// The oldest driver that the model server's CUDA 13.0 runs on.
@@ -109,7 +111,7 @@ const ONE_NODE: [(&str, &str, &str); 3] = [
 const LOCAL_PATH: &str = "rancher.io/local-path";
 
 /// The findings for `charter`, which allows models, on what was collected.
-pub(super) fn judged(charter: &Charter, seen: &Collection) -> Vec<Finding> {
+pub(crate) fn judged(charter: &Charter, seen: &Collection) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (name, gpu) in &charter.gpus {
         let mut found = Found {
@@ -248,7 +250,7 @@ fn no_node(charter: &Charter, name: &Name, gpu: &GpuType, nodes: &[Seen<'_>]) ->
     for (node, read) in nodes {
         if has_gpu(read) && !charter.gpus.values().any(|t| selects(&t.nodes, read)) {
             others
-                .entry(labels(&would_select(gpu, read, nodes)))
+                .entry(labels(&would_select(&gpu.nodes, read, nodes)))
                 .or_default()
                 .push(&node.name);
         }
@@ -279,10 +281,10 @@ fn kind(node: &NodeForModels) -> Option<(&str, &str)> {
 }
 
 /// The labels that would select `node` and no node of another kind: the
-/// charter's own keys with the node's values, or else the best that tells
+/// charter's `own` keys with the node's values, or else the best that tells
 /// its kind.
 fn would_select(
-    gpu: &GpuType,
+    own: &BTreeMap<String, String>,
     node: &NodeForModels,
     nodes: &[Seen<'_>],
 ) -> BTreeMap<String, String> {
@@ -290,7 +292,7 @@ fn would_select(
         keys.filter_map(|key| Some((key.to_owned(), node.labels.get(key)?.clone())))
             .collect()
     };
-    let mut choices = vec![of(&mut gpu.nodes.keys().map(String::as_str))];
+    let mut choices = vec![of(&mut own.keys().map(String::as_str))];
     choices.extend(TELLING.iter().map(|key| of(&mut [*key].into_iter())));
     choices.retain(|labels| !labels.is_empty());
     let alone = choices.iter().position(|labels| {
@@ -849,18 +851,21 @@ fn kindnet_enforces(set: &RunningDaemonSet) -> bool {
         })
 }
 
+/// Where upstream says that many nodes can mount a volume of this class at
+/// once; `None` where Tenir does not know that they can.
+fn shared_files(class: &StorageClassInfo) -> Option<&'static str> {
+    SHARED_FILES
+        .iter()
+        .find(|(provisioner, _)| {
+            class.provisioner == *provisioner
+                || class.provisioner.ends_with(&format!(".{provisioner}"))
+        })
+        .map(|(_, source)| *source)
+}
+
 /// Whether the class for the models' files is there, and whether many nodes
 /// can mount its volumes at once, which only its provisioner says.
 fn storage_class(name: &str, all: &[StorageClassInfo]) -> (&'static str, Status, String) {
-    let shared_files = |class: &StorageClassInfo| {
-        SHARED_FILES
-            .iter()
-            .find(|(provisioner, _)| {
-                class.provisioner == *provisioner
-                    || class.provisioner.ends_with(&format!(".{provisioner}"))
-            })
-            .map(|(_, source)| *source)
-    };
     let another = all.iter().find(|class| shared_files(class).is_some());
     let instead = |kind: &str| match another {
         Some(class) => format!("name {} in checkpoints.storageClass", class.name),
@@ -919,13 +924,13 @@ fn bytes(quantity: &Quantity) -> u128 {
 }
 
 /// `1 GPU` or `6 GPUs`.
-fn gpus(count: u64) -> String {
+pub(crate) fn gpus(count: u64) -> String {
     format!("{count} GPU{}", if count == 1 { "" } else { "s" })
 }
 
 /// Labels as the charter takes them, `key: value`, with quotes where YAML
 /// would read something else than text.
-fn labels(labels: &BTreeMap<String, String>) -> String {
+pub(crate) fn labels(labels: &BTreeMap<String, String>) -> String {
     let text = |text: &str| {
         let plain = text.starts_with(|c: char| c.is_ascii_alphabetic())
             && !["true", "false", "null", "yes", "no", "on", "off", "y", "n"]
@@ -964,4 +969,4 @@ fn names(nodes: &[&str]) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

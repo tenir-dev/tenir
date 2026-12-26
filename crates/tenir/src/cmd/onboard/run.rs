@@ -11,6 +11,7 @@ use super::plan::{Chosen, Plan, Step, StepId};
 use super::state::{State, Store};
 use tenir_record::charter::SnapshotStorage;
 
+use crate::cmd::for_models::{self, Purpose, Settled};
 use crate::cmd::snapshot_storage;
 
 /// How a step ended.
@@ -129,6 +130,10 @@ pub async fn run_until(
 /// for snapshots, the nodes' image credential provider and the volume of
 /// Agent Substrate's database.
 fn keep_given(state: &mut State, chosen: &Chosen, context: &str, registry: &str) {
+    state.chosen.gpus.clone_from(&chosen.given);
+    if chosen.purpose == Purpose::Models {
+        state.chosen.snapshot = None;
+    }
     state.chosen.context = Some(context.to_owned());
     state.chosen.kubeconfig.clone_from(&chosen.kubeconfig);
     state.chosen.registry = Some(registry.to_owned());
@@ -163,16 +168,24 @@ fn not_met(
     cluster: &str,
     context: &str,
     kubeconfig: Option<&std::path::Path>,
+    purpose: Purpose,
 ) -> String {
     let kubeconfig = kubeconfig
         .map(|path| format!(" --kubeconfig {}", path.display()))
         .unwrap_or_default();
+    // Without a charter, preflight judges a cluster for tasks.
+    let more = match purpose {
+        Purpose::Tasks => {
+            format!("; tenir preflight --context {context}{kubeconfig} says what each needs")
+        }
+        Purpose::Models => String::new(),
+    };
     let reasons: Vec<&str> = reasons
         .iter()
         .map(|reason| reason.trim_end_matches('.'))
         .collect();
     format!(
-        "tenir preflight finds {count} requirement(s) of the cluster {cluster} not met, through the context {context}: {}; tenir preflight --context {context}{kubeconfig} says what each needs",
+        "tenir preflight finds {count} requirement(s) of the cluster {cluster} not met, through the context {context}: {}{more}",
         reasons.join("; ")
     )
 }
@@ -317,6 +330,19 @@ pub fn ask(question: &str) -> anyhow::Result<bool> {
         answer.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
+}
+
+/// Asks at the prompt for a line, through the secret filter.
+pub fn ask_text(question: &str) -> anyhow::Result<String> {
+    use std::io::Write as _;
+    print!("{} ", super::shown::shown(question));
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let read = tokio::task::block_in_place(|| std::io::stdin().read_line(&mut answer))?;
+    if read == 0 {
+        anyhow::bail!("no answer was given");
+    }
+    Ok(answer.trim().to_owned())
 }
 
 /// The steps this release runs: the choices, preflight on the person's
@@ -579,6 +605,7 @@ impl<'a> Release<'a> {
             snapshot: snapshot.as_ref(),
             image_credential_provider: provider.as_ref(),
             database_volume: volume.as_ref(),
+            models: before.models(),
             keep: &keep,
             made: &made,
             say: self.env.say,
@@ -959,6 +986,11 @@ impl<'a> Release<'a> {
             "Reading the cluster {} through the context {context} with tenir preflight.",
             chosen.cluster
         ));
+        if chosen.purpose == Purpose::Models {
+            return self
+                .preflight_for_models(state, &context, &registry, &named)
+                .await;
+        }
         let judged = super::cluster::read_preflight(
             chosen.kubeconfig.as_deref(),
             &context,
@@ -967,8 +999,10 @@ impl<'a> Release<'a> {
             )),
             storage.as_ref(),
             chosen.database_volume.as_ref(),
+            false,
         )
         .await
+        .map(|(judged, _)| judged)
         .map_err(|why| anyhow::anyhow!("tenir preflight could not read {context}: {why}"))?;
         keep_given(state, chosen, &context, &registry);
         if judged.not_met > 0 {
@@ -982,6 +1016,7 @@ impl<'a> Release<'a> {
                 &chosen.cluster,
                 &context,
                 chosen.kubeconfig.as_deref(),
+                Purpose::Tasks,
             )));
         }
         // Before anything is made, and while the flag still chooses it: the
@@ -998,6 +1033,67 @@ impl<'a> Release<'a> {
                 }
             ));
         }
+        Ok(Outcome::Done(Some(format!(
+            "tenir preflight on {context}: {}",
+            judged.line()
+        ))))
+    }
+
+    /// The same for a cluster for models: its GPUs come from its nodes, and
+    /// only what they do not say is asked. The charter that the next step
+    /// writes is what the cluster is judged by.
+    async fn preflight_for_models(
+        &self,
+        state: &mut State,
+        context: &str,
+        registry: &str,
+        named: &tenir_record::charter::Registry,
+    ) -> anyhow::Result<Outcome> {
+        let chosen = &self.plan.chosen;
+        let unread =
+            |why: String| anyhow::anyhow!("tenir preflight could not read {context}: {why}");
+        let ask = crate::cmd::preflight::RegistryAsk::of(
+            tenir_record::charter::RegistryUse::Named(named),
+        );
+        let observed =
+            super::cluster::read_for_models(chosen.kubeconfig.as_deref(), context, Some(&ask))
+                .await
+                .map_err(unread)?;
+        let mut given = chosen.given.clone();
+        let mut settled = for_models::settle(&observed.collection, &given).map_err(unread)?;
+        if self.env.interactive {
+            for_models::ask(&settled, &mut given, context, &mut ask_text)?;
+            settled = for_models::settle(&observed.collection, &given).map_err(unread)?;
+        }
+        keep_given(state, chosen, context, registry);
+        state.chosen.gpus = given;
+        self.env.store.save(state)?;
+        let waits = settled.waits(&self.env.again, context);
+        let Settled::Ready(mut models) = settled else {
+            return Ok(Outcome::Waits(waits.unwrap_or_default()));
+        };
+        let judged =
+            super::cluster::judge_for_models(observed, &models, &chosen.cluster, &chosen.team)
+                .map_err(unread)?;
+        if judged.not_met > 0 {
+            return Ok(Outcome::Waits(not_met(
+                judged.not_met,
+                &judged.not_met_reasons,
+                &chosen.cluster,
+                context,
+                chosen.kubeconfig.as_deref(),
+                Purpose::Models,
+            )));
+        }
+        for line in models.told(&chosen.cluster, &chosen.team) {
+            (self.env.tell)(&line);
+        }
+        models.not_checked = judged
+            .not_checked_reasons
+            .iter()
+            .map(|why| super::shown::shown(why))
+            .collect();
+        state.chosen.models = Some(models);
         Ok(Outcome::Done(Some(format!(
             "tenir preflight on {context}: {}",
             judged.line()
@@ -1133,6 +1229,8 @@ mod tests {
             repository: plan::DEFAULT_REPOSITORY.into(),
             cluster: plan::DEFAULT_CLUSTER.into(),
             again: "tenir onboard".into(),
+            purpose: Purpose::Tasks,
+            given: Default::default(),
             team: plan::DEFAULT_TEAM.into(),
             context: None,
             kubeconfig: None,
@@ -1476,12 +1574,12 @@ mod tests {
             "worker-pool/memory: no node offers 8Gi.".to_owned(),
         ];
         assert_eq!(
-            not_met(2, &reasons, "lab", "gke-lab", None),
+            not_met(2, &reasons, "lab", "gke-lab", None, Purpose::Tasks),
             "tenir preflight finds 2 requirement(s) of the cluster lab not met, through the context gke-lab: agent-substrate/certificate-apis: certificates.k8s.io does not serve clustertrustbundles; worker-pool/memory: no node offers 8Gi; tenir preflight --context gke-lab says what each needs"
         );
         let kubeconfig = std::path::Path::new("/home/alice/.kube/lab");
         assert!(
-            not_met(2, &reasons, "lab", "gke-lab", Some(kubeconfig)).ends_with(
+            not_met(2, &reasons, "lab", "gke-lab", Some(kubeconfig), Purpose::Tasks).ends_with(
                 "tenir preflight --context gke-lab --kubeconfig /home/alice/.kube/lab says what each needs"
             )
         );

@@ -14,6 +14,7 @@ pub mod engine_job;
 pub mod ensure_secret;
 pub mod exit;
 pub mod follows;
+pub mod for_models;
 pub mod forward;
 pub mod held_images;
 pub mod init;

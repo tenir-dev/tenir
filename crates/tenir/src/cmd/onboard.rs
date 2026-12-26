@@ -37,6 +37,8 @@ mod registry;
 mod run;
 mod sample;
 
+#[cfg(test)]
+pub(crate) use cluster::gpus_finding;
 pub(crate) use sample::append_here as sample_here;
 mod shown;
 mod state;
@@ -47,6 +49,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use super::for_models::{self, Given, GpuArgs, Purpose};
 use super::preflight;
 use anyhow::{Context, bail};
 use serde::Serialize;
@@ -101,6 +104,12 @@ pub struct Options {
     /// before, or the kubeconfig's current context.
     #[arg(long, global = true)]
     pub context: Option<String>,
+    /// What the cluster is for: `tasks`, which end with a sample task that
+    /// Tenir keeps, or `models` on its GPUs, which end with the line that
+    /// declares a first one. Default: the one chosen before, or `tasks`; a
+    /// cluster with GPU nodes is asked about once, in a terminal alone.
+    #[arg(long = "for", global = true, value_enum, value_name = "WHAT")]
+    pub purpose: Option<Purpose>,
     /// The kubeconfig that holds the context. Default: $KUBECONFIG, or
     /// ~/.kube/config, as kubectl reads them.
     #[arg(long, global = true, value_name = "FILE")]
@@ -207,6 +216,8 @@ pub struct Options {
     /// cluster's default.
     #[arg(long, global = true, value_name = "CLASS")]
     pub database_storage_class: Option<String>,
+    #[command(flatten)]
+    pub gpu: GpuArgs,
     /// The repository Tenir's own image is pulled from, under this
     /// release's tag: the step `gate` names it to the gate's workflow, and
     /// the step `images` pins Tenir's image from it, by its digest. Another
@@ -313,6 +324,10 @@ pub fn run(args: &Onboard) -> anyhow::Result<ExitCode> {
             return Ok(failed());
         }
     };
+    if let Err(e) = for_models::open(options.purpose.unwrap_or_default()) {
+        tell_error(&format!("{e:#}"));
+        return Ok(failed());
+    }
     let ran = match args.command {
         Some(Command::Discover) => runtime.block_on(discover(&options)),
         Some(Command::Down) => runtime.block_on(down::down(&options)),
@@ -367,6 +382,10 @@ struct Resolved {
     others: Vec<String>,
     /// The state, with the choices that the flags change undone.
     state: Option<State>,
+    /// What the cluster is for: given, or kept; `None` until one is.
+    purpose: Option<Purpose>,
+    /// What the person said of its GPUs: given, or kept.
+    given: Given,
     owner: Option<String>,
     repository: String,
     team: String,
@@ -561,6 +580,29 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
     {
         bail!("{flag} goes with --registry, the registry Tenir pushes wrapped images to");
     }
+    // A record written without a word of what it is for is for tasks.
+    let written = state.as_ref().is_some_and(|s| s.is_done(StepId::Record));
+    let purpose = options
+        .purpose
+        .or(kept.purpose)
+        .or(written.then_some(Purpose::Tasks));
+    let given = Given::of(&options.gpu)?;
+    let mut kept = kept;
+    if purpose == Some(Purpose::Models) {
+        if given_storage(options)?.is_some()
+            || given_provider(options)?.is_some()
+            || given_volume(options, None)?.is_some()
+        {
+            bail!("{}", for_models::OF_TASKS);
+        }
+        // What was chosen for tasks before.
+        kept.snapshot_storage = None;
+        kept.snapshot = None;
+        kept.image_credential_provider = None;
+        kept.database_volume = None;
+    } else if !given.is_empty() {
+        bail!("{}", for_models::OF_MODELS);
+    }
     let snapshot = given_storage(options)?.or(kept.snapshot_storage.clone());
     // A state of 0.8.0 or 0.8.1 kept a bucket and its keys' file, which this release
     // no longer reads. Before the record, the settings replace it; after,
@@ -596,6 +638,8 @@ fn resolve(options: &Options) -> anyhow::Result<Resolved> {
         store,
         cluster,
         others,
+        purpose,
+        given: given.or(&kept.gpus),
         owner: options.owner.clone().or(kept.owner),
         repository: options
             .record
@@ -643,7 +687,7 @@ fn goes_on(store: &Store, many: &[String]) -> anyhow::Result<String> {
     };
     let mut left = many
         .iter()
-        .filter(|cluster| is(cluster, |s| !s.is_taken_off() && !s.is_done(StepId::Kept)));
+        .filter(|cluster| is(cluster, |s| !s.is_taken_off() && !s.is_finished()));
     if let (Some(one), None) = (left.next(), left.next()) {
         return Ok(one.clone());
     }
@@ -724,6 +768,29 @@ fn revise(state: &mut State, options: &Options) -> anyhow::Result<()> {
             );
         }
         state.undo(step);
+    }
+    // What the cluster is for, and its GPUs, are in the record's charter from
+    // the step record on. Until then preflight reads the cluster for them.
+    if let Some(given) = options.purpose
+        && given != state.chosen.purpose.unwrap_or_default()
+    {
+        if state.is_done(StepId::Record) {
+            bail!(
+                "--for: the record's charter of {} says what the cluster is for already, in mayRun, which changes in a pull request to the charter",
+                state.cluster
+            );
+        }
+        state.undo(StepId::Preflight);
+    }
+    let given = Given::of(&options.gpu)?;
+    if !given.is_empty() && given != state.chosen.gpus {
+        if state.is_done(StepId::Record) {
+            bail!(
+                "--gpu-nodes, --gpu-memory: the record's charter of {} describes its GPUs already, under gpus, which changes in a pull request to the charter",
+                state.cluster
+            );
+        }
+        state.undo(StepId::Preflight);
     }
     // The cluster Tenir is installed on, and the registry the charter names,
     // change only before they are used; then down, or a new record.
@@ -897,6 +964,11 @@ async fn probe(resolved: &Resolved, api: &str) -> (Vec<Finding>, Observed) {
         registry: ask.as_ref(),
         storage: storage.as_ref(),
         database_volume: resolved.database_volume.as_ref(),
+        purpose: resolved.purpose,
+        given: &resolved.given,
+        name: &resolved.cluster,
+        team: &resolved.team,
+        again: &again(resolved),
     };
     let registry = registry::Inputs {
         named: resolved.registry.as_deref(),
@@ -945,6 +1017,8 @@ fn chosen(resolved: &Resolved, observed: &Observed) -> Chosen {
         repository: resolved.repository.clone(),
         cluster: resolved.cluster.clone(),
         again: again(resolved),
+        purpose: resolved.purpose.unwrap_or_default(),
+        given: resolved.given.clone(),
         team: resolved.team.clone(),
         context: resolved
             .context
@@ -1087,7 +1161,8 @@ fn text(report: &Report<'_>) -> String {
     let plan = report.plan;
     let _ = writeln!(
         out,
-        "\nThe plan to \"kept\" on {}: {} steps, {} done, {} of those left are clicks on GitHub.",
+        "\nThe plan to {} on {}: {} steps, {} done, {} of those left are clicks on GitHub.",
+        plan.chosen.goal(),
         report.cluster,
         plan.total,
         plan.done.len(),
@@ -1166,13 +1241,30 @@ struct Ran {
     #[serde(skip_serializing_if = "Option::is_none")]
     stopped: Option<Stopped>,
     total: usize,
+    /// The command that comes next, once every step is done on a cluster for
+    /// models: it declares a first one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<String>,
+}
+
+/// Asks what a cluster with GPU nodes is for, once: a script is never asked,
+/// and gets what it had before, tasks. An empty answer is tasks too.
+fn ask_purpose(ask: &mut dyn FnMut(&str) -> anyhow::Result<String>) -> anyhow::Result<Purpose> {
+    loop {
+        match ask("This cluster has GPU nodes. What is it for, tasks or models? [tasks]")?.trim() {
+            "" | "tasks" => return Ok(Purpose::Tasks),
+            "models" => return Ok(Purpose::Models),
+            _ => {}
+        }
+    }
 }
 
 /// Runs the plan from where the state stopped. Exits with 0 once every
 /// step is done, 2 when a step waits on the person, and 1 when one cannot
 /// run in this release or fails.
 async fn go(options: &Options) -> anyhow::Result<ExitCode> {
-    let resolved = resolve(options)?;
+    let mut resolved = resolve(options)?;
+    for_models::open(resolved.purpose.unwrap_or_default())?;
     if !resolved.others.is_empty() && resolved.state.as_ref().is_some_and(State::is_taken_off) {
         // Where Tenir goes back is named, never picked.
         bail!(
@@ -1180,13 +1272,26 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
             resolved.cluster
         );
     }
-    let (findings, observed) = probe(&resolved, &options.api).await;
+    let (mut findings, mut observed) = probe(&resolved, &options.api).await;
+    let interactive = !options.json && std::io::IsTerminal::is_terminal(&std::io::stdin());
+    if interactive && resolved.purpose.is_none() && observed.cluster.gpu_nodes > 0 {
+        let purpose = ask_purpose(&mut run::ask_text)?;
+        resolved.purpose = Some(purpose);
+        if purpose == Purpose::Models {
+            (findings, observed) = probe(&resolved, &options.api).await;
+        }
+    }
     let chosen = chosen(&resolved, &observed);
     let plan = plan::build(&findings, &chosen, resolved.state.as_ref());
     let mut state = resolved
         .state
         .clone()
         .unwrap_or_else(|| State::new(&resolved.cluster));
+    state.chosen.purpose = options
+        .purpose
+        .or(resolved.purpose)
+        .filter(|_| !state.is_done(StepId::Record))
+        .or(state.chosen.purpose);
     let mut out = String::new();
     if !options.json {
         let _ = writeln!(
@@ -1220,7 +1325,7 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
         yes: options.yes,
         approve: options.approve.clone(),
         again: plan.chosen.again.clone(),
-        interactive: !json && std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        interactive,
         store: &resolved.store,
         api: options.api.clone(),
         web: options.github.clone(),
@@ -1304,6 +1409,9 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
             exists: path.is_file(),
         },
         done,
+        next: (stopped.is_none() && until.is_none())
+            .then(|| state.declare_a_model())
+            .flatten(),
         stopped,
         total: plan.total,
     };
@@ -1321,6 +1429,10 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
             }
             None => {
                 let _ = writeln!(out, "Every step is done.");
+                if let Some(models) = state.models() {
+                    let flag = super::known::flag_for(Some(&resolved.cluster));
+                    out.push_str(&models.end(&resolved.cluster, &resolved.team, &flag));
+                }
                 if let Some(beside) = super::known::beside(&resolved.cluster)? {
                     for line in beside.lines() {
                         let _ = writeln!(out, "{line}");

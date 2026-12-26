@@ -1,0 +1,9 @@
+---
+source: crates/tenir/src/cmd/for_models/tests.rs
+expression: "screens(&on(nodes), &Given::default())"
+---
+== discover
+missing Gpu-1 does not say how much memory a GPU of type nvidia-l4 has.
+next or fix: nvidia-smi shows it on the node, or in a pod there that has a GPU: kubectl --context lab -n <namespace> exec <pod> -- nvidia-smi --query-gpu=memory.total --format=csv. Then run tenir onboard --for models --gpu-memory <size>
+== the run waits
+gpu-1 does not say how much memory a GPU of type nvidia-l4 has. nvidia-smi shows it on the node, or in a pod there that has a GPU: kubectl --context lab -n <namespace> exec <pod> -- nvidia-smi --query-gpu=memory.total --format=csv. Then run tenir onboard --for models --gpu-memory <size>

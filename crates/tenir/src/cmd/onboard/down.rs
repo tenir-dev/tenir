@@ -440,6 +440,7 @@ async fn standing(reader: &Reader, namespace: &str) -> Result<Standing, tenir_cl
     };
     let mut there = BTreeSet::new();
     for (kind, metadata, wanted, ready) in workloads {
+        let tenirs = tenir_cluster::for_models::tenirs(&metadata);
         let (Some(within), Some(name)) = (metadata.namespace, metadata.name) else {
             continue;
         };
@@ -449,6 +450,10 @@ async fn standing(reader: &Reader, namespace: &str) -> Result<Standing, tenir_cl
         let Some(part) = part(&within) else {
             continue;
         };
+        // A KEDA is often the cluster's own, in the same namespace.
+        if part == KEDA && !tenirs {
+            continue;
+        }
         there.insert(part);
         if ready < wanted {
             standing.not_ready.push(NotReady {
@@ -478,8 +483,9 @@ async fn standing(reader: &Reader, namespace: &str) -> Result<Standing, tenir_cl
 const ARGO_CD: &str = "Argo CD";
 const KSERVE: &str = "KServe";
 const CERT_MANAGER: &str = "cert-manager";
+const KEDA: &str = "KEDA";
 /// The parts of the platform, in the order they are named.
-const PARTS: [&str; 11] = [
+const PARTS: [&str; 12] = [
     "Agent Substrate",
     "AX",
     "the workers",
@@ -489,6 +495,7 @@ const PARTS: [&str; 11] = [
     "the models",
     "the models' door",
     "Prometheus",
+    KEDA,
     CERT_MANAGER,
     ARGO_CD,
 ];
@@ -504,6 +511,7 @@ fn part(namespace: &str) -> Option<&'static str> {
         "kserve" => KSERVE,
         "tenir-models" => PARTS[7],
         "tenir-prometheus" => PARTS[8],
+        "keda" => KEDA,
         "cert-manager" => CERT_MANAGER,
         "argocd" => ARGO_CD,
         _ if namespace.starts_with(RUNS) => PARTS[4],

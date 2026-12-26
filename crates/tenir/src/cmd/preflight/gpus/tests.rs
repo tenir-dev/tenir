@@ -47,7 +47,7 @@ fn l4(change: &[(&str, Value)]) -> Value {
     json!({ "nvidia-l4": l4 })
 }
 
-fn node(name: &str, labels: Value, gpus: u64) -> Value {
+pub(crate) fn node(name: &str, labels: Value, gpus: u64) -> Value {
     json!({
         "name": name,
         "architecture": "amd64",
@@ -69,7 +69,7 @@ fn node(name: &str, labels: Value, gpus: u64) -> Value {
 }
 
 /// A node with one L4, as GPU feature discovery labels it.
-fn l4_node(name: &str) -> Value {
+pub(crate) fn l4_node(name: &str) -> Value {
     node(
         name,
         json!({
@@ -82,17 +82,17 @@ fn l4_node(name: &str) -> Value {
     )
 }
 
-fn cpu_node(name: &str) -> Value {
+pub(crate) fn cpu_node(name: &str) -> Value {
     node(name, json!({ "kubernetes.io/hostname": name }), 0)
 }
 
 /// The same, with one label more or another value of it.
-fn with_label(mut node: Value, key: &str, value: &str) -> Value {
+pub(crate) fn with_label(mut node: Value, key: &str, value: &str) -> Value {
     node["forModels"]["labels"][key] = json!(value);
     node
 }
 
-fn with_taint(mut node: Value, taint: &str) -> Value {
+pub(crate) fn with_taint(mut node: Value, taint: &str) -> Value {
     let taints = node["taints"].as_array_mut().expect("taints");
     taints.push(json!(taint));
     node["schedulable"] = json!(false);
@@ -101,7 +101,7 @@ fn with_taint(mut node: Value, taint: &str) -> Value {
 
 /// What was observed of a cluster with these nodes and DaemonSets, and
 /// nothing on it of what models run on.
-fn cluster(nodes: Vec<Value>, sets: Value) -> Observed {
+pub(crate) fn cluster(nodes: Vec<Value>, sets: Value) -> Observed {
     let recorded = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/preflight/ax-e2e.json");
     let recorded = std::fs::read_to_string(recorded).expect("the observations");
@@ -124,7 +124,7 @@ fn cluster(nodes: Vec<Value>, sets: Value) -> Observed {
     serde_json::from_value(observed).expect("observed")
 }
 
-fn set(name: &str, image: &str) -> Value {
+pub(crate) fn set(name: &str, image: &str) -> Value {
     json!([{ "namespace": "kube-system", "name": name, "images": [image] }])
 }
 
@@ -165,12 +165,12 @@ fn plain(gpus: Value) -> Charter {
     charter(gpus, json!({}), json!({}))
 }
 
-fn class(name: &str, provisioner: &str) -> Value {
+pub(crate) fn class(name: &str, provisioner: &str) -> Value {
     json!({ "name": name, "provisioner": provisioner, "default": false })
 }
 
 /// `observed` with these StorageClasses beside its default one.
-fn with_classes(mut observed: Observed, classes: Value) -> Observed {
+pub(crate) fn with_classes(mut observed: Observed, classes: Value) -> Observed {
     let more: Vec<StorageClassInfo> = serde_json::from_value(classes).expect("classes");
     if let Reading::Value(all) = &mut observed.collection.storage_classes.reading {
         all.extend(more);

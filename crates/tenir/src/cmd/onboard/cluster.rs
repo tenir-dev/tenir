@@ -21,6 +21,7 @@ use tenir_record::charter::DatabaseVolume;
 use tenir_record::charter::SnapshotStorage;
 
 use super::finding::{Choice, Finding, Probe};
+use crate::cmd::for_models::{self, Given, Models, Purpose, Settled};
 use crate::cmd::preflight::{self, Judged};
 use crate::cmd::snapshot_storage::shell_word;
 
@@ -39,6 +40,14 @@ pub struct Inputs<'a> {
     pub storage: Option<&'a SnapshotStorage>,
     /// The volume of Agent Substrate's database, which preflight judges.
     pub database_volume: Option<&'a DatabaseVolume>,
+    /// What the cluster is for; `None` while nobody said it.
+    pub purpose: Option<Purpose>,
+    /// What the person said of its GPUs, its name in the record, its first
+    /// team, and the command that goes on with it.
+    pub given: &'a Given,
+    pub name: &'a str,
+    pub team: &'a str,
+    pub again: &'a str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -57,11 +66,23 @@ pub struct Observed {
     pub context: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preflight: Option<Judged>,
+    /// How many of its nodes have a GPU, where that is asked: while nobody
+    /// said what the cluster is for, in a build that serves models.
+    #[serde(skip)]
+    pub gpu_nodes: usize,
 }
 
 pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
     let contexts = kube_contexts(inputs.kubeconfig);
     let (mut findings, mut observed) = judge(inputs, contexts);
+    if inputs.purpose == Some(Purpose::Models) {
+        if let Some(context) = observed.context.clone() {
+            let (more, judged) = for_models(inputs, &context).await;
+            findings.extend(more);
+            observed.preflight = judged;
+        }
+        return (findings, observed);
+    }
     if let Some(context) = observed.context.clone() {
         let judged = read_preflight(
             inputs.kubeconfig,
@@ -69,8 +90,16 @@ pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
             inputs.registry,
             inputs.storage,
             inputs.database_volume,
+            inputs.purpose.is_none() && tenir_charter::models::SERVED,
         )
         .await;
+        let judged = judged.map(|(judged, gpu_nodes)| {
+            observed.gpu_nodes = gpu_nodes;
+            judged
+        });
+        if observed.gpu_nodes > 0 {
+            findings.push(purpose_finding());
+        }
         findings.push(preflight_finding(&context, inputs.kubeconfig, &judged));
         observed.preflight = judged.ok();
     }
@@ -78,6 +107,68 @@ pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
         findings.extend(volume_finding(inputs.database_volume));
     }
     (findings, observed)
+}
+
+/// The choice of what a cluster with GPU nodes is for.
+fn purpose_finding() -> Finding {
+    Finding::choose(
+        "cluster.for",
+        Probe::Cluster,
+        "The cluster has GPU nodes, so it can serve models.",
+        Choice {
+            flag: "--for",
+            default: "tasks".to_owned(),
+            options: vec!["tasks".to_owned(), "models".to_owned()],
+        },
+    )
+}
+
+/// What a cluster for models has: its GPUs, and what preflight judges.
+async fn for_models(inputs: &Inputs<'_>, context: &str) -> (Vec<Finding>, Option<Judged>) {
+    let read = async {
+        let observed = read_for_models(inputs.kubeconfig, context, inputs.registry).await?;
+        let settled = for_models::settle(&observed.collection, inputs.given)?;
+        let models = match &settled {
+            Settled::Ready(models) => models.clone(),
+            _ => Models::default(),
+        };
+        let judged = judge_for_models(observed, &models, inputs.name, inputs.team)?;
+        Ok((settled, judged))
+    };
+    match read.await {
+        Ok((settled, judged)) => {
+            let gpus = gpus_finding(&settled, inputs.again, context);
+            let judged = Ok(judged);
+            let preflight = preflight_finding_for_models(context, inputs.kubeconfig, &judged);
+            (vec![gpus, preflight], judged.ok())
+        }
+        Err(why) => {
+            let unread = Err(why);
+            (
+                vec![preflight_finding(context, inputs.kubeconfig, &unread)],
+                None,
+            )
+        }
+    }
+}
+
+/// The finding on the GPUs of a cluster for models.
+pub fn gpus_finding(settled: &Settled, again: &str, context: &str) -> Finding {
+    let id = "cluster.gpus";
+    let waits = settled.waits(again, context).unwrap_or_default();
+    match settled {
+        Settled::Ready(models) => Finding::found(id, Probe::Cluster, models.types().join(" ")),
+        // The step preflight asks for these in a terminal, and waits else.
+        Settled::NoNode | Settled::Silent(_) => {
+            let (what, fix) = waits.split_once(". ").unwrap_or((&waits, ""));
+            let mut what = format!("{what}.");
+            what[..1].make_ascii_uppercase();
+            Finding::made_by_a_step(id, Probe::Cluster, what, fix)
+        }
+        Settled::Held(_) => {
+            Finding::missing(id, Probe::Cluster, "No GPU node takes a model now.", waits)
+        }
+    }
 }
 
 /// The kubeconfig files read: the one named, or the ones `kubectl` reads.
@@ -236,22 +327,17 @@ pub async fn read_preflight(
     registry: Option<&preflight::RegistryAsk>,
     storage: Option<&SnapshotStorage>,
     volume: Option<&DatabaseVolume>,
-) -> Result<Judged, String> {
-    let limit = PREFLIGHT_LIMIT;
-    let read = async {
-        let reader = reader(kubeconfig, context)
-            .await
-            .map_err(|e| e.to_string())?;
-        // A cluster that does not answer is not judged: each requirement
-        // would be unknown, and none would be not met.
-        reader
-            .read_only_client()
-            .apiserver_version()
-            .await
-            .map_err(|e| format!("it does not answer: {e}"))?;
-        let observed = preflight::collect(&reader, registry, storage)
-            .await
-            .map_err(|e| format!("{e:#}"))?;
+    gpus: bool,
+) -> Result<(Judged, usize), String> {
+    in_time(context, async {
+        let reader = answering(kubeconfig, context).await?;
+        let observed = if gpus {
+            preflight::collect_with_gpus(&reader, registry, storage).await
+        } else {
+            preflight::collect(&reader, registry, storage).await
+        }
+        .map_err(|e| format!("{e:#}"))?;
+        let gpu_nodes = preflight::gpus::found::gpu_nodes(&observed.collection);
         let pool = super::record::worker_pool();
         let judging = preflight::Judging {
             volume,
@@ -259,15 +345,70 @@ pub async fn read_preflight(
             needs: Some(&super::record::needs()),
             charter: None,
         };
-        preflight::judge(observed, judging).map_err(|e| format!("{e:#}"))
-    };
-    match tokio::time::timeout(limit, read).await {
-        Ok(judged) => judged,
+        let judged = preflight::judge(observed, judging).map_err(|e| format!("{e:#}"))?;
+        Ok((judged, gpu_nodes))
+    })
+    .await
+}
+
+/// The client of a cluster that answers: one that does not is not judged,
+/// since each requirement would be unknown, and none would be not met.
+async fn answering(kubeconfig: Option<&Path>, context: &str) -> Result<Reader, String> {
+    let reader = reader(kubeconfig, context)
+        .await
+        .map_err(|e| e.to_string())?;
+    reader
+        .read_only_client()
+        .apiserver_version()
+        .await
+        .map_err(|e| format!("it does not answer: {e}"))?;
+    Ok(reader)
+}
+
+async fn in_time<T>(
+    context: &str,
+    read: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(PREFLIGHT_LIMIT, read).await {
+        Ok(read) => read,
         Err(_) => Err(format!(
             "{context} did not answer within {} s",
-            limit.as_secs()
+            PREFLIGHT_LIMIT.as_secs()
         )),
     }
+}
+
+/// What preflight reads of a cluster for models, through a client that can
+/// only read.
+pub async fn read_for_models(
+    kubeconfig: Option<&Path>,
+    context: &str,
+    registry: Option<&preflight::RegistryAsk>,
+) -> Result<preflight::Observed, String> {
+    in_time(context, async {
+        let reader = answering(kubeconfig, context).await?;
+        preflight::collect_for_models(&reader, registry)
+            .await
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+}
+
+/// What preflight says of it, by the charter that onboarding writes from
+/// `models` for `team`.
+pub fn judge_for_models(
+    observed: preflight::Observed,
+    models: &Models,
+    cluster: &str,
+    team: &str,
+) -> Result<Judged, String> {
+    let judged = || {
+        let charter = models.judged_by(cluster, team)?;
+        let needs = preflight::needs_of_models(&charter);
+        let pool = preflight::pool_of(&charter, &needs);
+        preflight::judge(observed, preflight::judging_models(&charter, &needs, &pool))
+    };
+    judged().map_err(|e: anyhow::Error| format!("{e:#}"))
 }
 
 /// The choice of the volume of Agent Substrate's database: its size, which
@@ -342,6 +483,33 @@ pub fn preflight_finding(
     }
 }
 
+/// The same for a cluster for models. `tenir preflight` judges one by a
+/// charter, which there is none of yet, so each reason is said here.
+pub fn preflight_finding_for_models(
+    context: &str,
+    kubeconfig: Option<&Path>,
+    judged: &Result<Judged, String>,
+) -> Finding {
+    let mut finding = preflight_finding(context, kubeconfig, judged);
+    if let Ok(judged) = judged {
+        let mut reasons = Vec::new();
+        if judged.not_met > 0 {
+            finding.what = format!("tenir preflight on {context}: {}.", judged.line());
+            let secrets = Judged {
+                not_met: judged.missing_secrets.not_met,
+                ..judged.clone()
+            };
+            let secrets = preflight_fix(context, kubeconfig, &secrets);
+            reasons.extend((!secrets.is_empty()).then_some(secrets));
+            reasons.extend(judged.not_met_reasons.iter().cloned());
+        } else {
+            reasons.extend(judged.not_checked_reasons.iter().cloned());
+        }
+        finding.fix = (!reasons.is_empty()).then(|| reasons.join("\n"));
+    }
+    finding
+}
+
 /// `tenir preflight` on the same cluster, as the person runs it.
 fn preflight_command(context: &str, kubeconfig: Option<&str>) -> String {
     let kubeconfig = kubeconfig
@@ -403,6 +571,12 @@ mod tests {
         }
     }
 
+    static NOTHING: Given = Given {
+        described: None,
+        memory: None,
+        memory_of: std::collections::BTreeMap::new(),
+    };
+
     fn inputs(context: Option<&str>) -> Inputs<'_> {
         Inputs {
             context,
@@ -410,6 +584,11 @@ mod tests {
             registry: None,
             storage: None,
             database_volume: None,
+            purpose: None,
+            given: &NOTHING,
+            name: "tenir",
+            team: "growth",
+            again: "tenir onboard",
         }
     }
 
@@ -485,6 +664,7 @@ mod tests {
                 "ax/registry: the Secrets acme-registry-push, acme-registry-read are not in tenir-system".into(),
             ],
             not_checked: Vec::new(),
+            not_checked_reasons: Vec::new(),
             database_runs: false,
             missing_secrets: preflight::MissingSecrets {
                 registry: vec!["acme-registry-push".into(), "acme-registry-read".into()],

@@ -1,0 +1,9 @@
+---
+source: crates/tenir/src/cmd/for_models/tests.rs
+expression: "screens(&on(vec![cpu_node(\"cpu-1\")]), &Given::default())"
+---
+== discover
+missing No node has a GPU now.
+next or fix: Where they come on demand, describe them, as here nodes with one L4 each on GKE: tenir onboard --for models --gpu-nodes cloud.google.com/gke-accelerator=nvidia-l4 --gpu-memory 23034Mi --gpus-per-node 1 --cpu-per-gpu 6 --memory-per-gpu 19Gi
+== the run waits
+no node has a GPU now. Where they come on demand, describe them, as here nodes with one L4 each on GKE: tenir onboard --for models --gpu-nodes cloud.google.com/gke-accelerator=nvidia-l4 --gpu-memory 23034Mi --gpus-per-node 1 --cpu-per-gpu 6 --memory-per-gpu 19Gi

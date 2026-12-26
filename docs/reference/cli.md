@@ -410,6 +410,9 @@ It writes four files: `charter/<cluster>.yaml`, the gate's workflow `.github/wor
 | Flag | Meaning |
 | --- | --- |
 | `--cluster <CLUSTER>` | The cluster the charter is for. |
+| `--for <WHAT>` | What the cluster is for: `tasks`, the default, or `models`, as [`tenir onboard`](#a-cluster-for-models) says. For models, with `--from-preflight`, the charter's `gpus` and `checkpoints` come from the nodes in the report; without it, they are examples to fill in. While this release serves no model, `models` writes nothing and says so. |
+| `--gpu-nodes <KEY=VALUE>` | The label of the nodes with GPUs, such as `cloud.google.com/gke-accelerator=nvidia-l4`, where none is there yet. It goes with `--gpu-memory`, `--gpus-per-node`, `--cpu-per-gpu` and `--memory-per-gpu`, such as `23034Mi`, `1`, `6` and `19Gi` for one L4, and the five stand for what the nodes say. |
+| `--gpu-memory <[TYPE=]SIZE>` | The memory of one GPU as `nvidia-smi --query-gpu=memory.total --format=csv` shows it on the node, not as the GPU is sold. Needed too where a node does not report it. Name each type where there are several, such as `nvidia-l4=23034Mi`. |
 | `--ops <LOGIN>` | The login of someone in the ops crew. Repeat it for each. A bot cannot be ops. |
 | `--bot <BOT>` | The login that Tenir's pull requests come from: the `tenir` GitHub App's bot. Default: `tenir[bot]`. |
 | `--from-preflight <FILE>` | A report of `tenir preflight --json`, to fill in what the charter must reuse. |
@@ -638,6 +641,9 @@ Its exit status says to an agent what comes next: 0 when done, 1 when something 
 | Flag | Meaning |
 | --- | --- |
 | `--cluster <CLUSTER>` | The cluster's name in the record. Default: the one onboarding that has steps left on this machine, else the current cluster, else `tenir`. A cluster that Tenir was taken off is not picked on a machine that has onboarded another: name it to put Tenir back. `tenir onboard down` needs it on a machine that has onboarded several. |
+| `--for <WHAT>` | What the cluster is for: `tasks` or [`models`](#a-cluster-for-models). Default: the one chosen before, or `tasks`. At a prompt, `tenir onboard` asks once where the cluster has nodes with GPUs. |
+| `--gpu-nodes <KEY=VALUE>` | The label of the nodes with GPUs, such as `cloud.google.com/gke-accelerator=nvidia-l4`, where none is there yet. It goes with `--gpu-memory`, `--gpus-per-node`, `--cpu-per-gpu` and `--memory-per-gpu`, such as `23034Mi`, `1`, `6` and `19Gi` for one L4, and the five stand for what the nodes say. |
+| `--gpu-memory <[TYPE=]SIZE>` | The memory of one GPU as `nvidia-smi --query-gpu=memory.total --format=csv` shows it on the node, not as the GPU is sold. Needed too where a node does not report it. Name each type where there are several, such as `nvidia-l4=23034Mi`. |
 | `--context <CONTEXT>` | The context of your kubeconfig that Tenir is installed through: any cluster you may install on, such as a GKE cluster, k3s, or kind on your laptop. Tenir creates no cluster. Default: the one chosen before, or the kubeconfig's current context. |
 | `--kubeconfig <FILE>` | The kubeconfig that holds the context. Default: `$KUBECONFIG`, or `~/.kube/config`, as kubectl reads them. |
 | `--owner <OWNER>` | The record's owner: your GitHub account or an organisation you own. Default: the first of them whose plan has rulesets on private repositories, your account first. |
@@ -672,6 +678,24 @@ tenir onboard --yes --approve build,placement
 tenir onboard down
 tenir onboard guide
 ```
+
+### A cluster for models
+
+This release serves no model yet, so `--for models` says so and changes nothing. Once models are ready, it goes like this:
+
+```bash
+tenir onboard --for models --context <context> --registry <registry>
+```
+
+It takes the same steps up to `context`, with nothing of tasks: no snapshot store, no node credentials for sandbox images, no volume for Agent Substrate's database and no sample. Tenir builds what models run on when the first model is accepted.
+
+- **The GPUs come from the nodes.** The charter's `gpus` gets each type by its label, the memory that the node reports, how many a node has, and the CPU and memory that go with each one, after what the system's pods hold there. The same checks as [`tenir preflight`](#tenir-preflight) judge it before anything is written.
+- **You are asked only for what no node says:** the memory of a GPU, where a node does not report it, or the nodes themselves, where there are none yet. Without a prompt, the run waits and names the flags.
+- **The first team gets the GPUs that are there now.** Change `allocations.<team>.gpus` in the charter to give it fewer.
+- **Models' files are kept on the cluster** where a StorageClass has volumes that many nodes can mount: the charter names it in `checkpoints.storageClass`. Without one, each server downloads its model itself, while it holds its GPUs.
+- **It ends with the line that declares a first model,** an open one that fits the GPUs found.
+
+To run tasks on the cluster later, open a pull request that adds `{ type: task, sandbox: gvisor }` to the charter's `mayRun`, a `draft` to its `allocations`, and its `snapshotStorage`.
 
 ## `tenir pin`
 

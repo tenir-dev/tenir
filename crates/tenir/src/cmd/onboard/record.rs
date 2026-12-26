@@ -23,6 +23,7 @@ use tenir_record::charter::{Allocation, DatabaseVolume, ImageCredentialProvider,
 
 use super::gh::GitHub;
 use super::plan;
+use crate::cmd::for_models::{self, Models};
 use crate::cmd::init::{self, Init};
 use crate::cmd::preflight;
 use tenir_record::charter::SnapshotSettings;
@@ -81,6 +82,8 @@ pub struct Inputs<'a> {
     /// The volume of Agent Substrate's database, which preflight judges
     /// and the charter names.
     pub database_volume: Option<&'a DatabaseVolume>,
+    /// What the charter says of a cluster for models; `None` for tasks.
+    pub models: Option<&'a Models>,
     /// The folder beside the state where the step keeps preflight's report.
     pub keep: &'a Path,
     /// Keeps in the state, at once, the repository the step just made, so
@@ -130,6 +133,8 @@ pub struct Named<'a> {
     pub snapshot: Option<&'a SnapshotSettings>,
     pub provider: Option<&'a ImageCredentialProvider>,
     pub volume: Option<&'a DatabaseVolume>,
+    /// The cluster's GPUs and the models' files, on a cluster for models.
+    pub models: Option<&'a Models>,
 }
 
 /// The record's files: `tenir init`'s from preflight's report, with the
@@ -149,6 +154,7 @@ pub fn files(
         snapshot,
         provider,
         volume,
+        models,
     } = named;
     let args = Init {
         dir: ".".into(),
@@ -162,6 +168,10 @@ pub fn files(
     for (path, content) in &mut files {
         if path.starts_with("charter/") {
             let charter = charter_for(content, login, team)?;
+            if let Some(models) = models {
+                *content = for_models::charter(&charter, Some(models), Some(team))?;
+                continue;
+            }
             let charter = init::charter_with_storage(&charter, snapshot)?;
             let charter = init::charter_with_provider(&charter, provider)?;
             *content = init::charter_with_database_volume(&charter, volume)?;
@@ -346,16 +356,28 @@ pub async fn make(
         .snapshot
         .cloned()
         .map(tenir_record::charter::SnapshotStorage::Settings);
-    let observed = preflight::collect(&reader, Some(inputs.registry), storage.as_ref()).await?;
-    let report = preflight::report_json(
-        observed,
-        preflight::Judging {
-            volume: inputs.database_volume,
-            pool: Some(&worker_pool()),
-            needs: Some(&needs()),
-            charter: None,
-        },
-    )?;
+    let report = match inputs.models {
+        Some(models) => {
+            let observed = preflight::collect_for_models(&reader, Some(inputs.registry)).await?;
+            let charter = models.judged_by(inputs.cluster, inputs.team)?;
+            let needs = preflight::needs_of_models(&charter);
+            let pool = preflight::pool_of(&charter, &needs);
+            preflight::report_json(observed, preflight::judging_models(&charter, &needs, &pool))?
+        }
+        None => {
+            let observed =
+                preflight::collect(&reader, Some(inputs.registry), storage.as_ref()).await?;
+            preflight::report_json(
+                observed,
+                preflight::Judging {
+                    volume: inputs.database_volume,
+                    pool: Some(&worker_pool()),
+                    needs: Some(&needs()),
+                    charter: None,
+                },
+            )?
+        }
+    };
     // The keys' folder: the apps' keys go there next.
     super::state::private_dir(inputs.keep)?;
     std::fs::write(inputs.keep.join("preflight.json"), &report)?;
@@ -370,6 +392,7 @@ pub async fn make(
             snapshot: inputs.snapshot,
             provider: inputs.image_credential_provider,
             volume: inputs.database_volume,
+            models: inputs.models,
         },
     )?;
     // Where the owner's plan has no environments, the gate's workflow

@@ -1,0 +1,21 @@
+---
+source: crates/tenir/src/cmd/for_models/tests.rs
+expression: "asked.join(\"\\n\")"
+---
+No node has a GPU now, so describe the nodes that will.
+Their label, such as cloud.google.com/gke-accelerator=nvidia-l4:
+> cloud.google.com/gke-accelerator=nvidia-l4
+The memory of one GPU as nvidia-smi shows it, such as 23034Mi for an L4:
+> 24
+24 is less than 1Gi: write the unit too, such as 23034Mi.
+The memory of one GPU as nvidia-smi shows it, such as 23034Mi for an L4:
+> 23034Mi
+How many GPUs a node has, such as 1:
+> 1
+The CPUs that go with each GPU, such as 6:
+> 6
+The node's memory that goes with each GPU, such as 19Gi:
+> 19Gi
+gpu-1 does not say how much memory a GPU of type nvidia-l4 has. nvidia-smi shows it on the node, or in a pod there that has a GPU: kubectl --context lab -n <namespace> exec <pod> -- nvidia-smi --query-gpu=memory.total --format=csv
+The memory of one GPU of type nvidia-l4, such as 23034Mi:
+> 23034Mi

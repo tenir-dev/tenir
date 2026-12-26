@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::finding::{Finding, Status};
 use super::state::State;
+use crate::cmd::for_models::{Given, Purpose};
 
 pub const DEFAULT_REPOSITORY: &str = "tenir-record";
 pub const DEFAULT_CLUSTER: &str = "tenir";
@@ -187,6 +188,12 @@ pub struct Chosen {
     #[serde(skip)]
     pub again: String,
     pub team: String,
+    /// What the cluster is for.
+    #[serde(rename = "for", skip_serializing_if = "Purpose::is_tasks")]
+    pub purpose: Purpose,
+    /// What the person said of its GPUs.
+    #[serde(skip)]
+    pub given: Given,
     /// The context of the person's kubeconfig, or `None` while there is
     /// none to read.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -219,6 +226,14 @@ pub struct Chosen {
 }
 
 impl Chosen {
+    /// What the plan ends with.
+    pub fn goal(&self) -> &'static str {
+        match self.purpose {
+            Purpose::Tasks => "\"kept\"",
+            Purpose::Models => "a first model",
+        }
+    }
+
     pub fn record(&self) -> String {
         format!(
             "{}/{}",
@@ -317,6 +332,10 @@ pub fn all(findings: &[Finding], chosen: &Chosen, state: Option<&State>) -> Vec<
             StepId::RulesetCheck => {
                 done(*id) || status(findings, "github.rulesets") == Some(Status::Unknown)
             }
+            // What a model runs on is built once the first one is accepted.
+            StepId::Sample | StepId::Build | StepId::Placement | StepId::Kept => {
+                chosen.purpose == Purpose::Tasks
+            }
             _ => true,
         })
         .collect();
@@ -410,7 +429,11 @@ fn words(id: StepId, chosen: &Chosen) -> (String, String, Option<String>) {
         ),
         StepId::Team => (
             format!("The first team: {team}, with you in it."),
-            "The sample task is this team's, and the charter gives it a share of the cluster.".to_owned(),
+            match chosen.purpose {
+                Purpose::Tasks => "The sample task is this team's, and the charter gives it a share of the cluster.",
+                Purpose::Models => "The first model is this team's, and the charter gives it the GPUs that are there.",
+            }
+            .to_owned(),
             None,
         ),
         StepId::Preflight => (
@@ -514,6 +537,8 @@ pub(crate) mod tests {
             repository: DEFAULT_REPOSITORY.into(),
             cluster: DEFAULT_CLUSTER.into(),
             again: "tenir onboard".into(),
+            purpose: Purpose::Tasks,
+            given: Given::default(),
             team: DEFAULT_TEAM.into(),
             context: Some("lab".into()),
             kubeconfig: None,
@@ -599,6 +624,23 @@ pub(crate) mod tests {
                 "Create the private repository alice/tenir-record on GitHub, with the charter of tenir as its first commit?"
             )
         );
+    }
+
+    /// A cluster for models has no sample task, and nothing to build before
+    /// its first model.
+    #[test]
+    fn the_steps_for_models_are_those_for_tasks_up_to_the_context() {
+        let models = Chosen {
+            purpose: Purpose::Models,
+            ..chosen()
+        };
+        let of = |chosen: &Chosen| -> Vec<StepId> {
+            let plan = build(&only_gh(), chosen, None);
+            plan.steps.iter().map(|s| s.id).collect()
+        };
+        let (tasks, models) = (of(&chosen()), of(&models));
+        assert_eq!(models, tasks[..14]);
+        assert_eq!(models.last(), Some(&StepId::Context));
     }
 
     /// The gate's first trial pulls Tenir's image, which may come from the

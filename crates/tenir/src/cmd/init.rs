@@ -9,9 +9,12 @@ use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
+use tenir_cluster::collect;
 use tenir_record::Name;
 use tenir_record::charter::{DatabaseVolume, ImageCredentialProvider, SnapshotSettings};
 use tenir_record::values::{Login, NodePath, Quantity, RegistryPath, StorageClassName};
+
+use super::for_models::{self, Given, GpuArgs, Purpose, Settled};
 
 #[derive(Debug, clap::Args)]
 pub struct Init {
@@ -39,6 +42,12 @@ pub struct Init {
 pub struct InitCommand {
     #[command(flatten)]
     pub init: Init,
+    /// What the cluster is for. For `models`, the charter lets teams serve
+    /// models on its GPUs, and holds nothing of tasks.
+    #[arg(long = "for", value_enum, value_name = "WHAT", default_value_t = Purpose::Tasks)]
+    pub purpose: Purpose,
+    #[command(flatten)]
+    pub gpu: GpuArgs,
     #[command(flatten)]
     pub snapshot_storage: super::snapshot_storage::SnapshotStorageArgs,
     #[command(flatten)]
@@ -158,8 +167,8 @@ const VOLUME_LINE: &str = "# databaseVolume: { size: 100Gi, storageClass: standa
 
 /// The last class of the charter template that every release knows, and the
 /// two of models after it.
-const LAST_CLASS: &str = "  team: ask\n";
-const MODEL_CLASSES: &str = "  model-climb: alone\n  model-expose: ask\n";
+pub const LAST_CLASS: &str = "  team: ask\n";
+pub const MODEL_CLASSES: &str = "  model-climb: alone\n  model-expose: ask\n";
 
 /// The charter template, with the two classes of models where this build
 /// serves them. A release before those classes cannot read a charter that
@@ -186,12 +195,67 @@ fn files_for(command: &InitCommand) -> anyhow::Result<Vec<(String, String)>> {
         command.database_volume.database_volume_size.as_deref(),
         command.database_volume.database_storage_class.as_deref(),
     )?;
+    let given = Given::of(&command.gpu)?;
     let mut files = files_from(&command.init)?;
     let (_, charter) = &mut files[0];
+    if command.purpose == Purpose::Models {
+        if storage.is_some() || provider.is_some() || volume.is_some() {
+            bail!("{}", for_models::OF_TASKS);
+        }
+        let models = models_of(command.init.from_preflight.as_deref(), &given)?;
+        *charter = for_models::charter(charter, models.as_ref(), None)?;
+        return Ok(files);
+    }
+    if !given.is_empty() {
+        bail!("{}", for_models::OF_MODELS);
+    }
     *charter = charter_with_storage(charter, storage.as_ref())?;
     *charter = charter_with_provider(charter, provider.as_ref())?;
     *charter = charter_with_database_volume(charter, volume.as_ref())?;
     Ok(files)
+}
+
+/// What a charter for models says of the cluster: from the flags, or from the
+/// nodes in the report of `tenir preflight --json`. `None` where neither
+/// says, and the charter then holds an example.
+fn models_of(report: Option<&Path>, given: &Given) -> anyhow::Result<Option<for_models::Models>> {
+    #[derive(Deserialize)]
+    struct Report {
+        observed: Seen,
+    }
+    #[derive(Deserialize)]
+    struct Seen {
+        collection: collect::Collection,
+    }
+    let seen = match report {
+        Some(file) => {
+            let text = std::fs::read_to_string(file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let report: Report = serde_json::from_str(&text).with_context(|| {
+                format!(
+                    "{} is not a report of tenir preflight --json",
+                    file.display()
+                )
+            })?;
+            Some(report.observed.collection)
+        }
+        None => None,
+    };
+    match (&seen, &given.described) {
+        (Some(seen), _) => match for_models::settle(seen, given).map_err(anyhow::Error::msg)? {
+            Settled::Ready(models) => Ok(Some(models)),
+            Settled::NoNode => Ok(None),
+            other => bail!(
+                "{}",
+                other.waits("tenir init", "<context>").unwrap_or_default()
+            ),
+        },
+        (None, Some(gpu)) => Ok(Some(for_models::Models::described(gpu))),
+        (None, None) if given.is_empty() => Ok(None),
+        (None, None) => bail!(
+            "--gpu-memory: it goes with --gpu-nodes, or with --from-preflight for nodes that do not report it"
+        ),
+    }
 }
 
 /// The charter `init` writes, with its `databaseVolume` line for `volume`,
@@ -326,6 +390,7 @@ pub fn files_with_report(
 }
 
 pub fn run(command: &InitCommand) -> anyhow::Result<ExitCode> {
+    for_models::open(command.purpose)?;
     let args = &command.init;
     for (path, content) in files_for(command)? {
         let target = args.dir.join(&path);

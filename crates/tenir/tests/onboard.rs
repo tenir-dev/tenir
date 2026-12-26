@@ -624,8 +624,11 @@ impl Host {
 /// A cluster that answers the recorded responses of a cluster to GETs, its
 /// nodes Ready.
 async fn cluster_stand_in() -> MockServer {
+    cluster_answering(responses_without_the_platform()).await
+}
+
+async fn cluster_answering(mut responses: serde_json::Map<String, Value>) -> MockServer {
     let server = MockServer::start().await;
-    let mut responses = responses_without_the_platform();
     for node in responses["/api/v1/nodes"]["items"]
         .as_array_mut()
         .expect("nodes")
@@ -6915,8 +6918,14 @@ impl wiremock::Respond for Stood {
         let workloads = |of: &[(&str, &str, i32, i32)]| -> Vec<Value> {
             of.iter()
                 .map(|(namespace, name, wanted, ready)| {
+                    // Of the KEDA here, Tenir's pack brought the operator alone.
+                    let app = match *name {
+                        "keda-operator" => "tenir-serving",
+                        _ => "own",
+                    };
+                    let labels = json!({ "app.kubernetes.io/instance": app });
                     json!({
-                        "metadata": { "namespace": namespace, "name": name },
+                        "metadata": { "namespace": namespace, "name": name, "labels": labels },
                         "spec": {
                             "replicas": wanted, "selector": {}, "serviceName": name,
                             "template": { "spec": { "containers": [] } },
@@ -7566,13 +7575,14 @@ async fn a_secret_of_the_record_left_behind_is_said() {
 }
 
 /// What serves models stays too, by its parts. A cert-manager without KServe
-/// is the cluster's own, and none of `down`'s to speak of.
+/// is the cluster's own, as is a KEDA that Tenir did not bring, and none of
+/// `down`'s to speak of.
 #[tokio::test]
 async fn down_names_what_serves_models() {
     for (kserve, stays) in [
         (
             true,
-            "Stays: Agent Substrate, AX, the workers, KServe, the models, the models' door, Prometheus, cert-manager and Argo CD. ",
+            "Stays: Agent Substrate, AX, the workers, KServe, the models, the models' door, Prometheus, KEDA, cert-manager and Argo CD. ",
         ),
         (
             false,
@@ -7583,11 +7593,13 @@ async fn down_names_what_serves_models() {
         sample.kept();
         Stood::built().on(&sample).await.change(|s| {
             s.deployments.push(("cert-manager", "cert-manager", 1, 0));
+            s.deployments.push(("keda", "their-keda", 1, 0));
             if kserve {
                 s.deployments.extend([
                     ("kserve", "llmisvc-controller-manager", 1, 1),
                     ("tenir-models", "door", 2, 2),
                     ("tenir-models-growth", "chat-1", 1, 1),
+                    ("keda", "keda-operator", 1, 1),
                 ]);
                 s.stateful_sets
                     .push(("tenir-prometheus", "prometheus", 1, 1));
@@ -8241,4 +8253,117 @@ async fn on_a_free_plan_the_record_s_workflow_names_no_environment() {
         workflow.contains("secrets.TENIR_REGISTRY_AUTH"),
         "{workflow}"
     );
+}
+
+/// While this release serves no model, a cluster for models is refused in
+/// one sentence, whatever is asked for it, before anything is read.
+#[tokio::test]
+async fn a_cluster_for_models_is_refused_until_they_are_served() {
+    if tenir_charter::models::SERVED {
+        return;
+    }
+    let github = github().await;
+    let cluster = cluster().await;
+    let machine = Machine::new();
+    machine.gh(true);
+    let kubeconfig = machine.kubeconfig(&cluster);
+    let api = github.uri();
+    let why = format!(
+        "Tenir {} does not serve models yet, so nothing was changed",
+        env!("CARGO_PKG_VERSION")
+    );
+    for args in [
+        &["onboard"][..],
+        &["onboard", "--yes"],
+        &["onboard", "discover"],
+        &["onboard", "next"],
+    ] {
+        let args = [args, &["--for", "models", "--api", &api]].concat();
+        let output = machine.tenir(&args, Some(&kubeconfig));
+        let text = both(&output);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {text}");
+        assert_eq!(text.trim(), format!("tenir: {why}"), "{args:?}");
+    }
+    assert_eq!(machine.written(), Vec::<PathBuf>::new());
+    assert_eq!(machine.log("gh"), Vec::<String>::new());
+    for server in [&github, &cluster] {
+        let requests = server.received_requests().await.expect("recorded");
+        assert_eq!(requests.len(), 0);
+    }
+}
+
+/// Where this release serves models: from the first line to the record, with
+/// nothing of tasks, and the choices kept for the run after.
+#[tokio::test]
+async fn a_cluster_for_models_ends_in_a_charter_of_its_gpus() {
+    if !tenir_charter::models::SERVED {
+        return;
+    }
+    let github = github_taking_the_record().await;
+    let registry = registry().await;
+    let mut responses = responses_without_the_platform();
+    let nodes = &mut responses["/api/v1/nodes"]["items"];
+    let mut gpu = nodes[0].clone();
+    gpu["metadata"] = json!({ "name": "gpu-1", "labels": {
+        "cloud.google.com/gke-accelerator": "nvidia-l4",
+        "nvidia.com/gpu.memory": "23034",
+        "nvidia.com/cuda.driver-version.full": "580.95.05",
+    }});
+    gpu["spec"]["taints"] =
+        json!([{ "key": "nvidia.com/gpu", "value": "present", "effect": "NoSchedule" }]);
+    gpu["status"]["allocatable"] =
+        json!({ "cpu": "7910m", "memory": "30Gi", "nvidia.com/gpu": "1" });
+    gpu["status"]["nodeInfo"]["architecture"] = json!("amd64");
+    nodes.as_array_mut().expect("nodes").push(gpu);
+    let cluster = cluster_answering(responses).await;
+    let host = Host::new(&cluster);
+    let api = github.uri();
+    let named = format!("localhost:{}/tenir", registry.address().port());
+    let seen = |args: &[&str]| {
+        let output = host.tenir(&[args, &["--api", &api]].concat());
+        let text = both(&output)
+            .replace(&named, "<registry>")
+            .replace(&api, "<api>")
+            .replace(&host.machine.dir.path().display().to_string(), "<machine>")
+            .replace(env!("CARGO_PKG_VERSION"), "<version>");
+        format!(
+            "$ tenir {}\nexit {:?}\n{text}",
+            args[..2].join(" "),
+            output.status.code()
+        )
+    };
+    let first = [
+        "onboard",
+        "--for",
+        "models",
+        "--context",
+        CONTEXT,
+        "--registry",
+        &named,
+    ];
+    let mut screens = seen(&[&["onboard", "discover"], &first[1..]].concat());
+    // It asks before its first change on GitHub, then is told to go on, with
+    // nothing said again.
+    for args in [
+        &first[..],
+        &["onboard", "next"],
+        &["onboard", "--yes", "--stop-after", "record"],
+    ] {
+        screens += "\n";
+        screens += &seen(args);
+    }
+    insta::assert_snapshot!(screens);
+    let requests = github.received_requests().await.expect("recorded");
+    let blobs = bodies(&requests, "POST", "/repos/alice/tenir-record/git/blobs");
+    let charter = blobs
+        .iter()
+        .filter_map(|b| b["content"].as_str())
+        .find(|text| text.contains("mayRun:"))
+        .expect("the charter");
+    for line in ["type: model", "gpus: { nvidia-l4: 1 }", "memory: 23034Mi"] {
+        assert!(charter.contains(line), "{line}: {charter}");
+    }
+    for word in ["snapshotStorage", "databaseVolume", "type: task"] {
+        assert!(!charter.contains(word), "{word}: {charter}");
+    }
 }

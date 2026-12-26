@@ -41,7 +41,7 @@ use tenir_record::charter::{Charter, DRAFT, DatabaseVolume, SnapshotStorage, Wor
 use super::exit::OrUnread as _;
 use super::snapshot_storage::SnapshotStorageArgs;
 
-mod gpus;
+pub(crate) mod gpus;
 
 #[derive(Debug, clap::Args)]
 pub struct Preflight {
@@ -405,7 +405,7 @@ pub(crate) fn read_charter(file: &Path) -> anyhow::Result<Charter> {
 /// team's CPU and memory alone. Agents with many small sessions need more
 /// workers than the charter's `atOnce` says. The count is the same as for
 /// tasks; the pool carries only the words.
-fn pool_of(charter: &Charter, needs: &Needs) -> PoolSize {
+pub(crate) fn pool_of(charter: &Charter, needs: &Needs) -> PoolSize {
     if !needs.contains(WORKER_POOL) {
         return PoolSize {
             replicas: 0,
@@ -464,7 +464,9 @@ async fn observe(
         (None, Some(context)) => Reader::from_default_kubeconfig(Some(context)).await?,
         (None, None) => Reader::infer().await?,
     };
-    let mut observed = collected(&reader, registry, storage, models).await?;
+    // A report without a charter is what a charter for models is drafted from.
+    let nodes = models || tenir_charter::models::SERVED;
+    let mut observed = collected(&reader, registry, storage, nodes).await?;
     if models {
         observed.for_models = Some(for_models(&reader).await?);
     }
@@ -494,6 +496,48 @@ pub(crate) async fn collect(
     storage: Option<&SnapshotStorage>,
 ) -> anyhow::Result<Observed> {
     collected(reader, registry, storage, false).await
+}
+
+/// The same for a cluster for models: what a model asks of the nodes, and what
+/// the cluster has of what models run on.
+pub(crate) async fn collect_for_models(
+    reader: &Reader,
+    registry: Option<&RegistryAsk>,
+) -> anyhow::Result<Observed> {
+    let mut observed = collected(reader, registry, None, true).await?;
+    observed.for_models = Some(for_models(reader).await?);
+    Ok(observed)
+}
+
+/// The same for a cluster whose purpose is not known yet, with its GPU nodes.
+pub(crate) async fn collect_with_gpus(
+    reader: &Reader,
+    registry: Option<&RegistryAsk>,
+    storage: Option<&SnapshotStorage>,
+) -> anyhow::Result<Observed> {
+    collected(reader, registry, storage, true).await
+}
+
+/// What a charter for models needs, whether this build serves them or not:
+/// onboarding asks that once, before it reads anything.
+pub(crate) fn needs_of_models(charter: &Charter) -> Needs {
+    needs_of(charter, |kinds| {
+        Needs::by(tenir_packs::needs::as_if_models_were_served, kinds)
+    })
+}
+
+/// What preflight judges a cluster for models with.
+pub(crate) fn judging_models<'a>(
+    charter: &'a Charter,
+    needs: &'a Needs,
+    pool: &'a PoolSize,
+) -> Judging<'a> {
+    Judging {
+        volume: None,
+        pool: Some(pool),
+        needs: Some(needs),
+        charter: Some(charter),
+    }
 }
 
 /// The same, with what a model asks of the nodes where `models` are allowed.
@@ -593,6 +637,9 @@ pub(crate) struct Judged {
     pub not_met_reasons: Vec<String>,
     /// Each requirement that preflight could not check, as `<pack>/<id>`.
     pub not_checked: Vec<String>,
+    /// The same, each with why.
+    #[serde(skip)]
+    pub not_checked_reasons: Vec<String>,
     /// Agent Substrate runs on the cluster already, so the volume of its
     /// database is made, and no size of it is left to choose.
     #[serde(skip)]
@@ -726,6 +773,12 @@ pub(crate) fn judge(observed: Observed, judging: Judging<'_>) -> anyhow::Result<
             .map(|f| format!("{}/{}: {}", f.pack, f.id, f.reason))
             .collect(),
         not_checked: not_checked(&report.findings),
+        not_checked_reasons: report
+            .findings
+            .iter()
+            .filter(|f| f.status == Status::Unknown)
+            .map(|f| format!("{}/{}: {}", f.pack, f.id, f.reason))
+            .collect(),
         database_runs: runs(&report.platform).any(|name| name == "agent-substrate"),
         missing_secrets,
     })
@@ -1129,7 +1182,7 @@ fn keda_line(index: &Index, observed: &Observed, observations: &Observations) ->
 }
 
 /// `a, b and c`.
-fn and(items: &[String]) -> String {
+pub(crate) fn and(items: &[String]) -> String {
     match items {
         [] => String::new(),
         [one] => one.clone(),

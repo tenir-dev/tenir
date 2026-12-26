@@ -1,0 +1,24 @@
+---
+source: crates/tenir/src/cmd/for_models/tests.rs
+expression: "&text[from..to]"
+---
+mayRun:
+  - { type: model, sandbox: none }
+# The cluster's GPUs, by type: the label of their nodes, the memory of one GPU
+# as the node reports it, how many a node has, and the CPU and memory that go
+# with each.
+# For example, nodes with one L4 each on GKE:
+# gpus:
+#   nvidia-l4:
+#     nodes: { cloud.google.com/gke-accelerator: nvidia-l4 }
+#     memory: 23034Mi
+#     perNode: 1
+#     cpuPerGpu: "6"
+#     memoryPerGpu: 19Gi
+gpus: {}
+# Each team's share: the GPUs that its models may hold at once. cpu, memory and
+# atOnce count for tasks and agents, and for no model.
+# For example:
+# allocations:
+#   growth: { cpu: "1", memory: 1Gi, atOnce: 1, gpus: { nvidia-l4: 1 } }
+allocations: {}
