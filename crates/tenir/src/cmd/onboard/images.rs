@@ -495,7 +495,7 @@ mod tests {
             panic!("the mirror is empty")
         };
         assert!(
-            why.contains("/kserve/") && !why.contains("substrate"),
+            why.contains("/llmisvc-controller:") && !why.contains("/atelet:"),
             "{why}"
         );
         assert!(
@@ -507,7 +507,7 @@ mod tests {
             panic!("the mirror is empty")
         };
         assert!(
-            !why.contains("/kserve/") && why.contains("substrate"),
+            !why.contains("/llmisvc-controller:") && why.contains("/atelet:"),
             "{why}"
         );
         assert!(

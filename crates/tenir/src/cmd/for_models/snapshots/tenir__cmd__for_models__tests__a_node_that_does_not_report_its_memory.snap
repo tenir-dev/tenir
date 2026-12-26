@@ -4,6 +4,10 @@ expression: "screens(&on(nodes), &Given::default())"
 ---
 == discover
 missing The node gpu-1 does not say how much memory a GPU of type nvidia-l4 has.
-next or fix: nvidia-smi shows it on the node, or in a pod there that has a GPU: kubectl --context lab -n <namespace> exec <pod> -- nvidia-smi --query-gpu=memory.total --format=csv. Then run tenir onboard --for models --gpu-memory <size>
+next or fix: This starts a pod that reads it, and deletes it:
+kubectl --context lab run gpu-memory --rm -i --restart=Never --image=ubuntu:24.04 --override-type=strategic --overrides='{"spec":{"nodeName":"gpu-1","containers":[{"name":"gpu-memory","resources":{"limits":{"nvidia.com/gpu":"1"}}}]}}' -- sh -c 'export PATH=$PATH:/usr/local/nvidia/bin LD_LIBRARY_PATH=/usr/local/nvidia/lib64; nvidia-smi --query-gpu=memory.total --format=csv,noheader'
+Then run tenir onboard --for models --gpu-memory <size>
 == the run waits
-the node gpu-1 does not say how much memory a GPU of type nvidia-l4 has. nvidia-smi shows it on the node, or in a pod there that has a GPU: kubectl --context lab -n <namespace> exec <pod> -- nvidia-smi --query-gpu=memory.total --format=csv. Then run tenir onboard --for models --gpu-memory <size>
+the node gpu-1 does not say how much memory a GPU of type nvidia-l4 has. This starts a pod that reads it, and deletes it:
+kubectl --context lab run gpu-memory --rm -i --restart=Never --image=ubuntu:24.04 --override-type=strategic --overrides='{"spec":{"nodeName":"gpu-1","containers":[{"name":"gpu-memory","resources":{"limits":{"nvidia.com/gpu":"1"}}}]}}' -- sh -c 'export PATH=$PATH:/usr/local/nvidia/bin LD_LIBRARY_PATH=/usr/local/nvidia/lib64; nvidia-smi --query-gpu=memory.total --format=csv,noheader'
+Then run tenir onboard --for models --gpu-memory <size>

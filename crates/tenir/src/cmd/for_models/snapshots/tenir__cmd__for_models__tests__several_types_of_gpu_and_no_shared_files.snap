@@ -8,8 +8,8 @@ found nvidia-h100-80gb-hbm3: 1 node with 8 GPUs. A GPU has 81559Mi, and 25 CPU a
 nvidia-h100-80gb-hbm3: 1 node with 8 GPUs. A GPU has 81559Mi, and 25 CPU and 220Gi of memory go with it.
 nvidia-l4: 1 node with 1 GPU. A GPU has 23034Mi, and 7 CPU and 28Gi of memory go with it.
 Left out: a model's server needs a GPU of compute capability 7.5 or newer, and gpu-old has 7.0: use a newer GPU.
-Team growth's models may hold 8 GPUs of nvidia-h100-80gb-hbm3 and 1 GPU of nvidia-l4. To change that: allocations.growth.gpus in charter/lab.yaml.
-Tenir knows no StorageClass here whose volumes many nodes can mount, so a model's server downloads the model itself, while it holds its GPU.
+Team growth's models may hold 8 GPUs of nvidia-h100-80gb-hbm3 and 1 GPU of nvidia-l4. To change that later: allocations.growth.gpus in the charter.
+Tenir knows no StorageClass here whose volumes many nodes can mount, so a model's server downloads the model itself, while it holds its GPU. To name one later: checkpoints.storageClass in the charter.
 == the charter
 mayRun:
   - { type: model, sandbox: none }
@@ -30,7 +30,8 @@ gpus:
     cpuPerGpu: "7"
     memoryPerGpu: 28Gi
 # Each team's share: the GPUs that its models may hold at once. cpu, memory and
-# atOnce count for tasks and agents, and for no model.
+# atOnce count for tasks and agents, and for no model: raise them when a team
+# gets tasks.
 allocations:
   growth: { cpu: "1", memory: 1Gi, atOnce: 1, gpus: { nvidia-h100-80gb-hbm3: 8, nvidia-l4: 1 } }
 [...]
@@ -42,5 +43,6 @@ allocations:
 == the end
 Ready: Tenir runs on lab, and team growth's models may hold 8 GPUs of nvidia-h100-80gb-hbm3 and 1 GPU of nvidia-l4.
 Next, declare a model, such as an open one that fits one nvidia-h100-80gb-hbm3:
-  tenir declare --model hf://Qwen/Qwen2.5-7B-Instruct --team growth
-What models run on, KServe first, is built once you accept it. A model that asks for a sign-in needs checkpoints.readSecret in the charter first.
+  tenir declare --model hf://Qwen/Qwen3.6-27B-FP8 --team growth
+It gets a card on its pull request. Team growth says there who calls it and how much, and accepts it. Ops then approves the pull request that builds what models run on.
+A model that asks for a sign-in needs checkpoints.readSecret in the charter first.

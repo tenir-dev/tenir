@@ -8326,6 +8326,21 @@ async fn cluster_with_a_gpu() -> MockServer {
     gpu["status"]["allocatable"] =
         json!({ "cpu": "7910m", "memory": "30Gi", "nvidia.com/gpu": "1" });
     nodes.as_array_mut().expect("nodes").push(gpu);
+    for (path, kind) in [
+        ("validatingwebhookconfigurations", "Validating"),
+        ("mutatingwebhookconfigurations", "Mutating"),
+    ] {
+        let none = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": format!("{kind}WebhookConfigurationList"),
+            "metadata": {},
+            "items": [],
+        });
+        responses.insert(
+            format!("/apis/admissionregistration.k8s.io/v1/{path}"),
+            none,
+        );
+    }
     cluster_answering(responses).await
 }
 
@@ -8497,11 +8512,14 @@ async fn a_purpose_changes_by_its_flag_until_the_record_is_there() {
         host.state()["chosen"]["models"]["now"]["nvidia-l4"]["gpus"],
         1
     );
-    // Tasks need a registry, so this run waits for one.
-    let output = run(&["--for", "tasks"]);
-    let text = both(&output);
-    assert_eq!(output.status.code(), Some(2), "{text}");
-    assert!(text.contains("no registry is named"), "{text}");
+    // Tasks need a registry, so this run waits for one, and the next one, with
+    // no flag, still goes on for tasks.
+    for args in [&["--for", "tasks"][..], &[]] {
+        let output = run(args);
+        let text = both(&output);
+        assert_eq!(output.status.code(), Some(2), "{text}");
+        assert!(text.contains("it needs registry.named"), "{text}");
+    }
     let state = host.state();
     assert_eq!(state["chosen"].get("models"), None, "{state:#}");
     assert_eq!(state["done"].get("preflight"), None, "{state:#}");

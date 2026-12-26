@@ -2,7 +2,7 @@
 source: crates/tenir/tests/onboard.rs
 expression: screens
 ---
-$ tenir onboard discover --for models --context k3s-lab --registry <registry>
+$ tenir onboard discover --for models --context k3s-lab
 exit Some(0)
 GitHub
   found    gh is signed in to github.com as alice.
@@ -16,19 +16,18 @@ GitHub
 Cluster
   found    The cluster is the context k3s-lab of your kubeconfig.
   found    nvidia-l4: 1 node with 1 GPU. A GPU has 23034Mi, and 7 CPU and 30Gi of memory go with it.
-  unknown  tenir preflight on k3s-lab: 11 met, 0 not met, 3 unknown: Tenir could not check prometheus/default-storage-class, kserve/one-there and models/network-policy, so check each yourself.
-           next: prometheus/default-storage-class: a volume of 10Gi will be asked for, from standard (provisioner rancher.io/local-path), the default StorageClass, and Tenir cannot know whether the quota on the cluster's disks allows it. If it does not, the volume is refused and the platform is not built: have the quota raised
-                 kserve/one-there: whether the cluster has a cert-manager or a KServe could not be read: its webhook configurations: 404 Failed to parse error data: 
-                 models/network-policy: no network plugin that Tenir knows to enforce NetworkPolicies runs here: check yours. Where none does, nothing keeps other pods from a model's server
+  unknown  tenir preflight on k3s-lab: 10 met, 0 not met, 2 that Tenir could not check.
+           next: a volume of 10Gi will be asked for, from standard (provisioner rancher.io/local-path), the default StorageClass, and Tenir cannot know whether the quota on the cluster's disks allows it. If it does not, the volume is refused and the platform is not built: have the quota raised
+                 no network plugin that Tenir knows to enforce NetworkPolicies runs here: check yours, among what kubectl --context k3s-lab get daemonsets --all-namespaces lists. Where none does, nothing keeps other pods from a model's server
 Registry
-  found    Tenir pushes the images it builds to <registry>. Anyone may pull from it.
+  found    No registry is named, and models need none. To pull images from a mirror, name it with --mirror, and its registry with --registry.
 
 The plan to a first model on tenir: 14 steps, 0 done, 4 of those left are clicks on GitHub.
    1. choose The record's owner: alice.
    2. choose The record repository: alice/tenir-record, private.
    3. choose The cluster: k3s-lab, a context of your kubeconfig, named tenir in the record.
    4. choose The first team: growth, with you in it.
-   5. tenir  Read the cluster tenir through its context, and judge what it offers against what this release's packs need, with the registry <registry> and the Secrets you made for it.
+   5. tenir  Read the cluster tenir through its context, and judge what it offers against what this release's packs need.
    6. tenir  Create alice/tenir-record, private, and commit its first files: the charter of tenir with team growth and its share, and the gate's workflow.
    7. click  Create the app tenir-verify-alice on GitHub, on the page this opens.
    8. click  Install tenir-verify-alice on alice/tenir-record alone.
@@ -43,7 +42,7 @@ Next: step 1, owner.
 State: <machine>/tenir/onboard/tenir.json, not written yet.
 tenir onboard runs these steps in order, and stops at the first that this release cannot run yet.
 
-$ tenir onboard --for models --context k3s-lab --registry <registry>
+$ tenir onboard --for models --context k3s-lab
 exit Some(2)
 tenir onboard: the cluster tenir, the record alice/tenir-record; 0 of 14 steps done.
    1. done   The record's owner: alice.
@@ -52,9 +51,9 @@ tenir onboard: the cluster tenir, the record alice/tenir-record; 0 of 14 steps d
    4. done   The first team: growth, with you in it.
        Reading the cluster tenir through the context k3s-lab with tenir preflight.
        nvidia-l4: 1 node with 1 GPU. A GPU has 23034Mi, and 7 CPU and 30Gi of memory go with it.
-       Team growth's models may hold 1 GPU of nvidia-l4. To change that: allocations.growth.gpus in charter/tenir.yaml.
-       Tenir knows no StorageClass here whose volumes many nodes can mount, so a model's server downloads the model itself, while it holds its GPU.
-   5. done   Read the cluster tenir through its context, and judge what it offers against what this release's packs need, with the registry <registry> and the Secrets you made for it.
+       Team growth's models may hold 1 GPU of nvidia-l4. To change that later: allocations.growth.gpus in the charter.
+       Tenir knows no StorageClass here whose volumes many nodes can mount, so a model's server downloads the model itself, while it holds its GPU. To name one later: checkpoints.storageClass in the charter.
+   5. done   Read the cluster tenir through its context, and judge what it offers against what this release's packs need.
 Step 6 of 14, record (by tenir): Create alice/tenir-record, private, and commit its first files: the charter of tenir with team growth and its share, and the gate's workflow.
   It waits on you: it asks first: Create the private repository alice/tenir-record on GitHub, with the charter of tenir as its first commit? Run tenir onboard --yes once you agree.
   Then run tenir onboard again.
@@ -82,7 +81,7 @@ Onboarding tenir: 6 of 14 steps done.
    2. done   repository     The record repository: alice/tenir-record, private.
    3. done   cluster        The cluster: k3s-lab, a context of your kubeconfig, named tenir in the record.
    4. done   team           The first team: growth, with you in it.
-   5. done   preflight      Read the cluster tenir through its context, and judge what it offers against what this release's packs need, with the registry <registry> and the Secrets you made for it.
+   5. done   preflight      Read the cluster tenir through its context, and judge what it offers against what this release's packs need.
    6. done   record         Create alice/tenir-record, private, and commit its first files: the charter of tenir with team growth and its share, and the gate's workflow.
    7. next   verify-app     Create the app tenir-verify-alice on GitHub, on the page this opens.
    8. to do  verify-install Install tenir-verify-alice on alice/tenir-record alone.

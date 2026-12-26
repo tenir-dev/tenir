@@ -585,6 +585,7 @@ fn chosen(checkpoint: &Checkpoint, types: &[(&str, u64)]) -> Option<Choice> {
     let mut models = Models::default();
     for (name, gib) in types {
         let gpu = GpuType {
+            nodes: BTreeMap::from([("gpu".to_owned(), (*name).to_owned())]),
             memory: Quantity::parse(&format!("{gib}Gi")).expect("a size"),
             ..example().described.expect("a type")
         };

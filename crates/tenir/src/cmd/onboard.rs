@@ -1307,11 +1307,19 @@ async fn go(options: &Options) -> anyhow::Result<ExitCode> {
         .state
         .clone()
         .unwrap_or_else(|| State::new(&resolved.cluster));
-    state.chosen.purpose = options
+    let purpose = options
         .purpose
         .or(resolved.purpose)
         .filter(|_| !state.is_done(StepId::Record))
         .or(state.chosen.purpose);
+    if purpose != state.chosen.purpose {
+        state.chosen.purpose = purpose;
+        // Kept at once, with what it undid: this run may wait before a step
+        // ends, and the next one goes on without the flag.
+        if resolved.state.is_some() {
+            resolved.store.save(&state)?;
+        }
+    }
     let mut out = String::new();
     if !options.json {
         let _ = writeln!(

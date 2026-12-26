@@ -17,7 +17,8 @@ mayRun:
 #     memoryPerGpu: 19Gi
 gpus: {}
 # Each team's share: the GPUs that its models may hold at once. cpu, memory and
-# atOnce count for tasks and agents, and for no model.
+# atOnce count for tasks and agents, and for no model: raise them when a team
+# gets tasks.
 # For example:
 # allocations:
 #   growth: { cpu: "1", memory: 1Gi, atOnce: 1, gpus: { nvidia-l4: 1 } }

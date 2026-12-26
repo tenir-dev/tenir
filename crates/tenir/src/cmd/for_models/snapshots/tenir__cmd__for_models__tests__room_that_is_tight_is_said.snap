@@ -1,0 +1,8 @@
+---
+source: crates/tenir/src/cmd/for_models/tests.rs
+expression: "lines.join(\"\\n\")"
+---
+nvidia-l4: 1 node with 1 GPU. A GPU has 23034Mi, and 5 CPU and 14Gi of memory go with it. That is tight: Tenir counts on 17Gi for a model's server. A node without a GPU would take Tenir's own pods off these.
+nvidia-l4: 1 node with 1 GPU. A GPU has 23034Mi, and 7 CPU and 8Gi of memory go with it. That is tight: Tenir counts on 17Gi for a model's server. Tenir's own pods have no room beside it: add a node without a GPU.
+nvidia-l4: 1 node with 1 GPU. A GPU has 23034Mi, and 7 CPU and 14Gi of memory go with it. That is tight: Tenir counts on 17Gi for a model's server.
+nvidia-l4: 1 node with 1 GPU. A GPU has 23034Mi, and 5 CPU and 48Gi of memory go with it.

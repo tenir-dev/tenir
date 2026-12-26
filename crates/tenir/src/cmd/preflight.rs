@@ -799,6 +799,9 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
     let models = judging
         .models()
         .then(|| for_models_judged(index, &observed, judging));
+    // Models push no image and pull none that a registry of the person's has to
+    // hold, so where only they run, a registry is judged once it is named.
+    let no_registry = models.is_some() && observed.registry.is_none();
     let left_out = match &models {
         // KEDA comes later, and its line says so: what it needs is not judged
         // for the first model.
@@ -825,7 +828,7 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
                 parameters.get(pack.name.as_str()).unwrap_or(&none),
             )
             .into_iter()
-            .filter(move |finding| needed || registry(&finding.id))
+            .filter(move |finding| needed || !no_registry && registry(&finding.id))
         })
         .collect();
     let installed: Vec<&Installed> = observed

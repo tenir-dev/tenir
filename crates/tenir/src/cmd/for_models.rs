@@ -740,7 +740,7 @@ impl Models {
 /// answer of 1,000. The test judges each as Tenir chooses the GPUs of a
 /// declared one.
 const FIRST: [(&str, u64); 3] = [
-    ("Qwen/Qwen3.6-27B-FP8", 40),
+    ("Qwen/Qwen3.6-27B-FP8", 37),
     ("Qwen/Qwen2.5-7B-Instruct", 21),
     ("Qwen/Qwen3-1.7B", 10),
 ];

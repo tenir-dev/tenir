@@ -6,8 +6,8 @@ expression: "screens(&shared(on(nodes)), &Given::default())"
 found nvidia-l4: 2 nodes with 1 GPU each. A GPU has 23034Mi, and 7 CPU and 28Gi of memory go with it.
 == the step preflight
 nvidia-l4: 2 nodes with 1 GPU each. A GPU has 23034Mi, and 7 CPU and 28Gi of memory go with it.
-Team growth's models may hold 2 GPUs of nvidia-l4. To change that: allocations.growth.gpus in charter/lab.yaml.
-Models' files go into volumes of the StorageClass standard-rwx.
+Team growth's models may hold 2 GPUs of nvidia-l4. To change that later: allocations.growth.gpus in the charter.
+Models' files go into volumes of the StorageClass standard-rwx: checkpoints.storageClass in the charter.
 == the charter
 mayRun:
   - { type: model, sandbox: none }
@@ -22,7 +22,8 @@ gpus:
     cpuPerGpu: "7"
     memoryPerGpu: 28Gi
 # Each team's share: the GPUs that its models may hold at once. cpu, memory and
-# atOnce count for tasks and agents, and for no model.
+# atOnce count for tasks and agents, and for no model: raise them when a team
+# gets tasks.
 allocations:
   growth: { cpu: "1", memory: 1Gi, atOnce: 1, gpus: { nvidia-l4: 2 } }
 [...]
@@ -35,4 +36,5 @@ checkpoints: { storageClass: standard-rwx }
 Ready: Tenir runs on lab, and team growth's models may hold 2 GPUs of nvidia-l4.
 Next, declare a model, such as an open one that fits one nvidia-l4:
   tenir declare --model hf://Qwen/Qwen2.5-7B-Instruct --team growth
-What models run on, KServe first, is built once you accept it. A model that asks for a sign-in needs checkpoints.readSecret in the charter first.
+It gets a card on its pull request. Team growth says there who calls it and how much, and accepts it. Ops then approves the pull request that builds what models run on.
+A model that asks for a sign-in needs checkpoints.readSecret in the charter first.
