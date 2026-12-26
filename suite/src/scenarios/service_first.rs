@@ -192,7 +192,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace) -> anyhow::Result<()> {
         .until("the checkout serves", minutes(10), |w| serves(w, CHECKOUT))
         .await?;
     evidence(trace, &world, CHECKOUT, &["browse", "pay"])?;
-    waited_for_the_checkout(trace, &world);
+    waited_for_the_checkout(trace, &world)?;
 
     trace.part("both, open to their callers");
     trace.step("6-open");
@@ -546,21 +546,23 @@ fn evidence(
 }
 
 /// The cart's scenarios could not pass before the checkout was open, so they
-/// waited for that, and its status said so.
-fn waited_for_the_checkout(trace: &Trace, world: &World<'_>) {
-    const WAITED: &str = "once shop/checkout, which it may call, is open";
+/// waited for that, and its status said so. Its copies were up long before: the
+/// checkout's waited for the Secret.
+fn waited_for_the_checkout(trace: &Trace, world: &World<'_>) -> anyhow::Result<()> {
+    const WAITED: &str = "its scenarios run once shop/checkout, which it may call, is open";
     let mut lines = world.lines(CART).iter();
-    match lines.find(|line| line.says(WAITED)) {
-        Some(line) => trace.say(format!(
-            "CHECKED: until the checkout was open the cart was \"{}\"",
-            line.because
-        )),
-        // A run in which the checkout was quicker shows it no other way.
-        None => trace.say(format!(
-            "NOT READ: no line of the cart said \"{WAITED}\", and all of its lines are {:?}",
+    let line = lines.find(|line| line.says(WAITED));
+    let line = line.with_context(|| {
+        format!(
+            "no line of the cart said \"{WAITED}\": {:?}",
             world.lines(CART)
-        )),
-    }
+        )
+    })?;
+    trace.say(format!(
+        "CHECKED: until the checkout was open the cart was \"{}\"",
+        line.because
+    ));
+    Ok(())
 }
 
 /// A caller is answered by a copy of the checkout, in the end: the last hop is
