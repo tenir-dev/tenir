@@ -850,8 +850,10 @@ where
         let fit = scaling::fit_both(from.record, cluster, from.charter, model, serves, newer);
         let runs = there.asked.unwrap_or(serves.replicas).min(serves.replicas);
         let known = self.copies_needed(from, model, serves).await;
-        // Without a number of its calls, what runs is what they need.
-        let needs = known.unwrap_or(runs);
+        let least = Due::of(from, cluster, model, serves).map_or(1, |due| due.least);
+        // Without a number of its calls, what runs is what they need, and never
+        // less than usual: one copy alone is only for calls that were counted.
+        let needs = known.unwrap_or(runs.max(least));
         if needs > fit {
             seen.callers_stay.insert(workload);
             return Some(lacks_for_both(
@@ -862,7 +864,6 @@ where
                 known.is_some(),
             ));
         }
-        let least = Due::of(from, cluster, model, serves).map_or(1, |due| due.least);
         let count = needs.max(least.min(fit)).min(serves.replicas.max(needs));
         let fits = model.scaling.is_none() && (needs..=fit).contains(&serves.replicas);
         if fits {

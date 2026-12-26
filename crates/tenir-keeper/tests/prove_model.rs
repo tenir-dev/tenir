@@ -250,7 +250,7 @@ struct OnIt {
     /// No load that a proof sends is too much for a copy.
     bears_all: bool,
     /// The copies that Prometheus does not reach.
-    unread: Vec<String>,
+    unreached: Vec<String>,
     /// The copies of each server, by its name.
     copies: BTreeMap<String, Copies>,
     /// The cluster does not say how many there are.
@@ -510,8 +510,8 @@ impl OnCluster for OnLab {
 
     fn pods_in<'a>(&'a self, _: &'a str, query: &'a str, _: Timestamp) -> Answer<'a, Vec<String>> {
         assert!(query.starts_with("up{"), "{query}");
-        let unread = self.has().unread.clone();
-        Box::pin(async { Ok(unread) })
+        let unreached = self.has().unreached.clone();
+        Box::pin(async { Ok(unreached) })
     }
 
     fn copies<'a>(&'a self, _: &'a Name, name: &'a str) -> Answer<'a, Copies> {

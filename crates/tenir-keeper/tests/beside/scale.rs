@@ -479,7 +479,7 @@ async fn a_proof_that_found_no_limit_scales_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_that_is_not_read_is_named() {
     let mut lab = Lab::following(4).await;
-    lab.way.world.on.has().unread = vec!["answers-x-kserve-7c".into()];
+    lab.way.world.on.has().unreached = vec!["answers-x-kserve-7c".into()];
     let says = lab.ticks(1).await;
     assert!(
         says.contains("has not reached its copy `answers-x-kserve-7c` for minutes"),

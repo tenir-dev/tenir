@@ -35,7 +35,7 @@ pub const DOWN_SECONDS: u64 = model_door::STOP_MOST_SECONDS;
 
 /// How long one copy more was needed before it comes: longer than a copy that
 /// ended its last answers takes to leave Prometheus, which counts it as full
-/// meanwhile ([`query`]).
+/// meanwhile.
 pub const UP_SECONDS: u64 = 60;
 
 /// How often KEDA looks at the trigger itself. Kubernetes asks it for the number
