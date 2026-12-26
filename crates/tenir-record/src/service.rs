@@ -93,9 +93,17 @@ pub const CHECK_EVERY_DEFAULT: &str = "10m";
 /// The most rounds that a service's pass rule looks back over.
 pub const ROUNDS_MAX: u32 = 20;
 
+/// How long one request of the checks may take beyond the answer it waits for,
+/// to be sent and judged, in thousandths of a second.
+pub const BESIDE_THE_ANSWER_MS: u64 = 1_000;
+
 /// The longest that all rounds of a version's proof may take together, two
 /// hours, as for an agent's proof.
 pub const PROOF_SECONDS_MAX: u64 = 2 * 60 * 60;
+
+/// The most scenarios of a service. What a check says of each of them has to
+/// fit into the 4,096 bytes that Kubernetes keeps of what a pod said last.
+pub const SCENARIOS_MAX: usize = 20;
 
 /// The most versions of one service at once.
 pub const VERSIONS_MAX: usize = 2;
@@ -185,11 +193,10 @@ pub(crate) fn check_every_problem(every: &Duration) -> Option<String> {
 
 /// The longest that so many requests of the checks may take, one after
 /// another, in thousandths of a second: each may take as long as an answer
-/// may, and a second to send it and to judge it.
-pub fn longest_millis(requests: u64, answer: &AnswerTime) -> u64 {
-    answer
-        .millis()
-        .saturating_add(1_000)
+/// may, and [`BESIDE_THE_ANSWER_MS`].
+pub fn longest_millis(requests: u64, answer_millis: u64) -> u64 {
+    answer_millis
+        .saturating_add(BESIDE_THE_ANSWER_MS)
         .saturating_mul(requests)
 }
 
@@ -198,7 +205,7 @@ pub fn longest_millis(requests: u64, answer: &AnswerTime) -> u64 {
 /// rule looks back over.
 pub fn proof_problem(scenarios: usize, answer: &AnswerTime, pass: &PassRule) -> Option<String> {
     let scenarios = u64::try_from(scenarios).unwrap_or(u64::MAX);
-    let round = longest_millis(scenarios, answer);
+    let round = longest_millis(scenarios, answer.millis());
     let whole = round.saturating_mul(u64::from(pass.runs));
     let most = PROOF_SECONDS_MAX * 1_000;
     if whole <= most {
@@ -208,19 +215,26 @@ pub fn proof_problem(scenarios: usize, answer: &AnswerTime, pass: &PassRule) -> 
         1 => "its scenario".to_owned(),
         n => format!("its {n} scenarios, one after another,"),
     };
-    let often = match pass.runs {
-        1 => "once".to_owned(),
-        n => format!("{n} times"),
-    };
+    // One round of the most scenarios there may be always fits.
     let fewer = match most / round {
-        0 => String::new(),
-        rounds => format!("write a pass rule of {rounds} rounds or fewer, "),
+        0 | 1 => "one round".to_owned(),
+        rounds => format!("{rounds} rounds or fewer"),
     };
     Some(format!(
-        "the proof of a version runs {sends} {often} and may take {}, since each may take serve.answerWithin and a second, and it has {} at most: {fewer}make serve.answerWithin shorter, or take a scenario out",
+        "the proof of a version runs {sends} {} times and may take {}, since each may take serve.answerWithin and a second, and it has {} at most: write a pass rule of {fewer}, make serve.answerWithin shorter, or take a scenario out",
+        pass.runs,
         long_words(whole.div_ceil(1_000)),
         long_words(PROOF_SECONDS_MAX),
     ))
+}
+
+/// What is wrong with how many scenarios a service has.
+pub(crate) fn scenarios_problem(scenarios: usize) -> Option<String> {
+    (scenarios > SCENARIOS_MAX).then(|| {
+        format!(
+            "it has {scenarios} scenarios, and a service has at most {SCENARIOS_MAX}: keep those that say most about whether its callers are served, and take the others out"
+        )
+    })
 }
 
 /// Why a round of the checks may not be over when the next one starts, if it
@@ -230,7 +244,10 @@ pub(crate) fn cadence_problem(
     answer: &AnswerTime,
     every: &Duration,
 ) -> Option<String> {
-    let millis = longest_millis(u64::try_from(scenarios).unwrap_or(u64::MAX), answer);
+    let millis = longest_millis(
+        u64::try_from(scenarios).unwrap_or(u64::MAX),
+        answer.millis(),
+    );
     if millis <= every.seconds().saturating_mul(1_000) {
         return None;
     }
@@ -677,6 +694,9 @@ impl ServicePromise {
                 "must be there with scenarios, such as 4 of 5",
             ),
             None => {}
+        }
+        if let Some(why) = scenarios_problem(self.scenarios.len()) {
+            errors.push(format!("{field}.scenarios"), why);
         }
         for (name, scenario) in &self.scenarios {
             if let Some(why) = content_type_problem(&scenario.request) {

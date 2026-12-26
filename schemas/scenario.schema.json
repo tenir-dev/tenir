@@ -91,7 +91,7 @@
       "type": "object",
       "properties": {
         "body": {
-          "description": "A regular expression that the answer's body must match.",
+          "description": "A regular expression that the answer's body must match. Only the first\n64 KiB of a body are read. For a service, a match that needs the end of\nthe text, such as one with `$`, does not count at the place where a\nlonger body was cut.",
           "type": [
             "string",
             "null"

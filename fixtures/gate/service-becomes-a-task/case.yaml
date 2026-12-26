@@ -8,4 +8,4 @@ author: alice
 approvals: []
 passes: false
 expect:
-  - { change: "workload shop/checkout changed: allocation.atOnce, allocation.cpu, allocation.memory, pass, reach.hosts, run.finishWithin, scenarios, serve, settings, type", outcome: refused, why: "shop/checkout is on lab as a service, and a service cannot become a task: give the new one another name, or have shop retire shop/checkout first and declare it again once Tenir has taken it off" }
+  - { change: "workload shop/checkout changed: allocation.atOnce, allocation.cpu, allocation.memory, askFirst, pass, reach.hosts, run.finishWithin, scenarios, serve, settings, type", outcome: refused, why: "shop/checkout is on lab as a service, and a service cannot become a task: give the new one another name, or have shop retire shop/checkout first and declare it again once Tenir has taken it off" }

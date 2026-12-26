@@ -236,10 +236,10 @@ fn a_proof_is_over_in_two_hours() {
         let answer = AnswerTime::parse(answer).unwrap();
         proof_problem(scenarios, &answer, &PassRule::parse(pass).unwrap())
     };
-    assert_eq!(problem(23, "5m", "1 of 1"), None);
+    assert_eq!(problem(20, "5m", "1 of 1"), None);
     assert_eq!(
-        problem(24, "5m", "1 of 1").unwrap(),
-        "the proof of a version runs its 24 scenarios, one after another, once and may take 2h24s, since each may take serve.answerWithin and a second, and it has 2h at most: make serve.answerWithin shorter, or take a scenario out"
+        problem(20, "5m", "1 of 2").unwrap(),
+        "the proof of a version runs its 20 scenarios, one after another, 2 times and may take 3h20m40s, since each may take serve.answerWithin and a second, and it has 2h at most: write a pass rule of one round, make serve.answerWithin shorter, or take a scenario out"
     );
     // 400 requests of 18 seconds are two hours to the second.
     assert_eq!(problem(20, "17s", "18 of 20"), None);
@@ -250,6 +250,50 @@ fn a_proof_is_over_in_two_hours() {
     );
     assert_eq!(problem(0, "5m", "18 of 20"), None);
     assert_eq!([1, 2, 6].map(floor), [1, 2, 2]);
+}
+
+/// What a check says of each scenario has to fit into one message.
+#[test]
+fn a_service_has_twenty_scenarios_at_most() {
+    let with = |many: usize| {
+        let mut record = BTreeMap::from([(
+            "workloads/shop/checkout/workload.yaml".to_owned(),
+            text("workloads/valid/service.yaml").into_bytes(),
+        )]);
+        for n in 0..many {
+            record.insert(
+                format!("workloads/shop/checkout/scenarios/s{n}/scenario.yaml"),
+                b"kind: Scenario\nversion: v1alpha1\ngoal: Answer\nrequest: { path: /x }\ncheck: { answer: { status: 200 } }\n".to_vec(),
+            );
+        }
+        let (_, errors) = Snapshot::from_files(record);
+        errors.iter().map(ToString::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(with(20), Vec::<String>::new());
+    let errors = with(21);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let why = "it has 21 scenarios, and a service has at most 20: keep those that say most about whether its callers are served, and take the others out";
+    assert!(errors[0].contains(why), "{errors:#?}");
+
+    // The same of what is placed.
+    let platform = text("platforms/valid/services.yaml");
+    let mut platform: serde_json::Value = serde_saphyr::from_str(&platform).unwrap();
+    let scenarios = &mut platform["services"][0]["versions"][0]["promise"]["scenarios"];
+    let one = scenarios
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    *scenarios = (0..21).map(|n| (format!("s{n}"), one.clone())).collect();
+    let errors = from_yaml::<Platform>(&platform.to_string()).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.field == "services[0].versions[0].promise.scenarios" && e.message == why),
+        "{errors:#?}"
+    );
 }
 
 /// A request alone may be an agent's or a service's. What only one of them

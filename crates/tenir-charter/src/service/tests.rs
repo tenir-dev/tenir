@@ -431,14 +431,12 @@ fn a_name_that_runs_as_another_type_is_taken() {
     assert_eq!(placed_as_another(Some(platform), &w, model), None);
 
     // What a trial leaves on the platform goes by itself.
-    let mut agents = tree("agents-placed-with-drafts");
+    let mut agents = tree("agents-placed");
     let platform = agents.platforms.values_mut().next().unwrap();
-    let trial = platform.agents.iter().find(|a| a.trial.is_some()).unwrap();
-    let trial = trial.workload.clone();
-    assert_eq!(placed_as_another(Some(platform), &trial, service), None);
-    let serves = platform.agents.iter().find(|a| a.trial.is_none()).unwrap();
-    let serves = serves.workload.clone();
-    assert!(placed_as_another(Some(platform), &serves, service).is_some());
+    let agent = platform.agents[0].workload.clone();
+    assert!(placed_as_another(Some(platform), &agent, service).is_some());
+    platform.agents[0].trial = Some(7);
+    assert_eq!(placed_as_another(Some(platform), &agent, service), None);
 }
 
 /// Ordinary variables are no secrets, and a value never gets into a sentence.

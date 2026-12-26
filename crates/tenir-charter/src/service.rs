@@ -992,8 +992,9 @@ fn move_faults(
     if !faults.is_empty() {
         return faults;
     }
-    // A team's word for a version that failed: see `anyway_faults`.
-    faults.extend(anyway_faults(was, entry));
+    if let Some(why) = anyway_fault(was, entry) {
+        return vec![why];
+    }
     let serves = |p: &ServiceVersion| p.phase == Serving;
     let returns = entry
         .versions
@@ -1069,6 +1070,11 @@ fn let_in_faults(
     };
     let mut moved = was.clone();
     moved.scaling = entry.scaling;
+    // That one which serves its callers goes is told by itself.
+    let there = |id: &str| entry.versions.iter().any(|v| v.id == id);
+    moved
+        .versions
+        .retain(|b| there(&b.id) || b.phase != ServicePhase::Serving);
     for b in &mut moved.versions {
         if let Some(now) = entry.versions.iter().find(|v| v.id == b.id) {
             (b.phase, b.at_least, b.at_most) = (now.phase, now.at_least, now.at_most);
@@ -1097,7 +1103,7 @@ fn return_fault(w: &WorkloadRef, id: &str) -> String {
 /// A version that its team said to use although it failed. Nothing judges that
 /// yet, so it is refused, and this is the place for its rules: the decision's
 /// recorded answer stands for the proof.
-fn anyway_faults(was: Option<&PlacedService>, entry: &PlacedService) -> Option<String> {
+fn anyway_fault(was: Option<&PlacedService>, entry: &PlacedService) -> Option<String> {
     let had = |id: &str| {
         let mut before = was.into_iter().flat_map(|was| &was.versions);
         before.any(|b| b.id == id && b.anyway)

@@ -36,11 +36,11 @@ services:
     callers: ["namespace:web"]
     atOnce: 4
     versions:
-      - id: 535076b5
+      - id: 44b774c8
         image: ghcr.io/acme/shop/cart@sha256:7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d
         port: 8080
         ready: /healthz
-        settings: { DEBUG: yes }
+        settings: { DEBUG: verbose }
         cpu: "1"
         memory: 256Mi
         promise:
