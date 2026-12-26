@@ -401,6 +401,8 @@ async fn the_callers_go_back_beside_a_change_that_waits_for_approval() {
     assert_eq!(said.count(), 1, "{comments:#?}");
     host.approve(&still.change, "avery").unwrap();
     way.world.lets_go();
-    way.until(100, |m| m.versions.len() == 1).await;
-    assert_eq!(way.placed().await.versions[0].id, way.older.0);
+    way.ticks(2).await;
+    let open = way.world.open().await;
+    assert!(open.iter().all(|c| c.change != waits.change), "{open:#?}");
+    assert_eq!(way.placed().await, back);
 }
