@@ -59,6 +59,10 @@ const UNREAD: u32 = 5;
 /// the body, `$4` how many tokens that asks for, `$5` after how many seconds
 /// each shell starts, `$6` what their names begin with. The files of one shell
 /// are its own, and each line of the journal is written at once.
+///
+/// The braces around `asker` let the `kubectl exec` that starts them end. A
+/// small shell that redirects a function keeps the output that it had open
+/// beside the new one while the function runs, and the exec waits for that.
 const ASK: &str = r#"mkdir -p /tmp/asks && cd /tmp/asks || exit 1
 asker() {
   sleep "$6"
@@ -89,7 +93,7 @@ asker() {
 i=0
 for wait in $5; do
   i=$((i + 1))
-  asker "$1" "$2" "$3" "$6$i" "$4" "$wait" < /dev/null > /dev/null 2>&1 &
+  { asker "$1" "$2" "$3" "$6$i" "$4" "$wait"; } < /dev/null > /dev/null 2>&1 &
 done
 "#;
 
@@ -845,6 +849,49 @@ mod tests {
         assert!(late[0].starts_with("for 10.80 s no answer came"));
         let paused = stopped(119.0, 120.0, &steady(5)).wrong(&both());
         assert_eq!(paused.len(), 2, "{paused:?}");
+    }
+
+    /// The script itself, in this machine's shell and with a curl that answers
+    /// at once: whoever starts it gets its end while the shells ask on, and
+    /// what they write is read as whole answers.
+    #[test]
+    fn the_shells_ask_on_after_the_script_that_starts_them() {
+        const CURL: &str = r#"curl() {
+  while [ "$1" != -o ]; do shift; done
+  printf 'data: {"usage":{"completion_tokens":200}}\n\ndata: [DONE]\n' > "$2"
+  printf 200 > "${2%.body}.said"
+  printf answers-aaaa1111-kserve-7f9-x2x.0a0a > "${2%.body}.pod"
+}
+{ sleep 8; echo > stop; } < /dev/null > /dev/null 2>&1 &
+"#;
+        let dir = tempfile::tempdir().expect("a folder");
+        let of = |name: &str| dir.path().join(name);
+        std::fs::write(of("uptime"), "100.00 1.00\n").expect("the uptime");
+        let script = ASK
+            .replace("/tmp/asks", &dir.path().display().to_string())
+            .replace("/proc/uptime", &of("uptime").display().to_string());
+        let (start, rest) = script.split_once('\n').expect("a first line");
+        let script = format!("{start}\n{CURL}{rest}");
+        let began = std::time::Instant::now();
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script, "caller", "url", "class", "body"])
+            .args(["200", "0.00 0.10", "short"])
+            .output()
+            .expect("a shell");
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "it was waited for"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+        std::fs::write(of("stop"), "").expect("the stop");
+        std::thread::sleep(Duration::from_secs(1));
+        let lines = std::fs::read_to_string(of("journal")).expect("a journal");
+        let journal = read(101.0, &lines);
+        let tally = journal.tally(&both());
+        assert!(tally.sent >= 4 && tally.whole() == tally.sent, "{lines}");
+        assert!(lines.contains("> short1.1 100.00 200\n") && lines.contains("< short2.1 "));
+        assert_eq!(journal.wrong(&both()), Vec::<String>::new());
     }
 
     #[test]
