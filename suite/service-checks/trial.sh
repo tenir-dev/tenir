@@ -25,7 +25,7 @@ job() { # name, image, uid of the image, env as JSON, arguments of the driver
           securityContext: ($held + (if $uid > 0 then { runAsUser: $uid } else {} end)) }],
         containers: [{ name: "driver", image: $driver, imagePullPolicy: "IfNotPresent", args: (["drive"] + $ARGS.positional),
           resources: { requests: { cpu: "50m", memory: "32Mi" }, limits: { cpu: "200m", memory: "64Mi" } },
-          securityContext: ($held + { runAsUser: 64999, readOnlyRootFilesystem: true }) }] } } } }' --args "$@" \
+          securityContext: ($held + { runAsUser: 64999, readOnlyRootFilesystem: true }) }] } } } }' --args -- "$@" \
     | kubectl -n "${trials}" create -f -
 }
 over() { kubectl -n "${trials}" get job "$1" -o json | jq -e '.status.conditions[]? | select((.type == "Complete" or .type == "Failed") and .status == "True")'; }

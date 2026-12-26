@@ -83,13 +83,20 @@ caller() { # name, arguments of load
   kubectl -n web logs -f "${name}" > "${OUT}/${name}.jsonl" 2>/dev/null &
 }
 
-# One look from a pod: with a namespace, its labels, and what it tries to open.
+# One look from a pod: with a namespace, its labels as JSON, and what it
+# tries to open. LOOK_POD is a jq filter for whatever else the pod needs.
 look() { # namespace, labels, targets...
   local where=$1 labels=$2 name; shift 2
   name="look-${RANDOM}${RANDOM}"
-  kubectl -n "${where}" run "${name}" --image="${image}" --image-pull-policy=Never --restart=Never \
-    ${labels:+--labels="${labels}"} --overrides="${LOOK_OVERRIDES:-{\}}" -- reach "$@" > /dev/null
+  jq -n --arg name "${name}" --arg image "${image}" --argjson labels "${labels}" '{
+      apiVersion: "v1", kind: "Pod", metadata: { name: $name, labels: $labels },
+      spec: {
+        restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
+        securityContext: { runAsNonRoot: true, seccompProfile: { type: "RuntimeDefault" } },
+        containers: [{ name: "look", image: $image, imagePullPolicy: "Never", args: (["reach"] + $ARGS.positional),
+          securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } } }] } }' --args -- "$@" \
+    | jq "${LOOK_POD:-.}" | kubectl -n "${where}" create -f - > /dev/null
   kubectl -n "${where}" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/${name}" --timeout=90s > /dev/null || true
-  kubectl -n "${where}" logs "${name}" | sed "s/^/FACT from ${where} [${labels}]${LOOK_NOTE:+ ${LOOK_NOTE}}: /" | tee -a "${OUT}/facts.txt"
+  kubectl -n "${where}" logs "${name}" | sed "s|^|FACT from ${where} ${labels}${LOOK_NOTE:+ ${LOOK_NOTE}}: |" | tee -a "${OUT}/facts.txt"
   kubectl -n "${where}" delete pod "${name}" --wait=false > /dev/null
 }

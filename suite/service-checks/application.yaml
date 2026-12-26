@@ -4,7 +4,7 @@ apiVersion: argoproj.io/v1alpha1
 kind: AppProject
 metadata: { name: tenir-services, namespace: argocd }
 spec:
-  sourceRepos: ["http://git-server.tenir-suite.svc.cluster.local:23232/record"]
+  sourceRepos: ["http://git-server.tenir-suite.svc.cluster.local:23232/record.git"]
   destinations:
     - { server: "https://kubernetes.default.svc", namespace: "tenir-services-*" }
   clusterResourceWhitelist: []
@@ -23,7 +23,7 @@ metadata: { name: tenir-services, namespace: argocd }
 spec:
   project: tenir-services
   source:
-    repoURL: http://git-server.tenir-suite.svc.cluster.local:23232/record
+    repoURL: http://git-server.tenir-suite.svc.cluster.local:23232/record.git
     targetRevision: main
     path: platform/lab
     directory: { recurse: true, include: "services/**" }

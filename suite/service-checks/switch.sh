@@ -33,9 +33,10 @@ sleep 10
 mark "v2 placed beside, closed to callers"
 change ".versions.v2 = $(version 2 exit) | .candidate = \"v2\""; put "v2 beside v1"
 until_true 120 "v2 has 2 copies ready" has_ready v2 2
-LOOK_NOTE="(candidate, before its proof)" look web "" "checkout-candidate.${ns}:80" "checkout.${ns}:80"
-LOOK_NOTE="(candidate, before its proof)" LOOK_OVERRIDES='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65532,"seccompProfile":{"type":"RuntimeDefault"}}}}' \
-  look other "tenir.dev/scenario-of=checkout" "checkout-candidate.${ns}:80"
+LOOK_NOTE="(before its proof)" look web '{}' "checkout-candidate.${ns}:80" "checkout.${ns}:80"
+# Its own scenarios need a way out too, since nothing leaves the namespace by default.
+kubectl apply -f "${here}/scenario-way-out.yaml"
+LOOK_NOTE="(before its proof)" look "${ns}" '{"tenir.dev/scenario-of":"checkout"}' "checkout-candidate.${ns}:80"
 
 mark "v2 raised and opened"
 change '.versions.v2.min = 4 | .versions.v2.open = true'; put "v2: four copies, open to the callers"
