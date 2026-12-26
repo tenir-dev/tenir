@@ -27,6 +27,7 @@ mod reach_widened;
 mod rebuild_from_record;
 mod remove_keeper;
 mod remove_tenir;
+mod service_cluster;
 mod slack_live;
 mod substrate_upgrade;
 mod task;
@@ -214,6 +215,11 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         "model-first" => model_first::run(cluster).await,
         "model-refused" => model_first::refused::run(cluster).await,
         "model-switch" => model_first::switch::run(cluster).await,
+        // Not among ALL: services are off in what Tenir ships, and whatever
+        // starts with `service-` runs on a cluster of its own kind
+        // (suite/cluster/services-up.sh). This one shows that cluster and the
+        // sample service alone.
+        "service-cluster" => service_cluster::run(cluster).await,
         // Not among ALL: it needs a person in a Slack channel.
         "slack-live" => slack_live::run(cluster).await,
         // Not among ALL, so that a full run needs no Chrome: a release's
@@ -244,6 +250,13 @@ mod tests {
     #[test]
     fn no_full_run_and_no_acceptance_has_a_scenario_of_models() {
         assert!(!ALL.iter().any(|name| name.starts_with("model-")));
+    }
+
+    /// Services are off in what Tenir ships too, and run on a plain cluster
+    /// of three nodes.
+    #[test]
+    fn no_full_run_and_no_acceptance_has_a_scenario_of_services() {
+        assert!(!ALL.iter().any(|name| name.starts_with("service-")));
     }
 
     #[test]

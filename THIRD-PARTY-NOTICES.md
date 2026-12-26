@@ -61,6 +61,10 @@ From AX, <https://github.com/google/ax>, at the commit the AX pack pins:
 
 They are licensed under the Apache License, Version 2.0, Copyright 2026 Google LLC; `packs/ax/LICENSE` holds upstream's copy. `packs/ax/proto/SOURCES` records where each directory came from. `suite/packs/previous/ax/upstream/` holds the same two manifests at the older commit the end-to-end suite upgrades from, with `suite/packs/previous/ax/LICENSE`.
 
+## metrics-server's manifest
+
+`suite/cluster/metrics-server.yaml` is `components.yaml` of metrics-server v0.9.2, <https://github.com/kubernetes-sigs/metrics-server>, with the three changes that its first lines name. Only the end-to-end suite uses it. It is licensed under the Apache License, Version 2.0, whose text is at the end of this file.
+
 ## Agent Substrate's API definitions
 
 From Agent Substrate, <https://github.com/agent-substrate/substrate>, at v1.0.1:

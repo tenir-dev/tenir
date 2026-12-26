@@ -24,33 +24,12 @@
 # TENIR_SUITE_CLUSTER are read as suite/cluster/up.sh reads them.
 set -euo pipefail
 
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-root="$(cd "${here}/../.." && pwd)"
-work="${TENIR_SUITE_WORK:-${root}/suite/.tmp}"
-cluster="${TENIR_SUITE_CLUSTER:-tenir-suite}"
-network="${KIND_EXPERIMENTAL_DOCKER_NETWORK:-kind}"
-registry=kind-registry
-[[ "${network}" == kind ]] || registry="${network}-registry"
-port="${KIND_REGISTRY_PORT:-5001}"
+# shellcheck source=suite/cluster/plain.sh
+source "$(dirname "${BASH_SOURCE[0]}")/plain.sh"
 # The newest Kubernetes that KServe's pack allows (packs/kserve/pack.yaml).
 node_image=kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-registry_image=registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
 gpus=4
-if [[ -n "${TENIR_SUITE_ISSUER:-}" ]]; then
-  echo "The cluster of the scenarios of models keeps Kubernetes' own issuer: unset TENIR_SUITE_ISSUER" >&2
-  exit 1
-fi
-mkdir -p "${work}"
-export KUBECONFIG="${work}/kubeconfig"
-
-if docker inspect "${registry}" >/dev/null 2>&1; then
-  if ! docker port "${registry}" 5000/tcp 2>/dev/null | grep -q ":${port}\$"; then
-    echo "This Docker's ${registry} is not on port ${port}, so it is another cluster's." >&2
-    exit 1
-  fi
-else
-  docker run -d --restart=always -p "127.0.0.1:${port}:5000" --name "${registry}" "${registry_image}" >/dev/null
-fi
+start_registry
 
 kind version
 kind create cluster --name "${cluster}" --wait 3m --config - <<YAML
@@ -64,16 +43,7 @@ YAML
 kubectl config use-context "kind-${cluster}" >/dev/null
 node="${cluster}-control-plane"
 
-# The registry under both its names: localhost, by which this machine pushes,
-# and its address on the cluster's network, by which the charter names it.
-if [[ "$(docker inspect -f "{{json (index .NetworkSettings.Networks \"${network}\")}}" "${registry}")" == null ]]; then
-  docker network connect "${network}" "${registry}"
-fi
-certs="/etc/containerd/certs.d/localhost:${port}"
-docker exec "${node}" mkdir -p "${certs}"
-printf '[host."http://%s:5000"]\n' "${registry}" | docker exec -i "${node}" cp /dev/stdin "${certs}/hosts.toml"
-"${here}/registry-address.sh" "${cluster}" >/dev/null
-"${here}/library-images.sh" "${cluster}"
+registry_for_nodes
 
 # Kubernetes' own way to give a node a resource that no device plugin counts.
 kubectl patch node "${node}" --subresource=status --type=json -p "[
@@ -134,14 +104,6 @@ spec:
             - { key: kubernetes.io/hostname, operator: In, values: ["${node}"] }
 YAML
 
-if [[ ! -f "${work}/git-admin" ]]; then
-  ssh-keygen -q -t ed25519 -N '' -C tenir-suite -f "${work}/git-admin"
-fi
-kubectl create namespace tenir-suite --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-kubectl -n tenir-suite create secret generic git-server-admin \
-  --from-file=authorized_key="${work}/git-admin.pub" \
-  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-kubectl apply -f "${here}/git-server.yaml"
-kubectl -n tenir-suite rollout status deployment/git-server --timeout=5m
+start_git_server
 
 echo "The cluster for models is up: KUBECONFIG=${KUBECONFIG}, context kind-${cluster}, registry ${registry} on network ${network}"

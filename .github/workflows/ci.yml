@@ -104,9 +104,9 @@ jobs:
           mkdir -p "${gate}"
           sed 's/__TENIR_VERSION__/0.0.0/' crates/tenir/assets/init/tenir-verify.yml > "${gate}/tenir-verify.yml"
           actionlint "${gate}/tenir-verify.yml"
-      - name: Lint the suite's, the packs', the sample agents' and the install line's scripts
+      - name: Lint the suite's, the packs', the samples' and the install line's scripts
         run: |
-          find suite .github/packs .github/door fixtures/agents scripts -name '*.sh' -print0 | xargs -0 shellcheck
+          find suite .github/packs .github/door fixtures/agents fixtures/services scripts -name '*.sh' -print0 | xargs -0 shellcheck
           shellcheck packs/agent-substrate/installer/docker packs/agent-substrate/installer/in-cluster \
             packs/agent-substrate/installer/tenir-access-policy packs/agent-substrate/installer/tenir-manifests
           shellcheck fixtures/agents/echo/agent fixtures/agents/chat/agent
@@ -114,7 +114,8 @@ jobs:
         run: python3 .github/pack-substrate/test_pin.py -v
 
   # The sample agents and the model stand-in build and run as plain
-  # containers, and the notes agent's own tests run. Nothing is pushed.
+  # containers, and so does the sample service; the notes agent's and the
+  # service's own tests run. Nothing is pushed.
   samples:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -133,6 +134,14 @@ jobs:
           go vet ./...
           go test -race -count=1 ./...
       - run: fixtures/agents/plain.sh
+      - name: The sample service's tests
+        if: ${{ !cancelled() }}
+        working-directory: fixtures/services/shop
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race -count=1 ./...
+      - run: fixtures/services/plain.sh
 
   # Agent Substrate's pinned Envoy loads the door's files as Tenir renders
   # them, with stand-ins for two teams' session drivers, the router, the
