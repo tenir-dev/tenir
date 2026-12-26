@@ -1,0 +1,10 @@
+# A version is proven for the classes that it came with. Another promise takes
+# another try, and another proof.
+base: models-beside
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, why: "authority.workload-same-version is alone" }
+errors: ["changes the classes of version 34942485 of growth/answers"]

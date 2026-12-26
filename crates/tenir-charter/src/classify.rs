@@ -194,6 +194,7 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
                 | Change::AgentVersionDropped { cluster, .. }
                 | Change::ModelFetched { cluster, .. }
                 | Change::ModelServes { cluster, .. }
+                | Change::ModelMovesOn { cluster, .. }
                 | Change::RetiredModelNoted { cluster, .. }
                 | Change::FormerCallerNoted { cluster, .. } => (
                     Subject::PlatformNote {

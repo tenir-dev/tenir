@@ -1872,7 +1872,7 @@ async fn another_pull_request_for_an_accepted_name_is_told_so() {
     let said = desk.said(&change).await;
     assert_eq!(said.len(), 2, "{said:#?}");
     assert!(
-        said[1].starts_with("`support/support-assistant` is accepted already, and Tenir cannot change an accepted model yet: what is accepted stays as it is."),
+        said[1].starts_with("`support/support-assistant` is accepted already, by a pull request that was merged after this one began: what is accepted stays as it is."),
         "{}",
         said[1]
     );

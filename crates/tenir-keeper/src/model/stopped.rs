@@ -42,6 +42,7 @@ use tenir_record::values::WorkloadRef;
 use tenir_record::workload::Workload;
 use tenir_record::{Id, Name, RecordPath, Snapshot, Version};
 
+use super::beside;
 use super::card::Longest;
 use super::inspect::LENGTH_STEP;
 use super::last_words::Fetch;
@@ -241,6 +242,8 @@ pub(super) fn withdrawn(
 }
 
 /// A stopped server's question to its team, or nothing when one is open.
+/// `serves` is the version that serves, where this one was tried beside it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn asked(
     record: &Snapshot,
     cluster: &Name,
@@ -249,6 +252,7 @@ pub(super) fn asked(
     version: &ModelVersion,
     fails: &Fails,
     made: &Made,
+    serves: Option<&str>,
 ) -> Result<Option<(Id, Decision)>, String> {
     let tries = tries(record, cluster, model, version);
     if tries.last().is_some_and(|t| t.decision.is_open()) {
@@ -271,7 +275,10 @@ pub(super) fn asked(
         Kind::Architecture => (
             WAIT,
             "Start its server once Tenir brings another model server.",
-            "Nobody can call the model until then, and Tenir does not know when that is. The same model server would end the same way.".to_owned(),
+            match serves {
+                Some(serves) => format!("Version {serves} serves on until then, and Tenir does not know when that is. The same model server would end the same way."),
+                None => "Nobody can call the model until then, and Tenir does not know when that is. The same model server would end the same way.".to_owned(),
+            },
         ),
         Kind::GpuMemory | Kind::Memory => (
             RETRY,
@@ -323,20 +330,34 @@ pub(super) fn asked(
             made.image
         ),
         about: Some(model.workload()),
-        question: format!(
-            "The server of {name} does not come up: {}. {}",
-            fails.why,
-            ways(charter, model, version, fails)
-        ),
+        question: match serves {
+            Some(serves) => format!(
+                "The server of the new version {} of {name} does not come up, so its version {serves} serves on: {}. {}",
+                version.id,
+                fails.why,
+                ways(charter, model, version, fails, true)
+            ),
+            None => format!(
+                "The server of {name} does not come up: {}. {}",
+                fails.why,
+                ways(charter, model, version, fails, false)
+            ),
+        },
         options: vec![
             option(first, summary, cost)?,
-            option(
-                LEAVE,
-                "Leave its server stopped.",
-                format!("Nobody can call the model. Its file stays accepted{stays}."),
-            )?,
+            match serves {
+                Some(_) => beside::leaves_it_out(LEAVE)?,
+                None => option(
+                    LEAVE,
+                    "Leave its server stopped.",
+                    format!("Nobody can call the model. Its file stays accepted{stays}."),
+                )?,
+            },
         ],
-        fallback: format!("The server of {name} stays stopped and holds no GPU."),
+        fallback: match serves {
+            Some(serves) => beside::serves_on(name, serves),
+            None => format!("The server of {name} stays stopped and holds no GPU."),
+        },
         opened_at: crate::now(),
         answer: None,
         withdrawn: None,
@@ -355,8 +376,15 @@ fn shorter(version: &ModelVersion, holds: u32) -> Option<u64> {
 }
 
 /// What the team can change of the model, where that is open to it by the
-/// charter as it is, what ops can do, and how the team gives the model up.
-fn ways(charter: &Charter, model: &PlacedModel, version: &ModelVersion, fails: &Fails) -> String {
+/// charter as it is, what ops can do, and how the team gives the model up, or
+/// with `is_beside` the version that was tried beside the one that serves.
+fn ways(
+    charter: &Charter,
+    model: &PlacedModel,
+    version: &ModelVersion,
+    fails: &Fails,
+    is_beside: bool,
+) -> String {
     let (team, now) = (&model.team, charter.gpus.get(&version.gpu.kind));
     let kind = fails.kind;
     // The GPUs of another type that the charter gives the team, and that have
@@ -409,7 +437,11 @@ fn ways(charter: &Charter, model: &PlacedModel, version: &ModelVersion, fails: &
         };
         format!("change `{folder}workload.yaml`: {ways}")
     });
-    let gives_up = format!("To give the model up, remove `{folder}`.");
+    let gives_up = if is_beside {
+        beside::takes_it_back(model)
+    } else {
+        format!("To give the model up, remove `{folder}`.")
+    };
     let who = if kind == Kind::Memory { "ops" } else { "Ops" };
     let ops = |ops: &String| format!("{who} {ops}, and `{RETRY}` starts it after that.");
     let ops = fails.ops.as_ref().map(ops);
@@ -533,7 +565,7 @@ mod tests {
                     set: "set".into(),
                     image: "image".into(),
                 };
-                let asked = asked(&record, &lab, charter, model, version, &fails, &made);
+                let asked = asked(&record, &lab, charter, model, version, &fails, &made, None);
                 let (_, asked) = asked.unwrap().unwrap();
                 let first = &asked.options[0];
                 said.push(format!(
@@ -593,7 +625,11 @@ mod tests {
             let cluster = Name::new(cluster).unwrap();
             (model.team, model.name) = (Name::new(team).unwrap(), Name::new(name).unwrap());
             let ask = |record: &Snapshot| {
-                asked(record, &cluster, &charter, &model, &version, &fails, &made).unwrap()
+                let made = &made;
+                asked(
+                    record, &cluster, &charter, &model, &version, &fails, made, None,
+                )
+                .unwrap()
             };
             let (id, mut decision) = ask(&record).unwrap();
             assert!(ids.insert(id.clone()), "{id}");

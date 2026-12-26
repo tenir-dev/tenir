@@ -1,0 +1,10 @@
+---
+source: crates/tenir-keeper/tests/beside/mod.rs
+expression: way.told(&first.id)
+---
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for another version by now, and Tenir cannot try it on lab: the longest prompt of 200,000 tokens and its answer of 300 are more than the 40,960 tokens that `Qwen/Qwen3-8B` can read; declare a shorter prompt or answer, or choose a model that reads more. Tenir takes away the version that was tried until now in #3
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for another version by now, and Tenir cannot try it on lab: the longest prompt of 200,000 tokens and its answer of 300 are more than the 40,960 tokens that `Qwen/Qwen3-8B` can read; declare a shorter prompt or answer, or choose a model that reads more
+
+# Pull requests
+Take version <newer> of growth/answers off lab

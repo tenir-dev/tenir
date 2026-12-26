@@ -29,6 +29,9 @@
 //! - Of a KServe that the cluster brings, the record has no file. The image of
 //!   the model server is the cluster's then, and Tenir does not see that it is
 //!   another one from one part to the next.
+//! - A version that is tried beside one that serves is proven in the same way,
+//!   as if it were its model's only one ([`super::beside`]). What differs is
+//!   what comes of it: a first share of the callers, or its own end.
 //! - A proof that ends before its last Job does stops that Job first, so that
 //!   its entry has all that was taken.
 //!
@@ -67,6 +70,7 @@ use tenir_record::values::{Timestamp, WorkloadRef};
 use tenir_record::workload::Workload;
 use tenir_record::{Decision, Id, Name, RecordPath, Snapshot};
 
+use super::beside::{self, serves_beside, taken_over, views};
 use super::fetching::{has_run, holds, only};
 use super::on_cluster::{Fetches, OnCluster};
 use super::place::{
@@ -78,7 +82,9 @@ use crate::checks::waits::quote;
 use crate::execute::{Checker, platform_files};
 use crate::{Keeper, RecordSource};
 use asked::{About, Ends, Hours, about_hours, misses, recorded, spends, withdrawn};
-pub(super) use asked::{Left, left};
+pub(super) use asked::{
+    Left, id_of, left, option, withdrawn_of, withdrawn_of_promises, withdrawn_of_proofs,
+};
 use parts::{At, Of, parts};
 use week::Room;
 
@@ -93,6 +99,8 @@ pub(super) enum Does {
     Misses,
     /// It stops the server of a version that Tenir could not measure.
     Untold,
+    /// It takes away such a version that was tried beside one that serves.
+    Unmeasured,
     /// It stops the server of a version whose calls no proof can send.
     Never,
     /// It writes down the cost of a proof whose results no longer count.
@@ -108,7 +116,7 @@ impl Does {
             Self::Asks => "its server is ready, and ",
             Self::Opens => "it keeps what it promises, and ",
             Self::Misses => "it misses what it promises, and ",
-            Self::Untold => "it is not proven, and ",
+            Self::Untold | Self::Unmeasured => "it is not proven, and ",
             Self::Never => "it can never be proven, and ",
             Self::Counts => {
                 "what is to be proven has changed, so it is proven again. Before that, "
@@ -124,7 +132,9 @@ impl Does {
         match self {
             Self::Asks => "asks ops for the GPU time to prove it",
             Self::Opens => "opens it to its callers",
-            Self::Misses | Self::Never => "takes its server down and asks its team",
+            Self::Misses | Self::Never | Self::Unmeasured => {
+                "takes its server down and asks its team"
+            }
             Self::Untold => "takes its server down and asks ops",
             Self::Counts => "writes down what its last proof took",
             Self::Renews => "writes them first",
@@ -161,12 +171,18 @@ fn open_at(cluster: &Name, model: &PlacedModel) -> String {
     format!("serves its callers on {cluster} at `{}`", address(model))
 }
 
+/// Whether `said`, what the record alone told of a model, is of one that is
+/// open.
+pub(super) fn was_open(cluster: &Name, said: &str) -> bool {
+    said.starts_with(&format!("serves its callers on {cluster} at "))
+}
+
 /// What the status says of a model whose callers the door lets in, by the record
 /// alone.
 pub(super) fn serves(record: &Snapshot, cluster: &Name, model: &PlacedModel) -> String {
-    let mut versions = model.versions.iter();
-    let version = versions.find(|v| v.phase == ModelPhase::Serving);
-    let questions = version.map(|v| promise::questions(record, cluster, model, v));
+    let questions = model
+        .answering()
+        .map(|v| promise::questions(record, cluster, model, v));
     let open = questions.into_iter().flatten().find(|q| q.asked.is_open());
     let open = open.map_or_else(String::new, |q| format!(". {}", q.turn(model)));
     let file = record.workloads.get(&model.workload());
@@ -353,7 +369,8 @@ fn fitting(model: &PlacedModel, traffic: &Traffic) -> PlacedModel {
 }
 
 /// The version of `model` that a proof can be of: the only ones that answer
-/// nobody, and one whose files are there.
+/// nobody, and one whose files are there. One that is tried beside another is
+/// alone in its view ([`views`]).
 fn on_trial(model: &PlacedModel) -> Option<&ModelVersion> {
     let mut versions = model.versions.iter();
     versions
@@ -368,7 +385,8 @@ fn on_trial(model: &PlacedModel) -> Option<&ModelVersion> {
 /// since. No local patch reaches a model's files, so there is nothing to adopt.
 pub(crate) fn renewed(platform: &Platform, cluster: &Name, differ: &[&str]) -> BTreeSet<String> {
     let mut of = BTreeSet::new();
-    let models = platform.models.iter().filter(|model| !model.stopped);
+    let views = views(platform);
+    let models = views.iter().filter(|model| !model.stopped);
     for (model, version) in models.filter_map(|m| Some((m, on_trial(m)?))) {
         let (team, name) = (&model.team, &model.name);
         let server = format!("platform/{cluster}/models/{team}/{name}/{}-", version.id);
@@ -386,7 +404,7 @@ pub(crate) fn renewed(platform: &Platform, cluster: &Name, differ: &[&str]) -> B
 }
 
 /// What a pull request says of the question that it asks.
-fn asks(id: &Id, asked: &Decision) -> String {
+pub(super) fn asks(id: &Id, asked: &Decision) -> String {
     let options = asked.options.iter();
     let options = options.map(|o| format!("\n- `{}`: {} {}", o.id, o.summary, o.cost));
     format!(
@@ -409,6 +427,8 @@ pub(super) struct From<'a> {
     pub head: &'a Revision,
     pub charter: &'a Charter,
     pub platform: &'a Platform,
+    /// Each version of its models as if it were its model's only one.
+    pub views: &'a [PlacedModel],
     /// What models run on is being changed.
     pub under_change: bool,
 }
@@ -429,18 +449,21 @@ where
     C: Checker + Sync,
 {
     /// Carries the proof of every placed model one step on. `accepted` are the
-    /// models that the record accepts, and `seen` is what the tick found of
-    /// each: whose server is ready, and what it leads to beside its proof.
+    /// models that the record accepts, `asked` is what each of them is proven
+    /// by, and `seen` is what the tick found of each: whose server is ready, and
+    /// what it leads to beside its proof.
     pub(super) async fn prove_models(
         &self,
         from: &From<'_>,
         accepted: &BTreeMap<&WorkloadRef, &WorkloadDir>,
+        asked: &BTreeMap<&WorkloadRef, &WorkloadDir>,
         seen: &mut Seen,
     ) {
         let From {
             on,
             record,
             platform,
+            views,
             ..
         } = *from;
         let still = |key: &str| {
@@ -451,7 +474,7 @@ where
         let teams: BTreeSet<&Name> = platform.models.iter().map(|m| &m.team).collect();
         let due = self.due(record, platform);
         for team in teams {
-            let models = platform.models.iter().filter(|m| m.team == *team);
+            let models = views.iter().filter(|m| m.team == *team);
             let models: Vec<&PlacedModel> = models.collect();
             let counts = |calls: &str, number: u32| {
                 let versions = models
@@ -480,7 +503,7 @@ where
                     for model in models {
                         self.leave_as_it_is(from, model, seen);
                         self.waits_for_its_cost(model, seen);
-                        if seen.ready.contains(&model.workload()) {
+                        if on_trial(model).is_some() && seen.ready.contains(&model.workload()) {
                             let says = format!(
                                 "{}. Tenir cannot see its proof now, and asks again by itself. The cluster says: `{says}`",
                                 ready(&self.cluster)
@@ -494,7 +517,7 @@ where
             for job in unknown {
                 self.delete_proof(on, team, job).await;
             }
-            self.prove_team(from, &due, team, &models, there, &jobs, accepted, seen)
+            self.prove_team(from, &due, team, &models, there, &jobs, asked, seen)
                 .await;
         }
         self.opens_its_door(from, accepted, seen).await;
@@ -524,7 +547,7 @@ where
     /// release renders. Or why it cannot be.
     fn due(&self, record: &Snapshot, platform: &Platform) -> Result<Due, String> {
         let mut files = record.files.clone();
-        if platform.models.iter().any(|m| on_trial(m).is_some()) {
+        if views(platform).iter().any(|m| on_trial(m).is_some()) {
             for (path, bytes) in platform_files(record, &self.cluster, &self.packs, platform)? {
                 match bytes {
                     Some(bytes) => files.insert(path, bytes),
@@ -656,21 +679,25 @@ where
 
         // What takes the server away writes down what was proven of it so far.
         let away = |l: &&mut Leads| {
-            let away = matches!(l.step, Step::PlacesAgain | Step::TakesOff | Step::Stops);
-            l.workload == workload && away && l.next.is_now()
+            l.workload == workload && l.step.takes_the_server_away() && l.next.is_now()
         };
         if let Some(lead) = seen.leads.iter_mut().find(away) {
             let says_more = matches!(turn, Some(Turn::Ends(Verdict::Missed, _) | Turn::Untold(_)));
             if lead.step != Step::Stops || !says_more {
                 if proving.runs() {
                     lead.next = Next::Later;
-                    let says = lead.step.later(cluster, None, "once its proof has stopped");
+                    let then = match lead.step {
+                        Step::Tries => "once the proof of the one before it has stopped",
+                        _ => "once its proof has stopped",
+                    };
+                    let says = lead.waits(cluster, then);
                     seen.says(workload, says);
                     self.stop_all(from.on, &proving).await;
                 } else if !proving.jobs.is_empty() {
                     let why = match lead.step {
                         Step::Stops => "its server does not come up any more",
                         Step::TakesOff => "the record no longer accepts the model",
+                        Step::Drops => "the model's file no longer asks for this version",
                         _ => "the model's file has other settings by now",
                     };
                     let used_up = matches!(turn, Some(Turn::Ends(_, true)));
@@ -684,6 +711,7 @@ where
             seen.leads
                 .retain(|l| l.workload != workload || l.step != Step::Stops);
         }
+        let serves = serves_beside(from.platform, &workload);
         let never = unprovable(traffic);
         let file = kept.or(file.filter(|_| never.is_some()))?;
 
@@ -711,6 +739,7 @@ where
                     file,
                     number: proving.number,
                     of: &of,
+                    serves,
                 };
                 let mut entry = None;
                 if !proving.jobs.is_empty() {
@@ -732,7 +761,7 @@ where
                 "What `{workload}` promises, or how it runs, is not what its last proof was of. This writes down what that proof took, and Tenir proves the model again after it."
             );
             let next = Next::Now(Box::new(from.platform.clone()));
-            let lead = self.lead(&proving, Does::Counts, body, next, Some(entry));
+            let lead = self.lead(from, &proving, Does::Counts, body, next, Some(entry));
             self.leads(from, lead, seen);
             return None;
         }
@@ -809,21 +838,38 @@ where
                     return None;
                 }
                 let mut next = from.platform.clone();
-                let placed = next.models.iter_mut().filter(|m| m.workload() == workload);
-                for version in placed.flat_map(|m| &mut m.versions) {
-                    (version.phase, version.weight) = (ModelPhase::Serving, 100);
-                }
-                let body = format!(
-                    "{}. This lets its callers in, at `https://{HOST}/{workload}/v1`. The entry of the proof in the changelog has what was measured, class by class.",
-                    entry.1.reason
-                );
+                let mut placed = next.models.iter_mut();
+                let placed = placed.find(|m| m.workload() == workload)?;
+                let evidence = "The entry of the proof in the changelog has what was measured, class by class.";
+                let (mut over, body) = match (serves, placed.next_step()) {
+                    (Some(serves), Some((_, opened))) => {
+                        *placed = opened;
+                        let over = taken_over(from.record, cluster, placed, serves, &version.id);
+                        let moves = beside::moves_words(placed, &version.id);
+                        (over, format!("{}. {moves} {evidence}", entry.1.reason))
+                    }
+                    _ => {
+                        for version in &mut placed.versions {
+                            (version.phase, version.weight) = (ModelPhase::Serving, 100);
+                        }
+                        let body = format!(
+                            "{}. This lets its callers in, at `https://{HOST}/{workload}/v1`. {evidence}",
+                            entry.1.reason
+                        );
+                        (Vec::new(), body)
+                    }
+                };
                 let next = Next::Now(Box::new(next));
-                let lead = self.lead(&proving, Does::Opens, body, next, Some(entry));
+                let mut lead = self.lead(from, &proving, Does::Opens, body, next, Some(entry));
+                lead.decisions.append(&mut over);
                 self.leads(from, lead, seen);
                 None
             }
             turn @ (Turn::Ends(..) | Turn::Untold(_)) => {
                 let (does, ends, used_up) = match turn {
+                    Turn::Untold(why) if serves.is_some() => {
+                        (Does::Unmeasured, Ends::Untold(why), true)
+                    }
                     Turn::Untold(why) => (Does::Untold, Ends::Untold(why), true),
                     Turn::Ends(_, used_up) => (Does::Misses, Ends::Missed, used_up),
                     _ => (Does::Misses, Ends::Missed, false),
@@ -843,6 +889,7 @@ where
                     file,
                     number: proving.number,
                     of: &of,
+                    serves,
                 };
                 let (id, asked) = match about.after(&ends, Some(&entry.1)) {
                     Ok(asked) => asked,
@@ -862,7 +909,7 @@ where
                     ),
                     Ends::Missed | Ends::Never(_) => misses(&entry.1),
                 };
-                let mut lead = self.lead(&proving, does, body, next, Some(entry));
+                let mut lead = self.lead(from, &proving, does, body, next, Some(entry));
                 lead.why = Some(why);
                 lead.decisions.push((id, asked));
                 self.leads(from, lead, seen);
@@ -906,7 +953,7 @@ where
             body.push_str(" What was measured until now counts for nothing, and the entry in the changelog has what that took.");
         }
         let next = Next::Now(Box::new(from.platform.clone()));
-        let lead = self.lead(proving, Does::Renews, body, next, entry);
+        let lead = self.lead(from, proving, Does::Renews, body, next, entry);
         self.leads(from, lead, seen);
     }
 
@@ -931,7 +978,7 @@ where
             }
         };
         let next = Self::with_stopped(from.platform, &workload, true);
-        let mut lead = self.lead(proving, Does::Never, asks(&id, &asked), next, entry);
+        let mut lead = self.lead(from, proving, Does::Never, asks(&id, &asked), next, entry);
         lead.why = Some(why);
         lead.decisions.push((id, asked));
         self.leads(from, lead, seen);
@@ -1039,6 +1086,7 @@ where
                         file: file?,
                         number: proving.number,
                         of: "",
+                        serves: serves_beside(from.platform, &workload),
                     };
                     let (id, asked) = match about.hours(&room, whole) {
                         Ok(asked) => asked,
@@ -1048,7 +1096,8 @@ where
                         }
                     };
                     let next = Next::Now(Box::new(from.platform.clone()));
-                    let mut lead = self.lead(&proving, Does::Asks, asks(&id, &asked), next, None);
+                    let mut lead =
+                        self.lead(from, &proving, Does::Asks, asks(&id, &asked), next, None);
                     lead.decisions.push((id, asked));
                     seen.on_its_way.get_or_insert_with(|| workload.clone());
                     let says = lead.now(cluster, None);
@@ -1120,7 +1169,7 @@ where
 
     /// What keeps a pod of the door from having the routes of what the record
     /// places. Nothing once all of them do.
-    async fn door_lags(&self, from: &From<'_>) -> Option<String> {
+    pub(super) async fn door_lags(&self, from: &From<'_>) -> Option<String> {
         let door = from.platform.component(MODEL_DOOR);
         let pack = self.packs.get(MODEL_DOOR);
         let (Some(door), Some(pack)) = (door, pack) else {
@@ -1134,7 +1183,7 @@ where
 
     /// How long `workload` waits for the door, for its team, and whose turn it
     /// is: ops look only once that lasts. They read `why` in the keeper's log.
-    fn door_takes(&self, workload: &WorkloadRef, why: &str) -> String {
+    pub(super) fn door_takes(&self, workload: &WorkloadRef, why: &str) -> String {
         if self.placing.door_misses(workload) < self.apply_within {
             return A_MOMENT.to_owned();
         }
@@ -1159,8 +1208,7 @@ where
         let mut lags = None;
         for model in &from.platform.models {
             let workload = model.workload();
-            let mut versions = model.versions.iter();
-            let Some(version) = versions.find(|v| v.phase == ModelPhase::Serving) else {
+            let Some(version) = model.answering() else {
                 self.placing.is_on_trial(&workload);
                 continue;
             };
@@ -1185,14 +1233,14 @@ where
                         let says = self.keeps(from, model, version, dir, seen).await;
                         format!("{says}. A pod of the door in front of models is behind the others")
                     };
-                    seen.says(workload, format!("{says}. {until}"));
+                    seen.serves(workload, format!("{says}. {until}"));
                     continue;
                 }
                 self.placing.door_has_come(&workload);
                 self.placing.lets_in(&workload, &version.id);
             }
             let says = self.keeps(from, model, version, dir, seen).await;
-            seen.says(workload, says);
+            seen.serves(workload, says);
         }
     }
 
@@ -1312,6 +1360,7 @@ where
     /// The change that ends a proof, or that asks for its GPU time.
     fn lead(
         &self,
+        from: &From<'_>,
         proving: &Proving<'_>,
         does: Does,
         body: String,
@@ -1319,7 +1368,21 @@ where
         entry: Option<(Id, ChangelogEntry)>,
     ) -> Leads {
         let (workload, cluster) = (proving.workload(), &self.cluster);
+        let (team, id) = (&proving.model.team, &proving.version.id);
+        let is_beside = serves_beside(from.platform, &workload).is_some();
         let title = match does {
+            Does::Opens if is_beside => {
+                format!("Let callers of {workload} on {cluster} in to its version {id}")
+            }
+            Does::Misses if is_beside => format!(
+                "Take version {id} of {workload} off {cluster}, which misses what it promises, and ask {team}"
+            ),
+            Does::Never if is_beside => format!(
+                "Take version {id} of {workload} off {cluster}, which can never be proven, and ask {team}"
+            ),
+            Does::Unmeasured => format!(
+                "Take version {id} of {workload} off {cluster}, which could not be proven, and ask {team}"
+            ),
             Does::Opens => format!("Open {workload} on {cluster} to its callers"),
             Does::Misses => format!(
                 "Stop {workload} on {cluster}, which misses what it promises, and ask {}",
@@ -1362,8 +1425,12 @@ where
     fn leads(&self, from: &From<'_>, mut lead: Leads, seen: &mut Seen) {
         let workload = lead.workload.clone();
         let over = "The proof is over.";
-        let asked = withdrawn(from.record, &self.cluster, &workload, over);
-        lead.decisions.extend(asked);
+        lead.decisions.extend(withdrawn_of_proofs(
+            from.record,
+            &self.cluster,
+            &workload,
+            over,
+        ));
         seen.on_its_way.get_or_insert_with(|| workload.clone());
         seen.says(workload, lead.now(&self.cluster, None));
         seen.leads.push(lead);
@@ -1453,13 +1520,12 @@ where
             return;
         }
         let away = |l: &&mut Leads| {
-            let away = matches!(l.step, Step::PlacesAgain | Step::TakesOff | Step::Stops);
-            l.workload == workload && away && l.next.is_now()
+            l.workload == workload && l.step.takes_the_server_away() && l.next.is_now()
         };
         if let Some(lead) = seen.leads.iter_mut().find(away) {
             lead.next = Next::Later;
             let then = "once it knows what its proof took. The cluster does not say so now, and Tenir asks again by itself";
-            let says = lead.step.later(&self.cluster, None, then);
+            let says = lead.waits(&self.cluster, then);
             seen.says(workload, says);
         }
     }
