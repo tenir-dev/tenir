@@ -9,6 +9,8 @@ mod held;
 
 use super::*;
 
+mod scale;
+
 const NEXT: &str = "hf://Qwen/Qwen3-8B:1111111111111111111111111111111111111111";
 const OTHER: &str = "hf://Qwen/Qwen3-8B:2222222222222222222222222222222222222222";
 
@@ -53,6 +55,27 @@ impl Way {
     }
 
     async fn with(classes: &str, size: Option<&str>, copies: u32, gpus: u32, share: u32) -> Self {
+        Self::begins((None, false), classes, size, copies, (gpus, share)).await
+    }
+
+    /// The same, where Prometheus has how many `calls` a server had at a time
+    /// in its proof.
+    async fn proven(calls: Option<f64>, copies: u32, gpus: u32, share: u32) -> Self {
+        Self::begins((calls, false), CHAT, None, copies, (gpus, share)).await
+    }
+
+    /// The same, where no load that the proof sends is too much for one copy.
+    async fn bearing_all(calls: f64, gpus: u32) -> Self {
+        Self::begins((Some(calls), true), CHAT, None, 1, (gpus, gpus)).await
+    }
+
+    async fn begins(
+        (calls, bears_all): (Option<f64>, bool),
+        classes: &str,
+        size: Option<&str>,
+        copies: u32,
+        (gpus, share): (u32, u32),
+    ) -> Self {
         let edit = |charter: String| {
             charter.replace(
                 "growth: { cpu: \"1\", memory: 2Gi, atOnce: 1, gpus: { nvidia-h100-80gb: 2",
@@ -70,12 +93,15 @@ impl Way {
         }
         let world = World::of(&placing(&record, vec![placed]));
         world.on.has().fetches = Some(Vec::new());
+        world.on.has().calls = calls;
+        world.on.has().bears_all = bears_all;
         let mut way = Self {
             world,
             said: Vec::new(),
             older: Default::default(),
             opened: Vec::new(),
-            waits: false,
+            // KEDA's pack, which comes with the number, is one that ops approve.
+            waits: calls.is_some(),
         };
         way.tick().await;
         while way.world.on.runs().is_some() {
@@ -861,20 +887,24 @@ async fn a_caller_that_ops_decline_keeps_no_version_out() {
 }
 
 /// The file names the GPU of the version that serves with fewer than it holds,
-/// and another beside it. The gate would refuse that, so the status says what
-/// the file lacks, and nothing is opened.
+/// and another beside it. The gate would refuse the other one, so the status
+/// says what the file lacks. The copies that are too many go first.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_that_lets_less_than_what_serves_holds_opens_nothing() {
+async fn a_file_that_lets_less_than_what_serves_holds_opens_no_version() {
     let mut way = Way::of(2, 2, 2).await;
     let older = way.placed().await;
     way.commit(file(NEXT, 1).replace("nvidia-h100-80gb: 1", "nvidia-h100-80gb: 1, nvidia-l4: 2"));
+    way.world.hold("platform/lab/platform.yaml", Gate::Pending);
     for _ in 0..3 {
         way.starts_again();
         way.tick().await;
     }
     assert_eq!(way.placed().await, older);
-    assert!(way.opened.is_empty(), "{:#?}", way.opened);
     insta::assert_snapshot!(way.told("none"));
+    way.world.lets_go();
+    way.older = ("no-such-version".to_owned(), Files::new());
+    way.until(100, |m| m.versions[0].replicas == 1).await;
+    assert_eq!(way.placed().await.versions.len(), 1);
 }
 
 /// The team lowers its file while a version is tried, and while the callers
@@ -889,12 +919,19 @@ async fn a_file_that_is_lowered_midway_is_followed() {
     let newer = way.tried().await.unwrap();
     way.said.clear();
     way.opened.clear();
+    // One copy of it still fits, and it goes on being tried.
     way.commit(file(NEXT, 3));
     for _ in 0..3 {
         way.starts_again();
         way.tick().await;
     }
-    assert_eq!(way.placed().await, older);
+    assert_eq!(way.tried().await.unwrap().id, newer.id);
+    // Now none does. What serves stays, on as many copies as its GPUs give.
+    way.commit(file(NEXT, 2));
+    let had = std::mem::take(&mut way.older);
+    way.until(100, |m| m.tried().is_none()).await;
+    let alone = way.placed().await.versions;
+    assert_eq!(alone[0].id, older.versions[0].id);
     way.commit(file(NEXT, 4));
     way.until(100, |m| m.versions.len() == 2 && m.tried().is_none())
         .await;
@@ -910,13 +947,15 @@ async fn a_file_that_is_lowered_midway_is_followed() {
     way.commit(file(NEXT, 4));
     way.until(100, |m| m.versions.len() == 1).await;
     way.said = vec![says];
+    way.older.0 = had.0;
     insta::assert_snapshot!(way.told(&newer.id));
 }
 
-/// Ops give the team less while a version is tried. Its accepted file has the
-/// GPUs of both already, so the callers move all the same.
+/// Ops give the team less while a version is tried. The cluster lets no copy run
+/// beyond the share, whatever the file allows: the callers stay where they are
+/// until ops give it back, and the status says so.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_charter_that_is_cut_midway_holds_no_switch_up() {
+async fn a_charter_that_is_cut_midway_holds_the_callers() {
     let mut way = Way::of(2, 4, 4).await;
     way.commit(file(NEXT, 4));
     way.until(100, |m| {
@@ -925,6 +964,20 @@ async fn a_charter_that_is_cut_midway_holds_no_switch_up() {
     .await;
     way.world
         .charters("nvidia-h100-80gb: 4", "nvidia-h100-80gb: 3")
+        .await;
+    for _ in 0..6 {
+        way.starts_again();
+        way.tick().await;
+        if way.world.on.runs().is_some() {
+            way.world.on.measures(100);
+        }
+    }
+    let says = way.tick().await;
+    assert!(way.tried().await.is_some(), "{says}");
+    let gives = "ops raise `nvidia-h100-80gb` of growth to 4 in `charter/lab.yaml`";
+    assert!(says.contains(gives), "{says}");
+    way.world
+        .charters("nvidia-h100-80gb: 3", "nvidia-h100-80gb: 4")
         .await;
     way.until(100, |m| m.versions.len() == 1).await;
     let after = way.placed().await;

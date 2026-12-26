@@ -1,0 +1,37 @@
+---
+source: crates/tenir-keeper/tests/beside/scale.rs
+expression: lab.way.told(&newer)
+---
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 2 copies serve now, between 2 and 3, as its callers need them. Its file asks for another version by now. Tenir places that beside the one that serves in #7
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 2 copies serve now, between 2 and 3, as its callers need them. Its new version <newer>: the fetch of its files is starting
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 2 copies serve now, between 2 and 3, as its callers need them. Its new version <newer>: its files are there, and Tenir starts its server in #8
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 2 copies serve now, between 2 and 3, as its callers need them. Its new version <newer>: it is being proven, and nobody may call it before that is over. Tenir sends it the calls of its class chat alone, part 1 of 1. From now on it takes 1 hour and 56 minutes at most, when no part has to run again
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 2 copies serve now. Tenir fixes the number of its copies at 2 in #9. Its new version <newer>: it passed its proof. Its callers move to it once the number of copies of the older one is fixed
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 2 copies serve now. That number follows its callers again once the new version has taken over. Its new version <newer>: it keeps what it promises, and Tenir opens it to its callers in #10
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> passed its proof, and answers 50 of 100 calls by now. What the callers get is told of version <older>, until the new one answers all. Tenir gives it one copy more in #11
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> passed its proof, and answers 50 of 100 calls by now. What the callers get is told of version <older>, until the new one answers all. Tenir sends it more of the calls in #12
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 2 copies serve now. Its version <newer> answers every new call. Version <older> stays up beside it without callers, so that they can go back, and still holds 2 `nvidia-h100-80gb`. Tenir takes the older one away in #13
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 2 copies serve now. Tenir has the number of its copies follow its callers in #14
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 2 copies serve now, between 2 and 3, as its callers need them
+
+[([3], true), ([3, 1], true), ([2, 1], false), ([2, 2], false), ([2], false), ([3], true)]
+
+# Pull requests
+Try version <newer> of growth/answers on lab
+Start version <newer> of growth/answers on lab, now that its files are there
+Fix the copies of growth/answers on lab at 2
+Let callers of growth/answers on lab in to its version <newer>
+Give version <newer> of growth/answers on lab one copy more
+Send more calls of growth/answers on lab to its version <newer>
+Take version <older> of growth/answers off lab
+Have the copies of growth/answers on lab follow its callers

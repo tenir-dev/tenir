@@ -152,9 +152,12 @@ fn goes(model: &PlacedModel) -> String {
         .versions
         .iter()
         .map(|v| {
-            let copies = match v.replicas {
-                1 => "1 copy".to_owned(),
-                n => format!("{n} copies"),
+            let copies = match (v.replicas, model.scales(v)) {
+                (most, Some(scaling)) => {
+                    format!("{} to {most} copies, as its callers need", scaling.least)
+                }
+                (1, None) => "1 copy".to_owned(),
+                (n, None) => format!("{n} copies"),
             };
             let does = match v.phase {
                 ModelPhase::Fetching => "whose files are still being fetched".to_owned(),
@@ -211,14 +214,19 @@ fn comes_back(entry: Option<&PlacedModel>, may_take: Option<String>, team: &Name
                 version.gpu.count * version.replicas;
         }
     }
+    // Between two numbers of copies, the most may be what comes back.
+    let up_to = match entry {
+        Some(model) if model.scaling.is_some() => "up to ",
+        _ => "",
+    };
     match (gpus(&holds), may_take) {
-        (Some(holds), Some(all)) if holds == all => format!("{holds}, to {team}'s share"),
+        (Some(holds), Some(all)) if holds == all => format!("{up_to}{holds}, to {team}'s share"),
         (Some(holds), Some(all)) => {
             format!(
-                "{holds}, which it holds. With it, the {all} that its file may take of {team}'s share are free"
+                "{up_to}{holds}, which it holds. With it, the {all} that its file may take of {team}'s share are free"
             )
         }
-        (Some(holds), None) => format!("{holds}, to {team}'s share"),
+        (Some(holds), None) => format!("{up_to}{holds}, to {team}'s share"),
         (None, Some(all)) => {
             format!("{all}, which its file may take of {team}'s share. It holds no GPU")
         }

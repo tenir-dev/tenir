@@ -1,8 +1,10 @@
-# The version that serves gets a second copy, inside the GPUs that were accepted.
+# The version that serves gets a second copy, on the GPUs that were accepted.
+# They have room for two, and one stays free to try a new version.
 base: models-serving
 modelsServed: true
 author: tenir[bot]
 approvals: []
-passes: true
+passes: false
+errors: ["and the GPUs of one more stay free to try a new version"]
 expect:
-  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, class: workload-same-version }
+  - { change: "model growth/answers changes how many copies of its version 5e4673b0 run on lab", outcome: allowed }

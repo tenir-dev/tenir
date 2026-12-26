@@ -187,7 +187,7 @@ struct Serves {
     /// Its name on the cluster.
     name: String,
     since: Option<Timestamp>,
-    /// How many servers it has.
+    /// How many servers it has, at least where their number follows its callers.
     copies: usize,
 }
 
@@ -226,7 +226,7 @@ impl Asked {
             .map(|version| Serves {
                 name: model_door::version_name(model, version),
                 since: since(version),
-                copies: usize::try_from(version.replicas.max(1)).unwrap_or(usize::MAX),
+                copies: usize::try_from(model.least_copies(version)).unwrap_or(usize::MAX),
             })
             .collect();
         let namespace = model_door::models_namespace(&model.team);
@@ -328,6 +328,8 @@ pub struct Seen {
     /// The last part of it in which a router of a version was not read.
     pub hole: Option<Hole>,
     pub stood: Stood,
+    /// A copy was added or taken, as where they follow the callers. None was lost.
+    pub moved: bool,
     /// In the order of the model's classes.
     pub classes: Vec<OfClass>,
     /// For the model as a whole. Nothing when Prometheus did not read every
@@ -432,7 +434,7 @@ fn read(asked: &Asked, answers: Answers, to: &Timestamp) -> Judged {
             (until, end),
         )?);
     }
-    let stood = stood(asked, &routers, &servers, &looks, from, end);
+    let (stood, moved) = stood(asked, &routers, &servers, &looks, from, end);
     let hour = Hour {
         model: &asked.model,
         classes: &asked.classes,
@@ -449,6 +451,7 @@ fn read(asked: &Asked, answers: Answers, to: &Timestamp) -> Judged {
         from: time(asked.open_from(start)),
         to: *to,
         stood,
+        moved,
         hole: hour.holes.iter().max_by_key(|hole| at(&hole.to)).copied(),
         classes: hour.classes()?,
         door: hour.door(),
@@ -456,8 +459,15 @@ fn read(asked: &Asked, answers: Answers, to: &Timestamp) -> Judged {
     })
 }
 
+/// How long before the pod of a server is gone another one comes that takes its
+/// place: that one is made at once, and the other has as long to end its answers
+/// ([`model_door::STOP_MOST_SECONDS`]).
+const REPLACED_BEFORE: i64 = 600_000;
+/// How long after it, where that one waits for the GPUs or the files.
+const REPLACED_AFTER: i64 = 300_000;
+
 /// Whether all servers and routers stood from when each version counts to
-/// `end`.
+/// `end`, and whether a copy of a server came or went meanwhile.
 fn stood(
     asked: &Asked,
     routers: &[(String, Page)],
@@ -465,22 +475,86 @@ fn stood(
     looks: &Looks,
     from: impl Fn(&str) -> i64,
     end: i64,
-) -> Stood {
-    let mut all = Stood::Yes;
+) -> (Stood, bool) {
+    fn of<'a>(pods: &'a [(String, Page)], version: &str) -> Vec<&'a Page> {
+        let of_it = pods.iter().filter(|(of, _)| of == version);
+        of_it.map(|(_, page)| page).collect()
+    }
+    let (mut all, mut moved) = (Stood::Yes, false);
     for version in &asked.versions {
-        for (pods, copies) in [(routers, 1), (servers, version.copies)] {
-            let of_it = pods.iter().filter(|(of, _)| *of == version.name);
-            let of_it = of_it.filter_map(|(_, page)| page.stood(from(&version.name), end, looks));
-            let of_it: Vec<Stood> = of_it.collect();
-            if of_it.contains(&Stood::No) {
-                return Stood::No;
-            }
-            if of_it.contains(&Stood::Unknown) || of_it.len() < copies {
-                all = Stood::Unknown;
+        let from = from(&version.name);
+        let of_it = of(routers, &version.name).into_iter();
+        let of_it: Vec<Stood> = of_it.filter_map(|p| p.stood(from, end, looks)).collect();
+        let router = if of_it.contains(&Stood::No) {
+            Stood::No
+        } else if of_it.contains(&Stood::Unknown) || of_it.is_empty() {
+            Stood::Unknown
+        } else {
+            Stood::Yes
+        };
+        let of_it = of(servers, &version.name);
+        let (copies, came_or_went) = copies_stood(&of_it, version.copies, looks, (from, end));
+        moved |= came_or_went;
+        for stood in [router, copies] {
+            match stood {
+                Stood::No => return (Stood::No, moved),
+                Stood::Unknown => all = Stood::Unknown,
+                Stood::Yes => {}
             }
         }
     }
-    all
+    (all, moved)
+}
+
+/// Whether the servers of a version, which has `copies` at least, stood between
+/// `from` and `to`, and whether one came or went.
+///
+/// One that comes and takes no other's place was added, as while the callers
+/// move or follow. One that goes was taken, where no other comes for it and as
+/// many are left as there are to be. Neither is one that was lost.
+fn copies_stood(
+    pages: &[&Page],
+    copies: usize,
+    looks: &Looks,
+    (from, to): (i64, i64),
+) -> (Stood, bool) {
+    let gone = |page: &Page| looks.gone_by(page);
+    let there = pages
+        .iter()
+        .filter(|page| gone(page).is_none_or(|by| by > from));
+    let there: Vec<&Page> = there.copied().collect();
+    let came = there.iter().filter(|page| page.born);
+    let came: Vec<i64> = came
+        .filter_map(|page| page.up.first().map(|up| up.at))
+        .collect();
+    let went: Vec<i64> = there.iter().filter_map(|page| gone(page)).collect();
+    let moved = !came.is_empty() || !went.is_empty();
+    let for_another = |came: &i64| {
+        let by = |went: &i64| went - came <= REPLACED_BEFORE && came - went <= REPLACED_AFTER;
+        went.iter().any(by)
+    };
+    let left = there.len() - went.len();
+    if there.iter().any(|page| page.restarted(from, to))
+        || came.iter().any(for_another)
+        || (!went.is_empty() && left < copies)
+    {
+        return (Stood::No, false);
+    }
+    let was_read = |page: &&&Page| {
+        let since = if page.born {
+            page.reads.first().map_or(from, |read| *read)
+        } else {
+            from
+        };
+        page.was_read(since, to, looks) == Stood::Yes
+    };
+    let stay = there.iter().filter(|page| gone(page).is_none());
+    let stood = if left >= copies && stay.clone().all(|page| was_read(&page)) {
+        Stood::Yes
+    } else {
+        Stood::Unknown
+    };
+    (stood, moved)
 }
 
 /// The last moment up to which each of the pods that are still there was read.

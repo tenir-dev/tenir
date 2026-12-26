@@ -22,7 +22,8 @@
 //!
 //! [`PlacedModel::taken_back`] is that way back, from any step but the last:
 //! one change gives the older version every call again. The newer one is
-//! leaving then, and [`Step::Clears`] takes it away.
+//! leaving then, and [`Step::Clears`] takes it away. Its copies follow no
+//! caller any more, and the change waits for nothing that scaled them.
 //!
 //! [`PlacedModel::next_step`] is the one place that says what the next step
 //! is, and [`PlacedModel::taken_back`] the one that says how the callers go
@@ -171,9 +172,13 @@ impl PlacedModel {
             return None;
         }
         let mut back = self.clone();
+        let scaled = back.scaling.take();
         let [older, newer] = back.versions.as_mut_slice() else {
             return None;
         };
+        if let Some(scaling) = scaled {
+            newer.replicas = scaling.least;
+        }
         (older.phase, older.weight) = (ModelPhase::Serving, 100);
         (newer.phase, newer.weight) = (ModelPhase::Leaving, 0);
         if let Some(classes) = older.classes.take() {
@@ -301,6 +306,23 @@ mod tests {
             back.validate(&mut errors, "models[0]");
             let errors = errors.into_vec();
             assert!(errors.is_empty(), "{errors:?}");
+            // While the older one is held, the newer one follows its callers.
+            if model.versions[0].phase == ModelPhase::Leaving {
+                let mut scaled = model.clone();
+                scaled.versions[1].replicas = 5;
+                scaled.scaling = Some(super::super::ModelScaling {
+                    least: 3,
+                    calls_per_copy: 8,
+                });
+                let mut errors = Errors::default();
+                scaled.validate(&mut errors, "models[0]");
+                let errors = errors.into_vec();
+                assert!(errors.is_empty(), "{errors:?}");
+                assert_eq!(scaled.taken_back().as_ref(), Some(&back));
+                // The last step leaves it as it follows them.
+                let (step, alone) = scaled.next_step().unwrap();
+                assert_eq!((step, &alone.scaling), (Step::Ends, &scaled.scaling));
+            }
             // It does not turn round again, and nothing is tried by it.
             assert_eq!((back.taken_back(), back.tried()), (None, None));
             assert_eq!(back.next_step(), Some((Step::Clears, before.clone())));

@@ -33,6 +33,7 @@ use tenir_keeper::model::live::{Prometheus, Why};
 use tenir_keeper::model::on_cluster::{Answer, Fetches, OnCluster, Server, Shown};
 use tenir_keeper::model::proof::{Done, Ended, Failed, Kind, Said as Says, Sent, report};
 use tenir_keeper::model::reads::{Found, Reading, Reads, Wanted};
+use tenir_keeper::model::scale::Copies;
 use tenir_keeper::model::{CacheType, Checkpoint, Kept, KvCache};
 use tenir_keeper::plan::{ForModels, Inputs, plan};
 use tenir_keeper::state::{WorkloadState, WorkloadView};
@@ -56,6 +57,9 @@ mod shape;
 use numbers::Numbers;
 
 const MODEL: &str = "workloads/growth/answers/workload.yaml";
+/// Tenir's Prometheus, and one that a charter can name.
+const OWN: &str = "http://prometheus.tenir-prometheus.svc:9090";
+const NAMED: &str = "http://main.monitoring.svc:9090";
 const CHARTER: &str = "charter/lab.yaml";
 const SHOP: &str = "hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5";
 
@@ -124,8 +128,9 @@ impl Checker for Passes {
     }
 }
 
-/// What the cluster has of what models run on: nothing that is not Tenir's.
-struct ForThem;
+/// What the cluster has of what models run on: nothing that is not Tenir's, and
+/// what scales the servers there.
+struct ForThem(OnLab);
 
 fn seen() -> Seen {
     Seen {
@@ -144,7 +149,11 @@ fn seen() -> Seen {
 
 impl ReadForModels for ForThem {
     fn read(&self) -> Pin<Box<dyn Future<Output = Result<Seen, String>> + Send + '_>> {
-        Box::pin(async { Ok(seen()) })
+        let copies = self.0.has().copies.clone().into_iter();
+        let scaled = copies.filter(|(_, copies)| copies.scaler.is_some());
+        let scaled = scaled.map(|(name, _)| format!("tenir-models-growth/{name}"));
+        let scaled = Served::Read(scaled.collect());
+        Box::pin(async { Ok(Seen { scaled, ..seen() }) })
     }
 }
 
@@ -236,6 +245,18 @@ struct OnIt {
     hidden: Vec<String>,
     /// The fetches, each of which is over at once, where they are followed.
     fetches: Option<Vec<Value>>,
+    /// How many calls the servers had at a time, where Prometheus has that.
+    calls: Option<f64>,
+    /// The most that they had in the last minutes.
+    lately: Option<f64>,
+    /// No load that a proof sends is too much for a copy.
+    bears_all: bool,
+    /// The copies that Prometheus does not reach.
+    unreached: Vec<String>,
+    /// The copies of each server, by its name.
+    copies: BTreeMap<String, Copies>,
+    /// The cluster does not say how many there are.
+    uncounted: bool,
 }
 
 /// Ten minutes for each Job, from three hours ago on.
@@ -309,7 +330,11 @@ impl OnLab {
     fn measures(&self, kept: u64) {
         let (_, plan) = self.runs().expect("a Job runs");
         let began = self.has().started.len() * 10;
-        self.ends(Some(Says::Done(done(&plan, began + 1, kept))));
+        let mut done = done(&plan, began + 1, kept);
+        if self.has().bears_all {
+            done.stages.truncate(1);
+        }
+        self.ends(Some(Says::Done(done)));
     }
 
     fn fails(&self, kind: Kind, why: &str) {
@@ -454,7 +479,7 @@ impl OnCluster for OnLab {
     }
 
     fn prometheus(&self, address: &str) -> Option<Result<Prometheus, Why>> {
-        assert_eq!(address, "http://prometheus.tenir-prometheus.svc:9090");
+        assert!([OWN, NAMED].contains(&address), "{address}");
         let there = self.has().prometheus.clone();
         there.map(|there| Prometheus::at(&there))
     }
@@ -465,7 +490,7 @@ impl OnCluster for OnLab {
         query: &'a str,
         _: Timestamp,
     ) -> Answer<'a, Option<f64>> {
-        assert_eq!(address, "http://prometheus.tenir-prometheus.svc:9090");
+        assert!([OWN, NAMED].contains(&address), "{address}");
         assert!(query.contains("namespace=\"tenir-models-growth\",version=\"answers-"));
         let mut there = self.has();
         there.asked += 1;
@@ -477,8 +502,29 @@ impl OnCluster for OnLab {
             Ok(Some(0.75))
         } else if query.contains("preemptions") {
             Ok(Some(0.0))
+        } else if query.starts_with("max_over_time((sum(vllm:num_requests_running") {
+            Ok(there.lately)
+        } else if query.contains("num_requests_running") {
+            Ok(there.calls)
         } else {
             Ok(None)
+        };
+        Box::pin(async { answer })
+    }
+
+    fn pods_in<'a>(&'a self, _: &'a str, query: &'a str, _: Timestamp) -> Answer<'a, Vec<String>> {
+        assert!(query.starts_with("up{"), "{query}");
+        let unreached = self.has().unreached.clone();
+        Box::pin(async { Ok(unreached) })
+    }
+
+    fn copies<'a>(&'a self, _: &'a Name, name: &'a str) -> Answer<'a, Copies> {
+        let there = self.has();
+        let copies = there.copies.get(name).cloned().unwrap_or_default();
+        let answer = if there.uncounted {
+            Err("timed out".to_owned())
+        } else {
+            Ok(copies)
         };
         Box::pin(async { answer })
     }
@@ -838,7 +884,7 @@ impl World {
         let mut keeper = Keeper::new(lab(), host, GitDir(bare.to_owned()), packs)
             .with(Applies, Passes::default(), inputs())
             .with_trials(Arc::new(Wraps))
-            .with_for_models(Arc::new(ForThem))
+            .with_for_models(Arc::new(ForThem(on.clone())))
             .with_models_on(Arc::new(on.clone()));
         keeper.declared.reads = Some(Arc::new(Hub));
         keeper

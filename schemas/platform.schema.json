@@ -567,6 +567,29 @@
         }
       ]
     },
+    "ModelScaling": {
+      "description": "By what the copies of a model follow its callers. The most that run are the\n`replicas` of the version that serves.",
+      "type": "object",
+      "properties": {
+        "callsPerCopy": {
+          "description": "With how many calls at a time on each copy one more copy comes: 80% of\nwhat one was measured to hold in the proof that let the callers in.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "least": {
+          "description": "How many copies run at least.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "least",
+        "callsPerCopy"
+      ]
+    },
     "ModelSource": {
       "description": "Where a model's files are: hf://owner/model:revision, s3://bucket/folder or pvc://claim/folder.",
       "type": "string",
@@ -636,7 +659,7 @@
           "$ref": "#/$defs/ModelPhase"
         },
         "replicas": {
-          "description": "How many copies run.",
+          "description": "How many copies run: the most that may, where they follow the model's\ncallers (`scaling`).",
           "type": "integer",
           "format": "uint32",
           "minimum": 0
@@ -978,6 +1001,17 @@
         "name": {
           "description": "The model's name in the team's folder.",
           "$ref": "#/$defs/Name"
+        },
+        "scaling": {
+          "description": "By what the copies of the version that serves follow the model's\ncallers, between a least number and its `replicas`. Left out while their\nnumber is fixed: the GPUs leave no room for more, its proof did not\nmeasure what a copy holds, or the callers move to another version.\nTenir writes it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelScaling"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "servedName": {
           "description": "The name that callers send as `model`, as it was accepted.",

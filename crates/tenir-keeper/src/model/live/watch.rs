@@ -126,6 +126,8 @@ fn hindered(hour: &Judged, class: &Name) -> Option<(bool, bool)> {
     let (is, failed) = match seen.of(class)?.verdict.as_ref()? {
         Verdict::Kept | Verdict::TooFew => (false, false),
         Verdict::Missed(_) => (!stood, true),
+        // What a copy that went had counted last is lost, and that is no trouble.
+        Verdict::Unseen(hole) if hole.of == Pods::Servers && seen.moved => (went, false),
         Verdict::Unseen(hole) => (went || hole.of != Pods::Door, false),
         _ => (went, false),
     };

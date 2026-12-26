@@ -24,7 +24,7 @@ use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
 use serde_json::{Value, json};
 use tenir_packs::Index;
 use tenir_packs::render::{ArgoCd, Generated, RenderError, model, model_door, model_fetch, render};
-use tenir_record::model::{ModelPhase, PlacedModel, Router};
+use tenir_record::model::{ModelPhase, ModelScaling, PlacedModel, Router};
 use tenir_record::values::{ModelSource, Quantity};
 use tenir_record::{Charter, Name, Platform, Snapshot, traffic};
 
@@ -167,6 +167,35 @@ fn smallest(platform: &mut Platform, charter: &mut Charter) {
     model.versions[0].replicas = 1;
     model.versions[0].weight = 100;
     model.versions[0].phase = ModelPhase::Serving;
+}
+
+/// [`smallest`] with four GPUs: from two copies to three follow the callers, and
+/// the platform has what scales them.
+fn scaled(platform: &mut Platform, charter: &mut Charter) {
+    smallest(platform, charter);
+    let model = &mut platform.models[0];
+    model.versions[0].replicas = 3;
+    model.scaling = Some(ModelScaling {
+        least: 2,
+        calls_per_copy: 12,
+    });
+    for pack in ["prometheus", "keda"] {
+        if platform.component(pack).is_none() {
+            let version = Index::builtin()
+                .unwrap()
+                .get(pack)
+                .unwrap()
+                .pin
+                .version()
+                .to_owned();
+            let component = format!(
+                "{{ name: {pack}, pack: {pack}, version: {version}, reason: Models need it. }}"
+            );
+            platform
+                .components
+                .push(serde_saphyr::from_str(&component).unwrap());
+        }
+    }
 }
 
 /// One version with one copy, fetched by KServe into its pod.
@@ -1244,7 +1273,12 @@ fn every_object_is_one_of_its_kind() {
     let own_fetch = |_: &mut Platform, charter: &mut Charter| {
         charter.checkpoints.as_mut().unwrap().storage_class = None;
     };
-    for tree in [rendered(|_, _| {}), rendered(own_fetch), rendered(smallest)] {
+    for tree in [
+        rendered(|_, _| {}),
+        rendered(own_fetch),
+        rendered(smallest),
+        rendered(scaled),
+    ] {
         let schemas = schemas(&tree);
         for object in objects(&of_models(tree)) {
             let kind = object["kind"].as_str().unwrap().to_owned();
@@ -1289,7 +1323,119 @@ fn every_object_is_one_of_its_kind() {
             seen.insert(kind);
         }
     }
-    assert_eq!(seen.len(), 15, "{seen:?}");
+    assert_eq!(seen.len(), 16, "{seen:?}");
+}
+
+/// What sets the number of copies is KEDA alone, by what the servers say of
+/// their calls, and nothing that it does not hear is a number.
+#[test]
+fn copies_that_follow_the_callers_have_one_who_counts_them() {
+    let tree = rendered(scaled);
+    let served = objects(&of_models(rendered(scaled)))
+        .into_iter()
+        .find(|o| o["kind"] == "LLMInferenceService")
+        .unwrap();
+    // KServe then leaves the Deployment's number as it is.
+    assert!(served["spec"].get("replicas").is_none(), "{served:#}");
+    let name = served["metadata"]["name"].as_str().unwrap();
+    let scaler = object(&tree, "ScaledObject", name);
+    // KServe deletes one of these two names, as a leftover of its own.
+    for own in ["-kserve-hpa", "-kserve-keda"] {
+        assert!(!name.ends_with(own));
+    }
+    let of = format!("{{namespace=\"{NAMESPACE}\",version=\"{name}\"}}");
+    assert_eq!(
+        scaler["spec"],
+        json!({
+            "scaleTargetRef": { "apiVersion": "apps/v1", "kind": "Deployment", "name": format!("{name}-kserve") },
+            "pollingInterval": 30,
+            "minReplicaCount": 2,
+            "maxReplicaCount": 3,
+            // No `fallback`: a number that nobody measured scales nothing.
+            "advanced": {
+                "restoreToOriginalReplicaCount": false,
+                "horizontalPodAutoscalerConfig": { "behavior": {
+                    "scaleUp": { "stabilizationWindowSeconds": 60 },
+                    "scaleDown": {
+                        "stabilizationWindowSeconds": 600,
+                        "policies": [{ "type": "Pods", "value": 1, "periodSeconds": 600 }],
+                    },
+                } },
+            },
+            "triggers": [{
+                "type": "prometheus",
+                "metricType": "AverageValue",
+                "metadata": {
+                    "serverAddress": "http://prometheus.tenir-prometheus.svc:9090",
+                    "query": format!("sum(vllm:num_requests_running{of}) + sum(vllm:num_requests_waiting{of}) + 12 * (count(up{of} == 0 and on (pod) count_over_time(vllm:num_requests_running{of}[1d])) or vector(0))"),
+                    "threshold": "12",
+                    "ignoreNullValues": "false",
+                },
+            }],
+        })
+    );
+    // Its values are texts, as KEDA reads them.
+    let metadata = scaler["spec"]["triggers"][0]["metadata"]
+        .as_object()
+        .unwrap();
+    assert!(metadata.values().all(Value::is_string));
+    // A copy has the time to end its answers before the next one goes.
+    let grace = served["spec"]["template"]["terminationGracePeriodSeconds"].as_u64();
+    assert!(grace.unwrap() >= 600);
+
+    let right = object(&tree, "RoleBinding", "tenir-keda-models");
+    assert_eq!(right["roleRef"]["name"], "tenir-keda-models");
+    assert_eq!(
+        right["subjects"],
+        json!([{ "kind": "ServiceAccount", "name": "keda-operator", "namespace": "keda" }])
+    );
+    assert_eq!(
+        object(&tree, "PodDisruptionBudget", name)["spec"]["maxUnavailable"],
+        1
+    );
+}
+
+/// Without a count that follows the callers there is no object of KEDA's, and
+/// the version says its number itself.
+#[test]
+fn a_fixed_number_of_copies_is_the_version_s_own() {
+    let tree = of_models(rendered(|platform, charter| {
+        scaled(platform, charter);
+        platform.models[0].scaling = None;
+    }));
+    let objects = objects(&tree);
+    assert!(objects.iter().all(|o| o["kind"] != "ScaledObject"));
+    let served = objects.iter().find(|o| o["kind"] == "LLMInferenceService");
+    assert_eq!(served.unwrap()["spec"]["replicas"], 3);
+}
+
+/// The charter's Prometheus is asked before Tenir's. Without one there is no
+/// object that would scale by no number, the copies stay as they are, and
+/// everything else of the cluster renders.
+#[test]
+fn what_counts_the_calls_is_the_prometheus_of_the_proofs() {
+    let named = |platform: &mut Platform, charter: &mut Charter| {
+        scaled(platform, charter);
+        charter.must_reuse.prometheus = Some("http://main.monitoring.svc:9090".parse().unwrap());
+        platform
+            .components
+            .retain(|c| c.pack.as_str() != "prometheus");
+    };
+    let scaler = objects(&of_models(rendered(named)))
+        .into_iter()
+        .find(|o| o["kind"] == "ScaledObject")
+        .unwrap();
+    assert_eq!(
+        scaler["spec"]["triggers"][0]["metadata"]["serverAddress"],
+        "http://main.monitoring.svc:9090"
+    );
+    let without = objects(&of_models(rendered(|platform, charter| {
+        named(platform, charter);
+        charter.must_reuse.prometheus = None;
+    })));
+    assert!(without.iter().all(|o| o["kind"] != "ScaledObject"));
+    let served = without.iter().find(|o| o["kind"] == "LLMInferenceService");
+    assert!(served.unwrap()["spec"].get("replicas").is_none());
 }
 
 /// The reader of schemas finds what is wrong.

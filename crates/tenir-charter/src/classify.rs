@@ -244,7 +244,8 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
                 // placed that was not placed with the charter's approval;
                 // the entry loses its mark alone, which the placement rules
                 // hold it to. A model whose files are fetched, and one that
-                // passed its proof, are the same, and so are the steps of a
+                // passed its proof, are the same, and so is one that runs more
+                // copies or fewer of what was accepted. So are the steps of a
                 // service's versions and the bounds of its copies. The note of
                 // a model that was retired, or of a caller it dropped, places
                 // nothing at all.
@@ -256,6 +257,7 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
                 | Change::ModelFetched { cluster, .. }
                 | Change::ModelServes { cluster, .. }
                 | Change::ModelMovesOn { cluster, .. }
+                | Change::ModelCopies { cluster, .. }
                 | Change::ModelTakenBack { cluster, .. }
                 | Change::ModelVersionDropped { cluster, .. }
                 | Change::ServiceRaised { cluster, .. }

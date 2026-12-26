@@ -55,6 +55,7 @@ use super::held::{BACK, is_of_a_switch};
 use super::on_cluster::{OnCluster, Server};
 use super::proving;
 use super::reads::{CannotRead, Cure, Wanted};
+use super::scale::{self, SCALE};
 use super::server::{At, Before, Fails, Of};
 use super::size::choose;
 use super::stopped::{self, Answer, BY_AN_EARLIER_FILE, Made};
@@ -80,19 +81,22 @@ pub(super) const ASK: &str = "ask-about-model/";
 /// Whether `rest`, the name of a branch after Tenir's prefix, is of a change
 /// that places a model, moves it on, stops or starts its server, holds its
 /// proof or a question about that, tries another version of it, moves its
-/// callers there or back, or takes it off.
+/// callers there or back, sets how many copies it has, or takes it off.
 pub(crate) fn of_a_model(rest: &str) -> bool {
     [
-        PLACE, FETCHED, UNPLACE, STOP, START, PROVE, ASK, TRY, SWITCH, BACK,
+        PLACE, FETCHED, UNPLACE, STOP, START, PROVE, ASK, TRY, SWITCH, SCALE, BACK,
     ]
     .iter()
     .any(|k| rest.starts_with(k))
 }
 
 /// Whether `rest` is of a change that holds the proof of a model on `cluster`,
-/// or a question about that. Such a change may touch nothing of the platform.
+/// or a question about that, or writes what scales one. Such a change may leave
+/// the platform's own file as it is.
 pub(crate) fn of_a_proof(rest: &str, cluster: &Name) -> bool {
-    let kind = [PROVE, ASK].iter().find_map(|k| rest.strip_prefix(k));
+    let kind = [PROVE, ASK, SCALE]
+        .iter()
+        .find_map(|k| rest.strip_prefix(k));
     let here = kind.and_then(|rest| rest.strip_prefix(cluster.as_str()));
     here.is_some_and(|rest| rest.starts_with('/'))
 }
@@ -420,6 +424,9 @@ pub(super) enum Step {
     Forgets,
     /// It moves the callers one step on to the version that takes over.
     Moves(SwitchStep),
+    /// It changes how many copies of one that serves run, or a question about
+    /// that.
+    Copies(scale::Does),
     /// It takes them all back to the version before that one.
     SendsBack,
 }
@@ -450,6 +457,7 @@ impl Step {
             | Self::AsksForGpus
             | Self::Forgets
             | Self::Moves(_)
+            | Self::Copies(_)
             | Self::SendsBack => String::new(),
         }
     }
@@ -477,6 +485,7 @@ impl Step {
             }
             Self::Moves(SwitchStep::Grows) => "gives it one copy more".to_owned(),
             Self::Moves(SwitchStep::Ends) => "takes the older one away".to_owned(),
+            Self::Copies(does) => does.does(),
             Self::Moves(SwitchStep::Clears) => "takes the newer one away".to_owned(),
             Self::SendsBack => "sends every call back to the version before".to_owned(),
         }
@@ -500,6 +509,7 @@ impl Step {
             | Self::AsksForGpus
             | Self::Forgets
             | Self::Moves(_)
+            | Self::Copies(_)
             | Self::SendsBack => self.does(cluster),
             Self::TakesOff => format!("is taking it off {cluster}"),
         };
@@ -518,8 +528,8 @@ impl Step {
         matches!(self, Self::AsksTeam | Self::TakesBack)
     }
 
-    /// Whether it is about another version than the one that serves, and its
-    /// lead says first why.
+    /// Whether it is about another version than the one that serves, or about
+    /// how many copies of that one run, and its lead says first why.
     fn is_of_the_next(self) -> bool {
         matches!(
             self,
@@ -528,13 +538,16 @@ impl Step {
                 | Self::AsksForGpus
                 | Self::Forgets
                 | Self::Moves(_)
+                | Self::Copies(_)
                 | Self::SendsBack
         )
     }
 
     /// Whether it changes questions, and nothing of the platform.
     fn only_asks(self) -> bool {
-        self.is_of_a_promise() || matches!(self, Self::AsksForGpus | Self::Forgets)
+        self.is_of_a_promise()
+            || matches!(self, Self::AsksForGpus | Self::Forgets)
+            || matches!(self, Self::Copies(does) if does.only_asks())
     }
 
     /// Whether the server of a version on trial goes with it.
@@ -581,6 +594,9 @@ pub(super) struct Seen {
     pub ready: BTreeSet<WorkloadRef>,
     /// What the callers of those that serve get.
     pub gets: BTreeMap<WorkloadRef, Gets>,
+    /// Those whose callers stay with the version that serves for now, though a
+    /// newer one is there: its copies are counted as if it were alone.
+    pub callers_stay: BTreeSet<WorkloadRef>,
 }
 
 /// What the status says of each model.
@@ -591,11 +607,13 @@ pub(super) struct Words {
     serving: BTreeMap<WorkloadRef, Serving>,
 }
 
-/// What it says of one that serves: a line about that, and one about the
-/// version that is next, where one is.
+/// What it says of one that serves: a line about that, one about its copies
+/// where their number can be another, and one about the version that is next,
+/// where one is.
 #[derive(Default)]
 struct Serving {
     line: String,
+    copies: Option<String>,
     next: Option<String>,
     /// The version that is tried beside the one that serves.
     tried: Option<String>,
@@ -632,6 +650,7 @@ impl Words {
     fn of(&mut self, lead: &Leads, words: String) {
         match self.serving.get_mut(&lead.workload) {
             Some(of) if lead.step.is_beside_what_they_get() => of.line = words,
+            Some(of) if matches!(lead.step, Step::Copies(_)) => of.copies = Some(words),
             _ => self.insert(lead.workload.clone(), words),
         }
     }
@@ -640,10 +659,9 @@ impl Words {
         let Some(of) = self.serving.get(workload) else {
             return self.said.get(workload).cloned();
         };
-        Some(match &of.next {
-            Some(next) => format!("{}. {next}", of.line),
-            None => of.line.clone(),
-        })
+        let parts = [Some(&of.line), of.copies.as_ref(), of.next.as_ref()];
+        let parts: Vec<&str> = parts.into_iter().flatten().map(String::as_str).collect();
+        Some(parts.join(". "))
     }
 
     fn all(&self) -> BTreeMap<WorkloadRef, String> {
@@ -668,6 +686,20 @@ impl Seen {
     /// The version `id` of `workload` is tried beside the one that serves.
     pub(super) fn tries(&mut self, workload: &WorkloadRef, id: &str) {
         self.said.tries(workload.clone(), id);
+    }
+
+    /// Has the status say `words` of the copies of `workload`, which serves.
+    pub(super) fn copies(&mut self, workload: &WorkloadRef, words: String) {
+        let of = self.said.serving.entry(workload.clone()).or_default();
+        of.copies = Some(words);
+    }
+
+    /// Has a model lead to `lead`, which is about its copies, and the status say
+    /// so.
+    pub(super) fn leads_to_copies(&mut self, cluster: &Name, lead: Leads) {
+        let words = lead.now(cluster, None);
+        self.said.of(&lead, words);
+        self.leads.push(lead);
     }
 
     /// Has the change of the callers of `workload`, where it has one, say
@@ -867,7 +899,16 @@ where
         for model in &platform.models {
             let workload = model.workload();
             let Some(dir) = accepted.get(&workload) else {
-                self.leaves(record, platform, model, &files, &mut seen);
+                let why = "The model is no longer accepted, and Tenir takes it off";
+                let Some(then) = self.has_no_other_count(from, model, why, &mut seen).await else {
+                    self.leaves(record, platform, model, &files, &mut seen);
+                    continue;
+                };
+                seen.on_its_way.get_or_insert_with(|| workload.clone());
+                if model.scaling.is_none() {
+                    let says = Step::TakesOff.later(cluster, None, &then);
+                    seen.said.insert(workload, says);
+                }
                 continue;
             };
             if model.answers() {
@@ -987,6 +1028,8 @@ where
         let mut proven_by = placed_and_accepted.clone();
         proven_by.extend(&asked);
         self.prove_models(from, &placed_and_accepted, &proven_by, &mut seen)
+            .await;
+        self.counts_copies(from, |w| placed_and_accepted.contains_key(w), &mut seen)
             .await;
         seen
     }
@@ -1911,7 +1954,12 @@ where
                     continue;
                 }
             };
-            let renews = lead.step == Step::Proof(proving::Does::Renews);
+            let renews = [
+                Step::Proof(proving::Does::Renews),
+                Step::Copies(scale::Does::WritesAgain),
+                Step::Copies(scale::Does::TakesAway),
+            ]
+            .contains(&lead.step);
             if platform == &**next && !renews && lead.entry.is_none() && lead.decisions.is_empty() {
                 continue;
             }

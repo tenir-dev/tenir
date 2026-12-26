@@ -391,6 +391,7 @@ mod tests {
             versions: Vec::new(),
             volume_size: None,
             stopped: false,
+            scaling: None,
         };
         let since = Timestamp::parse("2026-12-24T12:00:00Z").unwrap();
         Hold {

@@ -992,6 +992,12 @@ where
         version: &ModelVersion,
     ) -> Option<String> {
         let name = version_name(model, version);
+        // While one copy answers, so does the model: how many do is said of its
+        // copies.
+        let version = &ModelVersion {
+            replicas: 1,
+            ..version.clone()
+        };
         let server = from.on.server(&model.team, &name, version.replicas).await;
         let Ok(Server::Starting(shown)) = server else {
             return None;

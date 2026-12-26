@@ -188,7 +188,7 @@ pub(super) fn meanwhile(
         // it has as many copies as the one before it by then.
         [older, newer] if older.phase == ModelPhase::Serving && newer.phase == older.phase => {
             serves = newer.clone();
-            serves.replicas = serves.replicas.max(copies_of(model));
+            serves.replicas = serves.replicas.max(older.replicas);
             lines.push(format!(
                 "its callers are moving to version {}, and this change does not stop that",
                 newer.id
@@ -243,10 +243,14 @@ pub(super) fn meanwhile(
             tried.id
         ));
     } else {
-        let needs = next.gpu.count.saturating_mul(copies_of(model));
+        let more = if model.answering().is_some_and(|v| v.replicas > 1) {
+            ". Then both run on as many copies as the calls need until it has taken over"
+        } else {
+            " until it has taken over"
+        };
         lines.push(format!(
-            "the new version is tried beside it, on {needs} {} more until it has taken over",
-            next.gpu.kind
+            "the new version is tried beside it, on {} {} more{more}",
+            next.gpu.count, next.gpu.kind
         ));
         lines.extend(tried.map(|tried| {
             format!(
@@ -261,7 +265,7 @@ pub(super) fn meanwhile(
     );
     let mut both = model.clone();
     both.versions = vec![serves.clone(), next];
-    if let Some(beyond) = beyond_the_file(model, &with_all_copies(both), &asks) {
+    if let Some(beyond) = beyond_the_file(model, &both, &asks) {
         lines.push(format!(
             "this file lets it hold {} {}, and both need {}: raise allocation.gpus, or it waits",
             beyond.may, beyond.kind, beyond.holds
@@ -455,21 +459,6 @@ fn held_by(model: &PlacedModel, kind: &Name) -> u32 {
     of.map(|v| v.gpu.count.saturating_mul(v.replicas)).sum()
 }
 
-/// The copies that the version of `model` runs on by which it is judged, and
-/// that a newer one grows to.
-fn copies_of(model: &PlacedModel) -> u32 {
-    model.answering().map_or(1, |v| v.replicas.max(1))
-}
-
-/// `model` once its newest version has as many copies as the one before it.
-fn with_all_copies(mut model: PlacedModel) -> PlacedModel {
-    let copies = copies_of(&model);
-    if let [_, newer] = &mut model.versions[..] {
-        newer.replicas = copies;
-    }
-    model
-}
-
 /// What `next` holds, and `file` does not let it, as the gate counts it. A type
 /// that the file names no more stays for a version that serves on it.
 fn beyond_the_file(before: &PlacedModel, next: &PlacedModel, file: &Workload) -> Option<Beyond> {
@@ -575,9 +564,9 @@ fn gpus(count: u32, version: &ModelVersion) -> String {
 }
 
 /// Why `next`, which has `version` beside the one that serves, does not get
-/// the GPUs for that by `file` and the charter. It needs them for as many
-/// copies as that one runs: it is proven on one, and grows to all before the
-/// other goes.
+/// the GPUs for that by `file` and the charter. It is proven on one copy, and
+/// how many more it needs is known once the callers move
+/// (`super::scale`).
 fn lacks(
     from: &From<'_>,
     model: &PlacedModel,
@@ -586,10 +575,9 @@ fn lacks(
     file: &Workload,
 ) -> Option<Lacks> {
     let kind = &version.gpu.kind;
-    let next = with_all_copies(next.clone());
-    let needs = version.gpu.count.saturating_mul(copies_of(&next));
+    let needs = version.gpu.count.saturating_mul(version.replicas);
     // One that is tried now gives its GPUs up for this one.
-    let before = held_by(&next, kind).saturating_sub(needs);
+    let before = held_by(next, kind).saturating_sub(needs);
     let team = &model.team;
     let others = from.platform.models.iter().filter(|m| m.team == *team);
     let others = others.filter(|m| m.name != model.name);
@@ -603,7 +591,7 @@ fn lacks(
     let files = files.filter_map(|(_, dir)| dir.workload.model.as_ref()?.gpus.get(kind));
     let files: u32 = files.sum();
     let is_full = held + needs > share.max(files);
-    let beyond = beyond_the_file(model, &next, file);
+    let beyond = beyond_the_file(model, next, file);
     (is_full || beyond.is_some()).then_some(Lacks {
         needs,
         held,
@@ -802,9 +790,8 @@ where
             };
             if !asks_for_another(model, serves, &asks.workload) {
                 self.drops(from, model, tried, NO_LONGER.to_owned(), seen);
-            } else if let Some(beyond) =
-                beyond_the_file(model, &with_all_copies(model.clone()), &asks.workload)
-                    .filter(|_| as_accepted(&view, &asks.workload))
+            } else if let Some(beyond) = beyond_the_file(model, model, &asks.workload)
+                .filter(|_| as_accepted(&view, &asks.workload))
             {
                 let why = format!(
                     "Its file lets it hold {} `{}` by now, and with the new version it needs {}",

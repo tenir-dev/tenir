@@ -1,0 +1,11 @@
+---
+source: crates/tenir-keeper/tests/beside/scale.rs
+expression: "steady.join(\"\\n\\n\")"
+---
+Nothing has changed how many copies of answers run since <time> UTC on <day>: KEDA gets no number of its calls from Prometheus. The cluster says: prometheus query returned empty result. 3 copies serve now, and no more come when its callers need them. What do ops do about it?
+
+3 copies of answers, as now. No answer is cut.
+
+repair: Mend what scales it. Ops look at the ScaledObject `answers-6e814d75` in the namespace `tenir-models-growth`, at KEDA's pods and at Prometheus. The copies follow the callers again as soon as KEDA gets a number, and Tenir takes the question back then.
+
+leave: Leave the copies as they are. 3 copies, however many callers come, until what scales it works again. Tenir does not ask again about this time.

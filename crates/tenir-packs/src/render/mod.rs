@@ -11,6 +11,7 @@ pub mod model;
 pub mod model_door;
 pub mod model_fetch;
 pub mod model_proof;
+pub mod model_scale;
 mod patch;
 mod rebuild;
 pub mod service;

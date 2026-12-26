@@ -694,15 +694,16 @@ pub(in crate::model) fn withdrawn_of_promises(
     withdrawn_of(record, cluster, &of, why)
 }
 
-/// The open questions about the proofs and the promises of `workload`, and
-/// about GPUs for a version of it, withdrawn because of `why`.
+/// The open questions about the proofs, the promises and the copies of
+/// `workload`, and about GPUs for a version of it, withdrawn because of `why`.
 pub(super) fn withdrawn(
     record: &Snapshot,
     cluster: &Name,
     workload: &WorkloadRef,
     why: &str,
 ) -> Vec<(Id, Decision)> {
-    let of = ["proof", "proof-hours", "promise", "gpus"].map(|kind| format!("{kind}/{workload}/"));
+    let of = ["proof", "proof-hours", "promise", "gpus", "scaling"];
+    let of = of.map(|kind| format!("{kind}/{workload}/"));
     withdrawn_of(record, cluster, &of, why)
 }
 

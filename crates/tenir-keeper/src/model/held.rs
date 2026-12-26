@@ -19,8 +19,12 @@
 //!   that is down is no such reason: the door sends each call past it.
 //! - **A file that asks for the older version again** does so as well, for as
 //!   long as that one is there.
+//! - **The copies.** The older version keeps those with which it carried the
+//!   callers. The new one follows them from as many up to what the GPUs give
+//!   beside that (`super::scale`).
 //! - **The way back** is one change that touches the weights and the phases of
-//!   the two versions alone ([`PlacedModel::taken_back`]). It is the one change
+//!   the two versions alone, and drops what scales the new one
+//!   ([`PlacedModel::taken_back`]). It is the one change
 //!   of a model that waits behind no other (`May` in `in_turn.rs`). It is made
 //!   once all copies of the older version are ready, or any one of them where
 //!   the new version answers nobody. A person who closes it wants the new
@@ -534,11 +538,21 @@ fn entry(
         let [_, of] = &step.entry.versions[..] else {
             continue;
         };
-        let copies = match of.replicas {
-            1 => "1 copy".to_owned(),
-            n => format!("{n} copies"),
+        let scales = step.entry.scales(of);
+        let copies = match (scales, of.replicas) {
+            (Some(scaling), most) => format!("{} to {most} copies", scaling.least),
+            (None, 1) => "1 copy".to_owned(),
+            (None, n) => format!("{n} copies"),
         };
-        let (id, summary) = if of.weight == weight {
+        let (id, summary) = if scales.is_some() {
+            (
+                "follows".to_owned(),
+                format!(
+                    "Version {} follows its callers while version {} is held, on {copies}",
+                    of.id, older.id
+                ),
+            )
+        } else if of.weight == weight {
             (
                 format!("copies-{}", of.replicas),
                 format!("Version {} gets another copy, and has {copies}", of.id),
@@ -660,6 +674,11 @@ where
         version: &ModelVersion,
     ) -> Up {
         let name = version_name(model, version);
+        // As many as it has at least: others come and go with its callers.
+        let version = &ModelVersion {
+            replicas: model.least_copies(version),
+            ..version.clone()
+        };
         let shown = match from.on.server(&model.team, &name, version.replicas).await {
             Ok(Server::Ready) => return Up::All,
             Ok(Server::Starting(shown)) => shown,
@@ -833,14 +852,15 @@ where
             |m| m.at,
         );
         let (before, after) = (model.only(&older.id)?, model.only(&newer.id)?);
-        let copies = |version: &ModelVersion| u64::from(version.replicas.max(1));
         // It was proven with the copies that its first callers came to.
         let first = merged.first().and_then(|m| m.entry.versions.last());
-        let first = copies(first.unwrap_or(newer));
+        let first = u64::from(first.unwrap_or(newer).replicas.max(1));
+        // One more may be there, or be about to come: that is not counted on.
+        let has = u64::from(model.least_copies(newer));
         let proof = proof_of(from.record, &self.cluster, &after, newer);
         let carries = after.classes.iter().filter_map(|class| {
             let (_, _, proof) = proof.as_ref()?;
-            let load = carried(proof, &class.name)?.saturating_mul(copies(newer));
+            let load = carried(proof, &class.name)?.saturating_mul(has);
             Some((class.name.clone(), load / first))
         });
         let hold = Hold {
@@ -1162,8 +1182,12 @@ where
         let question = asked
             .as_ref()
             .map(|(id, asked)| format!("\n\n{}", asks(id, asked)));
+        let scaled = model.scaling.as_ref();
+        let scaled = scaled.map_or_else(String::new, |_| {
+            format!(", and nothing scales version {} any more", newer.id)
+        });
         lead.body = format!(
-            "{says}. This sends every call of `{workload}` back to version {}, which answered them before. Version {} ends the answers that it has begun, and goes after that.\n\nOnly the weights and the phases of these two versions change, so this does not wait behind other changes that are open.{}",
+            "{says}. This sends every call of `{workload}` back to version {}, which answered them before. Version {} ends the answers that it has begun, and goes after that.\n\nOnly the weights and the phases of these two versions change{scaled}, so this does not wait behind other changes that are open.{}",
             older.id,
             newer.id,
             question.unwrap_or_default()

@@ -18,6 +18,8 @@
 //!   Service of its pods and who may reach them.
 //! - `models/<team>/<model>/<id>-router.yaml`: the version's router, which
 //!   says which pod should answer a request, and what it reads.
+//! - `models/<team>/<model>/scaler.yaml`: by what the copies of the version that
+//!   serves follow its callers, where they do ([`super::model_scale`]).
 //! - `models/<team>/<model>/checkpoints.yaml`: the volume that holds the
 //!   model's files, where the charter names a class of volumes for them.
 //!
@@ -52,7 +54,7 @@ use super::model_door::{
 };
 use super::model_proof::load::sha256;
 use super::model_proof::{self, PROOF_CPU_M, PROOF_MEMORY_MI};
-use super::{Generated, Marks, RenderError, door, model_fetch, system, yaml};
+use super::{Generated, Marks, RenderError, door, model_fetch, model_scale, system, yaml};
 use crate::index::Index;
 use crate::needs::{MODEL_DOOR, PROMETHEUS};
 
@@ -639,11 +641,15 @@ fn server(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
     }
     let mut spec = json!({
         "model": { "uri": uri, "name": plain(model.served_name.as_str())? },
-        "replicas": version.replicas,
         // One copy at a time, and never one more than the version has.
         "rolloutStrategy": { "maxSurge": 0, "maxUnavailable": 1 },
         "template": pod,
     });
+    // Without a number KServe keeps the one that the Deployment has, which then
+    // is KEDA's to change.
+    if model.scales(version).is_none() {
+        spec["replicas"] = json!(version.replicas);
+    }
     if let Some(tier) = tier {
         spec["kvCacheOffloading"] = json!({ "cpu": memory(tier) });
     }
@@ -885,12 +891,13 @@ fn checkpoints(model: &PlacedModel, class: &str, size: &Quantity) -> Value {
     })
 }
 
-/// Which of the platform's components are Tenir's own. A KServe that the
-/// cluster had came with its rights, and needs none from Tenir.
+/// Which of the platform's components are Tenir's own. A KServe or a KEDA that
+/// the cluster had came with its rights, and needs none from Tenir.
 #[derive(Clone, Copy)]
 struct Own {
     kserve: bool,
     prometheus: bool,
+    keda: bool,
 }
 
 /// The namespace of a team's models: what may run there, how much of it, and
@@ -990,6 +997,9 @@ fn team_objects(
             "subjects": [{ "kind": "ServiceAccount", "name": "prometheus", "namespace": "tenir-prometheus" }],
         }));
     }
+    if own.keda {
+        objects.push(model_scale::right(&metadata(model_scale::RIGHT)));
+    }
     objects
 }
 
@@ -1009,6 +1019,7 @@ pub(super) fn render(
     let own = Own {
         kserve: has(PACK),
         prometheus: own_prometheus(platform),
+        keda: model_scale::own_keda(platform),
     };
     if platform.models.is_empty() || !(own.kserve || has(MODEL_DOOR)) {
         return Ok(generated);
@@ -1087,6 +1098,22 @@ pub(super) fn render(
                     Err(why) => errors.push(RenderError::new(&at, why)),
                 }
             }
+            let Some(scaling) = model.scales(version).filter(|_| model.runs(version)) else {
+                continue;
+            };
+            // Nothing measures how many calls the model has: its copies stay as
+            // they are, and nothing else on the cluster waits for that.
+            let Some(prometheus) = model_scale::prometheus_address(charter, platform) else {
+                continue;
+            };
+            let metadata = of.metadata(&of.name);
+            let object = model_scale::object(model, version, scaling, &prometheus, &metadata);
+            files.push((
+                Tree::Models,
+                0,
+                format!("{folder}/scaler.yaml"),
+                vec![object],
+            ));
         }
         let fetched = model.versions.iter().any(|v| charter.fetches(&v.source));
         let class = making.storage_class().filter(|_| fetched);

@@ -48,6 +48,7 @@ mod proving;
 mod reading;
 pub mod reads;
 pub mod refusal;
+pub mod scale;
 mod server;
 mod shape;
 pub mod size;

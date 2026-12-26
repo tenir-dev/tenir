@@ -376,9 +376,9 @@ Still to prove:  every promise above, on 1 GPU, before a caller is let in
                  within support's 12 GPU-hours a week for proofs
 Meanwhile:       what serves now serves on: its files, its server and its answers
                  its callers are moving to version 393dd8ea, and this change does not stop that
-                 the new version is tried beside it, on 2 nvidia-h100-80gb more until it has taken over
+                 the new version is tried beside it, on 1 nvidia-h100-80gb more. Then both run on as many copies as the calls need until it has taken over
                  the callers move to it once it kept every promise above; if it misses one, it goes, and what serves stays
-                 this file lets it hold 2 nvidia-h100-80gb, and both need 4: raise allocation.gpus, or it waits
+                 this file lets it hold 2 nvidia-h100-80gb, and both need 3: raise allocation.gpus, or it waits
 Ops later:       approve the install of what serves models, which the platform does not have yet
 Asks you first:  before it changes the model, its revision, a promise or who may call it
 Not covered:     whether its answers are good: add scenarios to have that checked
