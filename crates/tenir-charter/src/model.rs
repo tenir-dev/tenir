@@ -1835,6 +1835,11 @@ fn copies_faults(
     head: &Snapshot,
     cluster: &Name,
 ) -> Vec<String> {
+    // A way back is urgent, and drops what scales the version that the callers
+    // leave: what it is to be is told by the entry alone.
+    if was.is_some_and(|was| taken_back(was, entry).is_some()) {
+        return Vec::new();
+    }
     let w = entry.workload();
     let same = was.map_or(&None, |was| &was.scaling) == &entry.scaling;
     let alone = was.is_some_and(|was| was.copies_changed(entry).is_some());

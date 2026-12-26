@@ -4,9 +4,9 @@ expression: "format!(\"{}\\n\\n{entry}\", way.told(&newer))"
 ---
 serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> gives nobody an answer now: its files are there, and its server is starting. Tenir sends every call back to version <older> if that lasts 5 minutes more
 
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> has answered nobody for 0 minutes in all: its files are there, and its server is starting. Tenir sends every call back to the version before in #5
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> has answered nobody for 0 minutes in all: its files are there, and its server is starting. Tenir sends every call back to the version before in #6
 
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its version <older> answers every new call again, and version <newer> ends those that it had begun. Tenir takes the newer one away in #6
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its version <older> answers every new call again, and version <newer> ends those that it had begun. Tenir takes the newer one away in #7
 
 # Pull requests
 Send the callers of growth/answers on lab back to its version <older>

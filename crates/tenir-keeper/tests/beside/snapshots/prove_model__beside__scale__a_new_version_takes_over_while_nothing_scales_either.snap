@@ -18,7 +18,7 @@ serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. 
 
 serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> passed its proof, and answers 50 of 100 calls by now. What the callers get is told of version <older>, until the new one answers all. Tenir sends it more of the calls in #12
 
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its version <newer> answers every new call, and version <older> ends those that it had begun. Tenir takes the older one away in #13
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 2 copies serve now. Its version <newer> answers every new call. Version <older> stays up beside it without callers, so that they can go back, and still holds 2 `nvidia-h100-80gb`. Tenir takes the older one away in #13
 
 serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 2 copies serve now. Tenir has the number of its copies follow its callers in #14
 

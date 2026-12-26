@@ -8,14 +8,19 @@ The model is no longer accepted, and Tenir takes it off. Tenir fixes the number 
 
 no longer accepted: Tenir takes it off lab once what scaled its copies is gone from the cluster
 
-no longer accepted: Tenir is taking it off lab in #9
+no longer accepted: Tenir takes it off lab after #8, which Tenir has just opened
 
 no longer accepted: Tenir is taking it off lab in #9
 
-its file is gone from the record
+no longer accepted: Tenir is taking it off lab in #9
 
 its file is gone from the record
 
 # Pull requests
 Fix the copies of growth/answers on lab at 3
 Remove keda v2.21.2: the keda step
+Remove prometheus v3.17.0: the prometheus step
+Remove model-door v1.38.9: the door step
+Remove kserve v0.21.0: the kserve step
+Remove cert-manager v1.21.4: the cert-manager step
+Remove cert-manager v1.21.4: done
