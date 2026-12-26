@@ -1,7 +1,7 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! What a scenario of models keeps of its run, and what it measures: its own
+//! What a scenario of models or of services keeps of its run, and what it measures: its own
 //! lines and files, what the node used, and whether the cluster's pods stay
 //! as they are.
 
@@ -28,7 +28,8 @@ pub struct Trace {
 
 impl Trace {
     /// An empty folder of this name in the suite's work directory. The
-    /// workflow keeps every one whose name starts with `model-`.
+    /// workflow keeps every one whose name starts with `model-` or
+    /// `service-`.
     pub fn start(cluster: &Cluster, name: &str) -> anyhow::Result<Self> {
         let dir = cluster.work.join(name);
         let _ = std::fs::remove_dir_all(&dir);
@@ -118,7 +119,7 @@ impl Trace {
     /// Every pod's logs, every Event, and every object of the kinds that
     /// Tenir or an operator makes here. No Secret is read.
     pub fn collect(&self, cluster: &Cluster) {
-        const KINDS: &str = "deployments,statefulsets,daemonsets,replicasets,jobs,pods,services,endpointslices,configmaps,serviceaccounts,roles,rolebindings,networkpolicies,resourcequotas,persistentvolumeclaims,poddisruptionbudgets";
+        const KINDS: &str = "deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs,horizontalpodautoscalers,pods,services,endpointslices,configmaps,serviceaccounts,roles,rolebindings,networkpolicies,resourcequotas,persistentvolumeclaims,poddisruptionbudgets";
         self.kubectl(
             cluster,
             "cluster/pods.txt",
