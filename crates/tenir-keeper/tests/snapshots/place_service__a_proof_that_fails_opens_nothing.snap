@@ -1,0 +1,7 @@
+---
+source: crates/tenir-keeper/tests/place_service.rs
+expression: "said.join(\"\\n\")"
+---
+unmet: placed on lab; its scenarios did not pass, so nobody may call it: browse failed 2 of 3 rounds, and 4 of 5 have to pass (GET `/items` answered 502, and the scenario wants 200). Tenir is writing that into the changelog in #2
+unmet: placed on lab; its scenarios did not pass, so nobody may call it: browse failed 2 of 3 rounds, and 4 of 5 have to pass (GET `/items` answered 502, and the scenario wants 200). Tenir runs them again once shop accepts a change of its image, its settings or its scenarios
+unmet: placed on lab; its file asks for another version by now, 52fa, and a49e has served nobody. Tenir is placing 52fa in place of a49e in #3

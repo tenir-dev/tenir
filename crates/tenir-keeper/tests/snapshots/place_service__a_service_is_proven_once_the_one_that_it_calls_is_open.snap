@@ -1,0 +1,9 @@
+---
+source: crates/tenir-keeper/tests/place_service.rs
+expression: "said.join(\"\\n\")"
+---
+unmet: accepted; Tenir places it on lab once #1, which brings shop its first service, is merged
+unmet: accepted; Tenir places it on lab once #1, which brings shop its first service, is merged
+unmet: placed on lab; its scenarios run once shop/checkout, which it may call, is open
+unmet: placed on lab; its scenarios run once shop/checkout, which it may call, is open
+kept: serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:02 UTC

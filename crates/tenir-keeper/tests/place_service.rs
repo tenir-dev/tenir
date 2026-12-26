@@ -234,6 +234,28 @@ impl OnLab {
         }
     }
 
+    /// The copies of `shop/checkout` wait for a Secret, or no longer.
+    fn lacks_its_secret(&self, lacks: bool) {
+        let mut there = self.has();
+        there.shown.pods.clear();
+        if lacks {
+            let pod = json!({
+                "metadata": { "name": "checkout-a49eb7ec-7d9-x", "labels": {
+                    "tenir.dev/service": "checkout", "tenir.dev/version": "a49eb7ec",
+                } },
+                "status": { "phase": "Pending", "containerStatuses": [{
+                    "name": "service", "image": "", "imageID": "", "ready": false, "restartCount": 0,
+                    "state": { "waiting": {
+                        "reason": "CreateContainerConfigError",
+                        "message": "secret \"shop-stripe\" not found",
+                    } },
+                }] },
+            });
+            let pod = serde_json::from_value(pod).unwrap();
+            there.shown.pods.push(pod);
+        }
+    }
+
     fn jobs(&self) -> Vec<String> {
         let there = self.has();
         let names = there.shown.jobs.iter();
@@ -759,8 +781,11 @@ async fn a_life(forgets: bool) -> Vec<String> {
     world.tick().await;
     assert_eq!(world.phase("checkout").await, Some(ServicePhase::Proving));
 
-    // Its copies come, one after another.
+    // Its copies wait for a Secret of ops', and come one after another.
     said.push(world.says().await);
+    world.on.lacks_its_secret(true);
+    said.push(world.says().await);
+    world.on.lacks_its_secret(false);
     world.on.later(1);
     world.on.answer(1);
     said.push(world.says().await);
@@ -801,14 +826,81 @@ async fn a_life(forgets: bool) -> Vec<String> {
         world.on.later(10);
     }
     said.push(world.says().await);
+
+    // Its schedule stops, and goes on.
+    world.on.later(31);
+    said.push(world.says().await);
+    world.on.round("checkout", &[("browse", "p")]);
+    world.says().await;
+
+    // Its team accepts another image, and at last retires it.
+    world.edits(CHECKOUT, "9f2c1b7e", "7be17be1").await;
+    said.push(world.says().await);
+    world.commit(&retired(&world.main().await), "Retire it");
+    said.push(world.says().await);
     assert!(world.titles().await.is_empty());
     assert_eq!(world.on.started(), [PROOF], "it was proven once");
+    assert_eq!(world.phase("checkout").await, Some(ServicePhase::Serving));
     said
 }
 
+/// The files of `shop/checkout`, taken away.
+fn retired(main: &Snapshot) -> Files {
+    let paths = main.files.keys();
+    let paths = paths.filter(|p| p.starts_with("workloads/shop/checkout/"));
+    paths.map(|path| (path.clone(), None)).collect()
+}
+
+/// The same of a service without scenarios, which opens once its copies answer
+/// and is a draft.
+async fn a_draft_s_life() -> Vec<String> {
+    let base = record(false);
+    let scenarios = base.files.keys().filter(|p| p.contains("/scenarios/"));
+    let files: Files = scenarios.map(|path| (path.clone(), None)).collect();
+    let mut world = World::of(&with(&base, &files));
+    world.until("checkout", ServicePhase::Proving).await;
+    let mut said = vec![world.says().await];
+    world.on.answer(2);
+    world.hold("platform/lab/services/", Gate::Pending);
+    said.push(world.says().await);
+    world.lets_go();
+    world.until("checkout", ServicePhase::Serving).await;
+    said.push(world.says().await);
+    assert!(world.on.started().is_empty());
+    said
+}
+
+/// The end of the way of one whose scenarios run in proofs alone.
+async fn a_life_without_a_schedule() -> Vec<String> {
+    let base = record(false);
+    let mut world = World::of(&with(&base, &Files::from([(BROWSE.to_owned(), None)])));
+    world.until("checkout", ServicePhase::Proving).await;
+    world.on.answer(2);
+    world.says().await;
+    world.on.later(1);
+    world.on.ends(PROOF, &[("pay", "ppppp")]);
+    world.until("checkout", ServicePhase::Serving).await;
+    // Nothing checks it after that, and nothing has to.
+    world.on.later(600);
+    vec![world.says().await]
+}
+
+/// Every line that the status says of a service, in the order of its life, so
+/// that neighbours can be read together. A new state belongs here.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_life_of_a_service() {
-    insta::assert_snapshot!(a_life(false).await.join("\n"));
+    let mut said = String::new();
+    for (title, lines) in [
+        ("With scenarios", a_life(false).await),
+        ("Without a scenario", a_draft_s_life().await),
+        (
+            "With scenarios for proofs alone",
+            a_life_without_a_schedule().await,
+        ),
+    ] {
+        said.push_str(&format!("# {title}\n\n{}\n\n", lines.join("\n")));
+    }
+    insta::assert_snapshot!(said);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -833,25 +925,6 @@ async fn the_change_that_opens_a_version_records_its_proof() {
         (placed.versions[0].at_least, placed.versions[0].at_most),
         (2, 6)
     );
-}
-
-/// A service without scenarios opens once its copies answer, and is a draft.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_service_without_scenarios_opens_once_its_copies_answer() {
-    let base = record(false);
-    let scenarios = base.files.keys().filter(|p| p.contains("/scenarios/"));
-    let files: Files = scenarios.map(|path| (path.clone(), None)).collect();
-    let mut world = World::of(&with(&base, &files));
-    world.until("checkout", ServicePhase::Proving).await;
-    let mut said = vec![world.says().await];
-    world.on.answer(2);
-    world.hold("platform/lab/services/", Gate::Pending);
-    said.push(world.says().await);
-    world.lets_go();
-    world.until("checkout", ServicePhase::Serving).await;
-    said.push(world.says().await);
-    assert!(world.on.started().is_empty());
-    insta::assert_snapshot!(said.join("\n"));
 }
 
 /// A proof that fails is written down once, and the version serves nobody. The
@@ -887,7 +960,7 @@ async fn a_proof_that_fails_opens_nothing() {
     world.on.answer(2);
     world.says().await;
     let proof = format!("checkout-{}-proof-1", placed.versions[0].id);
-    assert_eq!(world.on.jobs(), [proof.clone()]);
+    assert_eq!(world.on.jobs(), [proof.as_str()]);
     world.on.ends(&proof, WELL);
     world.until("checkout", ServicePhase::Serving).await;
     assert!(world.says().await.starts_with("kept: "));
@@ -1212,7 +1285,7 @@ async fn a_proof_that_failed_runs_again_once_a_service_that_it_calls_opens() {
     world.on.later(1);
     world.on.ends(&first, &[("browse", "ff")]);
     world.goes_on(4).await;
-    assert_eq!(world.on.started(), [first.clone()]);
+    assert_eq!(world.on.started(), [first.as_str()]);
     let mut said = vec![world.line("cart")];
 
     world.commit(&checkout, "Accept checkout");
@@ -1261,7 +1334,7 @@ async fn two_services_that_call_each_other_do_not_wait_for_each_other() {
     world.lets_go();
     world.goes_on(4).await;
     let again = world.proof_of("cart", 2).await;
-    assert_eq!(world.on.jobs(), [again.clone()]);
+    assert_eq!(world.on.jobs(), [again.as_str()]);
     world.on.later(1);
     world.on.ends(&again, &[("browse", "ppppp")]);
     world.until("cart", ServicePhase::Serving).await;
@@ -1273,6 +1346,7 @@ async fn two_services_that_call_each_other_do_not_wait_for_each_other() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_second_service_goes_on_when_the_first_is_declined() {
     let mut world = World::of(&with(&record(false), &cart(BY_WEB)));
+    world.hold("platform/lab/services/", Gate::Pending);
     world.tick().await;
     world.tick().await;
     assert_eq!(world.titles().await, ["Place shop/cart on lab"]);
@@ -1281,6 +1355,7 @@ async fn the_second_service_goes_on_when_the_first_is_declined() {
     world.starts_again();
     world.tick().await;
     assert_eq!(world.titles().await, ["Place shop/checkout on lab"]);
+    world.lets_go();
     world.until("checkout", ServicePhase::Proving).await;
     assert!(world.placed("cart").await.is_none());
 }
@@ -1418,23 +1493,6 @@ async fn the_view_has_its_copies_its_version_and_its_rounds() {
     world.says().await;
     let view = world.view("checkout").service.expect("a service's view");
     insta::assert_snapshot!(serde_saphyr::to_string(&view).unwrap());
-}
-
-/// A service whose file is gone stays where it is, and the status says so.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_retired_service_stays_until_tenir_can_take_it_off() {
-    let mut world = World::serving().await;
-    let main = world.main().await;
-    let paths = main
-        .files
-        .keys()
-        .filter(|p| p.starts_with("workloads/shop/checkout/"));
-    let files: Files = paths.map(|path| (path.clone(), None)).collect();
-    world.commit(&files, "Retire it");
-    let said = world.says().await;
-    assert!(world.titles().await.is_empty());
-    assert_eq!(world.phase("checkout").await, Some(ServicePhase::Serving));
-    insta::assert_snapshot!(said);
 }
 
 /// Somebody made the team's namespace before Tenir did: nothing is placed, and

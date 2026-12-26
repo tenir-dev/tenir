@@ -1,0 +1,8 @@
+---
+source: crates/tenir-keeper/tests/place_service.rs
+expression: "said.join(\"\\n\")"
+---
+kept: serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:03 UTC. Tenir is taking over what its file promises now in #3
+kept: serves its callers with 2 copies; browse and pay each passed 5 of their last 5 rounds, the last at 14:03 UTC. Its team changed what it promises, and its scenarios run since 14:04 UTC, 5 rounds of each
+kept: serves its callers with 2 copies; browse and pay each passed 5 of their last 5 rounds, the last at 14:03 UTC. Its team changed what it promises, and its scenarios passed. Tenir is writing that into the changelog in #4
+kept: serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:05 UTC

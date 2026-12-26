@@ -1,0 +1,8 @@
+---
+source: crates/tenir-keeper/tests/place_service.rs
+expression: "said.join(\"\\n\")"
+---
+kept: serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:03 UTC. Tenir is taking over what its file changed in #3
+Follow the file of shop/checkout on lab
+kept: serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:03 UTC
+kept: serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:03 UTC. Its file asks for a new version, 52fa. Tenir does not bring in new versions yet, so a49e goes on serving
