@@ -266,6 +266,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// How long it may lack a copy while the callers move to it, before they go
     /// back: as long as a server's first start has.
     pub copy_comes_within: std::time::Duration,
+    /// How often this keeper ticks, which is what it knows of the time between
+    /// two looks.
+    pub ticks_every: std::time::Duration,
     /// How long a change of the door waits on Agent Substrate's router to
     /// list exactly the identities the record renders: past it, the door's
     /// change fails and a decision asks ops (`router_failed`).
@@ -539,6 +542,7 @@ impl<H, S> Keeper<H, S> {
             holds_for: model::held::HOLDS_FOR,
             comes_back_within: model::held::COMES_BACK_WITHIN,
             copy_comes_within: model::held::COPY_COMES_WITHIN,
+            ticks_every: std::time::Duration::from_secs(30),
             router_within: ROUTER_WITHIN,
             router_since: Mutex::new(BTreeMap::new()),
             drivers_within: DRIVERS_WITHIN,
@@ -727,6 +731,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             holds_for: self.holds_for,
             comes_back_within: self.comes_back_within,
             copy_comes_within: self.copy_comes_within,
+            ticks_every: self.ticks_every,
             checker,
             inputs,
             ax: self.ax,

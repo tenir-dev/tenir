@@ -68,8 +68,14 @@ impl Held {
     /// The same, where the older version has the classes `were` and the newer
     /// one `classes`. That one was proven to carry more than ever comes.
     async fn between(ago: jiff::SignedDuration, were: &str, classes: &str) -> Self {
-        let mut way = Way::with_classes(were).await;
-        way.commit(file(NEXT, 2).replace(CHAT, classes));
+        Self::of(1, ago, were, classes).await
+    }
+
+    /// The same, where each version has so many copies.
+    async fn of(copies: u32, ago: jiff::SignedDuration, were: &str, classes: &str) -> Self {
+        let gpus = 2 * copies;
+        let mut way = Way::with(were, None, copies, gpus, gpus).await;
+        way.commit(file(NEXT, gpus).replace(CHAT, classes));
         way.until(100, |m| m.versions[0].phase == ModelPhase::Leaving)
             .await;
         way.said.clear();
@@ -84,6 +90,11 @@ impl Held {
             says.version.clone_from(&newer);
             says.before = Some(older);
             says.second = classes.contains("draft:");
+            says.more_copies = u8::try_from(copies - 1).unwrap();
+            // What the status says of an hour of the clock depends on whether
+            // the version was proven before it. By then there are such hours,
+            // in whichever minute this began. The hold asks for its own times.
+            says.clock = Some(hour(5) + minutes(30));
         }
         let server = numbers.serve().await;
         let mut held = Self {
@@ -556,20 +567,55 @@ async fn both_versions_are_judged_by_the_looser_promise() {
     assert!(said.contains(by), "{said}");
 }
 
-/// More calls came than the new version was proven to carry. That it misses
-/// its promise then is no regression, and the entry says why.
+/// More calls came than the new version was proven to carry, and than the one
+/// before it ever had. That it misses its promise then is no regression, and the
+/// entry says why.
 #[tokio::test(flavor = "multi_thread")]
 async fn more_calls_than_were_proven_send_nobody_back() {
     let mut held = Held::since(minutes(65), CHAT).await;
     held.way.bears(&held.newer, "2000 a minute", MEASURED).await;
     ages(&held.way.world, minutes(60));
     held.starts_again();
-    held.numbers.says().slow = vec![(hour(-30), hour(30))];
+    {
+        let mut says = held.numbers.says();
+        says.slow = vec![(hour(-30), hour(30))];
+        says.fewer_before = true;
+    }
     held.until(|m| m.versions.len() == 1).await;
     assert_eq!(held.way.placed().await.versions[0].id, held.newer);
     let entries = switches(&held.way.world).await;
     let said = read(&entries[0], &held.way.older.0, &held.newer);
     insta::assert_snapshot!(said);
+}
+
+/// The version before kept the promise with as many calls: then the new one
+/// does worse, whatever it was proven to carry.
+#[tokio::test(flavor = "multi_thread")]
+async fn as_many_calls_as_the_version_before_bore_send_the_callers_back() {
+    let mut held = Held::since(minutes(65), CHAT).await;
+    held.way.bears(&held.newer, "2000 a minute", MEASURED).await;
+    held.numbers.says().slow = vec![(hour(-30), hour(30))];
+    held.until(|m| m.versions[0].phase == ModelPhase::Serving)
+        .await;
+    let entries = switches(&held.way.world).await;
+    assert_eq!(entries[0].outcome, Some(Outcome::Undone));
+}
+
+/// The new version was proven on one copy and has two by now, which carry twice
+/// as much: more than comes, so its miss counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_carries_with_each_copy_what_it_was_proven_to() {
+    let mut held = Held::of(2, minutes(65), CHAT, CHAT).await;
+    held.way
+        .bears(&held.newer, "2000 a minute", "500 a minute")
+        .await;
+    {
+        let mut says = held.numbers.says();
+        says.slow = vec![(hour(-30), hour(30))];
+        says.fewer_before = true;
+    }
+    held.until(|m| m.versions[0].phase == ModelPhase::Serving)
+        .await;
 }
 
 /// What comes while the older version ends its answers is not judged: the cache
@@ -677,6 +723,205 @@ async fn a_part_of_the_older_version_takes_the_calls_only_from_one_that_is_down(
     way.ticks(2).await;
     let phase = way.placed().await.versions[0].phase;
     assert_eq!(phase, ModelPhase::Serving, "{}", way.last());
+}
+
+/// While the older version is not up, nobody reads that it is, or that the
+/// callers could go back to it now. One that lacks its router alone answers
+/// through the door, and they do go back to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_version_that_is_down_is_said() {
+    let mut way = Way::of(1, 2, 2).await;
+    way.commit(file(NEXT, 2));
+    way.until(100, |m| m.versions[0].phase == ModelPhase::Leaving)
+        .await;
+    let older = way.older.0.clone();
+    let newer = way.placed().await.versions[1].id.clone();
+    let ops = format!("ops look at `answers-{older}` in the namespace `tenir-models-growth`");
+    way.starts_again_with_a_hold();
+    way.has_only(&older, &[]);
+    way.tick().await;
+    for (down, says) in [
+        (
+            &older,
+            "They cannot go back to it before all of it is up again: ",
+        ),
+        (
+            &newer,
+            " is not up either, and Tenir sends every call back to it once it is",
+        ),
+    ] {
+        way.has_only(down, &[]);
+        way.tick().await;
+        let last = way.last();
+        assert!(last.contains(says) && last.contains(&ops), "{last}");
+        assert!(
+            !last.contains("still up") && !last.contains("stays up"),
+            "{last}"
+        );
+    }
+
+    way.world.on.has().fails.clear();
+    way.has_only(&older, &[&format!("answers-{older}")]);
+    way.commit(file(SHOP, 2));
+    way.ticks(2).await;
+    let phase = way.placed().await.versions[0].phase;
+    assert_eq!(phase, ModelPhase::Serving, "{}", way.last());
+}
+
+/// A door that is down, or a cluster that does not let Tenir look, says nothing
+/// of the new version: that is no reason to send its callers anywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_cannot_be_seen_sends_nobody_back() {
+    let mut way = Way::of(1, 2, 2).await;
+    way.commit(file(NEXT, 2));
+    way.until(100, |m| m.versions[0].phase == ModelPhase::Leaving)
+        .await;
+    let name = format!("answers-{}", way.placed().await.versions[1].id);
+    way.opened.clear();
+    for hidden in [false, true] {
+        way.starts_again_with_a_hold();
+        way.world.keeper.comes_back_within = Duration::ZERO;
+        way.world.on.has().fails.clear();
+        if hidden {
+            way.world.on.has().hidden = vec![name.clone()];
+        } else {
+            let door = Shown {
+                kserve: Some(Vec::new()),
+                door: Some(Vec::new()),
+                ..Shown::default()
+            };
+            way.world.on.has().fails.insert(name.clone(), door);
+        }
+        way.ticks(3).await;
+        assert!(way.opened.is_empty(), "{:#?}", way.opened);
+    }
+}
+
+/// A version that callers left once and came to again has all of its time when
+/// they leave it anew: the door is asked, and the minutes count from then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_that_is_left_again_has_its_time_again() {
+    let mut way = Way::of(2, 4, 4).await;
+    let (older, minutes) = (way.older.0.clone(), Duration::from_secs(3));
+    // One keeper, from the first switch to the end of the second.
+    way.starts_again();
+    way.world.keeper.ends_answers_within = minutes;
+    let is_half = |m: &PlacedModel| m.versions.len() == 2 && m.versions[1].weight == 50;
+    let is_alone = |m: &PlacedModel| m.versions.len() == 1 && m.versions[0].id != older;
+    let until = async |way: &mut Way, done: &dyn Fn(&PlacedModel) -> bool| {
+        for _ in 0..200 {
+            if done(&way.placed().await) {
+                return;
+            }
+            way.tick().await;
+            if way.world.on.runs().is_some() {
+                way.world.on.measures(100);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("it never got there: {:#?}", way.said);
+    };
+    way.commit(file(NEXT, 4));
+    until(&mut way, &is_alone).await;
+    // The file asks for the first version again, and then no more. That one
+    // comes with a copy at a time, so its files are not as they were.
+    way.older.0.clear();
+    way.commit(file(SHOP, 4));
+    until(&mut way, &is_half).await;
+    way.commit(file(NEXT, 4));
+    until(&mut way, &|m: &PlacedModel| {
+        m.versions[1].phase == ModelPhase::Leaving
+    })
+    .await;
+    assert_eq!(way.placed().await.versions[1].id, older);
+
+    way.world.door_lags(true);
+    let says = way.tick().await;
+    assert!(says.contains("once every pod of the door"), "{says}");
+    way.world.door_lags(false);
+    let since = std::time::Instant::now();
+    until(&mut way, &is_alone).await;
+    assert!(since.elapsed() >= minutes, "{:?}", since.elapsed());
+}
+
+/// The callers leave a version that had all of its copies, and it goes. The
+/// question about it stays open, and it is not tried again by itself, though
+/// the file still asks for it and it served before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_with_every_copy_is_not_tried_again_by_itself() {
+    let mut way = Way::of(2, 4, 4).await;
+    let first = way.older.0.clone();
+    way.commit(file(NEXT, 4));
+    way.until(100, |m| m.versions.len() == 1 && m.versions[0].id != first)
+        .await;
+    let second = way.placed().await.versions[0].id.clone();
+    // It comes again with one copy, so its files are not as they were.
+    way.older.0.clear();
+    way.commit(file(SHOP, 4));
+    way.until(100, |m| m.versions[0].phase == ModelPhase::Leaving)
+        .await;
+    let newer = way.placed().await.versions[1].clone();
+    assert_eq!((&newer.id, newer.replicas), (&first, 2));
+
+    way.starts_again_with_a_hold();
+    way.world.keeper.comes_back_within = Duration::ZERO;
+    way.has_only(&first, &[]);
+    for _ in 0..10 {
+        if way.placed().await.versions.len() == 1 {
+            break;
+        }
+        way.tick().await;
+    }
+    let alone = [(second, ModelPhase::Serving, 100)];
+    assert_eq!(of(&way.placed().await), alone, "{:#?}", way.said);
+    way.opened.clear();
+    way.ticks(5).await;
+    assert_eq!(of(&way.placed().await), alone);
+    assert!(way.opened.is_empty(), "{:#?}", way.opened);
+    let asked = way.asked("proof").await;
+    let [(id, question)] = &asked[..] else {
+        panic!("one question: {asked:#?}");
+    };
+    assert!(question.is_open(), "{question:#?}");
+    let retry = format!("`tenir decide {id} retry`");
+    assert!(way.last().contains(&retry), "{}", way.last());
+}
+
+/// Someone closed the way back, and the team's file asks for the older version
+/// after that. The file is heard, by a change of its own. When that one is
+/// closed too, the callers go on, and the status says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_heard_after_a_way_back_was_closed() {
+    let mut way = Way::of(2, 4, 4).await;
+    way.commit(file(NEXT, 4));
+    way.until(100, |m| m.versions.len() == 2 && m.tried().is_none())
+        .await;
+    let newer = way.placed().await.versions[1].id.clone();
+    way.starts_again_with_a_hold();
+    way.world.keeper.comes_back_within = Duration::ZERO;
+    way.has_only(&newer, &[]);
+    for file_asks in [false, true] {
+        if file_asks {
+            way.commit(file(SHOP, 4));
+        }
+        way.tick().await;
+        let open = way.world.open().await;
+        let [back] = &open[..] else {
+            panic!("one change: {open:#?}, {}", way.last());
+        };
+        assert!(back.title.contains(" back to its version "), "{back:#?}");
+        assert_eq!(back.change.branch.ends_with("-file"), file_asks);
+        way.world.keeper.host.close(&back.change).unwrap();
+        way.world.on.has().fails.clear();
+    }
+    way.tick().await;
+    let stays = format!("was closed without a merge, so version {newer} stays");
+    assert!(way.last().contains(&stays), "{}", way.last());
+    assert!(
+        way.last().contains("Its file asks for version"),
+        "{}",
+        way.last()
+    );
 }
 
 /// The door sends the calls of a version past its router while that is down, so

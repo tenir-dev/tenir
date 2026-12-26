@@ -497,7 +497,7 @@ Longest call:    3,072 tokens for chat: 2,000 of prompt and 300 of answer, round
 May use:         up to 2 nvidia-h100-80gb of support's 6: 1 to serve, 1 to try a new version beside it
 Read:            28.8 GiB of weights, as the model's files say
 Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
-Meanwhile:       this file asks for version 5e4673b0 again, which is still up: every call goes back to it, version 393dd8ea goes, and nothing has to be proven
+Meanwhile:       this file asks for version 5e4673b0 again, which is still there: every call goes back to it, version 393dd8ea goes, and nothing has to be proven
 Ops later:       approve the install of what serves models, which the platform does not have yet
 Asks you first:  before it changes the model, its revision, a promise or who may call it
 Not covered:     whether its answers are good: add scenarios to have that checked

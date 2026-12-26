@@ -24,7 +24,8 @@
 //!   of a model that waits behind no other (`May` in `in_turn.rs`). It is made
 //!   once all copies of the older version are ready, or any one of them where
 //!   the new version answers nobody. A person who closes it wants the new
-//!   version: it is not opened again, and the hold ends by its time.
+//!   version: it is not opened again, and the hold ends by its time. A file that
+//!   asks for the older version is heard all the same, by a change of its own.
 //! - **What was taken back is not tried again by itself.** The question to the
 //!   team that comes with it says so in the record, as after a proof that missed.
 //!
@@ -283,7 +284,7 @@ fn spared(hold: &Hold, miss: &Miss) -> String {
             had,
             carries,
         } => format!(
-            "That misses the promise. {class} had {} meanwhile, and version {newer} was proven to carry {}, so it is not held against it",
+            "That misses the promise. {class} had {} meanwhile, version {newer} was proven to carry {}, and nothing says that version {older} kept the promise with as many, so it is not held against it",
             a_minute(*had),
             a_minute(*carries)
         ),
@@ -334,7 +335,7 @@ impl Back {
     pub(super) fn says(&self, older: &str, newer: &str) -> String {
         match self {
             Self::File => {
-                format!("Its file asks for version {older} again, which is still up")
+                format!("Its file asks for version {older} again, which is still there")
             }
             Self::Again => format!(
                 "Its new version {newer} was taken back before, and a change that was undone put it in again"
@@ -703,23 +704,54 @@ where
 
     /// `version` of `model` since its last proof: what is remembered of it is
     /// over once it is proven again.
-    fn since_its_proof(
+    pub(super) fn since_its_proof(
         &self,
         from: &From<'_>,
         model: &PlacedModel,
         version: &ModelVersion,
-    ) -> (String, u32) {
+    ) -> (String, Option<u32>) {
         let view = model.only(&version.id);
         let number = view.and_then(|v| recorded(from.record, &self.cluster, &v, version));
-        (version.id.clone(), number.unwrap_or(1))
+        (version.id.clone(), number)
     }
 
     /// The branch of the change that sends the callers of `model` back from
-    /// `newer`. It is one for all of the switch, so that a person who closed it
-    /// is not asked twice.
-    fn way_back(&self, from: &From<'_>, model: &PlacedModel, newer: &ModelVersion) -> String {
+    /// `newer`, because of `back`. It is one for all of the switch, so that a
+    /// person who closed it is not asked twice. Only the model's file has one of
+    /// its own: that is the team's word, and says more than a change that was
+    /// closed before.
+    fn way_back(
+        &self,
+        from: &From<'_>,
+        model: &PlacedModel,
+        newer: &ModelVersion,
+        back: Option<&Back>,
+    ) -> String {
         let (id, number) = self.since_its_proof(from, model, newer);
-        format!("{BACK}{}-{id}-{number}", model.workload())
+        let of = match back {
+            Some(Back::File) => "-file",
+            _ => "",
+        };
+        let number = number.unwrap_or(1);
+        format!("{BACK}{}-{id}-{number}{of}", model.workload())
+    }
+
+    /// What `older` lacks before the callers of `model` can go back to it, and
+    /// that ops look. Any copy of it will do where `nobody` gets an answer now.
+    /// One that lacks its router alone answers through the door.
+    async fn lacks_to_go_back(
+        &self,
+        from: &From<'_>,
+        model: &PlacedModel,
+        older: &ModelVersion,
+        nobody: bool,
+    ) -> Option<String> {
+        match self.is_up(from, model, older).await {
+            Up::All | Up::PastItsRouter(_) => None,
+            Up::Some(_) if nobody => None,
+            Up::Some(says) | Up::No(says) => Some(with_ops(&says, model, older)),
+            Up::Unknown => Some("the cluster does not say now what it is at".to_owned()),
+        }
     }
 
     /// The steps by which the callers of `model` got where they are on the way
@@ -793,7 +825,8 @@ where
         let since = since.map_or_else(
             || {
                 // Main's history cannot be read: this keeper's own time counts.
-                let ago = self.placing.leaves(&workload, &older.id);
+                let of_it = short(&self.since_its_proof(from, model, older));
+                let ago = self.placing.leaves(&workload, &of_it);
                 let ago = jiff::SignedDuration::try_from(ago).unwrap_or_default();
                 Timestamp::from_jiff(now.as_jiff() - ago)
             },
@@ -866,7 +899,7 @@ where
         let of_it = short(&self.since_its_proof(from, model, newer));
         let nobody = matches!(up, Up::No(_));
         let down = if nobody {
-            Some(self.placing.is_down(&workload, &of_it))
+            Some(self.placing.is_down(&workload, &of_it, self.ticks_every))
         } else {
             self.placing.is_not_down(&workload, &of_it)
         };
@@ -874,7 +907,10 @@ where
             // While it is held, what a missing copy costs the callers is judged.
             Up::Some(_) if judgment.is_none() => {
                 let next = format!("{of_it}-{}", newer.replicas);
-                Some(self.placing.lacks_a_copy(&workload, &next))
+                Some(
+                    self.placing
+                        .lacks_a_copy(&workload, &next, self.ticks_every),
+                )
             }
             Up::All | Up::PastItsRouter(_) | Up::Some(_) => {
                 self.placing.has_its_copies(&workload);
@@ -915,7 +951,8 @@ where
             None
         };
         let closed = if back.is_some() || nobody {
-            self.closed_way_back(from, model, newer).await
+            self.closed_way_back(from, model, newer, back.as_ref())
+                .await
         } else {
             None
         };
@@ -931,17 +968,29 @@ where
             let left = long(left.as_secs().max(1));
             // While it is held, what the callers get is told of the new version,
             // so that nobody gets an answer is said already.
-            return After::IsDown(if judgment.is_some() {
-                format!(
-                    "Version {} is still up beside version {}, and Tenir sends every call back to it if that lasts {left} more",
-                    older.id, newer.id
-                )
+            let down = if judgment.is_some() {
+                String::new()
             } else {
                 format!(
-                    "Its new version {} gives nobody an answer now: {says}. Tenir sends every call back to version {} if that lasts {left} more",
-                    newer.id, older.id
+                    "Its new version {} gives nobody an answer now: {says}. ",
+                    newer.id
                 )
-            });
+            };
+            let goes = match self.lacks_to_go_back(from, model, older, true).await {
+                Some(lacks) => format!(
+                    "Version {} is not up either, and Tenir sends every call back to it once it is, if that lasts {left} more: {lacks}",
+                    older.id
+                ),
+                None if judgment.is_some() => format!(
+                    "Version {} is still up beside version {}, and Tenir sends every call back to it if that lasts {left} more",
+                    older.id, newer.id
+                ),
+                None => format!(
+                    "Tenir sends every call back to version {} if that lasts {left} more",
+                    older.id
+                ),
+            };
+            return After::IsDown(format!("{down}{goes}"));
         }
         let lacks = match &up {
             Up::All | Up::Unknown => None,
@@ -971,15 +1020,20 @@ where
         let Some(judgment) = judgment else {
             return match stays {
                 Some(stays) if lacks.is_some() => After::IsDown(stays),
-                _ => After::GoesOn,
+                stays => After::GoesOn(stays),
             };
+        };
+        let before = self.lacks_to_go_back(from, model, older, false).await;
+        let holds = |then: String| After::Holds {
+            then,
+            lacks: before.clone(),
         };
         let until = judgment.hold.until();
         let over = passed(&until, &now);
         let is_over = until.as_jiff() <= now.as_jiff();
         if !is_over {
             let at = time(&until, &now);
-            return After::Holds(match stays {
+            return holds(match stays {
                 Some(stays) => {
                     format!("at {at}. {stays}. Until then someone can still open it again")
                 }
@@ -990,13 +1044,13 @@ where
             });
         }
         if judgment.is_to_come(over) {
-            return After::Holds(format!(
+            return holds(format!(
                 "once it has judged the last calls of version {}",
                 newer.id
             ));
         }
         if let Up::Unknown = up {
-            return After::Holds(format!(
+            return holds(format!(
                 "once the cluster says that version {} answers",
                 newer.id
             ));
@@ -1019,14 +1073,15 @@ where
     }
 
     /// The number of the change that sends the callers of `model` back from
-    /// `newer`, where a person closed it.
+    /// `newer`, because of `back`, where a person closed it.
     async fn closed_way_back(
         &self,
         from: &From<'_>,
         model: &PlacedModel,
         newer: &ModelVersion,
+        back: Option<&Back>,
     ) -> Option<u64> {
-        let branch = self.way_back(from, model, newer);
+        let branch = self.way_back(from, model, newer, back);
         let branch = format!("{}{branch}", self.branch_prefix);
         match self.closed.branch(&self.host, &branch).await {
             Ok(Branch::Closed(found)) => Some(found.change.number),
@@ -1062,28 +1117,22 @@ where
         let says = back.says(&older.id, &newer.id);
         let mut lead = self.next_lead(
             model,
-            self.way_back(from, model, newer),
+            self.way_back(from, model, newer, Some(back)),
             Step::SendsBack,
             says.clone(),
             Next::Later,
         );
-        let lacks = match self.is_up(from, model, older).await {
-            Up::All => None,
-            Up::Some(_) | Up::PastItsRouter(_) if nobody => None,
-            Up::Some(says) | Up::PastItsRouter(says) | Up::No(says) => {
-                Some(with_ops(&says, model, older))
-            }
-            Up::Unknown => Some("The cluster does not say now what it is at".to_owned()),
-        };
+        let lacks = self.lacks_to_go_back(from, model, older, nobody).await;
         if let Some(lacks) = lacks {
             seen.on_its_way.get_or_insert_with(|| workload.clone());
             let which = if nobody { "a copy" } else { "every copy" };
-            let then = format!("once {which} of version {} is ready. {lacks}", older.id);
+            let then = format!("once {which} of version {} is ready: {lacks}", older.id);
             seen.says(workload, lead.waits(cluster, &then));
             seen.leads.push(lead);
             return;
         }
-        let of = proven_of(&view, newer, file).unwrap_or_default();
+        let tried = super::beside::as_it_was_tried(newer);
+        let of = proven_of(&view, &tried, file).unwrap_or_default();
         let about = About {
             record: from.record,
             cluster,
@@ -1146,12 +1195,14 @@ pub(super) enum After {
     GoesBack,
     /// It answers nobody now, and what the status says of that.
     IsDown(String),
-    /// The older version is held, and until when it is: `at 15:04 UTC`.
-    Holds(String),
+    /// The older version is held, until when it is: `at 15:04 UTC`, and what it
+    /// lacks for the callers to go back to it.
+    Holds { then: String, lacks: Option<String> },
     /// The hold is over, with the entry of the switch.
     IsOver(Option<Box<(Id, ChangelogEntry)>>),
-    /// Not every caller is there yet.
-    GoesOn,
+    /// Not every caller is there yet. Why they go on although something says that
+    /// they go back, where a person did not want that.
+    GoesOn(Option<String>),
 }
 
 /// Whether the callers of `workload` are at a version while the one before it is

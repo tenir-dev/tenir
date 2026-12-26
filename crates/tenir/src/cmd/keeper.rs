@@ -407,6 +407,7 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
         keeper.models.namespace = args.argocd_namespace.clone();
         keeper.serving_app.namespace = args.argocd_namespace.clone();
         keeper.holds_for = Duration::from_secs(args.model_hold);
+        keeper.ticks_every = Duration::from_secs(args.tick);
         // What models run on is planned only by a build that serves them.
         if tenir_charter::models::SERVED {
             keeper.for_models = Some(std::sync::Arc::new(

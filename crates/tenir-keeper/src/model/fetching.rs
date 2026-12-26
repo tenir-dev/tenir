@@ -104,7 +104,8 @@ struct Memory {
     watch: Watch,
     /// What they send, day by day.
     sent: Sent,
-    /// The version that gets no new call, and since when.
+    /// The version that gets no new call, with the number of its last proof, and
+    /// since when. One that was proven again had calls since then.
     leaves: Option<(String, Instant)>,
     /// How long the version that takes over has answered nobody, in all.
     down: Option<Lasts>,
@@ -126,18 +127,19 @@ struct Lasts {
     seen: Option<Instant>,
 }
 
-/// The most that one look adds: what was between two that are further apart
-/// nobody saw.
+/// The most that one look adds, where the keeper looks more often: what was
+/// between two that are further apart nobody saw. One that looks less often
+/// adds the time of two of its own ticks at most.
 const A_LOOK_ADDS: Duration = Duration::from_secs(60);
 
 impl Lasts {
-    /// It is so now, of `of`.
-    fn more(lasts: &mut Option<Self>, of: &str) -> Duration {
+    /// It is so now, of `of`, for a keeper that looks once in `every`.
+    fn more(lasts: &mut Option<Self>, of: &str, every: Duration) -> Duration {
         let now = Instant::now();
         let last = lasts.take().filter(|last| last.of == of);
         let all = last.map_or(Duration::ZERO, |last| {
             let since = last.seen.map_or(Duration::ZERO, |seen| now - seen);
-            last.all + since.min(A_LOOK_ADDS)
+            last.all + since.min(A_LOOK_ADDS.max(2 * every))
         });
         let (of, seen) = (of.to_owned(), Some(now));
         *lasts = Some(Self { of, all, seen });
@@ -467,19 +469,21 @@ impl Placing {
         }
     }
 
-    /// Whether the door was seen to send version `id` no new call.
-    pub(super) fn is_left(&self, workload: &WorkloadRef, id: &str) -> bool {
+    /// Whether the door was seen to send `version`, since its last proof, no new
+    /// call.
+    pub(super) fn is_left(&self, workload: &WorkloadRef, version: &str) -> bool {
         let memory = self.memory();
         let of = memory.get(workload).and_then(|of| of.leaves.as_ref());
-        of.is_some_and(|(of, _)| of == id)
+        of.is_some_and(|(of, _)| of == version)
     }
 
-    /// For how long the door has sent version `id` no new call, now included.
-    pub(super) fn leaves(&self, workload: &WorkloadRef, id: &str) -> Duration {
+    /// For how long the door has sent `version`, since its last proof, no new
+    /// call, now included.
+    pub(super) fn leaves(&self, workload: &WorkloadRef, version: &str) -> Duration {
         let mut memory = self.memory();
         let leaves = &mut memory.entry(workload.clone()).or_default().leaves;
-        if leaves.as_ref().is_none_or(|(of, _)| of != id) {
-            *leaves = Some((id.to_owned(), Instant::now()));
+        if leaves.as_ref().is_none_or(|(of, _)| of != version) {
+            *leaves = Some((version.to_owned(), Instant::now()));
         }
         leaves
             .as_ref()
@@ -487,10 +491,14 @@ impl Placing {
     }
 
     /// For how long in all `of`, a version since its proof, has answered nobody,
-    /// now included.
-    pub(super) fn is_down(&self, workload: &WorkloadRef, of: &str) -> Duration {
+    /// now included, for a keeper that looks once in `every`.
+    pub(super) fn is_down(&self, workload: &WorkloadRef, of: &str, every: Duration) -> Duration {
         let mut memory = self.memory();
-        Lasts::more(&mut memory.entry(workload.clone()).or_default().down, of)
+        Lasts::more(
+            &mut memory.entry(workload.clone()).or_default().down,
+            of,
+            every,
+        )
     }
 
     /// It answers now, or nobody knows. For how long in all it did not, where it
@@ -504,10 +512,19 @@ impl Placing {
     }
 
     /// For how long `of`, a version with so many copies, has lacked one, now
-    /// included.
-    pub(super) fn lacks_a_copy(&self, workload: &WorkloadRef, of: &str) -> Duration {
+    /// included, for a keeper that looks once in `every`.
+    pub(super) fn lacks_a_copy(
+        &self,
+        workload: &WorkloadRef,
+        of: &str,
+        every: Duration,
+    ) -> Duration {
         let mut memory = self.memory();
-        Lasts::more(&mut memory.entry(workload.clone()).or_default().lacks, of)
+        Lasts::more(
+            &mut memory.entry(workload.clone()).or_default().lacks,
+            of,
+            every,
+        )
     }
 
     /// It has all its copies.
@@ -1275,7 +1292,9 @@ mod tests {
         );
         let after = async |seconds, of| {
             tokio::time::advance(Duration::from_secs(seconds)).await;
-            placing.is_down(&model, of).as_secs()
+            placing
+                .is_down(&model, of, Duration::from_secs(30))
+                .as_secs()
         };
         assert_eq!(after(0, "a").await, 0);
         assert_eq!(after(30, "a").await, 30, "it goes on from look to look");
@@ -1287,6 +1306,11 @@ mod tests {
         assert_eq!(after(30, "a").await, 90, "and what was before counts on");
         assert_eq!(after(3_600, "a").await, 150, "nobody looked for an hour");
         assert_eq!(after(30, "b").await, 0, "that is another one's");
+        // A keeper that looks every five minutes misses nothing between two.
+        let slow = Duration::from_secs(300);
+        placing.is_down(&model, "c", slow);
+        tokio::time::advance(Duration::from_secs(310)).await;
+        assert_eq!(placing.is_down(&model, "c", slow).as_secs(), 310);
     }
 
     fn job(status: serde_json::Value) -> Job {

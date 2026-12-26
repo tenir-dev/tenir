@@ -15,7 +15,8 @@
 //! stricter sends nobody back to a slower version, and one that became looser is
 //! not held against the new one. It is no regression either where the version
 //! before missed the same when it was last judged, or where more calls came than
-//! the new one was proven to carry ([`Comes`]).
+//! the new one was proven to carry, unless that one kept the promise with as many
+//! ([`Comes`]).
 //!
 //! As [`super::Watch`] does, it asks beside the keeper's ticks. Every part can be
 //! asked for again as long as Prometheus has it, so a keeper that starts again
@@ -111,7 +112,8 @@ pub enum Comes {
     /// says that it misses that one.
     Stricter,
     /// This class had so many calls, in hundredths of a call a minute, which are
-    /// more than the version was proven to carry.
+    /// more than the version was proven to carry, and no hour says that the
+    /// version before kept the promise with as many.
     Beyond { class: Name, had: u64, carries: u64 },
 }
 
@@ -205,13 +207,18 @@ impl Hold {
                 Comes::New
             } else if looser.is_err() || seen.says(class) != Some(false) {
                 Comes::Stricter
-            } else if let Some(beyond) = self.beyond(seen) {
-                beyond
             } else {
-                let before = self.before(&prometheus, &older, class, &mut hours);
-                match before.await? {
-                    Some((false, _)) => Comes::AsBefore,
-                    before => Comes::Worse(before.map(|(_, hour)| hour)),
+                let beyond = self.beyond(seen);
+                let before = self.before(&prometheus, &older, class, &beyond, &mut hours);
+                match (before.await?, beyond.into_iter().next()) {
+                    (Some((true, hour)), _) => Comes::Worse(Some(hour)),
+                    (_, Some((class, had, carries))) => Comes::Beyond {
+                        class,
+                        had,
+                        carries,
+                    },
+                    (Some((false, _)), None) => Comes::AsBefore,
+                    (None, None) => Comes::Worse(None),
                 }
             };
             missed.push(Miss {
@@ -229,31 +236,28 @@ impl Hold {
         })
     }
 
-    /// Whether a class had more calls in `seen` than the newer version was proven
-    /// to carry. What it promises does not matter: all of them wait for the same
-    /// GPUs.
-    fn beyond(&self, seen: &Seen) -> Option<Comes> {
-        let lasted = u64::try_from(at(&seen.to) - at(&seen.from)).ok()?;
-        self.carries.iter().find_map(|(class, carries)| {
-            let gets = &seen.of(class)?.gets;
-            let calls = gets.calls.least + gets.not_streamed + gets.unended;
-            let had = calls.saturating_mul(100 * 60_000).checked_div(lasted)?;
-            (had > *carries).then(|| Comes::Beyond {
-                class: class.clone(),
-                had,
-                carries: *carries,
-            })
-        })
+    /// The classes that had more calls in `seen` than the newer version was
+    /// proven to carry, with how many they had and how many that is. What a class
+    /// promises does not matter: all of them wait for the same GPUs.
+    fn beyond(&self, seen: &Seen) -> Vec<(Name, u64, u64)> {
+        let carries = self.carries.iter();
+        let had = carries.filter_map(|(class, carries)| {
+            let had = a_minute(seen, class)?;
+            (had > *carries).then(|| (class.clone(), had, *carries))
+        });
+        had.collect()
     }
 
     /// Whether `older`, the version before, kept what it promises `class` in the
-    /// last hour before the switch that tells, and that hour. `hours` are those
-    /// that were asked for already, from the last one.
+    /// last hour before the switch that tells, and that hour. Where `beyond` has
+    /// classes, that is the last one in which it did with as many calls of each
+    /// of them. `hours` are those that were asked for already, from the last one.
     async fn before(
         &self,
         prometheus: &Prometheus,
         older: &PlacedModel,
         class: &Name,
+        beyond: &[(Name, u64, u64)],
         hours: &mut Vec<Judged>,
     ) -> Result<Option<(bool, Seen)>, Why> {
         let Some(asked) = Asked::of(&serving(older), |_| self.proven) else {
@@ -270,12 +274,25 @@ impl Hold {
                 hours.push(answered(judge(prometheus, &asked, Some(time(to))).await)?);
             }
             let seen = hours.get(nth).and_then(|hour| hour.as_ref().ok());
-            if let Some((kept, seen)) = seen.and_then(|seen| Some((seen.says(class)?, seen))) {
+            let Some((kept, seen)) = seen.and_then(|seen| Some((seen.says(class)?, seen))) else {
+                continue;
+            };
+            let mut all = beyond.iter();
+            let as_many = all.all(|(of, had, _)| a_minute(seen, of) >= Some(*had));
+            if beyond.is_empty() || (kept && as_many) {
                 return Ok(Some((kept, seen.clone())));
             }
         }
         Ok(None)
     }
+}
+
+/// How many calls of `class` came in `seen`, in hundredths of a call a minute.
+fn a_minute(seen: &Seen, class: &Name) -> Option<u64> {
+    let lasted = u64::try_from(at(&seen.to) - at(&seen.from)).ok()?;
+    let gets = &seen.of(class)?.gets;
+    let calls = gets.calls.least + gets.not_streamed + gets.unended;
+    calls.saturating_mul(100 * 60_000).checked_div(lasted)
 }
 
 /// `model` with its version answering callers: what is asked of one that does

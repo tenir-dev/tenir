@@ -125,6 +125,16 @@ pub(super) fn settings(source: &ModelSource, choice: &Choice) -> ModelVersion {
     version
 }
 
+/// `version` as it was when it was tried, which is with one copy. How many run
+/// counts in what a proof is of, and one that callers came to has more: whether
+/// its team was asked about it is found by what was tried.
+pub(super) fn as_it_was_tried(version: &ModelVersion) -> ModelVersion {
+    ModelVersion {
+        replicas: 1,
+        ..version.clone()
+    }
+}
+
 /// What the card of a change to an accepted model says of the time until it
 /// is there.
 #[derive(Debug, Default)]
@@ -168,7 +178,7 @@ pub(super) fn meanwhile(
         {
             return Meanwhile {
                 lines: vec![format!(
-                    "this file asks for version {} again, which is still up: every call goes back to it, version {} goes, and nothing has to be proven",
+                    "this file asks for version {} again, which is still there: every call goes back to it, version {} goes, and nothing has to be proven",
                     older.id, newer.id
                 )],
                 proves_nothing: true,
@@ -404,6 +414,17 @@ fn moving(older: &ModelVersion, newer: &ModelVersion) -> String {
     format!(
         "Its new version {} passed its proof, and answers {} of 100 calls by now. What the callers get is told of version {}, until the new one answers all",
         newer.id, newer.weight, older.id
+    )
+}
+
+/// The same while `older` is held and `lacks` something, so that the callers
+/// cannot go back to it.
+fn not_up(older: &ModelVersion, newer: &ModelVersion, lacks: &str) -> String {
+    format!(
+        "Its version {} answers every new call. Version {} is held beside it without callers, and still holds {}. They cannot go back to it before all of it is up again: {lacks}",
+        newer.id,
+        older.id,
+        holds(older)
     )
 }
 
@@ -1126,15 +1147,18 @@ where
         );
         // The version that answers no new call has its own time for the others.
         let ends = match step {
-            SwitchStep::Ends => self.ends_its_answers(from, &workload, older).await,
-            SwitchStep::Clears => self.ends_its_answers(from, &workload, newer).await,
+            SwitchStep::Ends => self.ends_its_answers(from, model, older).await,
+            SwitchStep::Clears => self.ends_its_answers(from, model, newer).await,
             SwitchStep::Opens | SwitchStep::Grows | SwitchStep::Shifts => None,
         };
         if step != SwitchStep::Clears {
             let after = self.after_the_switch(from, model, older, newer, file, seen);
             match after.await {
                 After::GoesBack => return,
-                After::GoesOn => {}
+                After::GoesOn(None) => {}
+                After::GoesOn(Some(why)) => {
+                    lead.why = Some(format!("{}. {why}", moving(older, newer)));
+                }
                 After::IsOver(entry) => lead.entry = entry.map(|entry| *entry),
                 After::IsDown(says) => {
                     seen.on_its_way.get_or_insert_with(|| workload.clone());
@@ -1143,7 +1167,10 @@ where
                     return;
                 }
                 // The switch is over for the callers, and nobody has to wait.
-                After::Holds(then) => {
+                After::Holds { then, lacks } => {
+                    if let Some(lacks) = lacks {
+                        lead.why = Some(not_up(older, newer, &lacks));
+                    }
                     seen.says(workload, lead.waits(cluster, &then));
                     seen.leads.push(lead);
                     return;
@@ -1160,7 +1187,9 @@ where
             },
         };
         // Why the callers went back, and what its team does about that.
-        let view = model.only(&newer.id).filter(|_| step == SwitchStep::Clears);
+        let mut tried = model.clone();
+        tried.versions = vec![as_it_was_tried(newer)];
+        let view = tried.only(&newer.id).filter(|_| step == SwitchStep::Clears);
         let asked =
             view.and_then(|view| declined(from.record, cluster, &view, file, &self.server_image()));
         if let Some(then) = waits {
@@ -1228,10 +1257,12 @@ where
     async fn ends_its_answers(
         &self,
         from: &From<'_>,
-        workload: &WorkloadRef,
+        model: &PlacedModel,
         older: &ModelVersion,
     ) -> Option<String> {
-        if !self.placing.is_left(workload, &older.id) {
+        let workload = &model.workload();
+        let version = short(&self.since_its_proof(from, model, older));
+        if !self.placing.is_left(workload, &version) {
             if let Some(why) = self.models_door_lags(from.platform).await {
                 let takes = self.door_takes(workload, &why);
                 return Some(format!(
@@ -1240,7 +1271,7 @@ where
             }
             self.placing.door_has_come(workload);
         }
-        let since = self.placing.leaves(workload, &older.id);
+        let since = self.placing.leaves(workload, &version);
         (since < self.ends_answers_within).then(|| {
             let minutes = self.ends_answers_within.as_secs().div_ceil(60);
             format!("{minutes} minutes after the door sent it the last one")

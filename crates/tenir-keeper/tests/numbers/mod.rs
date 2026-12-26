@@ -42,6 +42,10 @@ pub struct Says {
     pub before: Option<String>,
     /// They came as late as those of the new one.
     pub before_too: bool,
+    /// Half as many came to it.
+    pub fewer_before: bool,
+    /// The server has so many copies beside its first, which share its calls.
+    pub more_copies: u8,
     /// The class that is left out is there too, and its calls are answered.
     pub second: bool,
     /// What time it is, when it is not now.
@@ -145,6 +149,13 @@ impl Says {
         });
         let is_server = |series: &Value| series["metric"]["job"] == "tenir-servers";
         let mut other: Vec<Value> = Vec::new();
+        for n in 0..self.more_copies {
+            let of_it = all.iter().filter(|series| is_server(series)).cloned();
+            other.extend(of_it.map(|mut series| {
+                series["metric"]["pod"] = json!(format!("copy-{n}"));
+                series
+            }));
+        }
         if self.replaced.is_some() {
             other.extend(all.iter().filter(|series| is_server(series)).cloned());
             for series in &mut other {
@@ -180,7 +191,11 @@ impl Says {
                 if restarted(at) {
                     count = 0.0;
                 }
-                count += self.grew(series, at, before.is_some() && !self.before_too);
+                let grew = self.grew(series, at, before.is_some() && !self.before_too);
+                let fewer = before.is_some() && self.fewer_before;
+                let grew = if fewer { grew / 2.0 } else { grew };
+                let copies = if is_server(series) { self.more_copies } else { 0 };
+                count += grew / f64::from(copies + 1);
                 let value = match level {
                     _ if nonsense => -1.0,
                     true if is_up && is_down(at) => 0.0,

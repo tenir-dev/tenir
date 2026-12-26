@@ -2,7 +2,7 @@
 source: crates/tenir-keeper/tests/beside/held.rs
 expression: "format!(\"{}\\n\\n{entry}\", way.told(&newer))"
 ---
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for version <older> again, which is still up. Tenir sends every call back to the version before in #5
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for version <older> again, which is still there. Tenir sends every call back to the version before in #5
 
 serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its version <older> answers every new call again, and version <newer> ends those that it had begun. Tenir takes the newer one away in #6
 
@@ -13,7 +13,7 @@ Send the callers of growth/answers on lab back to its version <older>
 Take version <newer> of growth/answers off lab
 
 Move the callers of growth/answers from version <older> to version <newer>
-Its file asks for version <older> again, which is still up
+Its file asks for version <older> again, which is still there
 Undone
 - Passed proof: growth/answers@<newer> keeps what growth/answers promises to the class chat, alone at its lowest load, as the entry prove-growth-answers-<newer>-1 has it
 - Passed calls-100: 100 of 100 calls go to version <newer>, which has 1 copy

@@ -232,6 +232,8 @@ struct OnIt {
     applied: Option<Vec<String>>,
     /// What there is of a server that does not come up, by its name.
     fails: BTreeMap<String, Shown>,
+    /// The servers that the cluster does not let the keeper see.
+    hidden: Vec<String>,
     /// The fetches, each of which is over at once, where they are followed.
     fetches: Option<Vec<Value>>,
 }
@@ -535,7 +537,9 @@ impl OnCluster for OnLab {
         let fails = self.has().fails.get(name).cloned();
         let applied = self.has().applied.clone();
         let gone = gone || applied.is_some_and(|all| !all.iter().any(|one| one == name));
+        let hidden = self.has().hidden.iter().any(|one| one == name);
         let found = match away.or(fails.filter(|_| !gone)) {
+            _ if hidden => Server::Refused("no such right".into()),
             Some(shown) => Server::Starting(Box::new(shown)),
             None if gone => Server::Starting(Box::default()),
             None => Server::Ready,
@@ -1625,6 +1629,12 @@ async fn a_withdrawn_question_about_hours_is_asked_again() {
 /// took, and stops the part that runs first: the entry has all of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_cost_of_a_proof_is_lost() {
+    // Its first Job began then, and is stopped while this runs.
+    let runs_for = || {
+        let now = jiff::Timestamp::now();
+        now.duration_since(minute(10).as_jiff()).as_secs()
+    };
+    let least = runs_for();
     let world = World::of(&alone());
     world.says().await;
     world.says().await;
@@ -1642,9 +1652,12 @@ async fn no_cost_of_a_proof_is_lost() {
     assert!(world.placed("answers").await.is_none());
     let (_, entry) = world.proofs().await.remove(0);
     let cost = entry.split("gpu-time: ").nth(1).unwrap();
-    let cost: u64 = cost.split(' ').next().unwrap().parse().unwrap();
-    // It ran from ten minutes after the start of the three hours until now.
-    assert!((170 * 60..175 * 60).contains(&cost), "{cost}");
+    let cost: i64 = cost.split(' ').next().unwrap().parse().unwrap();
+    let most = runs_for() + 1;
+    assert!(
+        (least..=most).contains(&cost),
+        "{least} <= {cost} <= {most}"
+    );
     insta::assert_snapshot!(steady(&said.join("\n\n")));
 }
 

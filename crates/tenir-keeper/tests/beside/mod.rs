@@ -47,11 +47,6 @@ impl Way {
         Self::with(CHAT, None, copies, gpus, share).await
     }
 
-    /// The same for two GPUs, with these classes of calls.
-    async fn with_classes(classes: &str) -> Self {
-        Self::with(classes, None, 1, 2, 2).await
-    }
-
     /// The same, with its files in a volume of `size`.
     async fn with_a_volume_of(size: &str, copies: u32, gpus: u32, share: u32) -> Self {
         Self::with(CHAT, Some(size), copies, gpus, share).await
