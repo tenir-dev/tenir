@@ -14,6 +14,9 @@
 //!       - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
 //!       - { name: batch, sheddable: true }
 //!     volumeSize: 160Gi               # left out when Tenir fetches no file of it
+//!     scaling:                        # left out while the number of copies is fixed
+//!       least: 2                      # `replicas` is the most
+//!       callsPerCopy: 24              # with so many at a time on each, one more comes
 //!     versions:
 //!       - id: fa78ff25
 //!         source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
@@ -23,7 +26,7 @@
 //!         cpuTier: 60Gi              # left out when there is none
 //!         kvCache: fp8               # left out when it is the engine's own choice
 //!         mtp: 1                     # left out when it is off
-//!         replicas: 2
+//!         replicas: 3
 //!         weight: 100                # out of 100 calls, how many it answers
 //!         phase: serving             # fetching, proving, serving or leaving
 //! ```
@@ -68,8 +71,10 @@ use crate::traffic::{PlacedClass, check_classes};
 use crate::values::{Date, ModelSource, Quantity, WorkloadRef};
 use crate::workload::{Workload, callers_once};
 
+pub mod scaling;
 mod switch;
 
+pub use scaling::Scaling;
 pub use switch::Step;
 
 /// The most characters in a model's name. The cluster runs each version
@@ -195,6 +200,13 @@ pub struct PlacedModel {
     /// answers no caller can be stopped. Tenir writes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+    /// By what the copies of the version that serves follow the model's
+    /// callers, between a least number and its `replicas`. Left out while their
+    /// number is fixed: the GPUs leave no room for more, its proof did not
+    /// measure what a copy holds, or the callers move to another version.
+    /// Tenir writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scaling: Option<Scaling>,
     /// The versions that run, in the order they came: one, or two while one
     /// is tried beside the other or takes over from it.
     pub versions: Vec<ModelVersion>,
@@ -323,7 +335,8 @@ pub struct ModelVersion {
     /// every call, and the older one keeps its own until it is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classes: Option<Vec<PlacedClass>>,
-    /// How many copies run.
+    /// How many copies run: the most that may, where they follow the model's
+    /// callers (`scaling`).
     pub replicas: u32,
     /// Out of 100 calls to the model, how many this version answers.
     pub weight: u32,
@@ -447,6 +460,7 @@ impl PlacedModel {
             classes: classes_of(model),
             volume_size,
             stopped: false,
+            scaling: None,
             versions,
         })
     }
@@ -602,6 +616,7 @@ impl PlacedModel {
                 "only a model whose every version is proving can be stopped: one that is fetching has no server yet, and one that serves answers its callers",
             );
         }
+        self.validate_scaling(errors, field);
         let total: u64 = self.versions.iter().map(|v| u64::from(v.weight)).sum();
         let serves = self.versions.iter().any(|v| v.phase == ModelPhase::Serving);
         if serves && total != 100 {
@@ -982,6 +997,7 @@ mod tests {
                 classes: vec![serde_json::from_value(class).unwrap()],
                 volume_size: None,
                 stopped,
+                scaling: None,
                 versions: vec![version],
             }
         };
@@ -1005,6 +1021,76 @@ mod tests {
             let text = serde_saphyr::to_string(&on).unwrap();
             assert!(!text.contains("stopped"), "{text}");
         }
+    }
+
+    /// The copies of a model follow its callers while one version answers them
+    /// all, tried beside another or not, and between two numbers.
+    #[test]
+    fn copies_follow_the_callers_of_the_one_version_that_serves() {
+        let at = |phase: ModelPhase, weight, replicas| {
+            let mut version = version();
+            version.max_model_len += u32::from(phase != ModelPhase::Serving);
+            version.id = version.computed_id();
+            (version.phase, version.weight, version.replicas) = (phase, weight, replicas);
+            version
+        };
+        let model = |versions: Vec<ModelVersion>, least, calls_per_copy| {
+            let class = serde_json::json!({ "name": "chat", "sheddable": true });
+            PlacedModel {
+                team: Name::new("support").unwrap(),
+                name: Name::new("answers").unwrap(),
+                served_name: Name::new("answers").unwrap(),
+                callers: Vec::new(),
+                classes: vec![serde_json::from_value(class).unwrap()],
+                volume_size: None,
+                stopped: false,
+                scaling: Some(Scaling {
+                    least,
+                    calls_per_copy,
+                }),
+                versions,
+            }
+        };
+        let refused = |model: &PlacedModel| {
+            let mut errors = Errors::default();
+            model.validate(&mut errors, "models[0]");
+            let of = |e: &crate::parse::FieldError| e.field.contains(".scaling");
+            errors.into_vec().iter().any(of)
+        };
+        use ModelPhase::{Leaving, Proving, Serving};
+        let serves = || at(Serving, 100, 5);
+        let follows = model(vec![serves()], 2, 6);
+        assert!(!refused(&follows));
+        assert!(!refused(&model(vec![serves(), at(Proving, 0, 1)], 2, 6)));
+        for (what, model) in [
+            ("on trial", model(vec![at(Proving, 0, 5)], 2, 6)),
+            (
+                "two serve",
+                model(vec![at(Serving, 50, 5), at(Serving, 50, 5)], 2, 6),
+            ),
+            ("one leaves", model(vec![at(Leaving, 0, 5), serves()], 2, 6)),
+            ("none", model(vec![serves()], 0, 6)),
+            ("one number", model(vec![serves()], 5, 6)),
+            ("no call", model(vec![serves()], 2, 0)),
+        ] {
+            assert!(refused(&model), "{what}");
+        }
+
+        // They are fixed at a number that they ran between.
+        for (count, fixed) in [(0, 2), (1, 2), (3, 3), (5, 5), (9, 5)] {
+            let next = follows.fixed_at(count).unwrap();
+            assert_eq!((next.versions[0].replicas, &next.scaling), (fixed, &None));
+            assert!(follows.is_fixed_by(&next));
+            assert!(follows.copies_changed(&next).is_some());
+            assert_eq!(next.fixed_at(count), None);
+        }
+        let mut more = follows.fixed_at(3).unwrap();
+        more.versions[0].replicas = 6;
+        assert!(!follows.is_fixed_by(&more) && follows.copies_changed(&more).is_some());
+        more.callers = vec![crate::agent::Caller::parse("pod:a/b").unwrap()];
+        assert_eq!(follows.copies_changed(&more), None);
+        assert_eq!(follows.least_copies(&follows.versions[0]), 2);
+        assert_eq!(more.least_copies(&more.versions[0]), 6);
     }
 
     #[test]

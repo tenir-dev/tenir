@@ -1067,7 +1067,7 @@ One way of running a model.
 | `maxModelLen` | integer | yes | The longest prompt and answer together, in tokens. |
 | `mtp` | integer | no | How many tokens the model guesses ahead at each step. Left out when it guesses none. |
 | `phase` | `ModelPhase` | yes | Where the version is in its life. |
-| `replicas` | integer | yes | How many copies run. |
+| `replicas` | integer | yes | How many copies run: the most that may, where they follow the model's callers (`scaling`). |
 | `router` | `Router` | yes | How a prompt finds the copy that answers it. |
 | `source` | `ModelSource` | yes | Where the model's files are. A source on Hugging Face names one commit, so its files never change. |
 | `weight` | integer | yes | Out of 100 calls to the model, how many this version answers. |
@@ -1165,6 +1165,7 @@ A model on the platform: what its accepted file says of its callers and of what 
 | `callers` | list of `Caller` | yes | Who may call it, as it was accepted. |
 | `classes` | list of `PlacedClass` | yes | The classes of its calls and what each is promised, as they were accepted, in the order of their priority. |
 | `name` | `Name` | yes | The model's name in the team's folder. |
+| `scaling` | `Scaling` | no | By what the copies of the version that serves follow the model's callers, between a least number and its `replicas`. Left out while their number is fixed: the GPUs leave no room for more, its proof did not measure what a copy holds, or the callers move to another version. Tenir writes it. |
 | `servedName` | `Name` | yes | The name that callers send as `model`, as it was accepted. |
 | `stopped` | boolean | no | Whether the server that was being started is taken down again: it did not come up, or its proof did not let its callers in. Its team is asked what to do, or ops where Tenir could not measure it, in a decision about this version. The version holds no GPU meanwhile, and its files stay in their volume. Left out while the server may run. Only a model that answers no caller can be stopped. Tenir writes it. |
 | `team` | `Name` | yes | The team that owns the model. |
@@ -1197,6 +1198,15 @@ What is left of a model that Tenir took off the platform: enough for the door to
 How a prompt finds the copy of the model that answers it.
 
 One of: `blind` or `cacheAware` or `precise`.
+
+### `Scaling`
+
+By what the copies of a model follow its callers. The most that run are the `replicas` of the version that serves.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `callsPerCopy` | integer | yes | With how many calls at a time on each copy one more copy comes: 80% of what one was measured to hold in the proof that let the callers in. |
+| `least` | integer | yes | How many copies run at least. |
 
 ### `Schedule`
 
