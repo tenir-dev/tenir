@@ -4,7 +4,7 @@
 //! The rules of the gate (`docs/security-model.md`), applied to each change with the charter of the base
 //! revision, the change's author, who pushed to it and its approvals.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tenir_record::actor::{WORKLOAD_NAME_MAX_FOR_RUNS, tenir_atespace};
 use tenir_record::agent::egress::{HOSTNAMES_MAX, rule_hostnames};
@@ -17,7 +17,7 @@ use tenir_record::agent::{
     TEAM_NAME_MAX,
 };
 use tenir_record::charter::{Authority, Charter, Sandbox, WorkloadType};
-use tenir_record::decision::Crew;
+use tenir_record::decision::{Crew, Decision};
 use tenir_record::snapshot::{RecordError, Snapshot};
 use tenir_record::values::{Date, ImageRef, Login, WorkloadRef};
 use tenir_record::workload::{Completeness, Workload};
@@ -47,6 +47,19 @@ pub struct Request<'a> {
     pub now: tenir_record::values::Timestamp,
 }
 
+/// One of the commits that, one after the other, made the base into the
+/// head, and who brought it.
+#[derive(Debug, Clone, Copy)]
+pub struct Step<'a> {
+    pub request: Request<'a>,
+    /// The paths it changed, but for those that a later step put back as the
+    /// base has them.
+    pub paths: &'a BTreeSet<String>,
+    /// The decisions that it and another step changed, as it left them, and
+    /// `None` for one it removed. One that does not read is not here.
+    pub decisions: &'a BTreeMap<Id, Option<Decision>>,
+}
+
 /// One loaded revision of the record and its errors.
 #[derive(Debug, Clone, Copy)]
 pub struct Revision<'a> {
@@ -61,6 +74,26 @@ pub fn verdict(
     request: Request<'_>,
     packs: &dyn PackIndex,
 ) -> Report {
+    verdict_of_steps(base, head, request, &[], packs)
+}
+
+/// The verdict on the change from `base` to `head` that `steps` made, oldest
+/// first, the last of them the commit `request` is about; no steps when that
+/// commit made all of it.
+///
+/// Who brought the last commit does not thereby bring what came before it.
+/// A person does vouch for main as they leave it: what they may change as its
+/// author passes whoever wrote it first. Tenir vouches for its own steps
+/// alone, and so does an approval, since it was given for what the last
+/// commit shows. What else is there passes when each of those who brought a
+/// part of it may make the whole of that change, by their own request.
+pub fn verdict_of_steps(
+    base: Revision<'_>,
+    head: Revision<'_>,
+    request: Request<'_>,
+    steps: &[Step<'_>],
+    packs: &dyn PackIndex,
+) -> Report {
     // A head that asks for a model is refused, before anything else is said
     // of it, until something serves one.
     let not_ready = crate::models::refusals(head.snapshot);
@@ -69,7 +102,7 @@ pub fn verdict(
         errors: &errors,
         ..head
     };
-    verdict_as_if_models_were_served(base, head, request, packs)
+    judged(base, head, request, steps, packs)
 }
 
 /// The verdict that [`verdict`] will give once something serves a model: all
@@ -84,20 +117,32 @@ pub fn verdict_as_if_models_were_served(
     request: Request<'_>,
     packs: &dyn PackIndex,
 ) -> Report {
-    let changes = changes(base.snapshot, head.snapshot);
+    judged(base, head, request, &[], packs)
+}
+
+fn judged(
+    base: Revision<'_>,
+    head: Revision<'_>,
+    request: Request<'_>,
+    steps: &[Step<'_>],
+    packs: &dyn PackIndex,
+) -> Report {
+    let changes = classify(&changes(base.snapshot, head.snapshot), packs);
     let judge = Judge {
         base: base.snapshot,
         head: head.snapshot,
         changes: &changes,
+        steps,
+        step: steps.last(),
         request,
     };
-    let verdicts: Vec<Verdict> = classify(&changes, packs)
+    let verdicts: Vec<Verdict> = changes
         .iter()
         .map(|c| Verdict {
             change: c.change.to_string(),
             class: c.class,
             undo: c.undo,
-            outcome: judge.judge(c),
+            outcome: judge.judge_steps(c),
         })
         .collect();
     // What the head's markers are, which needs the packs: a marker at its
@@ -151,11 +196,16 @@ struct Need {
     why: String,
 }
 
+#[derive(Clone, Copy)]
 struct Judge<'a> {
     base: &'a Snapshot,
     head: &'a Snapshot,
     /// All that differs between the two.
-    changes: &'a [Change],
+    changes: &'a [Classified],
+    /// The commits that made it, where more than one may have, and the one of
+    /// them that `request` is about.
+    steps: &'a [Step<'a>],
+    step: Option<&'a Step<'a>>,
     request: Request<'a>,
 }
 
@@ -163,7 +213,8 @@ impl Judge<'_> {
     /// What the pull request changes beside `back`, the change that takes the
     /// callers of a model back. Tenir merges that one while others wait, so
     /// it holds only what tells of it: the model's changelog entry, the questions
-    /// about it that it opens or withdraws, and the generated files.
+    /// about it that it opens or withdraws, and the generated files. What another
+    /// commit brought to main is judged for itself, and is not held against it.
     fn beside_the_way_back(&self, back: &Change) -> Vec<String> {
         let Change::ModelTakenBack {
             cluster, workload, ..
@@ -171,7 +222,7 @@ impl Judge<'_> {
         else {
             return Vec::new();
         };
-        let tells = |c: &&Change| match c {
+        let tells = |c: &Change| match c {
             Change::ChangelogAdded { cluster: of, entry } => {
                 let entry = self.head.changelog.get(&(of.clone(), entry.clone()));
                 of == cluster && entry.is_some_and(|e| e.workloads == [workload.clone()])
@@ -183,11 +234,117 @@ impl Judge<'_> {
             Change::Generated { .. } => true,
             _ => false,
         };
-        let others = self.changes.iter().filter(|c| *c != back);
+        let others = self.changes.iter().filter(|c| c.change != *back);
         others
-            .filter(|c| !tells(c))
-            .map(Change::to_string)
+            .filter(|c| !tells(&c.change) && self.is_of_its_step(c))
+            .map(|c| c.change.to_string())
             .collect()
+    }
+
+    /// Whether the commit that is judged made `c`, or nobody knows which did.
+    fn is_of_its_step(&self, c: &Classified) -> bool {
+        let made = |step: &Step<'_>| step.paths.iter().any(|path| c.is_at(path));
+        self.step.is_none_or(made) || !self.steps.iter().any(made)
+    }
+
+    /// The outcome of a change that the steps made: see [`verdict_of_steps`].
+    fn judge_steps(&self, c: &Classified) -> Outcome {
+        let steps = self.steps;
+        let made_by: Vec<&Step<'_>> = steps
+            .iter()
+            .filter(|step| step.paths.iter().any(|path| c.is_at(path)))
+            .collect();
+        let by_the_last_alone = match (steps.last(), &made_by[..]) {
+            (None, _) => true,
+            (Some(last), [only]) => std::ptr::eq(last, *only),
+            _ => false,
+        };
+        if by_the_last_alone {
+            return self.judge(c);
+        }
+        let as_author = Judge {
+            request: Request {
+                approvals: &[],
+                ..self.request
+            },
+            ..*self
+        }
+        .judge(c);
+        if !self.tenirs() && matches!(as_author, Outcome::Allowed { .. }) {
+            return as_author;
+        }
+        let mut whys: Vec<String> = Vec::new();
+        let mut not_allowed = None;
+        for step in &made_by {
+            let judge = Judge {
+                request: step.request,
+                step: Some(step),
+                ..*self
+            };
+            match judge.judge(c) {
+                Outcome::Allowed { why } if whys.contains(&why) => {}
+                Outcome::Allowed { why } => whys.push(why),
+                outcome => not_allowed = not_allowed.or(Some(outcome)),
+            }
+        }
+        if not_allowed.is_none() && !whys.is_empty() {
+            return allowed(whys.join("; "));
+        }
+        if let Subject::Decision { id } = &c.subject
+            && self.each_step_of_a_decision(id, &made_by)
+        {
+            return allowed("each who wrote in the decision may write what they wrote");
+        }
+        if !self.tenirs() {
+            return as_author;
+        }
+        not_allowed.unwrap_or_else(|| {
+            refused("it is not of Tenir's own commit, and nobody is known who brought it")
+        })
+    }
+
+    /// Whether each of `steps` did to the decision `id` what its own request
+    /// allows, from the base's to the head's: Tenir opened it, say, and its
+    /// crew answered it. People and authority are the base charter's
+    /// throughout.
+    fn each_step_of_a_decision(&self, id: &Id, steps: &[&Step<'_>]) -> bool {
+        let with = |decision: &Option<Decision>| Snapshot {
+            charters: self.base.charters.clone(),
+            decisions: decision
+                .iter()
+                .map(|decision| (id.clone(), decision.clone()))
+                .collect(),
+            ..Snapshot::default()
+        };
+        let mut was = self.base.decisions.get(id).cloned();
+        for step in steps {
+            let Some(is) = step.decisions.get(id) else {
+                return false;
+            };
+            let (base, head) = (with(&was), with(is));
+            let judge = Judge {
+                base: &base,
+                head: &head,
+                changes: &[],
+                steps: &[],
+                step: None,
+                request: step.request,
+            };
+            let may = changes(&base, &head).into_iter().all(|change| {
+                let change = Classified {
+                    change,
+                    subject: Subject::Decision { id: id.clone() },
+                    class: None,
+                    undo: None,
+                };
+                matches!(judge.judge(&change), Outcome::Allowed { .. })
+            });
+            if !may {
+                return false;
+            }
+            was.clone_from(is);
+        }
+        was.as_ref() == self.head.decisions.get(id)
     }
 
     fn judge(&self, c: &Classified) -> Outcome {
@@ -1749,6 +1906,8 @@ mod tests {
                 base: &record,
                 head: &record,
                 changes: &[],
+                steps: &[],
+                step: None,
                 request: Request {
                     actor: "carol",
                     pushers: None,
