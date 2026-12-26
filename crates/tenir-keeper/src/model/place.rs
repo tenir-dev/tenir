@@ -586,6 +586,9 @@ pub(super) struct Seen {
     pub ready: BTreeSet<WorkloadRef>,
     /// What the callers of those that serve get.
     pub gets: BTreeMap<WorkloadRef, Gets>,
+    /// Those whose callers stay with the version that serves for now, though a
+    /// newer one is there: its copies are counted as if it were alone.
+    pub callers_stay: BTreeSet<WorkloadRef>,
 }
 
 /// What the status says of each model.
@@ -1933,6 +1936,7 @@ where
             let renews = [
                 Step::Proof(proving::Does::Renews),
                 Step::Copies(scale::Does::WritesAgain),
+                Step::Copies(scale::Does::TakesAway),
             ]
             .contains(&lead.step);
             if platform == &**next && !renews && lead.entry.is_none() && lead.decisions.is_empty() {

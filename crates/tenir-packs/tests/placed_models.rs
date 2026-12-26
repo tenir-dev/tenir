@@ -1347,17 +1347,20 @@ fn copies_that_follow_the_callers_have_one_who_counts_them() {
             // No `fallback`: a number that nobody measured scales nothing.
             "advanced": {
                 "restoreToOriginalReplicaCount": false,
-                "horizontalPodAutoscalerConfig": { "behavior": { "scaleDown": {
-                    "stabilizationWindowSeconds": 600,
-                    "policies": [{ "type": "Pods", "value": 1, "periodSeconds": 600 }],
-                } } },
+                "horizontalPodAutoscalerConfig": { "behavior": {
+                    "scaleUp": { "stabilizationWindowSeconds": 60 },
+                    "scaleDown": {
+                        "stabilizationWindowSeconds": 600,
+                        "policies": [{ "type": "Pods", "value": 1, "periodSeconds": 600 }],
+                    },
+                } },
             },
             "triggers": [{
                 "type": "prometheus",
                 "metricType": "AverageValue",
                 "metadata": {
                     "serverAddress": "http://prometheus.tenir-prometheus.svc:9090",
-                    "query": format!("sum(vllm:num_requests_running{of}) + sum(vllm:num_requests_waiting{of}) + 12 * (count(up{of} == 0 and on (pod) count_over_time(vllm:num_requests_running{of}[1h])) or vector(0))"),
+                    "query": format!("sum(vllm:num_requests_running{of}) + sum(vllm:num_requests_waiting{of}) + 12 * (count(up{of} == 0 and on (pod) count_over_time(vllm:num_requests_running{of}[1d])) or vector(0))"),
                     "threshold": "12",
                     "ignoreNullValues": "false",
                 },
@@ -1399,8 +1402,9 @@ fn a_fixed_number_of_copies_is_the_version_s_own() {
     assert_eq!(served.unwrap()["spec"]["replicas"], 3);
 }
 
-/// The charter's Prometheus is asked before Tenir's, and without one nothing
-/// is rendered that would scale by no number.
+/// The charter's Prometheus is asked before Tenir's. Without one there is no
+/// object that would scale by no number, the copies stay as they are, and
+/// everything else of the cluster renders.
 #[test]
 fn what_counts_the_calls_is_the_prometheus_of_the_proofs() {
     let named = |platform: &mut Platform, charter: &mut Charter| {
@@ -1418,11 +1422,13 @@ fn what_counts_the_calls_is_the_prometheus_of_the_proofs() {
         scaler["spec"]["triggers"][0]["metadata"]["serverAddress"],
         "http://main.monitoring.svc:9090"
     );
-    let why = refused(|platform, charter| {
+    let without = objects(&of_models(rendered(|platform, charter| {
         named(platform, charter);
         charter.must_reuse.prometheus = None;
-    });
-    assert!(why.contains("models[0].scaling"), "{why}");
+    })));
+    assert!(without.iter().all(|o| o["kind"] != "ScaledObject"));
+    let served = without.iter().find(|o| o["kind"] == "LLMInferenceService");
+    assert!(served.unwrap()["spec"].get("replicas").is_none());
 }
 
 /// The reader of schemas finds what is wrong.

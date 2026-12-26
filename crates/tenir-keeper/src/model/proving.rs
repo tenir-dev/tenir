@@ -856,6 +856,9 @@ where
                 if !is_ready || from.under_change {
                     // It goes on once it could answer them, and runs by what it
                     // was proven on.
+                    if !is_ready {
+                        seen.callers_stay.insert(workload);
+                    }
                     self.leave_as_it_is(from, model, seen);
                     return None;
                 }

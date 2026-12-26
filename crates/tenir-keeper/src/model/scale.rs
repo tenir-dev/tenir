@@ -14,9 +14,11 @@
 //! 1. While one version serves, KEDA does, also while another is fetched and
 //!    proven beside it. That one has the copy that is kept free, and its number
 //!    never changes.
-//! 2. Before the callers move, the number of the older one is fixed at what runs,
-//!    in a change of its own. Its callers move only once nothing scales it on the
-//!    cluster any more. From there on both numbers are the steps' to change
+//! 2. Before the callers move, the number of the older one is fixed at what its
+//!    calls need, in a change of its own. Both versions run as many until the
+//!    newer one has taken over, so its callers stay where they are while more are
+//!    needed than fit twice. They move only once nothing scales the older one on
+//!    the cluster any more. From there on both numbers are the steps' to change
 //!    (`super::beside`).
 //! 3. Once the newer one alone serves, its copies follow its callers by its own
 //!    proof.
@@ -38,9 +40,11 @@ use kube::api::DynamicObject;
 use tenir_cluster::gitops::GitOpsEngine;
 use tenir_githost::GitHost;
 use tenir_packs::render::model_door::{models_namespace, version_name};
-use tenir_packs::render::model_scale::prometheus_address;
+use tenir_packs::render::model_scale::{
+    DOWN_SECONDS, calls_lately, prometheus_address, series_of, unread,
+};
 use tenir_record::decision::{Crew, Decision, DecisionKind, Withdrawn};
-use tenir_record::model::scaling::{self, HEADROOM, Scaling};
+use tenir_record::model::scaling::{self, HEADROOM, Held, Scaling};
 use tenir_record::model::{ModelVersion, PlacedModel};
 use tenir_record::values::{Timestamp, WorkloadRef};
 use tenir_record::{Id, Name, RecordPath, RelPath, Snapshot, Tree, Version};
@@ -163,6 +167,8 @@ pub(super) enum Does {
     Fixes(u32),
     /// It writes what scales it again.
     WritesAgain,
+    /// It takes that away, since it has no number to go by.
+    TakesAway,
     /// It asks ops.
     Asks,
     /// It takes that question back.
@@ -177,6 +183,7 @@ impl Does {
             Self::Sets(count) => format!("sets the number of its copies to {count}"),
             Self::Fixes(count) => format!("fixes the number of its copies at {count}"),
             Self::WritesAgain => "writes what scales it again".to_owned(),
+            Self::TakesAway => "takes away what scaled it".to_owned(),
             Self::Asks => "asks ops about it".to_owned(),
             Self::TakesBack => "takes its question to ops back".to_owned(),
         }
@@ -215,8 +222,8 @@ struct Due {
     most: u32,
     /// Whether the GPUs of one copy more stay free.
     keeps_one_free: bool,
-    /// At how many calls on each a copy more comes, where that was measured.
-    calls: Option<u32>,
+    /// What the proof measured that one copy holds.
+    held: Option<Held>,
 }
 
 impl Due {
@@ -227,14 +234,13 @@ impl Due {
         model: &PlacedModel,
         version: &ModelVersion,
     ) -> Option<Self> {
-        let may = scaling::may_hold(from.record, cluster, from.charter, model, version);
-        let copies = scaling::copies(version.gpu.count, may)?;
-        let measured = scaling::measured(from.record, cluster, model, version);
+        let room = scaling::room(from.record, cluster, from.charter, model, version);
+        let copies = room.copies(version.gpu.count, version.replicas)?;
         Some(Self {
             least: copies.least,
             most: copies.most,
             keeps_one_free: copies.keeps_one_free,
-            calls: measured.and_then(scaling::calls_per_copy),
+            held: scaling::measured(from.record, cluster, model, version),
         })
     }
 
@@ -247,7 +253,7 @@ impl Due {
         let mut next = model.clone();
         let version = next.versions.iter_mut().find(|v| v.id == id)?;
         let had = next.scaling.as_ref();
-        let calls = self.calls.or(had.map(|had| had.calls_per_copy));
+        let calls = scaling::threshold(self.held).or(had.map(|had| had.calls_per_copy));
         // What scales it already stays while KEDA is looked for.
         let calls = calls.filter(|_| self.can_follow() && (keda || had.is_some()));
         version.replicas = match calls {
@@ -390,20 +396,43 @@ where
             let scaler = there.scaler.as_ref()?;
             scaler.stopped.as_ref().filter(|_| scales.is_some())
         });
-        if let Some(value) = card(&due, scales, version, there.as_ref()) {
+        let keda = self.keda_is_there(from);
+        // A version on trial is made for the numbers that are there, unless the
+        // callers stay with the one that serves.
+        let stays = model.tried().is_none() || seen.callers_stay.contains(&workload);
+        let entry = due.entry(model, &version.id, keda);
+        let entry = entry.filter(|entry| stays && entry != model);
+        let most = |model: &PlacedModel| model.answering().map(|v| v.replicas);
+        let go = entry.as_ref().and_then(most);
+        let go = go.and_then(|most| goes_at_once(runs?, most));
+        if let Some(mut value) = card(&due, scales, version, there.as_ref()) {
+            if let Some(go) = &go {
+                value = format!("{value}; {go}");
+            }
             let gets = seen.gets.entry(workload.clone()).or_default();
             gets.card.push(CardLine {
                 label: "copies".to_owned(),
                 value,
             });
         }
-        let keda = self.keda_is_there(from);
-        let when = match (keda, model.tried()) {
-            (false, _) => Some("once KEDA is there"),
-            (true, Some(_)) => Some("again once the new version has taken over"),
-            (true, None) => None,
+        let address = prometheus_address(from.charter, from.platform);
+        let beside = Beside {
+            keda,
+            tried: model.tried().is_some(),
+            changes: entry.is_some(),
+            measures: address.is_some(),
         };
-        let line = says(&due, scales, version, there.as_ref(), when);
+        let mut line = says(&due, scales, version, there.as_ref(), &beside);
+        if let (Some(line), Some(address), Some(_)) = (&mut line, &address, scales) {
+            let of = series_of(model, version);
+            let pods = from.on.pods_in(address, &unread(&of), crate::now()).await;
+            // Prometheus away is what KEDA says by itself.
+            for pod in pods.unwrap_or_default() {
+                line.push_str(&format!(
+                    ". Prometheus has not reached its copy `{pod}` for minutes, and it counts as full"
+                ));
+            }
+        }
         if let Some(line) = &line {
             seen.copies(&workload, line.clone());
         }
@@ -423,18 +452,31 @@ where
             there.is_some(),
             seen,
         );
-        // A version on trial is made for the numbers that are there.
-        let entry = due.entry(model, &version.id, keda);
-        let entry = entry.filter(|entry| model.tried().is_none() && entry != model);
         if let Some(entry) = entry {
-            self.sets(from, model, version, &due, entry, line, seen);
-        } else if self.is_written_otherwise(from, model) {
-            let mut lead = self.of_copies(model, version, Does::WritesAgain, line);
+            self.sets(from, model, version, &due, entry, (line, go), seen);
+        } else if let Some(is_due) = self.is_written_otherwise(from, model) {
+            let does = if is_due {
+                Does::WritesAgain
+            } else {
+                Does::TakesAway
+            };
+            let mut lead = self.of_copies(model, version, does, line);
             lead.branch = format!("{}-again", lead.branch);
-            lead.title = format!("Write what scales {workload} on {cluster} again");
-            lead.body = format!(
-                "What scales `{workload}` is due otherwise by now than the platform has it, as after the charter names another Prometheus. This writes it again, and no copy comes or goes for it."
-            );
+            (lead.title, lead.body) = if is_due {
+                (
+                    format!("Write what scales {workload} on {cluster} again"),
+                    format!(
+                        "What scales `{workload}` is due otherwise by now than the platform has it, as after the charter names another Prometheus. This writes it again, and no copy comes or goes for it."
+                    ),
+                )
+            } else {
+                (
+                    format!("Take away what scaled {workload} on {cluster}"),
+                    format!(
+                        "The copies of `{workload}` followed its calls, and nothing counts those now: the charter names no Prometheus (`mustReuse.prometheus`), and the platform has none. This takes away what scaled them. They stay as they are, and follow the callers again once there is one."
+                    ),
+                )
+            };
             lead.next = Next::Now(Box::new(from.platform.clone()));
             seen.leads_to_copies(cluster, lead);
         }
@@ -449,12 +491,10 @@ where
     }
 
     /// Whether the platform's file of what scales `model` is not what Tenir
-    /// writes by now, as after the charter names another Prometheus.
-    fn is_written_otherwise(&self, from: &From<'_>, model: &PlacedModel) -> bool {
-        let file = format!("{}/{}/scaler.yaml", model.team, model.name);
-        let Ok(file) = RelPath::new(file) else {
-            return false;
-        };
+    /// writes by now, as after the charter names another Prometheus, and if so
+    /// whether there is to be one.
+    fn is_written_otherwise(&self, from: &From<'_>, model: &PlacedModel) -> Option<bool> {
+        let file = RelPath::new(format!("{}/{}/scaler.yaml", model.team, model.name)).ok()?;
         let path = RecordPath::Generated {
             cluster: self.cluster.clone(),
             tree: Tree::Models,
@@ -462,11 +502,8 @@ where
         }
         .to_string();
         let due = platform_files(from.record, &self.cluster, &self.packs, from.platform);
-        // What stays as it is may or may not be among them.
-        due.is_ok_and(|due| match due.get(&path) {
-            Some(Some(due)) => from.record.files.get(&path) != Some(due),
-            Some(None) | None => false,
-        })
+        // Only what is another by now is among them.
+        due.ok()?.get(&path).map(Option::is_some)
     }
 
     fn of_copies(
@@ -502,7 +539,7 @@ where
         version: &ModelVersion,
         due: &Due,
         entry: PlacedModel,
-        line: String,
+        (line, go): (String, Option<String>),
         seen: &mut Seen,
     ) {
         let (workload, cluster) = (model.workload(), &self.cluster);
@@ -523,11 +560,11 @@ where
                 ),
                 format!("Have the copies of {workload} on {cluster} follow its callers"),
                 format!(
-                    "From now on between {} and {count} copies of version {} of `{workload}` run, on {gpus} each. One more comes when its servers have more than {} calls at a time on each: {HEADROOM} out of 100 of what one copy held in the proof that let the callers in. One goes when fewer have been enough for {} minutes, one at a time, and it ends the answers that it began. {}. KEDA counts, and Tenir changes the number no more.",
+                    "From now on between {} and {count} copies of version {} of `{workload}` run, on {gpus} each. One more comes when its servers have more than about {} calls at a time on each: {HEADROOM} out of 100 of what one copy held in the proof that let the callers in. One goes when fewer have been enough for {} minutes, one at a time, and it ends the answers that it began. {}. KEDA counts, and Tenir changes the number no more.",
                     scaling.least,
                     version.id,
                     scaling.calls_per_copy,
-                    tenir_packs::render::model_scale::DOWN_SECONDS / 60,
+                    DOWN_SECONDS / 60,
                     begun(due.keeps()),
                 ),
             ),
@@ -543,6 +580,9 @@ where
                 ),
             ),
         };
+        if let Some(go) = go {
+            lead.body = format!("{} With this, {go}.", lead.body);
+        }
         lead.next = Self::with_entry(from.platform, entry);
         seen.leads_to_copies(cluster, lead);
     }
@@ -641,9 +681,8 @@ where
         }
     }
 
-    /// Has nothing but Tenir count the copies of `model`, which leaves or whose
-    /// callers move. Nothing once that is so, on the cluster too, or else once
-    /// what it is.
+    /// Has nothing but Tenir count the copies of `model`, which leaves. Nothing
+    /// once that is so, on the cluster too, or else once what it is.
     pub(super) async fn has_no_other_count(
         &self,
         from: &From<'_>,
@@ -652,54 +691,124 @@ where
         seen: &mut Seen,
     ) -> Option<String> {
         let version = model.answering()?;
-        let (workload, cluster) = (model.workload(), &self.cluster);
-        let name = version_name(model, version);
-        let there = match from.on.copies(&model.team, &name).await {
+        let there = match self.copies_there(from, model, version).await {
             Ok(there) => there,
-            Err(why) => {
-                self.say_once(format!("the copies of {workload} could not be read: {why}"));
-                return Some("once it sees how many copies run and what scales them. The cluster does not say so now, and Tenir asks again by itself".to_owned());
-            }
+            Err(then) => return Some(then),
         };
-        let Some(fixed) = model.fixed_at(there.asked.unwrap_or(0)) else {
-            return if there.scaler.is_some() {
-                let late = self.placing.misses(&workload) >= self.apply_within;
-                let look = if late {
-                    format!(
-                        ". It is still there. Ops look at whether Argo CD has applied `{}`, and at KEDA, which takes the ScaledObject `{name}` out of the namespace `{}`",
-                        self.models.name,
-                        models_namespace(&model.team)
-                    )
-                } else {
-                    String::new()
-                };
-                Some(format!(
-                    "once what scaled its copies is gone from the cluster{look}"
-                ))
-            } else {
-                self.placing.has_come(&workload);
-                None
-            };
+        let count = model.scaling.as_ref().map(|scaling| {
+            let runs = there.asked.unwrap_or(version.replicas);
+            runs.clamp(scaling.least, version.replicas)
+        });
+        let Some(count) = count else {
+            return self.still_scales(model, version, &there);
         };
-        let count = fixed.answering().map_or(0, |v| v.replicas);
-        // What the status says of the newer version has the reason already.
-        let says = now(Some(&there)).filter(|_| model.tried().is_some());
-        let says = says.unwrap_or_else(|| why.to_owned());
+        let body = format!(
+            "{why}. Before that, this fixes the copies of version {} of `{}` at {count}, which is what runs, so that nothing else changes their number meanwhile. KEDA lets go of them, and no copy goes for it.",
+            version.id,
+            model.workload()
+        );
+        self.fixes(from, model, version, count, (why.to_owned(), body), seen);
+        Some(FIXED.to_owned())
+    }
+
+    /// What the cluster has of `version`, or once what that is known.
+    async fn copies_there(
+        &self,
+        from: &From<'_>,
+        model: &PlacedModel,
+        version: &ModelVersion,
+    ) -> Result<Copies, String> {
+        let there = from
+            .on
+            .copies(&model.team, &version_name(model, version))
+            .await;
+        there.map_err(|why| {
+            let workload = model.workload();
+            self.say_once(format!("the copies of {workload} could not be read: {why}"));
+            "once it sees how many copies run and what scales them. The cluster does not say so now, and Tenir asks again by itself".to_owned()
+        })
+    }
+
+    /// Once what nothing scales `version` on the cluster any more, where that is
+    /// not so yet.
+    fn still_scales(
+        &self,
+        model: &PlacedModel,
+        version: &ModelVersion,
+        there: &Copies,
+    ) -> Option<String> {
+        let workload = model.workload();
+        if there.scaler.is_none() {
+            self.placing.has_come(&workload);
+            return None;
+        }
+        let late = self.placing.misses(&workload) >= self.apply_within;
+        let look = if late {
+            format!(
+                ". It is still there. Ops look at whether Argo CD has applied `{}`, and at KEDA, which takes the ScaledObject `{}` out of the namespace `{}`",
+                self.models.name,
+                version_name(model, version),
+                models_namespace(&model.team)
+            )
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "once what scaled its copies is gone from the cluster{look}"
+        ))
+    }
+
+    /// The change that has `version` of `model` run on `count` copies, which
+    /// nothing else changes. `says` is what the status says before it.
+    fn fixes(
+        &self,
+        from: &From<'_>,
+        model: &PlacedModel,
+        version: &ModelVersion,
+        count: u32,
+        (says, body): (String, String),
+        seen: &mut Seen,
+    ) {
+        let (workload, cluster) = (model.workload(), &self.cluster);
+        let mut fixed = model.clone();
+        fixed.scaling = None;
+        let mut versions = fixed.versions.iter_mut();
+        if let Some(serves) = versions.find(|v| v.id == version.id) {
+            serves.replicas = count;
+        }
         let mut lead = self.of_copies(model, version, Does::Fixes(count), says);
         lead.branch = format!("{}-fixed-{count}", lead.branch);
         lead.title = format!("Fix the copies of {workload} on {cluster} at {count}");
-        lead.body = format!(
-            "{why}. Before that, this fixes the copies of version {} of `{workload}` at {count}, which is what runs, so that nothing else changes their number meanwhile. KEDA lets go of them, and no copy goes for it.",
-            version.id
-        );
+        lead.body = body;
         lead.next = Self::with_entry(from.platform, fixed);
         seen.leads_to_copies(cluster, lead);
-        Some("once nothing else changes how many copies of the older one run".to_owned())
+    }
+
+    /// How many copies of `version` the calls of the last minutes need: the most
+    /// of them, for as long as KEDA waits before a copy goes. None where the
+    /// proof or Prometheus has no number for it.
+    async fn copies_needed(
+        &self,
+        from: &From<'_>,
+        model: &PlacedModel,
+        version: &ModelVersion,
+    ) -> Option<u32> {
+        let held = scaling::measured(from.record, &self.cluster, model, version);
+        let (Held::Most(calls) | Held::AtLeast(calls)) = held?;
+        let query = calls_lately(&series_of(model, version), scaling::calls_per_copy(calls)?);
+        let address = prometheus_address(from.charter, from.platform)?;
+        let calls = from.on.number(&address, &query, crate::now()).await;
+        let calls = calls.map_err(|why| {
+            let workload = model.workload();
+            self.say_once(format!("the calls of {workload} could not be read: {why}"));
+        });
+        scaling::needed(held, calls.ok()??)
     }
 
     /// Whether `newer`, which passed its proof, waits before the callers of
-    /// `workload` move to it: until the GPUs are there for as many copies of both
-    /// versions as serve, and until nothing else changes that number.
+    /// `workload` move to it: until both versions fit with as many copies as the
+    /// calls need, until the one that serves runs on that many, and until
+    /// nothing else changes that number.
     pub(super) async fn waits_for_the_count(
         &self,
         from: &From<'_>,
@@ -713,16 +822,7 @@ where
             return false;
         };
         let id = &newer.id;
-        let then = match self.lacks_for_both(from, model, serves, newer).await {
-            Some(then) => Some(then),
-            None => {
-                let why = format!(
-                    "Version {id} passed its proof, and the callers move to it, step by step"
-                );
-                self.has_no_other_count(from, model, &why, seen).await
-            }
-        };
-        let Some(then) = then else {
+        let Some(then) = self.count_to_move(from, model, serves, newer, seen).await else {
             return false;
         };
         seen.on_its_way.get_or_insert_with(|| workload.clone());
@@ -732,54 +832,114 @@ where
         true
     }
 
-    /// Until when `newer` cannot take the callers of `serves` over: both versions
-    /// need as many copies as serve now, and the GPUs are not there for that.
-    pub(super) async fn lacks_for_both(
+    /// Until when the callers of `serves` do not move to `newer`, with the change
+    /// of the copies that comes before.
+    async fn count_to_move(
         &self,
         from: &From<'_>,
         model: &PlacedModel,
         serves: &ModelVersion,
         newer: &ModelVersion,
+        seen: &mut Seen,
     ) -> Option<String> {
-        let scaling = model.scales(serves)?;
-        let name = version_name(model, serves);
-        let runs = from.on.copies(&model.team, &name).await.ok()?.asked?;
-        let runs = runs.clamp(scaling.least, serves.replicas);
-        let fit = fit_both(from, &self.cluster, model, serves, newer);
-        if runs <= fit {
-            return None;
-        }
-        let (workload, team, kind) = (model.workload(), &model.team, &newer.gpu.kind);
-        let needs = if serves.gpu.kind == *kind {
-            runs * (serves.gpu.count + newer.gpu.count)
-        } else {
-            runs * newer.gpu.count
+        let (workload, cluster) = (model.workload(), &self.cluster);
+        let there = match self.copies_there(from, model, serves).await {
+            Ok(there) => there,
+            Err(then) => return Some(then),
         };
-        Some(format!(
-            "once {} enough for its calls: {} now, and until the new version has taken over both need as many. {team} has it sooner with `{kind}` at {needs} under `allocation.gpus` in `workloads/{workload}/workload.yaml`, as far as its share goes",
-            match fit {
-                1 => "1 copy is".to_owned(),
-                n => format!("{n} copies are"),
-            },
-            serve(runs),
-        ))
+        let fit = scaling::fit_both(from.record, cluster, from.charter, model, serves, newer);
+        let runs = there.asked.unwrap_or(serves.replicas).min(serves.replicas);
+        let known = self.copies_needed(from, model, serves).await;
+        // Without a number of its calls, what runs is what they need.
+        let needs = known.unwrap_or(runs);
+        if needs > fit {
+            seen.callers_stay.insert(workload);
+            return Some(lacks_for_both(
+                model,
+                serves,
+                newer,
+                (needs, fit),
+                known.is_some(),
+            ));
+        }
+        let least = Due::of(from, cluster, model, serves).map_or(1, |due| due.least);
+        let count = needs.max(least.min(fit)).min(serves.replicas.max(needs));
+        let fits = model.scaling.is_none() && (needs..=fit).contains(&serves.replicas);
+        if fits {
+            return self.still_scales(model, serves, &there);
+        }
+        let so_many = match known {
+            Some(_) => format!(
+                "as many as its calls of the last {} minutes need",
+                DOWN_SECONDS / 60
+            ),
+            None => "which is what runs".to_owned(),
+        };
+        let goes = match goes_at_once(runs, count) {
+            Some(goes) => format!("With this, {goes}."),
+            None => "No copy goes for it.".to_owned(),
+        };
+        let body = format!(
+            "Version {} passed its proof, and the callers move to it, step by step. Both versions run on as many copies until it has taken over. Before that, this fixes the copies of version {} of `{workload}` at {count}, {so_many}, so that nothing else changes their number meanwhile. {goes} Once the new version serves alone, its copies are as many as its GPUs allow again.",
+            newer.id, serves.id
+        );
+        // What the status says of the newer version has the reason already.
+        let says = now(Some(&there)).unwrap_or_else(|| serve(serves.replicas));
+        self.fixes(from, model, serves, count, (says, body), seen);
+        Some(FIXED.to_owned())
     }
 }
 
-/// With how many copies each both versions of `model` fit into what it may hold.
-fn fit_both(
-    from: &From<'_>,
-    cluster: &Name,
+/// Once what the callers of a model whose number is being fixed move on.
+const FIXED: &str = "once the number of copies of the older one is fixed";
+
+/// What is said of the copies that serve and are too many for `most`: they go
+/// together, however many of them were in use.
+fn goes_at_once(runs: u32, most: u32) -> Option<String> {
+    let go = runs.checked_sub(most).filter(|go| *go > 0)?;
+    let (go, each) = match go {
+        1 => (format!("1 of the {runs} copies that serve now goes"), "it"),
+        go => (
+            format!("{go} of the {runs} copies that serve now go together"),
+            "each",
+        ),
+    };
+    Some(format!("{go}, and {each} ends the answers that it began"))
+}
+
+/// Until when `newer` cannot take the callers of `serves` over: their calls need
+/// `needs` copies of both versions, and `fit` of each fit.
+fn lacks_for_both(
     model: &PlacedModel,
     serves: &ModelVersion,
     newer: &ModelVersion,
-) -> u32 {
-    let may = |v| scaling::may_hold(from.record, cluster, from.charter, model, v);
-    if serves.gpu.kind == newer.gpu.kind {
-        return may(newer) / (serves.gpu.count + newer.gpu.count).max(1);
+    (needs, fit): (u32, u32),
+    is_known: bool,
+) -> String {
+    let (workload, team, kind) = (model.workload(), &model.team, &newer.gpu.kind);
+    let of_each = if serves.gpu.kind == *kind {
+        serves.gpu.count + newer.gpu.count
+    } else {
+        newer.gpu.count
+    };
+    let gpus = needs.saturating_mul(of_each);
+    let raises = format!(
+        "`{kind}` at {gpus} under `allocation.gpus` in `workloads/{workload}/workload.yaml`, as far as its share goes"
+    );
+    if !is_known || fit == 0 {
+        return format!(
+            "once there are the GPUs for {} of both versions, as many as serve now: nothing says with how few its calls would do. For that {team} gives it {raises}",
+            copies(needs)
+        );
     }
-    // What serves on another type of GPU keeps what it has.
-    may(newer) / newer.gpu.count.max(1)
+    let enough = match fit {
+        1 => "1 copy is".to_owned(),
+        n => format!("{n} copies are"),
+    };
+    format!(
+        "in a quieter hour, once {enough} enough for its calls: they need {} now, and both versions run as many until the new one has taken over. {team} has it sooner with {raises}",
+        copies(needs)
+    )
 }
 
 /// `says` as a sentence begins.
@@ -800,29 +960,55 @@ fn now(there: Option<&Copies>) -> Option<String> {
     })
 }
 
+/// What else the status goes by for the copies of a version.
+struct Beside {
+    keda: bool,
+    /// Another version is tried beside it.
+    tried: bool,
+    /// A change of their number is next, and says so itself.
+    changes: bool,
+    /// There is a Prometheus with the numbers of the model's servers.
+    measures: bool,
+}
+
 /// What the status says of the copies of `version`, after what its callers get.
-/// Nothing of a model that never has another number than one. `when` is when a
-/// fixed number that can follow the callers does so, where that is not next.
+/// Nothing of a model that never has another number than one.
 fn says(
     due: &Due,
     scales: Option<&Scaling>,
     version: &ModelVersion,
     there: Option<&Copies>,
-    when: Option<&str>,
+    beside: &Beside,
 ) -> Option<String> {
     let most = version.replicas;
     let Some(scaling) = scales else {
-        if most <= 1 && !due.can_follow() {
+        if most <= 1 && due.most <= 1 {
             return None;
         }
         let now = now(there).unwrap_or_else(|| serve(most));
-        return Some(match (due.can_follow(), due.calls) {
-            (false, _) => format!("{now}, and that number stays"),
-            (true, Some(_)) => match when {
-                Some(when) => format!("{now}. That number follows its callers {when}"),
-                None => now,
-            },
-            (true, None) => format!(
+        if beside.changes {
+            return Some(now);
+        }
+        if beside.tried && most < due.least {
+            return Some(format!(
+                "{now}, as many as its calls need, until the new version has taken over"
+            ));
+        }
+        if !due.can_follow() {
+            return Some(format!("{now}, and that number stays"));
+        }
+        let follows = "That number follows its callers";
+        return Some(match due.held {
+            Some(Held::Most(_)) if !beside.keda => {
+                format!("{now}. {follows} once KEDA is there")
+            }
+            Some(Held::Most(_)) => {
+                format!("{now}. {follows} again once the new version has taken over")
+            }
+            Some(Held::AtLeast(_)) => format!(
+                "{now}, and that number stays: one copy kept what the model promises at every load that its proof sent, so the proof did not find the most that one holds"
+            ),
+            None => format!(
                 "{now}, and that number stays for now: its proof did not measure how many calls one copy holds at a time, and the next proof of a version does"
             ),
         });
@@ -837,6 +1023,11 @@ fn says(
         ));
     };
     let counted = now(Some(there)).unwrap_or_else(|| "No copy is on the cluster yet".to_owned());
+    if !beside.measures {
+        return Some(format!(
+            "{counted}, and their number does not follow its callers now, since nothing counts the calls: the charter names no Prometheus, and the platform has none. They stay as they are"
+        ));
+    }
     Some(match &there.scaler {
         Some(Scaler { stopped: None }) => format!("{counted}, {between}"),
         Some(Scaler {
@@ -862,7 +1053,7 @@ fn card(
     let now = now(there).or_else(|| scales.is_none().then(|| serve(version.replicas)))?;
     let numbers = match scales {
         Some(scaling) => format!(
-            "between {} and {}, one more at {} calls at a time on each",
+            "between {} and {}, one more at about {} calls at a time on each",
             scaling.least, version.replicas, scaling.calls_per_copy
         ),
         None => "that number stays".to_owned(),

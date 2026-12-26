@@ -61,6 +61,21 @@ impl Way {
         gpus: u32,
         share: u32,
     ) -> Self {
+        Self::begins(calls, false, size, copies, (gpus, share)).await
+    }
+
+    /// The same, where no load that the proof sends is too much for one copy.
+    async fn bearing_all(calls: f64, gpus: u32) -> Self {
+        Self::begins(Some(calls), true, None, 1, (gpus, gpus)).await
+    }
+
+    async fn begins(
+        calls: Option<f64>,
+        bears_all: bool,
+        size: Option<&str>,
+        copies: u32,
+        (gpus, share): (u32, u32),
+    ) -> Self {
         let edit = |charter: String| {
             charter.replace(
                 "growth: { cpu: \"1\", memory: 2Gi, atOnce: 1, gpus: { nvidia-h100-80gb: 2",
@@ -78,6 +93,7 @@ impl Way {
         let world = World::of(&placing(&record, vec![placed]));
         world.on.has().fetches = Some(Vec::new());
         world.on.has().calls = calls;
+        world.on.has().bears_all = bears_all;
         let mut way = Self {
             world,
             said: Vec::new(),

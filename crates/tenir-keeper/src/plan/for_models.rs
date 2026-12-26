@@ -84,11 +84,11 @@ pub(super) fn more_than_one_copy(record: &Snapshot, cluster: &Name) -> bool {
     };
     platform.models.iter().any(|model| {
         let may = |version: &ModelVersion| {
-            let may = scaling::may_hold(record, cluster, charter, model, version);
-            let copies = scaling::copies(version.gpu.count, may);
+            let room = scaling::room(record, cluster, charter, model, version);
+            let copies = room.copies(version.gpu.count, version.replicas);
             let measured = || scaling::measured(record, cluster, model, version);
             copies.is_some_and(|copies| copies.least < copies.most)
-                && measured().and_then(scaling::calls_per_copy).is_some()
+                && scaling::threshold(measured()).is_some()
         };
         model.scaling.is_some() || model.answering().is_some_and(may)
     })

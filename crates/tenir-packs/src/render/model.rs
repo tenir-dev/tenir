@@ -1107,11 +1107,9 @@ pub(super) fn render(
             let Some(scaling) = model.scales(version).filter(|_| model.runs(version)) else {
                 continue;
             };
+            // Nothing measures how many calls the model has: its copies stay as
+            // they are, and nothing else on the cluster waits for that.
             let Some(prometheus) = model_scale::prometheus_address(charter, platform) else {
-                errors.push(RenderError::new(
-                    format!("{file}: models[{i}].scaling"),
-                    "is there, and nothing measures how many calls the model has: the platform has no prometheus, and the charter names none (mustReuse.prometheus)",
-                ));
                 continue;
             };
             let metadata = of.metadata(&of.name);

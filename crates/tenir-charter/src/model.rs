@@ -1817,27 +1817,42 @@ fn copies_faults(
 ) -> Vec<String> {
     let w = entry.workload();
     let same = was.map_or(&None, |was| &was.scaling) == &entry.scaling;
-    let version = was.and_then(|was| was.copies_changed(entry));
-    let (Some(was), Some(version), Some(charter)) = (was, version, charter) else {
-        return if same {
-            Vec::new()
-        } else {
-            vec![format!(
-                "changes by what the copies of {w} follow its callers, and more of it: that change does nothing else"
-            )]
-        };
+    let alone = was.is_some_and(|was| was.copies_changed(entry).is_some());
+    if !same && !alone {
+        return vec![format!(
+            "changes by what the copies of {w} follow its callers, and more of it: that change does nothing else"
+        )];
+    }
+    let serves = was.and_then(PlacedModel::serves_alone);
+    let (Some(was), Some(version), Some(charter)) = (was, serves, charter) else {
+        return Vec::new();
     };
-    if was.is_fixed_by(entry) {
+    // A step of the callers to another version is told apart by itself.
+    let stays = |v: &&ModelVersion| v.id == version.id && v.phase == version.phase;
+    let Some(now) = entry.versions.iter().find(stays) else {
+        return Vec::new();
+    };
+    let runs = now.replicas;
+    if same && runs == version.replicas {
         return Vec::new();
     }
-    let Some(now) = entry.versions.iter().find(|v| v.id == version.id) else {
-        return Vec::new();
-    };
     let gpu = &version.gpu;
-    let may_hold = scaling::may_hold(head, cluster, charter, entry, version);
-    let Some(copies) = scaling::copies(gpu.count, may_hold) else {
-        // What it holds beyond its file is told as such.
+    let room = scaling::room(head, cluster, charter, entry, version);
+    let copies = room.copies(gpu.count, version.replicas);
+    // Before it goes, or its callers move, its number is fixed at what runs.
+    let least = was.scaling.as_ref().map(|scaling| scaling.least);
+    if was.is_fixed_by(entry) && least.is_some_and(|least| runs >= least) {
         return Vec::new();
+    }
+    let Some(copies) = copies else {
+        // What it holds beyond its file is told as such.
+        return least
+            .filter(|least| was.is_fixed_by(entry) && runs < *least)
+            .map(|least| {
+                format!("fixes the copies of {w} at {runs}, and {least} run at least until it goes")
+            })
+            .into_iter()
+            .collect();
     };
     let free = if copies.keeps_one_free {
         ", and the GPUs of one more stay free to try a new version"
@@ -1845,36 +1860,43 @@ fn copies_faults(
         ""
     };
     let why = format!(
-        "its accepted file and the share of {} leave it {may_hold} {}, a copy takes {}{free}",
-        entry.team, gpu.kind, gpu.count
+        "its accepted file and the share of {} leave it {} {}, a copy takes {}{free}",
+        entry.team, room.kept, gpu.kind, gpu.count
     );
     let Some(scaling) = &entry.scaling else {
-        let runs = now.replicas;
+        // Its callers are about to move: both versions run as many copies as
+        // the calls need then, and fewer than usual where only that fits.
+        let newer = entry.tried().filter(|v| v.phase == ModelPhase::Proving);
+        let both = newer.map(|newer| {
+            let fit = scaling::fit_both(head, cluster, charter, entry, version, newer);
+            fit.max(1)
+        });
+        let least = both.map_or(copies.least, |both| copies.least.min(both));
         return if runs > copies.most {
             vec![format!(
                 "runs {runs} copies of {w}, and {} at most may run: {why}",
                 copies.most
             )]
-        } else if runs < copies.least && runs < version.replicas {
+        } else if runs < least && runs < version.replicas {
             vec![format!(
-                "runs {runs} of the {} copies of {w}, and {} run at least: {why}",
-                version.replicas, copies.least
+                "runs {runs} of the {} copies of {w}, and {least} run at least: {why}",
+                version.replicas
             )]
         } else {
             Vec::new()
         };
     };
     let mut faults = Vec::new();
-    if (scaling.least, now.replicas) != (copies.least, copies.most) {
+    if (scaling.least, runs) != (copies.least, copies.most) {
         faults.push(format!(
-            "runs between {} and {} copies of {w}, and it is between {} and {}: {why}",
-            scaling.least, now.replicas, copies.least, copies.most
+            "runs between {} and {runs} copies of {w}, and it is between {} and {}: {why}",
+            scaling.least, copies.least, copies.most
         ));
     }
     let measured = scaling::measured(head, cluster, entry, version);
-    match measured.and_then(scaling::calls_per_copy) {
+    match scaling::threshold(measured) {
         None => faults.push(format!(
-            "has the copies of {w} follow its callers, and the last proof of version {} that passed does not say how many calls of each class one copy holds at a time (the check {}): a number that nobody measured is not written",
+            "has the copies of {w} follow its callers, and the last proof of version {} that passed does not say the most calls that one copy holds at a time (the check {}): a number that nobody measured is not written",
             version.id,
             scaling::IN_FLIGHT
         )),
@@ -4286,7 +4308,7 @@ mod tests {
             name: scaling::IN_FLIGHT.to_owned(),
             result: tenir_record::changelog::CheckResult::Passed,
             at: step.finished_at.unwrap(),
-            evidence: scaling::in_flight(calls.parse().unwrap(), 1),
+            evidence: scaling::in_flight(scaling::Held::Most(calls.parse().unwrap()), 1),
         });
         base.changelog.insert(key, proof);
         base
@@ -4347,6 +4369,156 @@ mod tests {
         assert!(said.contains("leave it 3 nvidia-h100-80gb"), "{said}");
     }
 
+    /// The numbers hold where something else changes with them too.
+    #[test]
+    fn a_caller_that_goes_brings_no_copy_beyond_the_most() {
+        let base = scaled(&measured_at("40", 4), 2, 3, 32);
+        let mut head = scaled(&base, 2, 4, 32);
+        let gone = tenir_record::agent::Caller::parse("support/desk").unwrap();
+        let mut base = base;
+        entry(&mut base).callers.push(gone);
+        let said = faults(&base, &head).join("\n");
+        assert!(said.contains("runs between 2 and 4 copies"), "{said}");
+        entry(&mut head).versions[0].replicas = 3;
+        assert_eq!(faults(&base, &head), Vec::<String>::new());
+    }
+
+    /// Where no class found the most that one copy holds, there is no number to
+    /// scale by. The smallest of those that did counts, and not that of a class
+    /// that would hold more than was sent.
+    #[test]
+    fn a_limit_that_no_class_found_is_no_number() {
+        let evidence = |base: &mut Snapshot, held, stage| {
+            for proof in base.changelog.values_mut() {
+                let checks = proof.steps.iter_mut().flat_map(|s| &mut s.checks);
+                for check in checks.filter(|c| c.name == scaling::IN_FLIGHT) {
+                    check.evidence = scaling::in_flight(held, stage);
+                }
+            }
+        };
+        let mut base = measured_at("40", 4);
+        evidence(&mut base, scaling::Held::AtLeast(40.0), 8);
+        let said = faults(&base, &scaled(&base, 2, 3, 32));
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(said[0].contains("nobody measured"), "{said:#?}");
+        evidence(&mut base, scaling::Held::Most(40.0), 8);
+        assert_eq!(
+            faults(&base, &scaled(&base, 2, 3, 32)),
+            Vec::<String>::new()
+        );
+    }
+
+    /// Of several classes the smallest number counts, of those that found their
+    /// limit. A class without any number leaves the others without one too.
+    #[test]
+    fn the_smallest_limit_of_a_class_counts() {
+        use scaling::Held::{AtLeast, Most};
+        let measured = |held: [Option<scaling::Held>; 3]| {
+            let mut base = measured_at("40", 4);
+            let class = entry(&mut base).classes[0].clone();
+            let version = entry(&mut base).versions[0].clone();
+            let id = format!("prove-growth-answers-{}-1", version.id);
+            let key = (lab(), tenir_record::Id::new(id).unwrap());
+            let proof = base.changelog.get_mut(&key).unwrap();
+            let step = proof.steps.iter().find(|s| s.id.as_str() == "chat");
+            let step = step.unwrap().clone();
+            proof.steps.retain(|s| s.id.as_str() != "chat");
+            let mut classes = Vec::new();
+            for (name, held) in ["first", "second", "third"].into_iter().zip(held) {
+                let mut class = class.clone();
+                class.name = gpu(name);
+                classes.push(class);
+                let mut step = step.clone();
+                step.id = gpu(name);
+                match held {
+                    Some(held) => step.checks[0].evidence = scaling::in_flight(held, 2),
+                    None => step.checks.clear(),
+                }
+                proof.steps.push(step);
+            }
+            let model = entry(&mut base);
+            model.classes = classes;
+            let model = model.clone();
+            scaling::measured(&base, &lab(), &model, &version)
+        };
+        let of = |a, b, c| measured([Some(a), Some(b), Some(c)]);
+        assert_eq!(of(Most(40.0), Most(12.5), Most(90.0)), Some(Most(12.5)));
+        assert_eq!(of(AtLeast(3.0), Most(40.0), Most(20.0)), Some(Most(20.0)));
+        assert_eq!(
+            of(AtLeast(9.0), AtLeast(3.0), AtLeast(5.0)),
+            Some(AtLeast(3.0))
+        );
+        assert_eq!(measured([Some(Most(1.0)), None, Some(Most(2.0))]), None);
+    }
+
+    /// A version that another model of the team tries takes the GPU that was
+    /// free, and none of a copy that serves here. That one's room is less too.
+    #[test]
+    fn a_trial_elsewhere_takes_no_copy_that_serves() {
+        let mut base = scaled(&measured_at("40", 4), 2, 3, 32);
+        let charter = base.charters.get_mut(&lab()).unwrap();
+        let growth = Name::new("growth").unwrap();
+        let share = &mut charter.allocations.get_mut(&growth).unwrap().gpus;
+        share.insert(gpu(H100), 7);
+        let mut other = entry(&mut base).clone();
+        other.name = Name::new("others").unwrap();
+        base.platforms
+            .get_mut(&lab())
+            .unwrap()
+            .models
+            .push(other.clone());
+        let room = |record: &Snapshot| {
+            let model = &record.platforms[&lab()].models[0];
+            let version = &model.versions[0];
+            let charter = &record.charters[&lab()];
+            let room = scaling::room(record, &lab(), charter, model, version);
+            (room, room.copies(1, 3).unwrap().most)
+        };
+        let of = |free, kept| scaling::Room { free, kept };
+        assert_eq!(room(&base), (of(4, 4), 3));
+        let mut tried = base.clone();
+        let newer = entry(&mut tree("models-beside")).versions[1].clone();
+        let models = &mut tried.platforms.get_mut(&lab()).unwrap().models;
+        models[1].versions.push(newer);
+        assert_eq!(room(&tried), (of(3, 4), 3));
+        // Once it serves, its copies are its own.
+        let models = &mut tried.platforms.get_mut(&lab()).unwrap().models;
+        models[1].versions.pop();
+        models[1].versions[0].replicas = 4;
+        assert_eq!(room(&tried), (of(3, 3), 2));
+    }
+
+    /// With room for three copies two run. A new version is tried on the third,
+    /// and only while it is there may one copy alone carry the callers.
+    #[test]
+    fn one_copy_alone_carries_the_callers_only_while_a_new_version_is_there() {
+        let mut base = measured_at("40", 3);
+        entry(&mut base).versions[0].replicas = 2;
+        let mut alone = base.clone();
+        entry(&mut alone).versions[0].replicas = 1;
+        let said = faults(&base, &alone);
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(said[0].contains("and 2 run at least"), "{said:#?}");
+
+        let newer = entry(&mut tree("models-beside")).versions[1].clone();
+        assert_eq!(newer.phase, ModelPhase::Proving);
+        let beside = |record: &Snapshot| {
+            let mut record = record.clone();
+            entry(&mut record).versions.push(newer.clone());
+            record
+        };
+        let (two, one) = (beside(&base), beside(&alone));
+        assert_eq!(faults(&two, &one), Vec::<String>::new());
+        // And back, where the calls need both after all.
+        assert_eq!(faults(&one, &two), Vec::<String>::new());
+        // Its files are still fetched: nobody is about to call it.
+        let (mut two, mut one) = (two, one);
+        for record in [&mut two, &mut one] {
+            entry(record).versions[1].phase = ModelPhase::Fetching;
+        }
+        assert_eq!(faults(&two, &one).len(), 1);
+    }
+
     /// Before the callers of a scaled model move, or it goes, its number is
     /// fixed in a change of its own.
     #[test]
@@ -4357,6 +4529,12 @@ mod tests {
             let model = entry(&mut fixed);
             (model.scaling, model.versions[0].replicas) = (None, count);
             assert_eq!(faults(&base, &fixed), Vec::<String>::new(), "{count}");
+            // Not so with a number below the least.
+            let mut fewer = fixed.clone();
+            entry(&mut fewer).versions[0].replicas = 1;
+            let said = faults(&base, &fewer);
+            assert_eq!(said.len(), 1, "{said:#?}");
+            assert!(said[0].contains("and 2 run at least"), "{said:#?}");
             // It goes from there.
             let mut gone = fixed.clone();
             gone.workloads.remove(&answers());

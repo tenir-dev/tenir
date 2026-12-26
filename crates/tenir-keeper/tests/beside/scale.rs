@@ -15,8 +15,9 @@ const CALLS: u32 = 32;
 
 struct Lab {
     way: Way,
-    /// How many copies the callers need.
+    /// How many copies the callers need, and whether Prometheus knows it.
     needs: u32,
+    knows: bool,
     stopped: Option<Stopped>,
     /// Every pair of numbers that main had, with whether KEDA counts.
     numbers: Vec<(Vec<u32>, bool)>,
@@ -36,6 +37,20 @@ impl Lab {
         Self {
             way,
             needs: 1,
+            knows: true,
+            stopped: None,
+            numbers: Vec::new(),
+        }
+    }
+
+    /// The same, where no load of the proof is too much for one copy.
+    async fn bearing_all(gpus: u32) -> Self {
+        let mut way = Way::bearing_all(HELD, gpus).await;
+        way.older = ("no-such-version".to_owned(), Files::new());
+        Self {
+            way,
+            needs: 1,
+            knows: true,
             stopped: None,
             numbers: Vec::new(),
         }
@@ -93,7 +108,10 @@ impl Lab {
                 next.insert(name, copies);
             }
         }
-        self.way.world.on.has().copies = next;
+        let mut there = self.way.world.on.has();
+        there.copies = next;
+        // As many calls as that many copies hold before one more comes.
+        there.lately = self.knows.then(|| f64::from(self.needs * CALLS));
     }
 
     async fn tick(&mut self) -> String {
@@ -159,6 +177,33 @@ impl Lab {
         Some(String::from_utf8(file.clone()).unwrap())
     }
 
+    /// What the card says of the copies.
+    async fn card(&self) -> String {
+        let (_, view) = self.way.world.view("answers").await;
+        let card = view.unwrap().card.into_iter();
+        let copies: Vec<_> = card.filter(|line| line.label == "copies").collect();
+        let [copies] = &copies[..] else {
+            panic!("one line: {copies:#?}");
+        };
+        copies.value.clone()
+    }
+
+    /// Another version was tried and passed its proof, and the callers are where
+    /// they were.
+    async fn passes_its_proof(&mut self) -> String {
+        self.until("the newer one is tried", |m| {
+            m.tried().is_some_and(|v| v.phase == ModelPhase::Proving)
+        })
+        .await;
+        for _ in 0..8 {
+            self.ticks(1).await;
+            if self.way.world.on.runs().is_some() {
+                self.way.world.on.measures(100);
+            }
+        }
+        self.ticks(2).await
+    }
+
     /// The question to ops about what scales it, if there is one.
     async fn asked(&self) -> Vec<(String, Decision)> {
         self.way.asked("scaling").await
@@ -203,11 +248,8 @@ async fn the_copies_follow_the_callers_once_it_was_measured_what_one_holds() {
     );
     assert_eq!(lab.way.world.keeper.host.head().await.unwrap(), head);
     assert!(lab.way.world.open().await.is_empty());
-    let (_, view) = lab.way.world.view("answers").await;
-    let card = view.unwrap().card.into_iter();
-    let copies: Vec<_> = card.filter(|line| line.label == "copies").collect();
-    assert_eq!(copies.len(), 1, "{copies:#?}");
-    lab.way.said.push(copies[0].value.clone());
+    let card = lab.card().await;
+    lab.way.said.push(card);
     insta::assert_snapshot!(lab.way.told("<none>"));
 }
 
@@ -233,6 +275,7 @@ async fn a_proof_without_that_number_scales_nothing() {
     let mut lab = Lab {
         way: Way::proven(None, None, 1, 4, 4).await,
         needs: 3,
+        knows: true,
         stopped: None,
         numbers: Vec::new(),
     };
@@ -253,6 +296,15 @@ async fn a_file_that_shrinks_takes_the_copies_that_are_too_many() {
     lab.needs = 5;
     lab.ticks(2).await;
     lab.way.commit(file(SHOP, 4));
+    // Nobody is told less than what it does to the callers.
+    lab.way.world.hold("platform.yaml", Gate::Pending);
+    lab.ticks(2).await;
+    let card = lab.card().await;
+    assert!(
+        card.contains("2 of the 5 copies that serve now go together"),
+        "{card}"
+    );
+    lab.way.world.lets_go();
     lab.until("at most three", |m| m.versions[0].replicas == 3)
         .await;
     assert!(lab.way.placed().await.scaling.is_some());
@@ -304,27 +356,184 @@ async fn a_new_version_waits_while_its_callers_need_every_copy() {
     let mut lab = Lab::following(4).await;
     lab.needs = 3;
     lab.way.commit(file(NEXT, 4));
-    lab.until("it is proven", |m| {
-        m.tried().is_some_and(|v| v.phase == ModelPhase::Proving)
-    })
-    .await;
-    for _ in 0..8 {
-        lab.ticks(1).await;
-        if lab.way.world.on.runs().is_some() {
-            lab.way.world.on.measures(100);
-        }
-    }
-    let says = lab.ticks(2).await;
-    assert!(
-        says.contains("once 2 copies are enough for its calls: 3 copies serve now"),
-        "{says}"
-    );
+    let says = lab.passes_its_proof().await;
+    let then = "in a quieter hour, once 2 copies are enough for its calls: they need 3 copies now";
+    assert!(says.contains(then), "{says}");
+    assert!(says.contains("`nvidia-h100-80gb` at 6"), "{says}");
     let placed = lab.way.placed().await;
     assert!(placed.scaling.is_some());
     assert!(placed.tried().is_some());
     lab.needs = 2;
     lab.until("the callers moved", |m| m.versions.len() == 1)
         .await;
+}
+
+/// Whatever the room: the number of the older one is fixed at what the calls
+/// need, the newer one grows to as many, and the usual numbers are back once it
+/// serves alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_version_takes_over_with_as_many_copies_as_the_calls_need() {
+    type Numbers = Vec<(Vec<u32>, bool)>;
+    let fixed = |numbers: &[&[u32]]| -> Numbers {
+        let numbers = numbers.iter();
+        numbers.map(|n| (n.to_vec(), false)).collect()
+    };
+    let follows = |most: u32| vec![(vec![most], true), (vec![most, 1], true)];
+    // With room for three, one copy of each: two run again after that.
+    let three = fixed(&[&[2], &[2, 1], &[1, 1], &[1], &[2]]);
+    let mut five = follows(4);
+    five.extend(fixed(&[&[2, 1], &[2, 2], &[2]]));
+    five.push((vec![4], true));
+    let mut six = follows(5);
+    six.extend(fixed(&[&[3, 1], &[3, 2], &[3, 3], &[3]]));
+    six.push((vec![5], true));
+    for (gpus, needs, numbers) in [(3, 1, three), (5, 2, five), (6, 3, six)] {
+        let mut lab = if gpus == 3 {
+            let mut lab = Lab::of(gpus).await;
+            lab.ticks(6).await;
+            lab.numbers.clear();
+            lab
+        } else {
+            Lab::following(gpus).await
+        };
+        lab.needs = needs;
+        lab.ticks(1).await;
+        lab.way.commit(file(NEXT, gpus));
+        let last = numbers.last().unwrap().0[0];
+        lab.until("it serves alone, as usual", |m| {
+            m.versions.len() == 1
+                && m.versions[0].source.to_string() == NEXT
+                && m.versions[0].replicas == last
+        })
+        .await;
+        lab.ticks(1).await;
+        assert_eq!(lab.numbers, numbers, "with {gpus} GPUs");
+    }
+}
+
+/// With room for three, two copies of both do not fit. While the calls need two,
+/// the callers stay. That holds up to the last moment: calls that come once the
+/// number is down bring the second copy back.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_room_for_three_the_callers_move_in_a_quieter_hour() {
+    let mut lab = Lab::of(3).await;
+    lab.needs = 2;
+    lab.ticks(6).await;
+    lab.way.commit(file(NEXT, 3));
+    lab.numbers.clear();
+    let says = lab.passes_its_proof().await;
+    let then = "in a quieter hour, once 1 copy is enough for its calls: they need 2 copies now";
+    assert!(says.contains(then), "{says}");
+    assert!(says.contains("`nvidia-h100-80gb` at 4"), "{says}");
+    // Without a number of its calls nothing says that one would do.
+    lab.knows = false;
+    lab.needs = 1;
+    let says = lab.ticks(2).await;
+    assert!(says.contains("nothing says with how few"), "{says}");
+    let both = [(vec![2], false), (vec![2, 1], false)];
+    assert_eq!(lab.numbers, both);
+
+    lab.knows = true;
+    lab.way.world.hold("changelog/", Gate::Pending);
+    lab.until("one carries the callers", |m| m.versions[0].replicas == 1)
+        .await;
+    lab.ticks(2).await;
+    assert_eq!(lab.way.world.open().await.len(), 1, "they are let in next");
+    lab.needs = 2;
+    lab.until("two again", |m| m.versions[0].replicas == 2)
+        .await;
+    assert!(lab.way.placed().await.tried().is_some());
+    lab.needs = 1;
+    lab.way.world.lets_go();
+    lab.until("the callers moved", |m| m.versions.len() == 1)
+        .await;
+    let says = lab.ticks(3).await;
+    assert!(
+        says.contains("2 copies serve now, and that number stays"),
+        "{says}"
+    );
+}
+
+/// No load of the proof was too much for one copy: how many calls one holds at
+/// most is not known, nothing scales by a guess, and the status says so. What it
+/// held at least is enough to move the callers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_that_found_no_limit_scales_nothing() {
+    let mut lab = Lab::bearing_all(4).await;
+    let says = lab.ticks(8).await;
+    assert!(
+        says.contains("did not find the most that one holds"),
+        "{says}"
+    );
+    let placed = lab.way.placed().await;
+    assert_eq!((placed.versions[0].replicas, placed.scaling), (2, None));
+    assert!(!lab.has_keda().await);
+    let (_, entry) = lab.way.world.proofs().await.remove(0);
+    assert!(
+        entry.contains("40.00 calls at a time on one copy at least"),
+        "{entry}"
+    );
+}
+
+/// A copy that Prometheus does not reach is named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_is_not_read_is_named() {
+    let mut lab = Lab::following(4).await;
+    lab.way.world.on.has().unread = vec!["answers-x-kserve-7c".into()];
+    let says = lab.ticks(1).await;
+    assert!(
+        says.contains("has not reached its copy `answers-x-kserve-7c` for minutes"),
+        "{says}"
+    );
+}
+
+/// The charter names another Prometheus and drops it again. For as long as there
+/// is none, nothing scales the copies and they stay, and the platform goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_prometheus_the_copies_stay_and_nothing_else_waits() {
+    let mut lab = Lab::following(4).await;
+    lab.needs = 3;
+    lab.ticks(1).await;
+    let registry = "registry: ghcr.io/acme/agents";
+    let named = format!("{registry}\n  prometheus: {OTHER}");
+    lab.way.world.charters(registry, &named).await;
+    for _ in 0..8 {
+        lab.ticks(1).await;
+        lab.tick().await;
+    }
+    let file = lab.scaler_file().await.unwrap();
+    assert!(file.contains(OTHER), "{file}");
+    let main = lab.way.world.main().await;
+    let has = |main: &Snapshot| {
+        let components = &main.platforms[&self::lab()].components;
+        components.iter().any(|c| c.pack.as_str() == "prometheus")
+    };
+    assert!(!has(&main), "the charter's own is used");
+
+    // Tenir's own takes its place, and has not come yet.
+    lab.way.world.hold("serving/prometheus", Gate::Pending);
+    lab.way.world.charters(&named, registry).await;
+    let mut says = String::new();
+    for _ in 0..6 {
+        lab.ticks(1).await;
+        says = lab.tick().await;
+    }
+    assert_eq!(lab.scaler_file().await, None, "{:#?}", lab.way.said);
+    assert!(!has(&lab.way.world.main().await));
+    assert!(
+        says.contains("3 copies serve now, and their number does not follow its callers now"),
+        "{says}"
+    );
+    assert!(lab.asked().await.is_empty());
+    let placed = lab.way.placed().await;
+    assert!(placed.scaling.is_some());
+    lab.way.world.lets_go();
+    for _ in 0..10 {
+        lab.ticks(1).await;
+        lab.tick().await;
+    }
+    assert!(has(&lab.way.world.main().await));
+    assert!(lab.scaler_file().await.unwrap().contains(OWN));
 }
 
 /// A model that is retired while more copies than the least serve: its number
@@ -356,6 +565,9 @@ async fn a_model_that_is_retired_goes_after_what_scales_it() {
             lab.way.world.placed("answers").await.is_some(),
             "it goes last"
         );
+        assert!(lab.has_keda().await, "only KEDA lets go of it");
+        let open = lab.way.world.open().await;
+        assert!(open.iter().all(|c| !c.title.contains("keda")), "{open:#?}");
     }
     for _ in 0..4 {
         lab.applies().await;

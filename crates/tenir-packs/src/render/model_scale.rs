@@ -13,8 +13,8 @@
 //!   them was measured by a proof ([`tenir_record::model::scaling`]).
 //! - Prometheus without an answer is an error and never "no calls", and KEDA is
 //!   told no number to fall back to: it then leaves the copies as they are.
-//! - One copy goes at a time, after [`DOWN_SECONDS`] in which fewer would have
-//!   done.
+//! - One copy more comes once that many were needed for [`UP_SECONDS`]. One goes
+//!   at a time, after [`DOWN_SECONDS`] in which fewer would have done.
 
 use serde_json::{Value, json};
 use tenir_record::Platform;
@@ -33,13 +33,21 @@ const OWN_PROMETHEUS: &str = "http://prometheus.tenir-prometheus.svc:9090";
 /// answers that it began.
 pub const DOWN_SECONDS: u64 = model_door::STOP_MOST_SECONDS;
 
+/// How long one copy more was needed before it comes: longer than a copy that
+/// ended its last answers takes to leave Prometheus, which counts it as full
+/// meanwhile ([`query`]).
+pub const UP_SECONDS: u64 = 60;
+
 /// How often KEDA looks at the trigger itself. Kubernetes asks it for the number
 /// every 15 seconds beside that.
 const POLL_SECONDS: u32 = 30;
 
 /// How long after its last numbers a copy that does not answer Prometheus still
 /// counts as one with all the calls that it can hold.
-const SILENT_FOR: &str = "1h";
+const SILENT_FOR: &str = "1d";
+
+/// For how long Prometheus has not reached a copy before the status names it.
+const UNREAD_FOR: &str = "5m";
 
 /// The name of KEDA's kind, and the group and version of it that Tenir writes.
 pub const KIND: &str = "ScaledObject";
@@ -102,9 +110,23 @@ pub fn calls_over(of: &str, seconds: i64) -> String {
     )
 }
 
+/// How many calls the copies `of` a version had at a time at most over the last
+/// [`DOWN_SECONDS`], counted as the trigger does. No answer while it has none now.
+pub fn calls_lately(of: &str, calls_per_copy: u32) -> String {
+    let now = query(of, calls_per_copy);
+    format!("max_over_time(({now})[{DOWN_SECONDS}s:{POLL_SECONDS}s]) + 0 * ({now})")
+}
+
+/// The servers `of` a version that Prometheus does not reach, a series for each.
+/// The version's router has the same labels, and another name.
+pub fn unread(of: &str) -> String {
+    let of = of.replace('}', ",pod!~\".+-router-.+\"}");
+    format!("up{of} == 0 and max_over_time(up{of}[{UNREAD_FOR}]) == 0")
+}
+
 /// The query of the trigger. A server that does not answer Prometheus, and did
-/// within the hour, is not one without calls: it counts for as many as one more
-/// copy comes at. Without a number of any server the query has no answer.
+/// within [`SILENT_FOR`], is not one without calls: it counts for as many as one
+/// more copy comes at. Without a number of any server the query has no answer.
 fn query(of: &str, calls_per_copy: u32) -> String {
     let silent = format!(
         "count(up{of} == 0 and on (pod) count_over_time(vllm:num_requests_running{of}[{SILENT_FOR}]))"
@@ -136,10 +158,13 @@ pub(super) fn object(
             "advanced": {
                 // The copies stay as they are when this object goes.
                 "restoreToOriginalReplicaCount": false,
-                "horizontalPodAutoscalerConfig": { "behavior": { "scaleDown": {
-                    "stabilizationWindowSeconds": DOWN_SECONDS,
-                    "policies": [{ "type": "Pods", "value": 1, "periodSeconds": DOWN_SECONDS }],
-                } } },
+                "horizontalPodAutoscalerConfig": { "behavior": {
+                    "scaleUp": { "stabilizationWindowSeconds": UP_SECONDS },
+                    "scaleDown": {
+                        "stabilizationWindowSeconds": DOWN_SECONDS,
+                        "policies": [{ "type": "Pods", "value": 1, "periodSeconds": DOWN_SECONDS }],
+                    },
+                } },
             },
             "triggers": [{
                 "type": "prometheus",
@@ -170,3 +195,6 @@ pub(super) fn right(metadata: &Value) -> Value {
 /// The ClusterRole of the pack `keda` that says what it may do there, and the
 /// name of its binding.
 pub(super) const RIGHT: &str = "tenir-keda-models";
+
+#[cfg(test)]
+mod tests;

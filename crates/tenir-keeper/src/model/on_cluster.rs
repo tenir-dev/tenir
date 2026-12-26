@@ -141,6 +141,15 @@ pub trait OnCluster: Send + Sync {
     ) -> Answer<'a, Option<f64>> {
         Box::pin(async { Err("nobody can ask it".to_owned()) })
     }
+    /// The pods of the series that it answers with.
+    fn pods_in<'a>(
+        &'a self,
+        _address: &'a str,
+        _query: &'a str,
+        _at: Timestamp,
+    ) -> Answer<'a, Vec<String>> {
+        Box::pin(async { Err("nobody can ask it".to_owned()) })
+    }
 }
 
 /// The API server. The keeper reads with its own account, and writes only
@@ -241,13 +250,40 @@ impl Cluster {
     }
 }
 
-/// The number in Prometheus' answer to a query that adds up to one series.
-fn number_in(answer: &Value) -> Result<Option<f64>, String> {
+/// What the Prometheus at `address` answers to `query` for the time `at`.
+async fn answer(address: &str, query: &str, at: Timestamp) -> Result<Value, String> {
+    tenir_cluster::tls();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(NUMBER_WITHIN)
+        .build()
+        .map_err(|e| e.without_url().to_string())?;
+    let at = at.to_string();
+    let url = reqwest::Url::parse_with_params(
+        &format!("{address}/api/v1/query"),
+        [("query", query), ("time", &at)],
+    );
+    let answer = client.get(url.map_err(|e| e.to_string())?).send().await;
+    let answer = answer.map_err(|e| e.without_url().to_string())?;
+    let answer = answer.json::<Value>().await;
+    answer.map_err(|e| e.without_url().to_string())
+}
+
+/// The series in Prometheus' answer.
+fn series_in(answer: &Value) -> Result<&[Value], String> {
     if answer["status"] != "success" {
         let why = answer["error"].as_str().unwrap_or("it says no reason");
         return Err(format!("it did not take the question: {why}"));
     }
-    let number = answer["data"]["result"][0]["value"][1].as_str();
+    let series = answer["data"]["result"].as_array();
+    Ok(series.map_or(&[], Vec::as_slice))
+}
+
+/// The number in Prometheus' answer to a query that adds up to one series.
+fn number_in(answer: &Value) -> Result<Option<f64>, String> {
+    let number = series_in(answer)?.first();
+    let number = number.and_then(|one| one["value"][1].as_str());
     let number = number.and_then(|n| n.parse::<f64>().ok());
     // Nothing divided by nothing is no number.
     Ok(number.filter(|n| n.is_finite()))
@@ -336,23 +372,20 @@ impl OnCluster for Cluster {
         query: &'a str,
         at: Timestamp,
     ) -> Answer<'a, Option<f64>> {
+        Box::pin(async move { number_in(&answer(address, query, at).await?) })
+    }
+
+    fn pods_in<'a>(
+        &'a self,
+        address: &'a str,
+        query: &'a str,
+        at: Timestamp,
+    ) -> Answer<'a, Vec<String>> {
         Box::pin(async move {
-            tenir_cluster::tls();
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(NUMBER_WITHIN)
-                .build()
-                .map_err(|e| e.without_url().to_string())?;
-            let at = at.to_string();
-            let url = reqwest::Url::parse_with_params(
-                &format!("{address}/api/v1/query"),
-                [("query", query), ("time", &at)],
-            );
-            let answer = client.get(url.map_err(|e| e.to_string())?).send().await;
-            let answer = answer.map_err(|e| e.without_url().to_string())?;
-            let answer = answer.json::<Value>().await;
-            number_in(&answer.map_err(|e| e.without_url().to_string())?)
+            let answer = answer(address, query, at).await?;
+            let pods = series_in(&answer)?.iter();
+            let pods = pods.filter_map(|one| one["metric"]["pod"].as_str());
+            Ok(pods.map(str::to_owned).collect())
         })
     }
 

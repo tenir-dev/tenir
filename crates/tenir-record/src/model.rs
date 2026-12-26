@@ -1076,8 +1076,8 @@ mod tests {
             assert!(refused(&model), "{what}");
         }
 
-        // They are fixed at a number that they ran between.
-        for (count, fixed) in [(0, 2), (1, 2), (3, 3), (5, 5), (9, 5)] {
+        // They are fixed at a number that is no more than may run.
+        for (count, fixed) in [(0, 1), (1, 1), (3, 3), (5, 5), (9, 5)] {
             let next = follows.fixed_at(count).unwrap();
             assert_eq!((next.versions[0].replicas, &next.scaling), (fixed, &None));
             assert!(follows.is_fixed_by(&next));
