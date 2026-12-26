@@ -284,7 +284,7 @@ fn platform(packs: &Index, names: &[&str], models: Vec<PlacedModel>) -> anyhow::
 
 /// The accepted model of the record as the platform holds it, with one
 /// version.
-fn placed(files: &Files, phase: ModelPhase, weight: u32) -> anyhow::Result<PlacedModel> {
+pub(super) fn placed(files: &Files, phase: ModelPhase, weight: u32) -> anyhow::Result<PlacedModel> {
     let (record, errors) = Snapshot::from_files(present(files));
     ensure!(errors.is_empty(), "the record: {errors:?}");
     let workload = WorkloadRef {
@@ -340,7 +340,7 @@ fn rendered(charter: &Files, platform: Platform, packs: &Index) -> anyhow::Resul
 
 /// The claim of the volume that holds the model's files, as the team's own
 /// person makes it.
-fn claim(namespace: &str) -> String {
+pub(super) fn claim(namespace: &str) -> String {
     json!({
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
