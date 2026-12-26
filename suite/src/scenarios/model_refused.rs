@@ -51,7 +51,7 @@
 //! As `model-first`, it needs a checkout that `suite/cluster/models-on.sh` has
 //! changed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -59,40 +59,35 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
-use serde_json::{Value, json};
+use serde_json::json;
 use tempfile::TempDir;
-use tenir_cluster::for_models::{Seen, Served as InTheCluster, There};
 use tenir_cluster::{Reader, Scope};
 use tenir_githost::{ChangeStatus, Files, GitHost};
 use tenir_keeper::Status;
-use tenir_keeper::execute::platform_files;
 use tenir_keeper::model::reads::TOKEN_KEY;
-use tenir_keeper::plan::{ForModels, Inputs, Issuer, plan};
 use tenir_keeper::state::Shared;
-use tenir_packs::Index;
 use tenir_packs::render::model_door;
-use tenir_record::model::{ModelPhase, PlacedModel};
-use tenir_record::platform::{Platform, PlatformKind};
-use tenir_record::{Snapshot, Version};
+use tenir_record::model::ModelPhase;
 
 use super::{
-    BOT, CHARTER, CLASS, FOR_MODELS, NOT_FOR_MODELS, OPS, PERSON, TEAM, TRAFFIC, declaration,
-    keeper_on, one_line, present, runs, shared_with, state_and_because,
+    BOT, CHARTER, CLASS, OPS, PERSON, TEAM, TRAFFIC, declaration, keeper_on, one_line, runs,
+    shared_with, state_and_because,
 };
 use crate::cluster::{Cluster, wait_until};
 use crate::keeper::tick_once;
 use crate::record::Record;
-use crate::scenarios::common::{self, ArgoImages, SuiteKeeper, lab};
+use crate::scenarios::common::{self, SuiteKeeper};
 use crate::scenarios::model::argo::{APPLICATIONS, settled};
 use crate::scenarios::model::caller::{Caller, Times};
 use crate::scenarios::model::heard::{IN_A_ROW, Refusals, is_forbidden};
+use crate::scenarios::model::still::{changed, objects_of};
 use crate::scenarios::model::watch::{Load, Pod, Trace, pods, watched};
 use crate::scenarios::model::words::asks_again;
+use crate::scenarios::model::written::Ground;
 use crate::scenarios::model::{self, APPLY, Callers, Served, minutes};
 use crate::scenarios::model_served::{claim, placed};
 use crate::scenarios::task::{endpoints, tenir};
 use crate::standin_hub::{self as hub, StandIn};
-use crate::{images, packs as suite_packs};
 
 const NAME: &str = "model-refused";
 /// Set in the process that has the stand-in's environment.
@@ -402,67 +397,15 @@ struct Serving {
 /// Brings the model up, in three commits that the scenario writes: the GitOps
 /// engine and Tenir, what models run on, and the model, serving.
 async fn serve(cluster: &Cluster, trace: &Trace) -> anyhow::Result<Serving> {
-    trace.part("the images");
-    suite_packs::simulated_engine(
-        &std::env::var("TENIR_SUITE_ENGINE").context("TENIR_SUITE_ENGINE is not set")?,
-    )?;
-    suite_packs::without_the_keeper()?;
-    let packs = common::packs()?;
-    let files = common::charters_at_the_cluster_registry(record_files()?)?;
-    let mirror = snapshot(&files)?;
-    let mirror = mirror
-        .charters
-        .get(&lab())
-        .and_then(|c| c.registry())
-        .and_then(|r| r.mirror())
-        .context("the charter names no mirror")?;
-    images::copy_all(&tenir_packs::mirror::release_copies(
-        &packs.without(&NOT_FOR_MODELS),
-        mirror,
-        true,
-    ))?;
-
-    trace.part("Tenir and Argo CD, from the record");
-    let mut inputs = super::inputs()?;
-    let first = platform(&files, &packs, &inputs, false, Vec::new())?;
-    let first = with(&files, &packs, &first)?;
-    trace.step("1-tenir");
-    trace.keep(&first);
-    let record = Record::create(&first)?;
-    let publish = || async { record.publish(cluster) };
-    let head = model::again("publishing the record", publish).await?;
-    let charter = cluster.work.join(NAME).join("charter.yaml");
-    let text = files.get(CHARTER).and_then(Option::as_ref);
-    std::fs::write(&charter, text.context("the record has no charter")?)?;
-    common::install_tenir_alone(
-        cluster,
-        &inputs.keeper_image,
-        ArgoImages::Installed,
-        Some(&charter),
-    )?;
-    settled(cluster, &head, &["tenir-system"], minutes(10)).await?;
-
-    let step = async |name: &str, platform: &Platform, why: &str| -> anyhow::Result<String> {
-        let files = with(&files, &packs, platform)?;
-        trace.step(name);
-        trace.keep(&files);
-        record.commit(&files, why)?;
-        model::again("publishing the record", publish).await
-    };
-    trace.part("what models run on");
-    // The door trusts the issuer that the cluster names, as the keeper has it.
-    let reader = cluster.keeper_reader().await?;
-    let issuer = reader.service_account_issuer().await;
-    inputs.issuer = Issuer::Read(issuer.map_err(anyhow::Error::msg)?);
-    let whole = platform(&files, &packs, &inputs, true, Vec::new())?;
-    let head = step("2-what-models-run-on", &whole, "Install what models need").await?;
-    settled(cluster, &head, &APPLICATIONS, minutes(15)).await?;
+    let ground = Ground::laid(cluster, trace, NAME, record_files()?).await?;
 
     trace.part("the model, from its files to its callers");
-    let model = placed(&files, ModelPhase::Serving, 100)?;
-    let whole = platform(&files, &packs, &inputs, true, vec![model])?;
-    let head = step("3-serving", &whole, "Serve the model support-assistant").await?;
-    let served = Served::of(&whole, &packs, TEAM, SERVES, None)?;
+    let model = placed(&ground.files, ModelPhase::Serving, 100)?;
+    let why = "Serve the model support-assistant";
+    let (whole, head) = ground
+        .step(cluster, trace, "3-serving", vec![model], why)
+        .await?;
+    let served = Served::of(&whole, &ground.packs, TEAM, SERVES, None)?;
     wait_until("the namespace of the team's models", minutes(5), || async {
         Ok(cluster
             .kubectl(&["get", "namespace", &served.namespace, "-o", "name"])
@@ -484,7 +427,7 @@ async fn serve(cluster: &Cluster, trace: &Trace) -> anyhow::Result<Serving> {
         served.names()
     ));
     Ok(Serving {
-        record,
+        record: ground.record,
         model: served,
     })
 }
@@ -506,77 +449,6 @@ fn record_files() -> anyhow::Result<Files> {
     change(CHARTER, &class, &format!("{class}  readSecret: {SECRET}\n"))?;
     let model = format!("workloads/{TEAM}/{SERVES}/workload.yaml");
     change(&model, HOLDS.0, HOLDS.1)?;
-    Ok(files)
-}
-
-fn snapshot(files: &Files) -> anyhow::Result<Snapshot> {
-    let (record, errors) = Snapshot::from_files(present(files));
-    ensure!(errors.is_empty(), "the record: {errors:?}");
-    Ok(record)
-}
-
-/// A cluster that has nothing yet of what models run on.
-fn seen(default_storage_class: Option<String>) -> Seen {
-    Seen {
-        cert_manager: There::Nothing,
-        kserve: There::Nothing,
-        keda: There::Nothing,
-        router_kinds: Vec::new(),
-        default_storage_class,
-        no_application: Vec::new(),
-        unpinned: Vec::new(),
-        namespaces: Vec::new(),
-        served: InTheCluster::Read(Vec::new()),
-        scaled: InTheCluster::default(),
-    }
-}
-
-/// The platform that the keeper plans for this record on a cluster that has
-/// nothing yet, with or without what only models run on.
-fn platform(
-    files: &Files,
-    packs: &Index,
-    inputs: &Inputs,
-    for_models: bool,
-    models: Vec<PlacedModel>,
-) -> anyhow::Result<Platform> {
-    let seen = seen(inputs.default_storage_class.clone());
-    let inputs = Inputs {
-        for_models: Some(ForModels::Read(Box::new(seen))),
-        ..inputs.clone()
-    };
-    let planned = plan(&snapshot(files)?, &lab(), packs, &inputs);
-    ensure!(
-        planned.blocked.is_empty() && planned.no_model.is_none(),
-        "the plan holds something back: {:?}, {:?}",
-        planned.blocked,
-        planned.no_model
-    );
-    let components = planned.components.into_iter().map(|p| p.component);
-    Ok(Platform {
-        kind: PlatformKind::Platform,
-        version: Version::V1alpha1,
-        cluster: lab(),
-        release: env!("CARGO_PKG_VERSION").to_owned(),
-        build: None,
-        components: components
-            .filter(|c| for_models || !FOR_MODELS.contains(&c.name.as_str()))
-            .collect(),
-        workloads: Vec::new(),
-        agents: Vec::new(),
-        models,
-        retired_models: Vec::new(),
-        former_callers: Vec::new(),
-    })
-}
-
-/// The record with this platform and everything that the keeper would commit
-/// with it.
-fn with(files: &Files, packs: &Index, platform: &Platform) -> anyhow::Result<Files> {
-    let rendered = platform_files(&snapshot(files)?, &lab(), packs, platform);
-    let mut files = files.clone();
-    files.extend(rendered.map_err(anyhow::Error::msg)?);
-    snapshot(&files)?;
     Ok(files)
 }
 
@@ -797,47 +669,6 @@ impl Still {
         differs.extend(changed("the pod ", &self.pods, &now.pods));
         differs
     }
-}
-
-fn changed<T: PartialEq + std::fmt::Debug>(
-    what: &str,
-    before: &BTreeMap<String, T>,
-    now: &BTreeMap<String, T>,
-) -> Vec<String> {
-    let names: BTreeSet<&String> = before.keys().chain(now.keys()).collect();
-    let names = names.into_iter();
-    names
-        .filter_map(|name| match (before.get(name), now.get(name)) {
-            (Some(was), Some(is)) if was == is => None,
-            (None, Some(_)) => Some(format!("{what}{name} is new")),
-            (Some(_), None) => Some(format!("{what}{name} is gone")),
-            (was, is) => Some(format!("{what}{name} was {was:?} and is {is:?}")),
-        })
-        .collect()
-}
-
-/// Each object by its kind and name, with what changes when somebody makes it
-/// anew or asks something else of it. Of a ConfigMap that is its data: others
-/// than Tenir keep notes of their own there, in the namespaces of Kubernetes
-/// and of the operators, and those are left out.
-fn objects_of(list: &Value) -> BTreeMap<String, String> {
-    let ours = |namespace: &str| namespace.starts_with("tenir-models");
-    let items = list["items"].as_array().into_iter().flatten();
-    items
-        .filter_map(|object| {
-            let word = |field: &str| object["metadata"][field].as_str().unwrap_or_default();
-            let kind = object["kind"].as_str()?;
-            let mut is = format!("{} {}", word("uid"), object["metadata"]["generation"]);
-            if kind == "ConfigMap" {
-                if !ours(word("namespace")) {
-                    return None;
-                }
-                is = format!("{is} {}", object["data"]);
-            }
-            let name = format!("{kind} {}/{}", word("namespace"), word("name"));
-            Some((name, is))
-        })
-        .collect()
 }
 
 /// The keeper on the scenario's record, beside the model that serves.
@@ -1158,44 +989,30 @@ fn not_for_a_team(text: &str) -> Vec<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use std::pin::Pin;
-
     use tenir_api::card::{model_needs, needs, over_main};
     use tenir_githost::Revision;
     use tenir_githost::drafted::Draft;
     use tenir_keeper::GitDir;
     use tenir_keeper::Keeper;
-    use tenir_keeper::for_models::ReadForModels;
     use tenir_keeper::model::card::{Cannot, Card, Longest};
     use tenir_keeper::model::complete::complete;
     use tenir_keeper::model::read;
     use tenir_keeper::model::reads::{CannotRead, Found, NoToken};
     use tenir_keeper::model::size::choose;
+    use tenir_packs::Index;
+    use tenir_record::platform::Platform;
     use tenir_record::values::WorkloadRef;
     use tenir_record::workload::Workload;
 
     use super::*;
+    use crate::scenarios::common::lab;
+    use crate::scenarios::model::written::standins::{Applies, Nothing, Passes, inputs};
+    use crate::scenarios::model::written::{FOR_MODELS, platform, snapshot, with};
     use crate::standin_hub::tests::Direct;
 
     /// An index is megabytes, and every copy of one reads its files once.
     fn packs() -> Index {
         Index::builtin().expect("the packs")
-    }
-
-    fn inputs() -> Inputs {
-        Inputs {
-            keeper_image: "ghcr.io/tenir-dev/tenir:0.9.0".into(),
-            keeper_identity: "spiffe://cluster.local/ns/tenir-system/sa/tenir-keeper".into(),
-            record_repository: "https://github.com/acme/record.git".into(),
-            default_storage_class: Some("standard".into()),
-            gitops_present: false,
-            today: None,
-            also: vec!["tenir".into()],
-            registry_endpoints: Vec::new(),
-            registry_read: false,
-            issuer: Issuer::default(),
-            for_models: None,
-        }
     }
 
     /// The file that `tenir declare` writes for a source, near enough.
@@ -1325,52 +1142,6 @@ mod tests {
         }
     }
 
-    /// Argo CD, which has applied every commit.
-    #[derive(Clone)]
-    struct Applies;
-
-    impl tenir_cluster::gitops::GitOpsEngine for Applies {
-        async fn applied(
-            &self,
-            _: &tenir_cluster::gitops::AppRef,
-            revision: &str,
-        ) -> Result<tenir_cluster::gitops::Applied, tenir_cluster::Error> {
-            Ok(tenir_cluster::gitops::Applied {
-                synced: true,
-                revision: Some(revision.to_owned()),
-                healthy: true,
-                message: None,
-            })
-        }
-
-        async fn target(
-            &self,
-            _: &tenir_cluster::gitops::AppRef,
-        ) -> Result<tenir_cluster::gitops::Target, tenir_cluster::Error> {
-            Ok(tenir_cluster::gitops::Target {
-                revision: "main".into(),
-                keeps_a_pin: true,
-                synced: None,
-            })
-        }
-
-        async fn pin(
-            &self,
-            _: &tenir_cluster::gitops::AppRef,
-            _: &str,
-        ) -> Result<(), tenir_cluster::Error> {
-            Ok(())
-        }
-    }
-
-    struct Nothing;
-
-    impl ReadForModels for Nothing {
-        fn read(&self) -> Pin<Box<dyn Future<Output = Result<Seen, String>> + Send + '_>> {
-            Box::pin(async { Ok(seen(Some("standard".into()))) })
-        }
-    }
-
     /// The record of each step reads, holds what the step before it held, and
     /// leaves the keeper that starts beside the last one nothing to plan.
     #[tokio::test]
@@ -1399,35 +1170,6 @@ mod tests {
         for _ in 0..3 {
             let status = keeper.tick().await;
             assert!(matches!(status, Status::Idle { .. }), "{status:?}");
-        }
-    }
-
-    /// Every check passes.
-    struct Passes;
-
-    impl tenir_keeper::execute::Checker for Passes {
-        async fn check(
-            &self,
-            _: &tenir_record::Name,
-            _: &tenir_record::platform::Component,
-            _: &tenir_packs::Pack,
-            step: &tenir_packs::model::Step,
-        ) -> Vec<tenir_record::changelog::CheckRecord> {
-            vec![tenir_record::changelog::CheckRecord {
-                name: step.id.to_string(),
-                result: tenir_record::changelog::CheckResult::Passed,
-                at: tenir_keeper::now(),
-                evidence: "ready".into(),
-            }]
-        }
-
-        async fn survey(
-            &self,
-            _: &tenir_record::Name,
-            _: &tenir_record::platform::Component,
-            _: &tenir_packs::Pack,
-        ) -> tenir_keeper::adopt::Found {
-            tenir_keeper::adopt::Found::Nothing
         }
     }
 
