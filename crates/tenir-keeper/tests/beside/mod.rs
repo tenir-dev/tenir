@@ -7,6 +7,8 @@
 
 use super::*;
 
+mod scale;
+
 const NEXT: &str = "hf://Qwen/Qwen3-8B:1111111111111111111111111111111111111111";
 const OTHER: &str = "hf://Qwen/Qwen3-8B:2222222222222222222222222222222222222222";
 
@@ -47,6 +49,18 @@ impl Way {
 
     /// The same, with its files in a volume of `size`.
     async fn with_a_volume_of(size: Option<&str>, copies: u32, gpus: u32, share: u32) -> Self {
+        Self::proven(None, size, copies, gpus, share).await
+    }
+
+    /// The same, where Prometheus has how many `calls` a server had at a time
+    /// in its proof.
+    async fn proven(
+        calls: Option<f64>,
+        size: Option<&str>,
+        copies: u32,
+        gpus: u32,
+        share: u32,
+    ) -> Self {
         let edit = |charter: String| {
             charter.replace(
                 "growth: { cpu: \"1\", memory: 2Gi, atOnce: 1, gpus: { nvidia-h100-80gb: 2",
@@ -63,12 +77,14 @@ impl Way {
         }
         let world = World::of(&placing(&record, vec![placed]));
         world.on.has().fetches = Some(Vec::new());
+        world.on.has().calls = calls;
         let mut way = Self {
             world,
             said: Vec::new(),
             older: Default::default(),
             opened: Vec::new(),
-            waits: false,
+            // KEDA's pack, which comes with the number, is one that ops approve.
+            waits: calls.is_some(),
         };
         way.tick().await;
         way.world.on.measures(100);
@@ -835,20 +851,24 @@ async fn a_caller_that_ops_decline_keeps_no_version_out() {
 }
 
 /// The file names the GPU of the version that serves with fewer than it holds,
-/// and another beside it. The gate would refuse that, so the status says what
-/// the file lacks, and nothing is opened.
+/// and another beside it. The gate would refuse the other one, so the status
+/// says what the file lacks. The copies that are too many go first.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_that_lets_less_than_what_serves_holds_opens_nothing() {
+async fn a_file_that_lets_less_than_what_serves_holds_opens_no_version() {
     let mut way = Way::of(2, 2, 2).await;
     let older = way.placed().await;
     way.commit(file(NEXT, 1).replace("nvidia-h100-80gb: 1", "nvidia-h100-80gb: 1, nvidia-l4: 2"));
+    way.world.hold("platform/lab/platform.yaml", Gate::Pending);
     for _ in 0..3 {
         way.starts_again();
         way.tick().await;
     }
     assert_eq!(way.placed().await, older);
-    assert!(way.opened.is_empty(), "{:#?}", way.opened);
     insta::assert_snapshot!(way.told("none"));
+    way.world.lets_go();
+    way.older = ("no-such-version".to_owned(), Files::new());
+    way.until(100, |m| m.versions[0].replicas == 1).await;
+    assert_eq!(way.placed().await.versions.len(), 1);
 }
 
 /// The team lowers its file while a version is tried, and while the callers

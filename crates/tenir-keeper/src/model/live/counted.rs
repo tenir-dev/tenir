@@ -191,6 +191,15 @@ impl Page {
         })
     }
 
+    /// Whether it came or went between `from` and `to` without starting again, as
+    /// a copy does whose version follows its callers.
+    pub fn moved(&self, from: i64, to: i64, looks: &Looks) -> bool {
+        let gone = looks.gone_by(self);
+        let within = |read: &usize| self.reads[*read] > from && self.reads[read - 1] < to;
+        let again = self.again.iter().any(within);
+        !again && (self.born || gone.is_some_and(|by| by > from))
+    }
+
     /// Whether a counter of it was above zero at a read.
     fn had_counted(&self, read: usize) -> bool {
         let counters = self.series.iter().zip(&self.levels);

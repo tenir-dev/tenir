@@ -186,8 +186,10 @@ struct Serves {
     /// Its name on the cluster.
     name: String,
     since: Option<Timestamp>,
-    /// How many servers it has.
+    /// How many servers it has, at least where their number follows its callers.
     copies: usize,
+    /// Their number does: one that comes or goes is no trouble.
+    follows: bool,
 }
 
 /// What to ask of one model.
@@ -225,7 +227,8 @@ impl Asked {
             .map(|version| Serves {
                 name: model_door::version_name(model, version),
                 since: since(version),
-                copies: usize::try_from(version.replicas.max(1)).unwrap_or(usize::MAX),
+                copies: usize::try_from(model.least_copies(version)).unwrap_or(usize::MAX),
+                follows: model.scales(version).is_some(),
             })
             .collect();
         let namespace = model_door::models_namespace(&model.team);
@@ -327,6 +330,8 @@ pub struct Seen {
     /// The last part of it in which a router of a version was not read.
     pub hole: Option<Hole>,
     pub stood: Stood,
+    /// A copy came or went, of a version whose copies follow its callers.
+    pub moved: bool,
     /// In the order of the model's classes.
     pub classes: Vec<OfClass>,
     /// For the model as a whole. Nothing when Prometheus did not read every
@@ -432,6 +437,10 @@ fn read(asked: &Asked, answers: Answers, to: &Timestamp) -> Judged {
         )?);
     }
     let stood = stood(asked, &routers, &servers, &looks, from, end);
+    let moved = servers.iter().any(|(of, page)| {
+        let follows = asked.versions.iter().any(|v| v.name == *of && v.follows);
+        follows && page.moved(from(of), end, &looks)
+    });
     let hour = Hour {
         model: &asked.model,
         classes: &asked.classes,
@@ -448,6 +457,7 @@ fn read(asked: &Asked, answers: Answers, to: &Timestamp) -> Judged {
         from: time(asked.open_from(start)),
         to: *to,
         stood,
+        moved,
         hole: hour.holes.iter().max_by_key(|hole| at(&hole.to)).copied(),
         classes: hour.classes()?,
         door: hour.door(),
@@ -467,9 +477,14 @@ fn stood(
 ) -> Stood {
     let mut all = Stood::Yes;
     for version in &asked.versions {
-        for (pods, copies) in [(routers, 1), (servers, version.copies)] {
+        for (pods, copies, follows) in [
+            (routers, 1, false),
+            (servers, version.copies, version.follows),
+        ] {
+            let from = from(&version.name);
             let of_it = pods.iter().filter(|(of, _)| *of == version.name);
-            let of_it = of_it.filter_map(|(_, page)| page.stood(from(&version.name), end, looks));
+            let of_it = of_it.filter(|(_, page)| !follows || !page.moved(from, end, looks));
+            let of_it = of_it.filter_map(|(_, page)| page.stood(from, end, looks));
             let of_it: Vec<Stood> = of_it.collect();
             if of_it.contains(&Stood::No) {
                 return Stood::No;

@@ -11,6 +11,7 @@ The proof of growth/answers@6e814d75 is given up without a verdict: the record s
   - Passed gpu-time: 540 GPU-seconds, 0.15 GPU-hours
   - Passed server at stage 1: 41.2% of its cache in use at most, 75.0% of the prompts' tokens found there, 0 times a request gave its place to another; Prometheus has no number for the queue
   - Passed server at stage 2: 41.2% of its cache in use at most, 75.0% of the prompts' tokens found there, 0 times a request gave its place to another; Prometheus has no number for the queue
+  - Unknown calls-at-a-time: Prometheus has no number for the calls that the server had at a time, so nothing says when one more copy is needed
 
 prove-growth-answers-6e814d75-2
 The proof of growth/answers@6e814d75 is given up without a verdict: the record no longer accepts the model

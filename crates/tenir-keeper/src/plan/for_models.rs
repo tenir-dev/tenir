@@ -27,6 +27,7 @@ use tenir_packs::needs::{
     self, ARGO_CD, CERT_MANAGER, KEDA, KSERVE, MODEL_DOOR, Needs, PROMETHEUS, TENIR,
 };
 use tenir_record::charter::{Charter, WorkloadType};
+use tenir_record::model::{ModelVersion, scaling};
 use tenir_record::platform::{Parameter, Platform};
 use tenir_record::{Name, Snapshot};
 
@@ -71,13 +72,37 @@ pub(super) struct Planned {
     pub no_model: Option<String>,
 }
 
-/// Whether a model of `cluster`, accepted or placed, may have more than one copy
-/// at a time, so that its load decides how many it has. Only then is there
-/// anything for KEDA to do, and the plan wants it. Nothing in a record says so of
-/// a model yet, `replicas` included, which is a number that Tenir sets: so none
-/// may.
-pub(super) fn more_than_one_copy(_record: &Snapshot, _cluster: &Name) -> bool {
-    false
+/// Whether the number of copies of a model of `cluster` follows its callers, or
+/// can: one that serves, whose file and share have the GPUs for another number
+/// than the least, and whose proof measured by what it would follow them. Only
+/// then is there anything for KEDA to do, and the plan wants it.
+pub(super) fn more_than_one_copy(record: &Snapshot, cluster: &Name) -> bool {
+    let (Some(platform), Some(charter)) =
+        (record.platforms.get(cluster), record.charters.get(cluster))
+    else {
+        return false;
+    };
+    platform.models.iter().any(|model| {
+        let may = |version: &ModelVersion| {
+            let may = scaling::may_hold(record, cluster, charter, model, version);
+            let copies = scaling::copies(version.gpu.count, may);
+            let measured = || scaling::measured(record, cluster, model, version);
+            copies.is_some_and(|copies| copies.least < copies.most)
+                && measured().and_then(scaling::calls_per_copy).is_some()
+        };
+        model.scaling.is_some() || model.answering().is_some_and(may)
+    })
+}
+
+/// Whether a KEDA is there that can scale a model: Tenir's own, which is not
+/// under change, or the cluster's.
+pub(crate) fn has_keda(platform: &Platform, facts: Option<&ForModels>) -> bool {
+    match platform.component(KEDA) {
+        Some(own) => own.change.is_none(),
+        None => facts
+            .and_then(ForModels::seen)
+            .is_some_and(|seen| matches!(seen.keda, There::Usable { .. })),
+    }
 }
 
 /// Whether `pack` is one of those that models run on.
@@ -706,10 +731,11 @@ mod tests {
 
     const FOUR: [&str; 4] = [CERT_MANAGER, KSERVE, MODEL_DOOR, PROMETHEUS];
 
-    /// Neither a model that is accepted nor one that is placed can say that it
-    /// may have more, and `replicas` does not say it.
+    /// A model that is accepted runs nothing yet. One that serves needs KEDA once
+    /// its proof measured what one copy holds, or while its entry has a number
+    /// for it, and never for the number of its copies alone.
     #[test]
-    fn no_model_may_have_more_than_one_copy_yet() {
+    fn a_number_of_copies_alone_needs_no_keda() {
         let mut record = accepted();
         assert!(!more_than_one_copy(&record, &lab()));
         let model = serde_json::json!({
@@ -729,6 +755,12 @@ mod tests {
         let platform = record.platforms.get_mut(&lab()).unwrap();
         platform.models = vec![serde_json::from_value(model).unwrap()];
         assert!(!more_than_one_copy(&record, &lab()));
+        let platform = record.platforms.get_mut(&lab()).unwrap();
+        platform.models[0].scaling = Some(tenir_record::model::Scaling {
+            least: 2,
+            calls_per_copy: 32,
+        });
+        assert!(more_than_one_copy(&record, &lab()));
     }
 
     #[test]

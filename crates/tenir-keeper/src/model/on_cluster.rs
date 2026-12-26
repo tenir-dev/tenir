@@ -10,6 +10,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use k8s_openapi::api::apps::v1::Deployment;
+use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{ConfigMap, Event, Node, PersistentVolumeClaim, Pod};
 use kube::api::{ApiResource, GroupVersionKind, ListParams, LogParams};
@@ -19,10 +21,12 @@ use tenir_packs::render::model::SERVER_POD_LABEL;
 use tenir_packs::render::model_door::{self, models_namespace, router_of};
 use tenir_packs::render::model_fetch::FETCH_JOB_LABEL;
 use tenir_packs::render::model_proof::PROOF_JOB_LABEL;
+use tenir_packs::render::model_scale;
 use tenir_record::Name;
 use tenir_record::values::Timestamp;
 
 use super::live::{Prometheus, Why};
+use super::scale::{Copies, Scaler};
 use super::server::{ended, is_ready, unplaced};
 use crate::checks::waits::Seen;
 
@@ -98,6 +102,11 @@ pub trait OnCluster: Send + Sync {
     /// of its router.
     fn pods_of<'a>(&'a self, _team: &'a Name, _name: &'a str) -> Answer<'a, Vec<Pod>> {
         Box::pin(async { Err("nobody can see them".to_owned()) })
+    }
+    /// The copies of the version that is called `name` there, and what changes
+    /// their number.
+    fn copies<'a>(&'a self, _team: &'a Name, _name: &'a str) -> Answer<'a, Copies> {
+        Box::pin(async { Ok(Copies::default()) })
     }
     /// What [`Self::keep`] wrote down last of the proofs of `team`'s models.
     fn kept<'a>(&'a self, _team: &'a Name) -> Answer<'a, BTreeMap<String, String>> {
@@ -259,6 +268,35 @@ impl OnCluster for Cluster {
             let of = of_version(name);
             let pods = self.reader.list_in::<Pod>(&namespace, &of);
             Ok(pods.await.map_err(|e| e.to_string())?.items)
+        })
+    }
+
+    fn copies<'a>(&'a self, team: &'a Name, name: &'a str) -> Answer<'a, Copies> {
+        Box::pin(async move {
+            let namespace = models_namespace(team);
+            let of = model_scale::deployment_of(name);
+            let deployment = self.reader.get_in::<Deployment>(&namespace, &of).await;
+            let deployment = deployment.map_err(|e| e.to_string())?;
+            let (group, version) = model_scale::API_VERSION.split_once('/').unwrap_or_default();
+            let kind = GroupVersionKind::gvk(group, version, model_scale::KIND);
+            let kind = ApiResource::from_gvk(&kind);
+            // Where the cluster has no KEDA it has no such kind, which is none too.
+            let scaler = self.reader.get_dynamic(&kind, Some(&namespace), name);
+            let scaler = scaler.await.map_err(|e| e.to_string())?;
+            let of = model_scale::autoscaler_of(name);
+            let made = self
+                .reader
+                .get_in::<HorizontalPodAutoscaler>(&namespace, &of);
+            let made = made.await.map_err(|e| e.to_string())?;
+            let count = |n: i32| u32::try_from(n).unwrap_or(0);
+            let status = deployment.as_ref().and_then(|d| d.status.as_ref());
+            Ok(Copies {
+                // Kubernetes writes one where nobody said a number.
+                asked: (deployment.as_ref())
+                    .map(|d| d.spec.as_ref().and_then(|s| s.replicas).map_or(1, count)),
+                ready: status.and_then(|s| s.ready_replicas).map_or(0, count),
+                scaler: Scaler::of(scaler.as_ref(), made.as_ref()),
+            })
         })
     }
 

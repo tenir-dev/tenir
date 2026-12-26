@@ -392,6 +392,8 @@ fn on_trial(model: &PlacedModel) -> Option<&ModelVersion> {
 /// model on trial and, with them, its team's namespace and the notes that list
 /// it all. Nobody edited those: the charter or this release says something else
 /// since. No local patch reaches a model's files, so there is nothing to adopt.
+/// What scales a model is written again in the same way, by a change of its
+/// copies.
 pub(crate) fn renewed(platform: &Platform, cluster: &Name, differ: &[&str]) -> BTreeSet<String> {
     let mut of = BTreeSet::new();
     let views = views(platform);
@@ -408,6 +410,17 @@ pub(crate) fn renewed(platform: &Platform, cluster: &Name, differ: &[&str]) -> B
             of.insert(RecordPath::Rebuild { cluster }.to_string());
         }
         of.extend(server);
+    }
+    for model in platform.models.iter().filter(|m| m.scaling.is_some()) {
+        let file = format!(
+            "platform/{cluster}/models/{}/{}/scaler.yaml",
+            model.team, model.name
+        );
+        if differ.contains(&file.as_str()) {
+            let cluster = cluster.clone();
+            of.insert(RecordPath::Rebuild { cluster }.to_string());
+            of.insert(file);
+        }
     }
     of
 }
@@ -843,6 +856,13 @@ where
                 if !is_ready || from.under_change {
                     // It goes on once it could answer them, and runs by what it
                     // was proven on.
+                    self.leave_as_it_is(from, model, seen);
+                    return None;
+                }
+                if self
+                    .waits_for_the_count(from, &workload, version, seen)
+                    .await
+                {
                     self.leave_as_it_is(from, model, seen);
                     return None;
                 }

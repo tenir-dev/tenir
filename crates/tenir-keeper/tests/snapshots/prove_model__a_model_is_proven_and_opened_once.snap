@@ -33,6 +33,7 @@ growth/answers@768a7493 keeps what growth/answers promises to the class chat, al
   - Passed gpu-time: 540 GPU-seconds, 0.15 GPU-hours
   - Passed server at stage 1: 41.2% of its cache in use at most, 75.0% of the prompts' tokens found there, 0 times a request gave its place to another; Prometheus has no number for the queue
   - Passed server at stage 2: 41.2% of its cache in use at most, 75.0% of the prompts' tokens found there, 0 times a request gave its place to another; Prometheus has no number for the queue
+  - Unknown calls-at-a-time: Prometheus has no number for the calls that the server had at a time, so nothing says when one more copy is needed
 - Passed batch: measured, and it promises nothing
   - Passed stage 1: 2.3 a minute, reckoned as 1 in flight at most: 100 sent, 100 answered; first token after 220.6, 235.8 and 263.9 ms, each next after 21.7, 21.8 and 22 ms, at p50, p90 and p99
   - Passed raw-reports: sha256:<digest>

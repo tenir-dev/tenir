@@ -385,14 +385,25 @@ fn held_by(model: &PlacedModel, kind: &Name) -> u32 {
 }
 
 /// The copies that the version of `model` runs on by which it is judged, and
-/// that a newer one grows to.
+/// that a newer one grows to: at least so many, where they follow the callers.
 fn copies_of(model: &PlacedModel) -> u32 {
-    model.answering().map_or(1, |v| v.replicas.max(1))
+    model.answering().map_or(1, |v| model.least_copies(v))
 }
 
-/// `model` once its newest version has as many copies as the one before it.
+/// `model` once its newest version has as many copies as the one before it. That
+/// one runs its least copies then, where they follow the callers, or its most
+/// while the newest has one: whichever holds more.
 fn with_all_copies(mut model: PlacedModel) -> PlacedModel {
     let copies = copies_of(&model);
+    if let (Some(_), [older, newer]) = (&model.scaling, &mut model.versions[..]) {
+        let all = |of: &ModelVersion, n: u32| of.gpu.count.saturating_mul(n);
+        let while_tried = all(older, older.replicas) + all(newer, 1);
+        if while_tried > all(older, copies) + all(newer, copies) {
+            newer.replicas = 1;
+            return model;
+        }
+        older.replicas = copies;
+    }
     if let [_, newer] = &mut model.versions[..] {
         newer.replicas = copies;
     }
@@ -794,7 +805,7 @@ where
     }
 
     /// `platform` with `entry` in place of the model's.
-    fn with_entry(platform: &Platform, entry: PlacedModel) -> Next {
+    pub(super) fn with_entry(platform: &Platform, entry: PlacedModel) -> Next {
         let mut next = platform.clone();
         let mut models = next.models.iter_mut();
         if let Some(slot) = models.find(|m| m.workload() == entry.workload()) {

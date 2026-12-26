@@ -1,0 +1,21 @@
+---
+source: crates/tenir-keeper/tests/beside/scale.rs
+expression: "lab.way.told(\"<none>\")"
+---
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 3 copies serve now, between 2 and 3, as its callers need them
+
+The model is no longer accepted, and Tenir takes it off. Tenir fixes the number of its copies at 3 in #7
+
+no longer accepted: Tenir takes it off lab once what scaled its copies is gone from the cluster
+
+no longer accepted: Tenir is taking it off lab in #9
+
+no longer accepted: Tenir is taking it off lab in #9
+
+its file is gone from the record
+
+its file is gone from the record
+
+# Pull requests
+Fix the copies of growth/answers on lab at 3
+Remove keda v2.21.2: the keda step

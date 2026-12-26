@@ -8,28 +8,20 @@
 //!
 //! It judges nothing. A number that Prometheus does not have is left out, and
 //! the entry says so.
+//!
+//! One of the numbers is used after the proof: how many calls a copy had at a
+//! time under the highest load at which a class kept its promise. More copies
+//! come by it ([`tenir_record::model::scaling`]), and without it none do.
 
-use tenir_packs::needs::PROMETHEUS;
-use tenir_packs::render::model_door::{models_namespace, version_name};
+pub(crate) use tenir_packs::render::model_scale::prometheus_address as address;
+use tenir_packs::render::model_scale::{calls_over, series_of};
 use tenir_record::changelog::{CheckRecord, CheckResult};
-use tenir_record::charter::Charter;
+use tenir_record::model::scaling::{IN_FLIGHT, in_flight};
 use tenir_record::model::{ModelVersion, PlacedModel};
-use tenir_record::platform::Platform;
 
 use super::super::on_cluster::OnCluster;
+use super::super::proof::verdict::missed;
 use super::super::proof::{Done, Ran, Sent};
-
-/// Where the pack `prometheus` answers. Its policy lets the keeper's pods in, by
-/// their label, and nobody else.
-const OWN: &str = "http://prometheus.tenir-prometheus.svc:9090";
-
-/// The Prometheus that has the numbers of the servers: the one that the charter
-/// names, or Tenir's own.
-pub(crate) fn address(charter: &Charter, platform: &Platform) -> Option<String> {
-    let named = charter.must_reuse.prometheus.as_ref();
-    let own = || platform.component(PROMETHEUS).map(|_| OWN.to_owned());
-    named.map(|at| at.as_str().to_owned()).or_else(own)
-}
 
 /// A number of the server's: what it is called, how its value is said, and the
 /// query of it.
@@ -115,11 +107,7 @@ pub(super) async fn of(
     ran: &Ran,
     done: &Done,
 ) -> Result<Vec<CheckRecord>, String> {
-    let of = format!(
-        "{{namespace=\"{}\",version=\"{}\"}}",
-        models_namespace(&model.team),
-        version_name(model, version)
-    );
+    let of = series_of(model, version);
     let mut checks = Vec::new();
     for (n, sent) in done.stages.iter().enumerate() {
         let (result, evidence) = stage(on, address, &of, sent).await?;
@@ -130,7 +118,50 @@ pub(super) async fn of(
             evidence,
         });
     }
+    checks.extend(held_at_once(on, address, &of, model, version, ran, done).await?);
     Ok(checks)
+}
+
+/// How many calls one copy had at a time under the highest load at which the
+/// class kept its promise, for a Job that sent one class with a promise alone.
+/// The other Jobs say nothing of it: all classes together are sent at their
+/// lowest load, and what promises nothing breaks nothing.
+async fn held_at_once(
+    on: &dyn OnCluster,
+    address: &str,
+    of: &str,
+    model: &PlacedModel,
+    version: &ModelVersion,
+    ran: &Ran,
+    done: &Done,
+) -> Result<Option<CheckRecord>, String> {
+    let mut classes = model.classes.iter();
+    let promises = done
+        .alone
+        .as_ref()
+        .is_some_and(|alone| classes.any(|c| c.name == *alone && c.promise.slo().is_some()));
+    let kept = |(_, stage): &(usize, &Sent)| missed(model, &stage.classes).is_empty();
+    let stages = done.stages.iter().enumerate().take_while(kept);
+    let Some((n, sent)) = stages.last().filter(|_| promises) else {
+        return Ok(None);
+    };
+    let seconds = sent.ended.as_jiff().duration_since(sent.began.as_jiff());
+    let query = calls_over(of, seconds.as_secs().max(1));
+    let all = on.number(address, &query, sent.ended).await?;
+    let one = all.map(|all| all / f64::from(version.replicas.max(1)));
+    let (result, evidence) = match one.filter(|one| *one > 0.0) {
+        Some(one) => (CheckResult::Passed, in_flight(one, n + 1)),
+        None => (
+            CheckResult::Unknown,
+            "Prometheus has no number for the calls that the server had at a time, so nothing says when one more copy is needed".to_owned(),
+        ),
+    };
+    Ok(Some(CheckRecord {
+        name: IN_FLIGHT.to_owned(),
+        result,
+        at: ran.finished,
+        evidence,
+    }))
 }
 
 /// The check that says that there are none, and `why`.

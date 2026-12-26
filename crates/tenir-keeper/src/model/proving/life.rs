@@ -101,6 +101,7 @@ fn hour(from: &str, to: &str, chat: OfClass) -> Hour {
         to: time(to),
         hole: None,
         stood: Stood::Yes,
+        moved: false,
         classes: vec![
             chat,
             class("documents", 412, well, Some(Verdict::Kept)),

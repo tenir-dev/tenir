@@ -33,6 +33,7 @@ use tenir_keeper::model::live::{Prometheus, Why};
 use tenir_keeper::model::on_cluster::{Answer, Fetches, OnCluster, Server, Shown};
 use tenir_keeper::model::proof::{Done, Ended, Failed, Kind, Said as Says, Sent, report};
 use tenir_keeper::model::reads::{Found, Reading, Reads, Wanted};
+use tenir_keeper::model::scale::Copies;
 use tenir_keeper::model::{CacheType, Checkpoint, Kept, KvCache};
 use tenir_keeper::plan::{ForModels, Inputs, plan};
 use tenir_keeper::state::{WorkloadState, WorkloadView};
@@ -234,6 +235,12 @@ struct OnIt {
     fails: BTreeMap<String, Shown>,
     /// The fetches, each of which is over at once, where they are followed.
     fetches: Option<Vec<Value>>,
+    /// How many calls the servers had at a time, where Prometheus has that.
+    calls: Option<f64>,
+    /// The copies of each server, by its name.
+    copies: BTreeMap<String, Copies>,
+    /// The cluster does not say how many there are.
+    uncounted: bool,
 }
 
 /// Ten minutes for each Job, from three hours ago on.
@@ -473,8 +480,21 @@ impl OnCluster for OnLab {
             Ok(Some(0.75))
         } else if query.contains("preemptions") {
             Ok(Some(0.0))
+        } else if query.contains("num_requests_running") {
+            Ok(there.calls)
         } else {
             Ok(None)
+        };
+        Box::pin(async { answer })
+    }
+
+    fn copies<'a>(&'a self, _: &'a Name, name: &'a str) -> Answer<'a, Copies> {
+        let there = self.has();
+        let copies = there.copies.get(name).cloned().unwrap_or_default();
+        let answer = if there.uncounted {
+            Err("timed out".to_owned())
+        } else {
+            Ok(copies)
         };
         Box::pin(async { answer })
     }
