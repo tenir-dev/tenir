@@ -991,6 +991,8 @@ impl GitHost for LocalHost {
                 approvals: pull.approvals.clone(),
                 at: pull.merged_at,
                 change: Some(pull.number),
+                from: None,
+                made_on: pull.base.as_ref().map(|base| base.0.clone()),
             }));
         }
         Ok(None)
