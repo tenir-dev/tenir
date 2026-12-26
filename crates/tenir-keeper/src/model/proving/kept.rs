@@ -25,6 +25,7 @@ use tenir_record::traffic::Slo;
 use tenir_record::values::Timestamp;
 use tenir_record::{Decision, Id, Name, Snapshot};
 
+use super::super::held;
 use super::super::live::{
     Against, Answered, Asked, Between, Blind, IN_A_ROW, Looked, OfClass, Seen as Hour, Span, Stood,
     Target, Trouble, Verdict, WINDOW, Why,
@@ -96,7 +97,7 @@ fn begun(says: &str) -> String {
 }
 
 /// What the calls of a class with a promise got, by `targets`.
-fn got(of: &OfClass, slo: &Slo, targets: &[Target]) -> String {
+pub(in crate::model) fn got(of: &OfClass, slo: &Slo, targets: &[Target]) -> String {
     let calls = between(of.gets.calls, |n| n.to_string());
     let kept =
         |against: Option<Against>| against.map_or_else(String::new, |of| between(of.kept, percent));
@@ -241,6 +242,9 @@ pub(super) struct Known<'a> {
     pub of_its_file: Option<String>,
     /// Whether it is all that its file asks for.
     pub is_as_asked: bool,
+    /// Whether the version before it is still up, so that one that misses a
+    /// promise goes by itself, and nobody is asked about that.
+    pub is_held: bool,
     pub now: Timestamp,
 }
 
@@ -640,7 +644,7 @@ impl<'a> Known<'a> {
                     Some(_) => {}
                 }
             }
-            if asks {
+            if asks && !self.is_held {
                 says.push(format!(
                     "Tenir asks {team} what to do once a promise is missed for two full hours in a row"
                 ));
@@ -812,7 +816,7 @@ impl Known<'_> {
         // What a pod that goes away makes of its calls is for ops.
         let misses = misses.filter(|class| class.trouble.is_none() && self.answer(class).is_none());
         let misses: Vec<&Class<'_>> = misses.collect();
-        if misses.is_empty() {
+        if misses.is_empty() || self.is_held {
             return Ok(otherwise);
         }
         let numbers = misses.iter().map(|class| {
@@ -883,6 +887,7 @@ where
             proof: asked::proven_by(record, cluster, model, version),
             of_its_file,
             is_as_asked: as_accepted(model, &dir.workload),
+            is_held: held::is_held(from.platform, &workload),
             now,
         };
         let turn = known.turn(record);
@@ -1004,9 +1009,16 @@ where
             return None;
         }
         let namespace = models_namespace(&model.team);
-        let look = format!(
-            "Tenir does not repair a model that serves yet. If that lasts, ops look at `{name}` in the namespace `{namespace}`"
-        );
+        // The callers go back to the version before while that is up, and what
+        // the status says of the switch has that.
+        let goes_back = held::is_held(from.platform, &model.workload());
+        let look = if goes_back {
+            String::new()
+        } else {
+            format!(
+                ". Tenir does not repair a model that serves yet. If that lasts, ops look at `{name}` in the namespace `{namespace}`"
+            )
+        };
         let says = match of.read() {
             At::Gone => format!(
                 "its server is not on the cluster. Ops look at whether Argo CD has applied `{}`, which brings it",
@@ -1015,7 +1027,10 @@ where
             At::Goes(says) | At::Failing(says) if says.contains(". ") || says.contains(": ") => {
                 says
             }
-            At::Goes(says) | At::Failing(says) => format!("{says}. {look}"),
+            At::Goes(says) | At::Failing(says) => format!("{says}{look}"),
+            At::Fails(fails) if goes_back => {
+                format!("its server does not come up: {}", fails.why)
+            }
             At::Fails(fails) => {
                 let ops = fails.ops;
                 let ops = ops
@@ -1026,8 +1041,15 @@ where
                 )
             }
         };
+        let gets = if of.has_all() {
+            "its calls go past its router to any copy that is ready"
+        } else if of.answers_at_all() {
+            "not every copy of its server answers them now"
+        } else {
+            "nobody gets an answer now"
+        };
         Some(format!(
-            "it is open to its callers on {}, at {}, and nobody gets an answer now: {says}",
+            "it is open to its callers on {}, at {}, and {gets}: {says}",
             self.cluster,
             super::address(model)
         ))

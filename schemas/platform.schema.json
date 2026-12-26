@@ -561,7 +561,7 @@
           "const": "serving"
         },
         {
-          "description": "Another version took over: it ends the answers it began.",
+          "description": "Another version answers every call: this one ends the answers that it\nbegan. The version that was there before is still up for a while then,\nso that the callers can go back to it.",
           "type": "string",
           "const": "leaving"
         }
