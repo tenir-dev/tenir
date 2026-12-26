@@ -228,6 +228,7 @@ async fn a_proposal_has_the_four_more_rows_until_it_is_accepted() {
 async fn a_model_has_no_runs() {
     let model = WorkloadView {
         workload: "growth/answers".into(),
+        kind: None,
         state: WorkloadState::Kept,
         because: "serves its callers on lab".into(),
         card: Vec::new(),
@@ -476,6 +477,7 @@ async fn an_empty_changelog_and_no_decision_ever() {
 async fn an_agent_has_a_page_and_the_workload_list_names_it() {
     let agent = WorkloadView {
         workload: "growth/release-helper".into(),
+        kind: None,
         state: WorkloadState::Kept,
         because: "its scenarios passed: remember: 4 of 5 runs passed, 4 needed".into(),
         card: Vec::new(),
@@ -541,6 +543,7 @@ async fn an_agent_has_a_page_and_the_workload_list_names_it() {
 async fn a_placed_agent_says_the_platform_file_lists_it() {
     let agent = WorkloadView {
         workload: "growth/release-helper".into(),
+        kind: None,
         state: WorkloadState::Kept,
         because: "its scenarios passed: remember: 4 of 5 runs passed, 4 needed".into(),
         card: Vec::new(),

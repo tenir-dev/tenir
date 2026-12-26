@@ -1,0 +1,575 @@
+---
+source: crates/tenir-console/tests/models.rs
+expression: all.trim()
+---
+## It waits for what only its team knows
+
+growth/answers
+proposed Tenir waits in #7 for its team to say who calls it, what its calls look like, and what they are promised
+
+
+## It cannot be served as it is declared
+
+growth/answers
+proposed Tenir cannot serve it as #7 declares it: Qwen/Qwen3-8B is open only to accounts that were given access, and Tenir has no Hugging Face token; ask for access on the model's page, then ask ops to put a token of that account in a Secret and name it in the charter as checkpoints.readSecret
+
+
+## It has a card
+
+growth/answers
+proposed Tenir drafted it in #7; nobody has accepted it
+Accepting is done in your own name, which is off in this console: run tenir accept growth/answers, with --cluster lab if your computer knows several clusters, or approve and merge its pull request on GitHub.
+The card
+Serves | Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by | growth/answers-eval · support/triage · pods of helpdesk/web · nobody else; support/triage calls it once workloads/support/triage/workload.yaml has growth/answers under reach.models, which team support adds
+Called at | https://door.tenir-models.svc/growth/answers/v1 from a pod; https://workloads.tenir-models.svc/growth/answers/v1 from a task or an agent that names it under reach.models; with the model name answers and the header Tenir-Class: chat or batch
+Keeps true | chat: the first token within 1 s, then one every 50 ms, for 99% of calls; batch: answered when there is room, refused first when there is not
+May use | up to 2 nvidia-h100-80gb of growth's 2: 1 to serve, 1 to try a new version beside it
+Still to prove | every promise above, on 1 GPU, before a caller is let in
+Ops later | approve growth's first model: its namespace and its GPU quota
+Asks you first | before it changes the model, its revision, a promise or who may call it
+Runs on | KServe · llm-d router · vLLM · Tenir's door · no sandbox
+
+
+## It is accepted, and waits for ops
+
+growth/answers
+unmet accepted: Tenir places it on lab after #11, which waits for ops (avery) to approve it
+Retire
+The card
+Serves | Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by | growth/answers-eval · support/triage · pods of helpdesk/web · nobody else
+Called at |
+https://door.tenir-models.svc/growth/answers/v1 from a pod
+https://workloads.tenir-models.svc/growth/answers/v1 from a task or an agent that names it under reach.models
+with the model name answers and the header Tenir-Class: chat or batch
+a pod sends a token of its service account made for https://door.tenir-models.svc, and trusts the certificate in the ConfigMap door-ca of tenir-models
+Keeps true |
+chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+batch: answered when there is room, refused first when there is not
+May use | up to 2 nvidia-h100-80gb of growth's 2
+Asks you first | before it changes the model, its revision, a promise or who may call it
+Proof
+Not proven yet. Nobody may call it before it keeps what it promises, which Tenir measures with calls such as its file describes.
+
+
+## Its files are fetched
+
+growth/answers
+unmet placed on lab: its files are being fetched, 12.3 of 16.4 GB so far
+Retire
+The card
+Serves | Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by | growth/answers-eval · support/triage · pods of helpdesk/web · nobody else
+Called at |
+https://door.tenir-models.svc/growth/answers/v1 from a pod
+https://workloads.tenir-models.svc/growth/answers/v1 from a task or an agent that names it under reach.models
+with the model name answers and the header Tenir-Class: chat or batch
+a pod sends a token of its service account made for https://door.tenir-models.svc, and trusts the certificate in the ConfigMap door-ca of tenir-models
+Keeps true |
+chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+batch: answered when there is room, refused first when there is not
+Longest call | 131,072 tokens, prompt and answer together; a longer one is refused
+May use | up to 2 nvidia-h100-80gb of growth's 2
+Asks you first | before it changes the model, its revision, a promise or who may call it
+What runs
+It has no server yet, and holds no GPU: its files come first
+Proof
+Not proven yet. Nobody may call it before it keeps what it promises, which Tenir measures with calls such as its file describes.
+
+
+## It waits for a GPU
+
+growth/answers
+unmet placed on lab: its files are there, and its server is starting
+It waits: every nvidia-h100-80gb of the cluster is taken.
+It goes on by itself once one is free on one node.
+Ops stop something that holds one, or add a node, if it should not wait.
+The scheduler says: 0/3 nodes are available: 1 Insufficient nvidia.com/gpu, 2 node(s) didn't match Pod's node affinity/selector.
+Retire
+The card
+Serves | Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by | growth/answers-eval · support/triage · pods of helpdesk/web · nobody else
+Called at |
+https://door.tenir-models.svc/growth/answers/v1 from a pod
+https://workloads.tenir-models.svc/growth/answers/v1 from a task or an agent that names it under reach.models
+with the model name answers and the header Tenir-Class: chat or batch
+a pod sends a token of its service account made for https://door.tenir-models.svc, and trusts the certificate in the ConfigMap door-ca of tenir-models
+Keeps true |
+chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+batch: answered when there is room, refused first when there is not
+Longest call | 131,072 tokens, prompt and answer together; a longer one is refused
+May use | up to 2 nvidia-h100-80gb of growth's 2
+Asks you first | before it changes the model, its revision, a promise or who may call it
+What runs
+It answers nobody before it is proven: 1 copy on 1 × nvidia-h100-80gb
+Proof
+Not proven yet. Nobody may call it before it keeps what it promises, which Tenir measures with calls such as its file describes.
+
+
+## It is proven, part by part
+
+growth/answers
+unmet placed on lab: it is being proven, and nobody may call it before that is over
+Tenir sends it the calls of its class chat alone, part 1 of 3.
+From now on it takes 1 hour and 55 minutes at most, when no part has to run again.
+Retire
+The card
+Serves | Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by | growth/answers-eval · support/triage · pods of helpdesk/web · nobody else
+Called at |
+https://door.tenir-models.svc/growth/answers/v1 from a pod
+https://workloads.tenir-models.svc/growth/answers/v1 from a task or an agent that names it under reach.models
+with the model name answers and the header Tenir-Class: chat or batch
+a pod sends a token of its service account made for https://door.tenir-models.svc, and trusts the certificate in the ConfigMap door-ca of tenir-models
+Keeps true |
+chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+batch: answered when there is room, refused first when there is not
+Longest call | 131,072 tokens, prompt and answer together; a longer one is refused
+May use | up to 2 nvidia-h100-80gb of growth's 2
+Asks you first | before it changes the model, its revision, a promise or who may call it
+What runs
+It answers nobody before it is proven: 1 copy on 1 × nvidia-h100-80gb
+Proof
+Not proven yet. Nobody may call it before it keeps what it promises, which Tenir measures with calls such as its file describes.
+
+
+## It misses its promise, and its team is asked
+
+growth/answers
+unmet placed on lab: its server is stopped, and holds no GPU, though 1 nvidia-h100-80gb still counts in the share of growth, so that it can come back
+Retire
+Decisions that wait for its owner
+answers misses what it promises, so nobody may call it: chat: 91% within its times at its lowest load, 99% promised
+growth chooses how it goes on.
+It changes the promise of a class or the shape of its calls in workloads/growth/answers/workload.yaml, or it asks ops for a larger GPU than nvidia-h100-80gb, and names that one in allocation.gpus instead.
+Either way Tenir proves the model again by itself.
+For team growth
+Start its server and prove it again, with the same promise. It takes 1 nvidia-h100-80gb again for as long as that takes, and most likely ends the same way.
+Leave its server stopped. Nobody can call the model. Its file stays accepted, and what was fetched of it stays.
+Until it is answered: Nobody can call answers, and it holds no GPU.
+The card
+Serves | Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by | growth/answers-eval · support/triage · pods of helpdesk/web · nobody else
+Called at |
+https://door.tenir-models.svc/growth/answers/v1 from a pod
+https://workloads.tenir-models.svc/growth/answers/v1 from a task or an agent that names it under reach.models
+with the model name answers and the header Tenir-Class: chat or batch
+a pod sends a token of its service account made for https://door.tenir-models.svc, and trusts the certificate in the ConfigMap door-ca of tenir-models
+Keeps true |
+chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+batch: answered when there is room, refused first when there is not
+Longest call | 131,072 tokens, prompt and answer together; a longer one is refused
+May use | up to 2 nvidia-h100-80gb of growth's 2
+Asks you first | before it changes the model, its revision, a promise or who may call it
+What runs
+It is stopped, and holds no GPU
+Proof
+growth/answers misses what it promises to the class chat, alone at its lowest load.
+chat: 91% within its times at its lowest load, 99% promised
+Measured from Sat 21 Nov, 06:00 UTC. All its numbers
+What Tenir changed last
+Prove growth/answers failed · Sat 21 Nov, 06:00 UTC
+
+
+## It was just opened
+
+growth/answers
+unmet it keeps what it promises, and its callers come in on lab, once the door in front of models knows its address
+That takes a moment, and nobody has to do anything.
+Retire
+The card
+Serves | Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by | growth/answers-eval · support/triage · pods of helpdesk/web · nobody else
+Called at |
+https://door.tenir-models.svc/growth/answers/v1 from a pod
+https://workloads.tenir-models.svc/growth/answers/v1 from a task or an agent that names it under reach.models
+with the model name answers and the header Tenir-Class: chat or batch
+a pod sends a token of its service account made for https://door.tenir-models.svc, and trusts the certificate in the ConfigMap door-ca of tenir-models
+Keeps true |
+chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+batch: answered when there is room, refused first when there is not
+Longest call | 131,072 tokens, prompt and answer together; a longer one is refused
+May use | up to 2 nvidia-h100-80gb of growth's 2
+Asks you first | before it changes the model, its revision, a promise or who may call it
+What runs
+It answers every call: 1 copy on 1 × nvidia-h100-80gb
+Proof
+growth/answers keeps what it promises to the class chat, alone at its lowest load and while all classes are sent.
+chat: keeps its promise up to 3.7 a minute, reckoned as 1 in flight at most
+Measured from Sat 21 Nov, 06:00 UTC. All its numbers
+What Tenir changed last
+Prove growth/answers done · Sat 21 Nov, 06:00 UTC
+
+
+## It is kept
+
+growth/answers
+kept serves its callers on lab
+chat got what it is promised in the hour until 14:50 UTC.
+Retire
+What its callers got
+chat | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:50 to 14:50 UTC)
+batch | 95% of its 250 calls got the first token within 1s, and the next ones within 60ms each; nothing is promised (13:50 to 14:50 UTC)
+all classes | 1866 calls answered, 12 refused for what the caller sent, 0 failed (13:50 to 14:50 UTC)
+The hours before
+chat, before | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:00 to 14:00 UTC)
+chat, before | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (12:00 to 13:00 UTC)
+The card
+Serves | Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by | growth/answers-eval · support/triage · pods of helpdesk/web · nobody else
+Called at |
+https://door.tenir-models.svc/growth/answers/v1 from a pod
+https://workloads.tenir-models.svc/growth/answers/v1 from a task or an agent that names it under reach.models
+with the model name answers and the header Tenir-Class: chat or batch
+a pod sends a token of its service account made for https://door.tenir-models.svc, and trusts the certificate in the ConfigMap door-ca of tenir-models
+Keeps true |
+chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+batch: answered when there is room, refused first when there is not
+Longest call | 131,072 tokens, prompt and answer together; a longer one is refused
+May use | up to 2 nvidia-h100-80gb of growth's 2
+Asks you first | before it changes the model, its revision, a promise or who may call it
+What runs
+It answers every call: 1 copy on 1 × nvidia-h100-80gb
+Proof
+growth/answers keeps what it promises to the class chat, alone at its lowest load and while all classes are sent.
+chat: keeps its promise up to 3.7 a minute, reckoned as 1 in flight at most
+Measured from Sat 21 Nov, 06:00 UTC. All its numbers
+What Tenir changed last
+Prove growth/answers done · Sat 21 Nov, 06:00 UTC
+
+
+## Too few call it to tell
+
+growth/answers
+kept serves its callers on lab
+chat had 12 calls in the hour until 14:50 UTC, too few to tell; it kept its promise when last judged, 13:00 to 14:00 UTC.
+Retire
+What its callers got
+chat | 100% of its 12 calls got the first token within 1s, and 100% got the next ones within 50ms each; 99% is promised (13:50 to 14:50 UTC)
+batch | 95% of its 250 calls got the first token within 1s, and the next ones within 60ms each; nothing is promised (13:50 to 14:50 UTC)
+all classes | 1866 calls answered, 12 refused for what the caller sent, 0 failed (13:50 to 14:50 UTC)
+The hours before
+chat, before | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:00 to 14:00 UTC)
+chat, before | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (12:00 to 13:00 UTC)
+The card
+Serves | Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by | growth/answers-eval · support/triage · pods of helpdesk/web · nobody else
+Called at |
+https://door.tenir-models.svc/growth/answers/v1 from a pod
+https://workloads.tenir-models.svc/growth/answers/v1 from a task or an agent that names it under reach.models
+with the model name answers and the header Tenir-Class: chat or batch
+a pod sends a token of its service account made for https://door.tenir-models.svc, and trusts the certificate in the ConfigMap door-ca of tenir-models
+Keeps true |
+chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+batch: answered when there is room, refused first when there is not
+Longest call | 131,072 tokens, prompt and answer together; a longer one is refused
+May use | up to 2 nvidia-h100-80gb of growth's 2
+Asks you first | before it changes the model, its revision, a promise or who may call it
+What runs
+It answers every call: 1 copy on 1 × nvidia-h100-80gb
+Proof
+growth/answers keeps what it promises to the class chat, alone at its lowest load and while all classes are sent.
+chat: keeps its promise up to 3.7 a minute, reckoned as 1 in flight at most
+Measured from Sat 21 Nov, 06:00 UTC. All its numbers
+What Tenir changed last
+Prove growth/answers done · Sat 21 Nov, 06:00 UTC
+
+
+## Tenir cannot see it
+
+growth/answers
+unmet serves its callers on lab
+Tenir has not seen what they get since 13:20 UTC: Prometheus at http://prometheus.monitoring.svc:9090 does not answer: none came within 10 seconds; chat kept its promise when last judged, 12:20 to 13:20 UTC.
+After an hour without sight the model counts as unmet: ops look at it.
+Retire
+The card
+Serves | Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by | growth/answers-eval · support/triage · pods of helpdesk/web · nobody else
+Called at |
+https://door.tenir-models.svc/growth/answers/v1 from a pod
+https://workloads.tenir-models.svc/growth/answers/v1 from a task or an agent that names it under reach.models
+with the model name answers and the header Tenir-Class: chat or batch
+a pod sends a token of its service account made for https://door.tenir-models.svc, and trusts the certificate in the ConfigMap door-ca of tenir-models
+Keeps true |
+chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+batch: answered when there is room, refused first when there is not
+Longest call | 131,072 tokens, prompt and answer together; a longer one is refused
+May use | up to 2 nvidia-h100-80gb of growth's 2
+Asks you first | before it changes the model, its revision, a promise or who may call it
+What runs
+It answers every call: 1 copy on 1 × nvidia-h100-80gb
+Proof
+growth/answers keeps what it promises to the class chat, alone at its lowest load and while all classes are sent.
+chat: keeps its promise up to 3.7 a minute, reckoned as 1 in flight at most
+Measured from Sat 21 Nov, 06:00 UTC. All its numbers
+What Tenir changed last
+Prove growth/answers done · Sat 21 Nov, 06:00 UTC
+
+
+## A promise is not kept, and its team is asked
+
+growth/answers
+unmet serves its callers on lab
+chat has missed its promise since 12:00 UTC: too few of its calls got the first token in time.
+growth says what to do with tenir decide promise-growth-answers-5e4673b0-1 <option>: promise, gpus or leave.
+Retire
+Decisions that wait for its owner
+answers serves its callers, and did not keep what it promises them in the last two full hours that could be judged
+chat is promised 99%.
+From 12:00 to 13:00 UTC, 90% of its 57600 calls got the first token within 1s.
+From 13:00 to 14:00 UTC, 90% of its 57600 calls got the first token within 1s.
+What should be done about it?
+For team growth
+Promise its callers less. Tenir does not prove another promise for a version that serves yet.
+Leave it as it is. Its callers go on getting less than they are promised. Tenir asks again in 30 days if it is still so.
+Until it is answered: answers serves on as it is.
+What its callers got
+chat | 96.2% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:50 to 14:50 UTC)
+batch | 95% of its 250 calls got the first token within 1s, and the next ones within 60ms each; nothing is promised (13:50 to 14:50 UTC)
+all classes | 1866 calls answered, 12 refused for what the caller sent, 0 failed (13:50 to 14:50 UTC)
+The hours before
+chat, before | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:00 to 14:00 UTC)
+chat, before | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (12:00 to 13:00 UTC)
+The card
+Serves | Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by | growth/answers-eval · support/triage · pods of helpdesk/web · nobody else
+Called at |
+https://door.tenir-models.svc/growth/answers/v1 from a pod
+https://workloads.tenir-models.svc/growth/answers/v1 from a task or an agent that names it under reach.models
+with the model name answers and the header Tenir-Class: chat or batch
+a pod sends a token of its service account made for https://door.tenir-models.svc, and trusts the certificate in the ConfigMap door-ca of tenir-models
+Keeps true |
+chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+batch: answered when there is room, refused first when there is not
+Longest call | 131,072 tokens, prompt and answer together; a longer one is refused
+May use | up to 2 nvidia-h100-80gb of growth's 2
+Asks you first | before it changes the model, its revision, a promise or who may call it
+What runs
+It answers every call: 1 copy on 1 × nvidia-h100-80gb
+Proof
+growth/answers keeps what it promises to the class chat, alone at its lowest load and while all classes are sent.
+chat: keeps its promise up to 3.7 a minute, reckoned as 1 in flight at most
+Measured from Sat 21 Nov, 06:00 UTC. All its numbers
+What Tenir changed last
+Prove growth/answers done · Sat 21 Nov, 06:00 UTC
+
+
+## Tenir proposes the shape of its calls
+
+growth/answers
+kept serves its callers on lab
+chat got what it is promised in the hour until 14:50 UTC.
+A pull request about it is open: #21, Set the shape of growth/answers to what its callers send.
+Retire
+What its callers got
+chat | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:50 to 14:50 UTC)
+batch | 95% of its 250 calls got the first token within 1s, and the next ones within 60ms each; nothing is promised (13:50 to 14:50 UTC)
+all classes | 1866 calls answered, 12 refused for what the caller sent, 0 failed (13:50 to 14:50 UTC)
+The hours before
+chat, before | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:00 to 14:00 UTC)
+chat, before | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (12:00 to 13:00 UTC)
+The card
+Serves | Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by | growth/answers-eval · support/triage · pods of helpdesk/web · nobody else
+Called at |
+https://door.tenir-models.svc/growth/answers/v1 from a pod
+https://workloads.tenir-models.svc/growth/answers/v1 from a task or an agent that names it under reach.models
+with the model name answers and the header Tenir-Class: chat or batch
+a pod sends a token of its service account made for https://door.tenir-models.svc, and trusts the certificate in the ConfigMap door-ca of tenir-models
+Keeps true |
+chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+batch: answered when there is room, refused first when there is not
+Longest call | 131,072 tokens, prompt and answer together; a longer one is refused
+May use | up to 2 nvidia-h100-80gb of growth's 2
+Asks you first | before it changes the model, its revision, a promise or who may call it
+What runs
+It answers every call: 1 copy on 1 × nvidia-h100-80gb
+Proof
+growth/answers keeps what it promises to the class chat, alone at its lowest load and while all classes are sent.
+chat: keeps its promise up to 3.7 a minute, reckoned as 1 in flight at most
+Measured from Sat 21 Nov, 06:00 UTC. All its numbers
+What Tenir changed last
+Prove growth/answers done · Sat 21 Nov, 06:00 UTC
+
+
+## A new version is tried beside it
+
+growth/answers
+unmet serves its callers on lab
+chat got what it is promised in the hour until 14:50 UTC.
+Its new version 34942485: its files are there, and Tenir starts its server in #12.
+Retire
+What its callers got
+chat | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:50 to 14:50 UTC)
+batch | 95% of its 250 calls got the first token within 1s, and the next ones within 60ms each; nothing is promised (13:50 to 14:50 UTC)
+all classes | 1866 calls answered, 12 refused for what the caller sent, 0 failed (13:50 to 14:50 UTC)
+The hours before
+chat, before | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:00 to 14:00 UTC)
+chat, before | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (12:00 to 13:00 UTC)
+The card
+Serves | Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by | growth/answers-eval · support/triage · pods of helpdesk/web · nobody else
+Called at |
+https://door.tenir-models.svc/growth/answers/v1 from a pod
+https://workloads.tenir-models.svc/growth/answers/v1 from a task or an agent that names it under reach.models
+with the model name answers and the header Tenir-Class: chat or batch
+a pod sends a token of its service account made for https://door.tenir-models.svc, and trusts the certificate in the ConfigMap door-ca of tenir-models
+Keeps true |
+chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+batch: answered when there is room, refused first when there is not
+Longest call | 131,072 tokens, prompt and answer together; a longer one is refused
+May use | up to 2 nvidia-h100-80gb of growth's 2
+Asks you first | before it changes the model, its revision, a promise or who may call it
+Its versions
+Version 5e4673b0 answers every call: 1 copy on 1 × nvidia-h100-80gb
+Version 34942485 answers nobody before it is proven: 1 copy on 1 × nvidia-h100-80gb
+Proof
+growth/answers keeps what it promises to the class chat, alone at its lowest load and while all classes are sent.
+chat: keeps its promise up to 3.7 a minute, reckoned as 1 in flight at most
+Measured from Sat 21 Nov, 06:00 UTC. All its numbers
+What Tenir changed last
+Prove growth/answers done · Sat 21 Nov, 06:00 UTC
+
+
+## Its callers move to the new version
+
+growth/answers
+unmet serves its callers on lab
+chat got what it is promised in the hour until 14:50 UTC.
+Its new version 34942485 passed its proof, and answers 50 of 100 calls by now.
+What the callers get is told of version 5e4673b0, until the new one answers all.
+Tenir sends it more of the calls in #12.
+Retire
+What its callers got
+chat | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:50 to 14:50 UTC)
+batch | 95% of its 250 calls got the first token within 1s, and the next ones within 60ms each; nothing is promised (13:50 to 14:50 UTC)
+all classes | 1866 calls answered, 12 refused for what the caller sent, 0 failed (13:50 to 14:50 UTC)
+The hours before
+chat, before | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:00 to 14:00 UTC)
+chat, before | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (12:00 to 13:00 UTC)
+The card
+Serves | Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by | growth/answers-eval · support/triage · pods of helpdesk/web · nobody else
+Called at |
+https://door.tenir-models.svc/growth/answers/v1 from a pod
+https://workloads.tenir-models.svc/growth/answers/v1 from a task or an agent that names it under reach.models
+with the model name answers and the header Tenir-Class: chat or batch
+a pod sends a token of its service account made for https://door.tenir-models.svc, and trusts the certificate in the ConfigMap door-ca of tenir-models
+Keeps true |
+chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+batch: answered when there is room, refused first when there is not
+Longest call | 131,072 tokens, prompt and answer together; a longer one is refused
+May use | up to 2 nvidia-h100-80gb of growth's 2
+Asks you first | before it changes the model, its revision, a promise or who may call it
+Its versions
+Version 5e4673b0 answers 50 of 100 calls: 1 copy on 1 × nvidia-h100-80gb
+Version 34942485 answers 50 of 100 calls: 1 copy on 1 × nvidia-h100-80gb
+Proof
+growth/answers keeps what it promises to the class chat, alone at its lowest load and while all classes are sent.
+chat: keeps its promise up to 3.7 a minute, reckoned as 1 in flight at most
+Measured from Sat 21 Nov, 06:00 UTC. All its numbers
+What Tenir changed last
+Prove growth/answers done · Sat 21 Nov, 06:00 UTC
+
+
+## The new version has taken over
+
+growth/answers
+unmet serves its callers on lab
+chat got what it is promised in the hour until 14:50 UTC.
+Its version 34942485 answers every new call, and version 5e4673b0 ends those that it had begun.
+Tenir takes the older one away in #12.
+Retire
+What its callers got
+chat | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:50 to 14:50 UTC)
+batch | 95% of its 250 calls got the first token within 1s, and the next ones within 60ms each; nothing is promised (13:50 to 14:50 UTC)
+all classes | 1866 calls answered, 12 refused for what the caller sent, 0 failed (13:50 to 14:50 UTC)
+The hours before
+chat, before | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:00 to 14:00 UTC)
+chat, before | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (12:00 to 13:00 UTC)
+The card
+Serves | Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by | growth/answers-eval · support/triage · pods of helpdesk/web · nobody else
+Called at |
+https://door.tenir-models.svc/growth/answers/v1 from a pod
+https://workloads.tenir-models.svc/growth/answers/v1 from a task or an agent that names it under reach.models
+with the model name answers and the header Tenir-Class: chat or batch
+a pod sends a token of its service account made for https://door.tenir-models.svc, and trusts the certificate in the ConfigMap door-ca of tenir-models
+Keeps true |
+chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+batch: answered when there is room, refused first when there is not
+Longest call | 131,072 tokens, prompt and answer together; a longer one is refused
+May use | up to 2 nvidia-h100-80gb of growth's 2
+Asks you first | before it changes the model, its revision, a promise or who may call it
+Its versions
+Version 5e4673b0 answers no new call: 1 copy on 1 × nvidia-h100-80gb
+Version 34942485 answers every call: 1 copy on 1 × nvidia-h100-80gb
+Proof
+growth/answers keeps what it promises to the class chat, alone at its lowest load and while all classes are sent.
+chat: keeps its promise up to 3.7 a minute, reckoned as 1 in flight at most
+Measured from Sat 21 Nov, 06:00 UTC. All its numbers
+What Tenir changed last
+Prove growth/answers done · Sat 21 Nov, 06:00 UTC
+
+
+## It lets a caller in no more
+
+growth/answers
+kept serves its callers on lab
+chat got what it is promised in the hour until 14:50 UTC.
+Retire
+What its callers got
+chat | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:50 to 14:50 UTC)
+batch | 95% of its 250 calls got the first token within 1s, and the next ones within 60ms each; nothing is promised (13:50 to 14:50 UTC)
+all classes | 1866 calls answered, 12 refused for what the caller sent, 0 failed (13:50 to 14:50 UTC)
+The hours before
+chat, before | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (13:00 to 14:00 UTC)
+chat, before | 99.41% of its 1204 calls got the first token within 1s, and 99.7% got the next ones within 50ms each; 99% is promised (12:00 to 13:00 UTC)
+The card
+Serves | Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by | growth/answers-eval · support/triage · pods of helpdesk/web · nobody else
+No longer called by | pods of batch-apps/nightly, since 2026-12-18. Until 2027-01-17 it reads there that it may not, and whom to ask
+Called at |
+https://door.tenir-models.svc/growth/answers/v1 from a pod
+https://workloads.tenir-models.svc/growth/answers/v1 from a task or an agent that names it under reach.models
+with the model name answers and the header Tenir-Class: chat or batch
+a pod sends a token of its service account made for https://door.tenir-models.svc, and trusts the certificate in the ConfigMap door-ca of tenir-models
+Keeps true |
+chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+batch: answered when there is room, refused first when there is not
+Longest call | 131,072 tokens, prompt and answer together; a longer one is refused
+May use | up to 2 nvidia-h100-80gb of growth's 2
+Asks you first | before it changes the model, its revision, a promise or who may call it
+What runs
+It answers every call: 1 copy on 1 × nvidia-h100-80gb
+Proof
+growth/answers keeps what it promises to the class chat, alone at its lowest load and while all classes are sent.
+chat: keeps its promise up to 3.7 a minute, reckoned as 1 in flight at most
+Measured from Sat 21 Nov, 06:00 UTC. All its numbers
+What Tenir changed last
+Prove growth/answers done · Sat 21 Nov, 06:00 UTC
+
+
+## It is being retired
+
+growth/answers
+retired no longer accepted: Tenir is taking it off lab in #12
+What runs
+It answers every call: 1 copy on 1 × nvidia-h100-80gb
+Proof
+growth/answers keeps what it promises to the class chat, alone at its lowest load and while all classes are sent.
+chat: keeps its promise up to 3.7 a minute, reckoned as 1 in flight at most
+Measured from Sat 21 Nov, 06:00 UTC. All its numbers
+What Tenir changed last
+Prove growth/answers done · Sat 21 Nov, 06:00 UTC
+
+
+## It is retired
+
+growth/answers
+retired its file is gone from the record
+Tenir took it off the platform on 2026-12-20.
+Until 2027-01-19 those who could call it read at its address that it is retired, and to ask growth which model takes its place: support/triage · pods of helpdesk/web.
+What Tenir changed last
+Prove growth/answers done · Sat 21 Nov, 06:00 UTC

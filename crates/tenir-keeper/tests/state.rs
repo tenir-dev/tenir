@@ -138,6 +138,7 @@ fn each_state_from_the_record_the_open_changes_and_the_proofs() {
             said: None,
             card: Vec::new(),
             agent: false,
+            kind: None,
         },
         OpenWorkload {
             workload: w("drafted"),
@@ -150,6 +151,7 @@ fn each_state_from_the_record_the_open_changes_and_the_proofs() {
                 value: "AX task · Agent Substrate · gVisor".into(),
             }],
             agent: false,
+            kind: None,
         },
         // A new version of a kept workload, still open.
         OpenWorkload {
@@ -160,6 +162,7 @@ fn each_state_from_the_record_the_open_changes_and_the_proofs() {
             said: None,
             card: Vec::new(),
             agent: false,
+            kind: None,
         },
     ];
     let views = workload_views(&record, &lab, &open, &[]);
@@ -420,6 +423,7 @@ fn an_agent_is_not_described_as_a_task() {
         said: None,
         card: Vec::new(),
         agent: true,
+        kind: None,
     }];
     let views = workload_views(&record, &lab, &open, &[]);
     let view = |name: &str| {
@@ -509,6 +513,7 @@ async fn a_workload_s_words_follow_its_pull_request_s_gate() {
         console: None,
         workloads: vec![WorkloadView {
             workload: "growth/notes".into(),
+            kind: None,
             state: WorkloadState::Unmet,
             because: "its proof waits in #197, and the gate's run never started".into(),
             card: Vec::new(),

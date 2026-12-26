@@ -54,7 +54,7 @@
   <ul class="items">
     {%- for w in team.workloads %}
     <li>
-      <div class="item-head"><a class="name" href="{{ w.href }}">{{ w.name }}</a> {{ show.state(w.state, w.because) }}</div>
+      <div class="item-head"><a class="name" href="{{ w.href }}">{{ w.name }}</a> {% if w.said %}{{ show.said(w.state, w.said) }}{% else %}{{ show.state(w.state, w.because) }}{% endif %}</div>
       {%- for more in w.more %}
       <p class="item-body muted">{{ more }}</p>
       {%- endfor %}

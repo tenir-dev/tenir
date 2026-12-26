@@ -10,14 +10,14 @@
 
 use std::fmt::Write as _;
 
+use tenir_api::model as words;
 use tenir_githost::drafted::{MODEL, UNTYPED};
 use tenir_packs::needs::{MODEL_DOOR, PROMETHEUS};
-use tenir_packs::render::model_door;
 use tenir_packs::render::model_proof::load::Unsendable;
 use tenir_record::agent::Caller;
 use tenir_record::charter::{Authority, AuthorityClass, Charter};
 use tenir_record::platform::Platform;
-use tenir_record::traffic::{Promise, Traffic};
+use tenir_record::traffic::Traffic;
 use tenir_record::values::WorkloadRef;
 use tenir_record::workload::{ModelWorkload, PassRule};
 use tenir_record::{Name, Snapshot};
@@ -672,32 +672,6 @@ pub struct Card<'a> {
     pub meanwhile: Meanwhile,
 }
 
-/// The words before the last of `items`, such as `a, b or c`.
-fn listed(items: &[&str], last: &str) -> String {
-    match items {
-        [] => String::new(),
-        [one] => (*one).to_owned(),
-        [before @ .., end] => format!("{} {last} {end}", before.join(", ")),
-    }
-}
-
-/// What a call of a model names, in the words of a card: `served` is what it
-/// sends as `model`.
-pub(crate) fn sends(served: &Name, classes: &[&str]) -> String {
-    format!(
-        "the model name {served} and the header Tenir-Class: {}",
-        listed(classes, "or")
-    )
-}
-
-/// `50ms` as `50 ms`.
-fn spaced(time: &str) -> String {
-    let unit = time
-        .find(|c: char| c.is_ascii_alphabetic())
-        .unwrap_or(time.len());
-    format!("{} {}", &time[..unit], &time[unit..])
-}
-
 /// About `bytes`, rounded down, for an estimate.
 fn about(bytes: u64) -> String {
     let tenths = u128::from(bytes) * 10 / (1 << 30);
@@ -705,14 +679,6 @@ fn about(bytes: u64) -> String {
         format!("about {} GiB", tenths / 10)
     } else {
         format!("about {}.{} GiB", tenths / 10, tenths % 10)
-    }
-}
-
-fn caller(caller: &Caller) -> String {
-    match caller {
-        Caller::Workload(w) => w.to_string(),
-        Caller::Pod { namespace, account } => format!("pods of {namespace}/{account}"),
-        Caller::Namespace(namespace) => format!("every pod of {namespace}"),
     }
 }
 
@@ -965,24 +931,17 @@ impl Card<'_> {
                 checkpoint.model, checkpoint.commit
             )],
         )];
-        let mut callers: Vec<String> = model.callers.iter().map(caller).collect();
-        callers.push("nobody else".to_owned());
-        let mut called_by = vec![callers.join(" · ")];
+        let mut called_by = vec![words::called_by(&model.callers)];
         called_by.extend(self.to_be_named.iter().cloned());
         rows.push(("Called by", called_by));
-        let mut called_at = vec![model_door::address(self.workload)];
-        if let Some(theirs) = model_door::workloads_address(&model.callers, self.workload) {
-            called_at[0].push_str(" from a pod");
-            called_at.push(format!("{theirs} {}", model_door::WHOSE_WORKLOADS));
-        }
-        called_at.push(format!("with {}", sends(served, &classes)));
+        let called_at = words::called_at(self.workload, &model.callers, served, &classes);
         rows.push(("Called at", called_at));
         rows.push((
             "Keeps true",
             model
                 .traffic
                 .iter()
-                .map(|(class, of)| format!("{class}: {}", promised(&of.promise)))
+                .map(|(class, of)| format!("{class}: {}", words::promised(&of.promise)))
                 .collect(),
         ));
         rows.push(("Longest call", self.longest_call()));
@@ -1025,13 +984,7 @@ impl Card<'_> {
         rows.push(("Meanwhile", self.meanwhile.lines.clone()));
         rows.extend(self.needs.iter().cloned());
         rows.push(("Ops later", self.ops_later()));
-        rows.push((
-            "Asks you first",
-            vec![
-                "before it changes the model, its revision, a promise or who may call it"
-                    .to_owned(),
-            ],
-        ));
+        rows.push(("Asks you first", vec![words::ASKS_FIRST.to_owned()]));
         let mut not = vec![if self.scenarios == 0 {
             "whether its answers are good: add scenarios to have that checked".to_owned()
         } else {
@@ -1052,7 +1005,7 @@ impl Card<'_> {
         let filled = &self.completed.filled;
         let did = match filled.as_slice() {
             [] => String::new(),
-            filled => format!("Tenir filled in {}", listed(filled, "and")),
+            filled => format!("Tenir filled in {}", words::listed(filled, "and")),
         };
         const LINES: &str = "the ends of the lines change, from CRLF to LF";
         const NEWLINE: &str = "a newline is added at the end";
@@ -1119,20 +1072,6 @@ impl Card<'_> {
         });
         out.push_str(&drafted.section()?);
         Some(out)
-    }
-}
-
-fn promised(promise: &Promise) -> String {
-    match promise {
-        Promise::Slo(slo) => format!(
-            "the first token within {}, then one every {}, for {} of calls",
-            spaced(&slo.ttft.to_string()),
-            spaced(&slo.tpot.to_string()),
-            slo.goodput
-        ),
-        Promise::Sheddable => {
-            "answered when there is room, refused first when there is not".to_owned()
-        }
     }
 }
 

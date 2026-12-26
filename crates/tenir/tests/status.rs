@@ -101,6 +101,7 @@ fn views() -> Views {
         workloads: vec![
             WorkloadView {
                 workload: "growth/release-notes".into(),
+                kind: None,
                 state: WorkloadState::Unmet,
                 because: "a decision is open: release-notes ends close to its memory limit. Raise it?".into(),
                 card: vec![
@@ -128,6 +129,7 @@ fn views() -> Views {
             },
             WorkloadView {
                 workload: "growth/triage".into(),
+                kind: None,
                 state: WorkloadState::Draft,
                 because: "accepted without scenarios: it runs on best effort and expires unless its owner adds scenarios".into(),
                 card: vec![],
@@ -136,6 +138,7 @@ fn views() -> Views {
             },
             WorkloadView {
                 workload: "growth/weekly-digest".into(),
+                kind: None,
                 state: WorkloadState::Proposed,
                 because: "Tenir drafted it in #15; nobody has accepted it".into(),
                 card: vec![],
@@ -253,6 +256,7 @@ async fn a_placement_open_and_then_closed_without_a_merge() {
     let echo = |because: &str| Views {
         workloads: vec![WorkloadView {
             workload: "growth/echo".into(),
+            kind: None,
             state: WorkloadState::Unmet,
             because: because.into(),
             card: vec![],

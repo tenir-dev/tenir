@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use tenir_githost::NewChange;
 use tenir_packs::render::model_door;
-use tenir_record::model::{ModelPhase, PlacedModel, RETIRED_DAYS};
+use tenir_record::model::{ModelPhase, ModelVersion, PlacedModel, RETIRED_DAYS};
 use tenir_record::values::{Timestamp, WorkloadRef};
 use tenir_record::workload::Completeness;
 use tenir_record::{Name, Snapshot};
@@ -147,15 +147,20 @@ pub fn on(mut change: NewChange, card: &[String]) -> NewChange {
     change
 }
 
+/// How many copies of a version run.
+pub fn copies(version: &ModelVersion) -> String {
+    match version.replicas {
+        1 => "1 copy".to_owned(),
+        n => format!("{n} copies"),
+    }
+}
+
 fn goes(model: &PlacedModel) -> String {
     let versions: Vec<String> = model
         .versions
         .iter()
         .map(|v| {
-            let copies = match v.replicas {
-                1 => "1 copy".to_owned(),
-                n => format!("{n} copies"),
-            };
+            let copies = copies(v);
             let does = match v.phase {
                 ModelPhase::Fetching => "whose files are still being fetched".to_owned(),
                 _ if model.stopped => "whose server is stopped".to_owned(),
@@ -192,7 +197,7 @@ fn goes(model: &PlacedModel) -> String {
 }
 
 /// `2 × nvidia-h100-80gb and 1 × nvidia-l4`, or nothing for none.
-fn gpus(of: &BTreeMap<Name, u32>) -> Option<String> {
+pub fn gpus(of: &BTreeMap<Name, u32>) -> Option<String> {
     let each = of.iter().filter(|(_, count)| **count > 0);
     let each: Vec<String> = each
         .map(|(gpu, count)| format!("{count} × {gpu}"))
@@ -292,7 +297,7 @@ fn still_calls(calls: &Calls, callers: &str) -> String {
 }
 
 /// `12,480`.
-fn grouped(n: u64) -> String {
+pub fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, digit) in digits.chars().enumerate() {

@@ -84,6 +84,9 @@ pub struct Closed {
 #[serde(rename_all = "camelCase", default)]
 pub struct Workload {
     pub workload: String,
+    /// Its type, as its file names it. Empty where the keeper does not know.
+    #[serde(rename = "type")]
+    pub kind: String,
     pub state: String,
     pub because: String,
     pub card: Vec<CardLine>,

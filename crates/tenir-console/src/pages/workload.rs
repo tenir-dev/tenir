@@ -13,6 +13,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use serde::Serialize;
+use tenir_record::Snapshot;
 use tenir_record::charter::WorkloadType;
 use tenir_record::values::WorkloadRef;
 use tenir_record::workload::{AskFirst, WhileOpen, Workload};
@@ -500,6 +501,30 @@ fn last_failure(runs: &[Run]) -> Option<String> {
         .map(|r| format!("{} failed {}", r.job, failed_how(r)))
 }
 
+/// The decisions about `workload` that wait for its owner.
+fn waiting(record: &Snapshot, workload: &str) -> Vec<Waiting> {
+    record
+        .decisions
+        .iter()
+        .filter(|(_, d)| d.is_open() && d.about.as_ref().is_some_and(|a| a.to_string() == workload))
+        .map(|(id, d)| Waiting {
+            href: format!("/decisions/{id}"),
+            owner: format!("For {}", d.owner),
+            question: d.question.clone(),
+            options: d
+                .options
+                .iter()
+                .map(|o| Choice {
+                    id: o.id.to_string(),
+                    summary: o.summary.clone(),
+                    cost: o.cost.clone(),
+                })
+                .collect(),
+            meanwhile: d.fallback.clone(),
+        })
+        .collect()
+}
+
 /// `GET /workloads/<team>/<name>`.
 pub async fn page(
     State(console): State<Arc<Console>>,
@@ -555,6 +580,20 @@ pub async fn page(
         .teams
         .iter()
         .any(|t| Some(t.as_str()) == workload.split('/').next());
+    let decisions = waiting(record, &workload);
+    match (facts.kind(view), WorkloadRef::parse(&workload)) {
+        (Some(WorkloadType::Model), Ok(w)) => {
+            let model = super::model::Read {
+                status,
+                facts: &facts,
+                view,
+                w: &w,
+            };
+            return model.page(&console, shell, decisions, mine);
+        }
+        (Some(WorkloadType::Task | WorkloadType::Agent | WorkloadType::Service) | None, _)
+        | (_, Err(_)) => {}
+    }
     let mut more = Vec::new();
     if let Some(change) = view.change.filter(|_| view.state != "proposed") {
         more.push(format!("A pull request about it is open: #{change}."));
@@ -577,26 +616,6 @@ pub async fn page(
     {
         more.push(format!("{failure}."));
     }
-    let decisions: Vec<Waiting> = record
-        .decisions
-        .iter()
-        .filter(|(_, d)| d.is_open() && d.about.as_ref().is_some_and(|a| a.to_string() == workload))
-        .map(|(id, d)| Waiting {
-            href: format!("/decisions/{id}"),
-            owner: format!("For {}", d.owner),
-            question: d.question.clone(),
-            options: d
-                .options
-                .iter()
-                .map(|o| Choice {
-                    id: o.id.to_string(),
-                    summary: o.summary.clone(),
-                    cost: o.cost.clone(),
-                })
-                .collect(),
-            meanwhile: d.fallback.clone(),
-        })
-        .collect();
     let (card, details, proposal) = match facts.file(&workload) {
         Some(dir) if view.state != "proposed" => {
             let scenarios: Vec<String> = dir.scenarios.keys().map(ToString::to_string).collect();

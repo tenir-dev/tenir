@@ -1,0 +1,113 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{% extends "base.html" %}
+{% import "macros.html" as show %}
+{% macro rows(list) -%}
+<dl class="card">
+  {%- for row in list %}
+  <dt>{{ row.label }}</dt><dd>{% if row.lines | length == 1 %}{{ row.lines[0] }}{% else %}{% for line in row.lines %}<p>{{ line }}</p>{% endfor %}{% endif %}</dd>
+  {%- endfor %}
+</dl>
+{%- endmacro %}
+{% block main %}
+<section aria-labelledby="state-title" data-part="state">
+  <h1 id="state-title">{{ workload }}</h1>
+  <p>{{ show.said(state, because) }}</p>
+  {%- for sentence in more %}
+  <p>{{ show.words(sentence) }}</p>
+  {%- endfor %}
+  {%- if changeable or acceptable %}
+  <div class="actions" role="group" aria-label="What you may ask for">
+    {%- if changeable %}
+    <form method="post" action="/act" class="inline">
+      <input type="hidden" name="form" value="{{ shell.form }}">
+      <input type="hidden" name="nonce" value="{{ nonce() }}">
+      <input type="hidden" name="kind" value="retire">
+      <input type="hidden" name="workload" value="{{ workload }}">
+      <button type="submit" class="quiet">Retire</button>
+    </form>
+    {%- endif %}
+    {%- if acceptable %}
+    {%- include "accept-part.html" %}
+    {%- endif %}
+  </div>
+  {%- endif %}
+</section>
+{%- if decisions %}
+<section aria-labelledby="decisions-title" data-part="decisions">
+  <h2 id="decisions-title">Decisions that wait for its owner</h2>
+  {%- for d in decisions %}
+  <article class="said">
+    <p><a href="{{ d.asked.href }}">{{ d.question }}</a></p>
+    {%- for sentence in d.more %}
+    <p>{{ show.words(sentence | marked) }}</p>
+    {%- endfor %}
+    <p class="muted">{{ d.asked.owner }}</p>
+    <ul class="items">
+      {%- for o in d.asked.options %}
+      <li>{{ show.words(o.summary | marked) }} <span class="muted">{{ show.words(o.cost | marked) }}</span></li>
+      {%- endfor %}
+    </ul>
+    <p>Until it is answered: {{ show.words(d.asked.meanwhile | marked) }}</p>
+  </article>
+  {%- endfor %}
+</section>
+{%- endif %}
+{%- if got or before %}
+<section aria-labelledby="got-title" data-part="got">
+  <h2 id="got-title">What its callers got</h2>
+  {%- if got %}
+  {{ rows(got) }}
+  {%- endif %}
+  {%- if before %}
+  <details>
+    <summary>The hours before</summary>
+    {{ rows(before) }}
+  </details>
+  {%- endif %}
+</section>
+{%- endif %}
+{%- if card %}
+<section aria-labelledby="card-title">
+  <h2 id="card-title">The card</h2>
+  {{ rows(card) }}
+</section>
+{%- endif %}
+{%- if versions %}
+<section aria-labelledby="versions-title" data-part="versions">
+  <h2 id="versions-title">{% if versions | length == 1 %}What runs{% else %}Its versions{% endif %}</h2>
+  <ul class="items">
+    {%- for v in versions %}
+    <li>{{ v.said }}
+      {%- if v.source %}<p class="item-body muted">{{ v.source }}</p>{% endif %}</li>
+    {%- endfor %}
+  </ul>
+</section>
+{%- endif %}
+{%- if proof or proof_none %}
+<section aria-labelledby="proof-title" data-part="proof">
+  <h2 id="proof-title">Proof</h2>
+  {%- if proof %}
+  <p>{{ proof.said }}.</p>
+  <ul class="items">
+    {%- for line in proof.measured %}
+    <li>{{ line }}</li>
+    {%- endfor %}
+  </ul>
+  <p class="muted">Measured from {{ proof.when }}. <a href="{{ proof.href }}">All its numbers</a></p>
+  {%- else %}
+  <p>{{ proof_none }}</p>
+  {%- endif %}
+</section>
+{%- endif %}
+{%- if changes %}
+<section aria-labelledby="changes-title" data-part="changes">
+  <h2 id="changes-title">What Tenir changed last</h2>
+  <ul class="items">
+    {%- for c in changes %}
+    <li><a href="{{ c.href }}">{{ c.title }}</a> <span class="muted">{{ c.outcome }} · {{ c.when }}</span></li>
+    {%- endfor %}
+  </ul>
+</section>
+{%- endif %}
+{% endblock %}

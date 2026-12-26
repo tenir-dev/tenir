@@ -1,6 +1,7 @@
 {#- Copyright The Tenir Authors
     SPDX-License-Identifier: Apache-2.0 -#}
 {% extends "base.html" %}
+{% import "macros.html" as show %}
 {% block main %}
 {%- if not read %}
 <h1>Decision</h1>
@@ -9,9 +10,12 @@
 <p>This cluster has no such decision, or it no longer waits. <a href="/decisions">Decisions</a> lists them all.</p>
 {%- else %}
 {%- if ended %}
-<p class="said">{{ ended }}</p>
+<p class="said">{% if of_a_model %}{{ show.words(ended | marked) }}{% else %}{{ ended }}{% endif %}</p>
 {%- endif %}
 <h1>{{ question }}</h1>
+{%- for sentence in more %}
+<p>{{ show.words(sentence | marked) }}</p>
+{%- endfor %}
 <p class="muted">{{ about }}</p>
 {%- if change %}
 <p>{{ change.waits_for }}</p>
@@ -33,7 +37,7 @@
   <h2 id="options-title">Options</h2>
   <dl class="card options">
     {%- for o in options %}
-    <dt>{{ o.summary }}</dt><dd><span class="muted">{{ o.cost }}</span>
+    <dt>{% if of_a_model %}{{ show.words(o.summary | marked) }}{% else %}{{ o.summary }}{% endif %}</dt><dd><span class="muted">{% if of_a_model %}{{ show.words(o.cost | marked) }}{% else %}{{ o.cost }}{% endif %}</span>
       {%- if answerable %}
       <form method="post" action="/act" class="inline">
         <input type="hidden" name="form" value="{{ shell.form }}">
@@ -55,7 +59,7 @@
 </section>
 {%- endif %}
 {%- if meanwhile %}
-<p>{{ meanwhile }}</p>
+<p>{% if of_a_model %}{{ show.words(meanwhile | marked) }}{% else %}{{ meanwhile }}{% endif %}</p>
 {%- endif %}
 {%- if on_github and not change and not answer_elsewhere %}
 <p><a href="{{ on_github }}">Its file on GitHub</a></p>

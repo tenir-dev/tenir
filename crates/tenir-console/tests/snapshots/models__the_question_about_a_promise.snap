@@ -1,0 +1,15 @@
+---
+source: crates/tenir-console/tests/models.rs
+expression: read
+---
+answers serves its callers, and did not keep what it promises them in the last two full hours that could be judged
+chat is promised 99%.
+From 12:00 to 13:00 UTC, 90% of its 57600 calls got the first token within 1s.
+From 13:00 to 14:00 UTC, 90% of its 57600 calls got the first token within 1s.
+What should be done about it?
+For team growth · opened Thu 24 Dec, 14:05 UTC · about growth/answers
+Options
+Promise its callers less. | Tenir does not prove another promise for a version that serves yet.
+Leave it as it is. | Its callers go on getting less than they are promised. Tenir asks again in 30 days if it is still so.
+Acting in your own name is off on this cluster: answer it on GitHub, in its file, or run tenir decide promise-growth-answers-5e4673b0-1 with the option's id: promise or leave. If your computer knows several clusters, add --cluster lab.
+Until it is answered: answers serves on as it is.
