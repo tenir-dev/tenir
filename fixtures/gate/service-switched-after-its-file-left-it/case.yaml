@@ -1,0 +1,10 @@
+# No caller gets to a version that its team took back.
+base: services-raised-and-taken-back
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "lets the callers of shop/checkout in to version 736c1c0e, and its file asks for version a49eb7ec by now"
+expect:
+  - { change: "service shop/checkout serves with its version 736c1c0e on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }

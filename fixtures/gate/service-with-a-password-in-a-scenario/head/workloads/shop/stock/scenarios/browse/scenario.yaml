@@ -1,0 +1,5 @@
+kind: Scenario
+version: v1alpha1
+goal: The items are listed
+request: { method: POST, path: /items, body: '{"user":"probe","login":[{"password":"kQ7vLm2TnR9wYb4H"}]}' }
+check: { answer: { status: 200 } }

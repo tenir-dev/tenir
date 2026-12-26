@@ -1,0 +1,11 @@
+# The proof passed, and by then the team asked for the version that serves.
+base: services-beside-taken-back
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "lets the callers of shop/checkout in to version 736c1c0e, and its file asks for version a49eb7ec by now: take version 736c1c0e away, and bring in the one that the file asks for"
+expect:
+  - { change: "service shop/checkout raises its version 736c1c0e on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }
+  - { change: "changelog lab/prove-shop-checkout-736c1c0e-1 added", outcome: allowed, why: "Tenir writes the changelog" }

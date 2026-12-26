@@ -5,6 +5,6 @@ author: tenir[bot]
 approvals: []
 passes: false
 errors:
-  - "places shop/cart with another serve.callers than its accepted file and the charter give it"
+  - "the entry of shop/cart differs from its accepted file in serve.callers: write it as the file has it"
 expect:
   - { change: "workload shop/cart placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }

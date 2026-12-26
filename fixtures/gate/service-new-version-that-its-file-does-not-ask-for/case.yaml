@@ -5,6 +5,6 @@ author: tenir[bot]
 approvals: []
 passes: false
 errors:
-  - "places shop/checkout with another image than its accepted file and the charter give it"
+  - "version ed0c6f53 of shop/checkout differs from its accepted file and the charter in image: "
 expect:
   - { change: "workload shop/checkout replaced on lab: atMost, version ed0c6f53", outcome: allowed }

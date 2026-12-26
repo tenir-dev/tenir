@@ -504,6 +504,33 @@ fn a_secret_is_told_by_its_name_alone() {
     let why = set(&mut record, "DB_PASSWORD", &value).unwrap();
     assert!(why.starts_with("settings.DB_PASSWORD looks like a secret"));
     assert!(!why.contains(&value), "{why}");
+
+    // Wherever else the file or a scenario could hold one.
+    let hidden = format!("/x?api_key={value}");
+    let path = || tenir_record::agent::UrlPath::parse(&hidden).unwrap();
+    let mut ready = tree("services");
+    let service = file(&mut ready).service.as_mut().unwrap();
+    service.serve.ready = Some(path());
+    let mut sent = tree("services");
+    let mut judged = sent.clone();
+    let scenario = |record: &mut Snapshot, edit: &dyn Fn(&mut tenir_record::Scenario)| {
+        let dir = record.workloads.get_mut(&checkout()).unwrap();
+        edit(dir.scenarios.values_mut().next().unwrap());
+    };
+    scenario(&mut sent, &|s| s.request.as_mut().unwrap().path = path());
+    scenario(&mut judged, &|s| {
+        if let Some(Check::Answer(answer)) = &mut s.check {
+            answer.body = Some(format!("api_key={value}"));
+        }
+    });
+    for (record, part) in [
+        (ready, "serve.ready looks"),
+        (sent, "request.path in scenario browse looks"),
+        (judged, "check.answer.body in scenario browse looks"),
+    ] {
+        let why = misplaced_in(&record, &checkout()).unwrap();
+        assert!(why.starts_with(part) && !why.contains(&value), "{why}");
+    }
 }
 
 /// The cluster takes no larger object than one of all that the scenarios send.
@@ -519,6 +546,23 @@ fn scenarios_that_are_too_large_together_are_refused() {
         why.starts_with("its scenarios are 118 KiB together, and those of a service may have 100"),
         "{why}"
     );
+}
+
+/// What ops approved for a service counts for that service, and not for a
+/// workload of another type that takes its name.
+#[test]
+fn asked_once_is_for_a_service_that_stays_one() {
+    let base = tree("services-accepted");
+    let known = |head: &Snapshot| {
+        let known = Known::of(&base.charters[&lab()], &base, head, &checkout());
+        known.has_host(&Host::parse("api.partners.example").unwrap())
+    };
+    assert!(known(&base));
+    let mut head = base.clone();
+    let task = WorkloadRef::parse("shop/stock-report").unwrap();
+    let task = tree("services").workloads[&task].clone();
+    head.workloads.insert(checkout(), task);
+    assert!(!known(&head));
 }
 
 /// Of the team's other services, each counts for its file, or for its bounds

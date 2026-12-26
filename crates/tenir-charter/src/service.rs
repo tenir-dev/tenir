@@ -34,9 +34,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde_json::Value;
 use tenir_record::agent::Caller;
 use tenir_record::changelog::{ChangelogEntry, CheckResult, Outcome, StepResult};
 use tenir_record::charter::{Charter, WorkloadType};
+use tenir_record::scenario::Check;
 use tenir_record::service::{
     PORT_VARIABLE, PlacedScenario, PlacedService, ServiceCredential, ServicePhase, ServicePromise,
     ServiceVersion, floor, proof_problem, scenarios_size_problem,
@@ -261,7 +263,7 @@ fn one(kind: WorkloadType) -> &'static str {
 /// What is wrong with a workload's file that no one's approval mends, as far
 /// as a service has to do with it: a service's own file, and any other's that
 /// lists a service as a caller or takes a service's name. `resize` is whether
-/// the change touches the allocation alone.
+/// the change touches the size of a copy alone.
 pub(crate) fn misplaced(
     charter: &Charter,
     base: &Snapshot,
@@ -275,12 +277,15 @@ pub(crate) fn misplaced(
         return Some(why);
     }
     let is = |w: &WorkloadRef| head.workloads.get(w).map(|dir| dir.workload.workload_type);
+    // What the size of a copy has nothing to do with waits for the file's next
+    // change of its own: a caller may have become another type since, or a later
+    // release of Tenir may know more secrets.
+    if resize {
+        return None;
+    }
     let Some(service) = &workload.service else {
-        // One whose caller became a service can still be resized.
-        let callers = crate::evaluate::callers_of(workload)
+        return crate::evaluate::callers_of(workload)
             .iter()
-            .filter(|_| !resize);
-        return callers
             .filter_map(|caller| match caller {
                 Caller::Workload(r) => (is(r) == Some(WorkloadType::Service)).then_some(r),
                 Caller::Pod { .. } | Caller::Namespace(_) => None,
@@ -377,22 +382,67 @@ fn refused_by_the_filter(dir: &WorkloadDir) -> Option<String> {
             ));
         }
     }
+    let ready = service.serve.ready.as_ref().map(|path| path.as_str());
+    if let Some(rule) = ready.and_then(rule) {
+        return Some(format!(
+            "serve.ready looks like it holds a secret (the rule {rule}). Write a path that needs none, and replace the secret: it is in the pull request's history now"
+        ));
+    }
     dir.scenarios.iter().find_map(|(name, scenario)| {
         let request = scenario.request.as_ref()?;
         let body = request.body.as_deref().unwrap_or_default();
-        let sent = [("body", body), ("path", request.path.as_str())];
-        sent.into_iter().find_map(|(part, text)| {
-            let rule = rule(text)?;
+        let answer = match &scenario.check {
+            Some(Check::Answer(answer)) => answer.body.as_deref().unwrap_or_default(),
+            _ => "",
+        };
+        let mut parts = vec![
+            ("request.path".to_owned(), request.path.as_str().to_owned()),
+            ("request.body".to_owned(), body.to_owned()),
+            ("check.answer.body".to_owned(), answer.to_owned()),
+        ];
+        // The rules look for a name right before its value, which the quotes
+        // of JSON are between.
+        if let Ok(json) = serde_json::from_str::<Value>(body) {
+            members(&json, "", &mut |name, value| {
+                parts.push((
+                    format!("the member {name} of request.body"),
+                    format!("{name}={value}"),
+                ));
+            });
+        }
+        parts.into_iter().find_map(|(part, text)| {
+            let rule = rule(&text)?;
             Some(format!(
-                "request.{part} of scenario {name} looks like it holds a secret (the rule {rule}). Send a made-up value instead, and replace the secret: it is in the pull request's history now"
+                "{part} in scenario {name} looks like it holds a secret (the rule {rule}). Write a made-up value instead, and replace the secret: it is in the pull request's history now"
             ))
         })
     })
 }
 
+/// Each text and number in `json`, at any depth, with the name of the member
+/// that holds it: for one in a list, the list's.
+fn members(json: &Value, name: &str, tell: &mut impl FnMut(&str, &str)) {
+    match json {
+        Value::Object(object) => {
+            for (name, value) in object {
+                members(value, name, tell);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                members(item, name, tell);
+            }
+        }
+        Value::String(text) if !name.is_empty() => tell(name, text),
+        Value::Number(number) if !name.is_empty() => tell(name, &number.to_string()),
+        Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => {}
+    }
+}
+
 /// What a service that is not complete lacks, as its team writes it: the words
 /// that end the sentence about what is missing.
-pub(crate) fn how_to_complete(w: &WorkloadRef, workload: &Workload) -> Option<String> {
+pub(crate) fn how_to_complete(w: &WorkloadRef, dir: &WorkloadDir) -> Option<String> {
+    let workload = &dir.workload;
     let serve = &workload.service.as_ref()?.serve;
     let mut lines = Vec::new();
     if workload.image.as_ref().is_none_or(|i| i.digest().is_none()) {
@@ -417,7 +467,7 @@ pub(crate) fn how_to_complete(w: &WorkloadRef, workload: &Workload) -> Option<St
     if workload.allocation.is_none() {
         lines.push("`allocation: { cpu: 250m, memory: 256Mi, atOnce: 4 }`".to_owned());
     }
-    if lines.is_empty() {
+    if workload.pass.is_none() && !dir.scenarios.is_empty() {
         lines.push("`pass: 4 of 5`".to_owned());
     }
     Some(format!(
@@ -525,7 +575,12 @@ impl<'a> Known<'a> {
         let accepted = base
             .workloads
             .get(w)
-            .filter(|dir| dir.workload.service.is_some() && is_accepted(dir));
+            .filter(|dir| dir.workload.service.is_some() && is_accepted(dir))
+            // What ops approved for a service, they did not for another type.
+            .filter(|_| {
+                let now = head.workloads.get(w);
+                now.is_some_and(|dir| dir.workload.service.is_some())
+            });
         let beside = placed(head, &charter.cluster)
             .iter()
             .filter(|s| s.workload.team == w.team && s.workload != *w)
@@ -570,6 +625,31 @@ fn find<'a>(services: &'a [PlacedService], w: &WorkloadRef) -> Option<&'a Placed
 fn accepted_service<'a>(record: &'a Snapshot, w: &WorkloadRef) -> Option<&'a WorkloadDir> {
     let dir = record.workloads.get(w)?;
     (dir.workload.service.is_some() && is_accepted(dir)).then_some(dir)
+}
+
+/// The service whose entry in `platform.yaml` a change is about, if it is one's.
+pub(crate) fn changed_entry<'a>(
+    base: &Snapshot,
+    head: &Snapshot,
+    change: &'a Change,
+) -> Option<&'a WorkloadRef> {
+    match change {
+        Change::ServiceRaised { workload, .. }
+        | Change::ServiceServes { workload, .. }
+        | Change::ServiceVersionEnded { workload, .. }
+        | Change::ServiceNoted { workload, .. } => Some(workload),
+        Change::WorkloadPlaced {
+            cluster, workload, ..
+        }
+        | Change::WorkloadReplaced {
+            cluster, workload, ..
+        }
+        | Change::WorkloadUnplaced { cluster, workload } => [base, head]
+            .into_iter()
+            .any(|record| find(placed(record, cluster), workload).is_some())
+            .then_some(workload),
+        _ => None,
+    }
 }
 
 /// Every difference in the services of a platform.
@@ -873,6 +953,9 @@ fn entry_faults(
         proof_fault(base, head, cluster, w, version)
     });
     if faults.is_empty() {
+        faults = unasked_faults(was, entry, asked.as_ref());
+    }
+    if faults.is_empty() {
         faults = file_faults(was, entry, &dir.workload, asked.as_ref());
     }
     faults.extend(bounds_faults(was, entry, &dir.workload));
@@ -992,7 +1075,13 @@ fn move_faults(
         // is proving still.
         if v.stopped && !old.stopped && old.phase == Serving {
             faults.push(format!(
-                "stops version {id} of {w}, which serves its callers: a version is stopped while it is proven, while it is held or once it leaves, and one that serves goes on until another serves in its place"
+                "stops version {id} of {w}, which serves its callers: a version is stopped only while it does not serve, so leave stopped out until another one serves in its place"
+            ));
+        }
+        // It lets the callers in by the proof that it has.
+        if old.phase == Raised && old.promise != v.promise {
+            faults.push(format!(
+                "changes what version {id} of {w} promises while it is raised, and its proof was of what it promises now: its promise stays until the version serves, and follows the file then"
             ));
         }
         if v.restart < old.restart {
@@ -1102,6 +1191,47 @@ fn let_in_faults(
     faults
 }
 
+/// The callers get to a version only while its team asks for it: the file may
+/// have changed since the version came. One that is raised was proven, so what
+/// the file promises by now waits until it serves. The way back to a held
+/// version is not held to this.
+fn unasked_faults(
+    was: Option<&PlacedService>,
+    entry: &PlacedService,
+    asked: Result<&ServiceVersion, &String>,
+) -> Vec<String> {
+    use ServicePhase::{Proving, Raised, Serving};
+    let w = &entry.workload;
+    let before = was.map_or(&[][..], |was| was.versions.as_slice());
+    let mut faults = Vec::new();
+    for v in &entry.versions {
+        let Some(old) = before.iter().find(|b| b.id == v.id) else {
+            continue;
+        };
+        let proven_now = match (old.phase, v.phase) {
+            (Proving, Raised | Serving) => true,
+            (Raised, Serving) => false,
+            _ => continue,
+        };
+        let id = &v.id;
+        let lets = format!("lets the callers of {w} in to version {id}");
+        faults.extend(match asked {
+            Err(why) => Some(format!(
+                "{lets}, and its file asks for nothing that could run by now: {why}"
+            )),
+            Ok(asked) if !same_version(asked, v) => Some(format!(
+                "{lets}, and its file asks for version {} by now: take version {id} away, and bring in the one that the file asks for",
+                asked.id
+            )),
+            Ok(asked) if proven_now && asked.promise != v.promise => Some(format!(
+                "{lets}, and its file promises something else by now: the version takes over what the file promises first, in a change of its own, and is proven by that"
+            )),
+            Ok(_) => None,
+        });
+    }
+    faults
+}
+
 /// The way back to the version that is held. Nothing judges it yet, so it is
 /// refused, and this is the place for its rules: only to a version that the
 /// entry still holds, whatever the file asks for by then, with the changelog
@@ -1137,23 +1267,23 @@ fn file_faults(
 ) -> Vec<String> {
     let w = &entry.workload;
     let mut faults = Vec::new();
-    let mut differs = Vec::new();
+    let mut differs: Vec<String> = Vec::new();
     if let (Some(service), Some(allocation)) = (&accepted.service, &accepted.allocation) {
         let serve = &service.serve;
         let set = |callers: &[Caller]| callers.iter().cloned().collect::<BTreeSet<Caller>>();
         if was.is_none_or(|was| was.callers != entry.callers)
             && set(&serve.callers) != set(&entry.callers)
         {
-            differs.push("serve.callers");
+            differs.push("serve.callers".to_owned());
         }
         if was.is_none_or(|was| was.at_once != entry.at_once) && allocation.at_once != entry.at_once
         {
-            differs.push("allocation.atOnce");
+            differs.push("allocation.atOnce".to_owned());
         }
         if was.is_none_or(|was| was.check_every != entry.check_every)
             && serve.check_every != entry.check_every
         {
-            differs.push("serve.checkEvery");
+            differs.push("serve.checkEvery".to_owned());
         }
     }
     for v in &entry.versions {
@@ -1181,17 +1311,30 @@ fn file_faults(
             ));
             continue;
         }
-        if old.is_none() {
-            differs.extend(differing_settings(asked, v));
-        }
         // One that stays keeps what the change leaves alone.
         let follows = |field: &&str| old.is_none() || changed.contains(field);
-        differs.extend(differing_in_place(asked, v).into_iter().filter(follows));
+        let more = differing_in_place(asked, v).into_iter().filter(follows);
+        let settings = match old {
+            None => differing_settings(asked, v),
+            Some(_) => Vec::new(),
+        };
+        let fields: Vec<String> = settings
+            .into_iter()
+            .chain(more)
+            .map(str::to_owned)
+            .collect();
+        if !fields.is_empty() {
+            faults.push(format!(
+                "version {} of {w} differs from its accepted file and the charter in {}: write it as they have it, or have its team accept the change first",
+                v.id,
+                listed(&fields)
+            ));
+        }
     }
     if !differs.is_empty() {
         faults.push(format!(
-            "places {w} with another {} than its accepted file and the charter give it",
-            differs.join(", ")
+            "the entry of {w} differs from its accepted file in {}: write it as the file has it, or have its team accept the change first",
+            listed(&differs)
         ));
     }
     faults
@@ -1216,6 +1359,19 @@ fn bounds_faults(
             faults.push(format!(
                 "runs {} of version {} of {w} at the least, and a service that may have {} runs {least}, so that one can be replaced while another answers: raise atLeast to {least}",
                 v.at_least, v.id, entry.at_once
+            ));
+        }
+        // The autoscaler would take copies away while the calls move.
+        let takes_over = v.phase == ServicePhase::Serving
+            && (old.is_some_and(|old| old.phase == ServicePhase::Raised)
+                || entry.versions.iter().any(|o| o.phase == ServicePhase::Held));
+        let fewer_allowed = was.is_some_and(|was| entry.at_once < was.at_once);
+        if takes_over && !fewer_allowed && v.at_least < had(|old| old.at_least) {
+            faults.push(format!(
+                "lowers atLeast of version {} of {w} from {} to {} while it takes the calls over: copies would go in the middle of the switch, so it stays until the version before is gone",
+                v.id,
+                had(|old| old.at_least),
+                v.at_least
             ));
         }
         if v.at_most > allowed && v.at_most > had(|old| old.at_most) {
@@ -1247,6 +1403,10 @@ fn share_fault(
     let files = accepted_of(head, team);
     let files: BTreeMap<&WorkloadRef, Amount> = files.map(|(w, file)| (w, by_file(file))).collect();
     let accepted = files.values().copied().fold(Amount::default(), Amount::and);
+    // What another service holds for a moment is not this one's to wait for.
+    if mine.fits(files.get(w).copied().unwrap_or_default()) {
+        return None;
+    }
     let services = placed(head, cluster);
     let services = services.iter().filter(|s| s.workload.team == *team);
     let more = services
@@ -1262,8 +1422,15 @@ fn share_fault(
     if together.fits(share.at_least(accepted)) {
         return None;
     }
+    let (bounds, lower) = match entry.versions.len() {
+        1 => ("the bounds of its version", "Lower its atMost"),
+        _ => (
+            "the bounds of its versions together",
+            "Lower atMost of a version",
+        ),
+    };
     Some(format!(
-        "lets {w} use {mine}, by the bounds of its versions together, which makes {together} with {team}'s other workloads: the charter gives {team} {share} (allocations.{team}). Lower atMost of a version, wait until fewer copies run, or ask ops to raise {team}'s share"
+        "lets {w} use {mine}, by {bounds}, which makes {together} with {team}'s other workloads: the charter gives {team} {share} (allocations.{team}). {lower}, wait until fewer copies run, or ask ops to raise {team}'s share"
     ))
 }
 
@@ -1482,6 +1649,26 @@ pub(crate) fn moved_by_charter(base: &Snapshot, head: &Snapshot, cluster: &Name)
             };
             told.push(format!(
                 "callers.{team} no longer lets {} call service {w}, and {keep} until {team} takes {them} out of serve.callers in workloads/{w}/workload.yaml",
+                listed(&left),
+                team = w.team
+            ));
+        }
+        let gives = |charter: &Charter, host: &Host| {
+            let reach = charter.reach.get(&w.team);
+            reach.is_some_and(|r| r.hosts.contains(host))
+        };
+        let left: Vec<String> = hosts
+            .iter()
+            .filter(|h| gives(was, h) && !gives(now, h))
+            .map(ToString::to_string)
+            .collect();
+        if !left.is_empty() {
+            let (keep, them) = match left.len() {
+                1 => ("may go on calling that host", "it"),
+                _ => ("may go on calling those hosts", "them"),
+            };
+            told.push(format!(
+                "reach.{team}.hosts no longer gives {}, and service {w} {keep} until {team} takes {them} out of reach.hosts in workloads/{w}/workload.yaml",
                 listed(&left),
                 team = w.team
             ));

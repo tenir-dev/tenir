@@ -1,0 +1,8 @@
+# What the file promises since then waits until the version serves.
+base: services-raised-and-promised-more
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "service shop/checkout serves with its version 736c1c0e on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }
