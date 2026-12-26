@@ -105,6 +105,11 @@ pub const PROOF_SECONDS_MAX: u64 = 2 * 60 * 60;
 /// fit into the 4,096 bytes that Kubernetes keeps of what a pod said last.
 pub const SCENARIOS_MAX: usize = 20;
 
+/// The most that all scenarios of a service may take together as text, 100
+/// KiB. One object holds them on the cluster, and Argo CD cannot apply a much
+/// larger one, which would hold up the changes of every service.
+pub const SCENARIOS_BYTES_MAX: usize = 100 * 1_024;
+
 /// The most versions of one service at once.
 pub const VERSIONS_MAX: usize = 2;
 
@@ -226,6 +231,26 @@ pub fn proof_problem(scenarios: usize, answer: &AnswerTime, pass: &PassRule) -> 
         long_words(whole.div_ceil(1_000)),
         long_words(PROOF_SECONDS_MAX),
     ))
+}
+
+/// What is wrong with how large the scenarios of a service are together: what
+/// each sends and how its answer is judged, as JSON.
+pub fn scenarios_size_problem(scenarios: &BTreeMap<Name, PlacedScenario>) -> Option<String> {
+    let size = |scenario: &PlacedScenario| {
+        serde_json::to_string(scenario).map_or(usize::MAX, |text| text.len())
+    };
+    let sizes = scenarios.iter().map(|(name, s)| (size(s), name));
+    let whole = sizes
+        .clone()
+        .fold(0_usize, |sum, (size, _)| sum.saturating_add(size));
+    let (_, largest) = sizes.max()?;
+    (whole > SCENARIOS_BYTES_MAX).then(|| {
+        format!(
+            "its scenarios are {} KiB together, and those of a service may have {} KiB at most, which is what the cluster takes: make the bodies that they send shorter, first that of {largest}, or take a scenario out",
+            whole.div_ceil(1_024),
+            SCENARIOS_BYTES_MAX / 1_024
+        )
+    })
 }
 
 /// What is wrong with how many scenarios a service has.

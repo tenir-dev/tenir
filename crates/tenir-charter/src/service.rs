@@ -39,7 +39,7 @@ use tenir_record::changelog::{ChangelogEntry, CheckResult, Outcome, StepResult};
 use tenir_record::charter::{Charter, WorkloadType};
 use tenir_record::service::{
     PORT_VARIABLE, PlacedScenario, PlacedService, ServiceCredential, ServicePhase, ServicePromise,
-    ServiceVersion, floor, proof_problem,
+    ServiceVersion, floor, proof_problem, scenarios_size_problem,
 };
 use tenir_record::snapshot::{RecordError, Snapshot, WorkloadDir};
 use tenir_record::values::{Host, Quantity, WorkloadRef};
@@ -315,6 +315,11 @@ pub(crate) fn misplaced(
         ));
     }
     if let Err(why) = credentials_given(charter, &w.team, &workload.reach.hosts) {
+        return Some(why);
+    }
+    let sent = dir.scenarios.iter();
+    let sent = sent.filter_map(|(name, s)| Some((name.clone(), PlacedScenario::of(s)?)));
+    if let Some(why) = scenarios_size_problem(&sent.collect()) {
         return Some(why);
     }
     let serve = &service.serve;
@@ -983,6 +988,13 @@ fn move_faults(
                 changed.join(" or ")
             ));
         }
+        // Its copies answered before it served, so one whose first start failed
+        // is proving still.
+        if v.stopped && !old.stopped && old.phase == Serving {
+            faults.push(format!(
+                "stops version {id} of {w}, which serves its callers: a version is stopped while it is proven, while it is held or once it leaves, and one that serves goes on until another serves in its place"
+            ));
+        }
         if v.restart < old.restart {
             faults.push(format!(
                 "takes a restart of version {id} of {w} back: restart counts how often its copies were replaced, and only goes up"
@@ -1298,10 +1310,8 @@ fn proof_fault(
                 format!("and its proof {name} did not pass")
             } else if earlier {
                 format!("and its proof {name} was recorded by an earlier change")
-            } else if let Some(why) = unproven {
-                format!("and its proof {name} {why}")
             } else {
-                return None;
+                format!("and its proof {name} {}", unproven?)
             }
         }
     };

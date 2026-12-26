@@ -244,6 +244,42 @@ fn a_stopped_version_takes_no_calls() {
     assert!(said[0].contains("which is stopped"), "{said:#?}");
 }
 
+/// A version that ends is stopped in one change and goes in the next. One that
+/// serves is not stopped, and neither is it on its way to being held.
+#[test]
+fn only_a_version_that_serves_nobody_is_stopped() {
+    for (record, at) in [
+        ("services-proving", 0),
+        ("services-beside", 1),
+        ("services-raised", 1),
+        ("services-held", 0),
+    ] {
+        let base = tree(record);
+        let mut head = base.clone();
+        entry(&mut head).versions[at].stopped = true;
+        assert_eq!(faults(&base, &head), Vec::<String>::new(), "{record}");
+        let change = &all_changes(&base, &head)[0];
+        assert!(matches!(change, Change::ServiceNoted { .. }), "{change}");
+        if entry(&mut head).versions.len() == 1 {
+            continue;
+        }
+        let stopped = head.clone();
+        entry(&mut head).versions.remove(at);
+        assert_eq!(faults(&stopped, &head), Vec::<String>::new(), "{record}");
+        let change = &all_changes(&stopped, &head)[0];
+        assert!(
+            matches!(change, Change::ServiceVersionEnded { .. }),
+            "{change}"
+        );
+    }
+    let raised = tree("services-raised");
+    let mut head = raised.clone();
+    let versions = &mut entry(&mut head).versions;
+    (versions[0].phase, versions[0].stopped) = (Held, true);
+    versions[1].phase = Serving;
+    assert!(faults(&raised, &head)[0].contains("which serves its callers"));
+}
+
 /// What Tenir notes by itself asks nobody. Whatever else changes in the same
 /// entry makes the whole change one that the charter answers for.
 #[test]
@@ -468,6 +504,21 @@ fn a_secret_is_told_by_its_name_alone() {
     let why = set(&mut record, "DB_PASSWORD", &value).unwrap();
     assert!(why.starts_with("settings.DB_PASSWORD looks like a secret"));
     assert!(!why.contains(&value), "{why}");
+}
+
+/// The cluster takes no larger object than one of all that the scenarios send.
+#[test]
+fn scenarios_that_are_too_large_together_are_refused() {
+    let mut record = tree("services");
+    let dir = record.workloads.get_mut(&checkout()).unwrap();
+    for scenario in dir.scenarios.values_mut() {
+        scenario.request.as_mut().unwrap().body = Some("order ".repeat(10_000));
+    }
+    let why = misplaced_in(&record, &checkout()).unwrap();
+    assert!(
+        why.starts_with("its scenarios are 118 KiB together, and those of a service may have 100"),
+        "{why}"
+    );
 }
 
 /// Of the team's other services, each counts for its file, or for its bounds

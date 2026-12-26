@@ -1,6 +1,5 @@
 # The last copy is gone, and so are the policies. Whoever was asked is not asked again.
 base: services-leaving
-servicesServed: true
 author: tenir[bot]
 approvals: []
 passes: true

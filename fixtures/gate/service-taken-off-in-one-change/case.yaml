@@ -1,6 +1,5 @@
 # All of it at once would cut off a copy that ends its last answers.
 base: services-retired
-servicesServed: true
 author: tenir[bot]
 approvals: []
 passes: false

@@ -13,6 +13,7 @@ use tenir_record::charter::{Charter, Sandbox, WorkloadType};
 use tenir_record::platform::Platform;
 use tenir_record::service::{
     PlacedScenario, PlacedService, ServiceCredential, ServiceVersion, floor, proof_problem,
+    scenarios_size_problem,
 };
 use tenir_record::values::AnswerTime;
 use tenir_record::workload::{AskFirst, PassRule};
@@ -293,6 +294,24 @@ fn a_service_has_twenty_scenarios_at_most() {
             .iter()
             .any(|e| e.field == "services[0].versions[0].promise.scenarios" && e.message == why),
         "{errors:#?}"
+    );
+}
+
+/// All scenarios of a service go into one object on the cluster.
+#[test]
+fn the_scenarios_of_a_service_are_of_a_bounded_size() {
+    let with = |bytes: usize| {
+        let mut scenarios = version().promise.scenarios;
+        for scenario in scenarios.values_mut() {
+            scenario.request.body = Some("a".repeat(bytes));
+        }
+        scenarios_size_problem(&scenarios)
+    };
+    assert_eq!(scenarios_size_problem(&BTreeMap::new()), None);
+    assert_eq!(with(50_000), None);
+    assert_eq!(
+        with(60_000).unwrap(),
+        "its scenarios are 118 KiB together, and those of a service may have 100 KiB at most, which is what the cluster takes: make the bodies that they send shorter, first that of pay, or take a scenario out"
     );
 }
 
