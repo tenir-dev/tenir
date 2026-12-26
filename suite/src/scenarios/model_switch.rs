@@ -967,7 +967,15 @@ async fn goes_back(world: &mut World<'_>, older: &ModelVersion) -> anyhow::Resul
     world.reads()?;
 
     trace.part("a version that becomes slow: what is left");
+    let left = world.moved;
     world.moves_to(&back[1], ENDS_WITHIN + STEP).await?;
+    let ended = world.moved.duration_since(left);
+    ensure!(
+        ended + Duration::from_secs(15) >= ENDS_WITHIN,
+        "Tenir took the slow version away {} s after the callers left it, and it is to have {} s to end its answers",
+        ended.as_secs(),
+        ENDS_WITHIN.as_secs()
+    );
     world.gone(&newer, "the version that became slow").await?;
     world.says_so(ASKS_AFTER, STEP).await?;
     world.settles().await?;
@@ -1336,6 +1344,8 @@ impl<'c> World<'c> {
             .say(format!("THE PLATFORM: {}", versions.join("; ")));
         self.versions = versions;
         self.moved = Instant::now();
+        let names = model.versions.iter().map(|v| version_name(&model, v));
+        self.asking.only_these(&names.collect::<Vec<_>>());
         let newer = model.versions.get(1).filter(|v| v.weight > 0);
         let ready = match newer {
             Some(newer) => {
