@@ -1,0 +1,10 @@
+# Nor while the one before it is held.
+base: services-held
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "lowers atLeast of version 736c1c0e of shop/checkout from 4 to 3 while it takes the calls over"
+expect:
+  - { change: "service shop/checkout noted on lab: atLeast", outcome: allowed, why: "Tenir's own notes in platform.yaml" }

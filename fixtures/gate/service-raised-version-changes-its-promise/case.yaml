@@ -1,0 +1,10 @@
+# It would serve on a promise that nothing proved.
+base: services-raised-and-promised-more
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "changes what version 736c1c0e of shop/checkout promises while it is raised, and its proof was of what it promises now: its promise stays until the version serves, and follows the file then"
+expect:
+  - { change: "workload shop/checkout replaced on lab: promise", outcome: allowed, class: workload-same-version }

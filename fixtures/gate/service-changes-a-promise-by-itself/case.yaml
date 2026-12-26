@@ -5,6 +5,6 @@ author: tenir[bot]
 approvals: []
 passes: false
 errors:
-  - "places shop/checkout with another answerWithin than its accepted file and the charter give it"
+  - "version a49eb7ec of shop/checkout differs from its accepted file and the charter in answerWithin: "
 expect:
   - { change: "workload shop/checkout replaced on lab: promise", outcome: allowed, class: workload-same-version }

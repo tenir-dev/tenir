@@ -274,6 +274,7 @@ pub enum Change {
         workload: WorkloadRef,
         version: String,
     },
+
     /// A version of a placed service, brought in beside the one that serves,
     /// passed its proof: it gets the copies to take over with, and lets the
     /// callers in that the address will lead to it. Tenir's own, as the steps

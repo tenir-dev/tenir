@@ -6,4 +6,4 @@ author: alice
 approvals: [avery]
 passes: false
 expect:
-  - { change: "service shop/checkout serves with its version 736c1c0e on lab", outcome: refused, why: "Tenir writes platform.yaml" }
+  - { change: "service shop/checkout serves with its version 736c1c0e on lab", outcome: refused, why: "Tenir writes platform.yaml: change workloads/shop/checkout/workload.yaml instead, and Tenir follows it" }

@@ -441,7 +441,14 @@ impl Judge<'_> {
             Subject::Platform { .. } | Subject::PlatformNote { .. } | Subject::Build { .. }
                 if !self.tenirs() =>
             {
-                refused("Tenir writes platform.yaml; people pin components in the charter instead")
+                match crate::service::changed_entry(self.base, self.head, &c.change) {
+                    Some(w) => refused(format!(
+                        "Tenir writes platform.yaml: change workloads/{w}/workload.yaml instead, and Tenir follows it"
+                    )),
+                    None => refused(
+                        "Tenir writes platform.yaml; people pin components in the charter instead",
+                    ),
+                }
             }
             Subject::Build { cluster } => self.build(c, cluster),
             Subject::Platform { cluster } => {
@@ -787,7 +794,7 @@ impl Judge<'_> {
         if !missing.is_empty() {
             let how = match &workload.model {
                 Some(model) => crate::model::how_to_complete(w, model, charter),
-                None => crate::service::how_to_complete(w, workload).unwrap_or_default(),
+                None => crate::service::how_to_complete(w, dir).unwrap_or_default(),
             };
             return refused(format!(
                 "not ready to accept: it still needs {}{how}",
