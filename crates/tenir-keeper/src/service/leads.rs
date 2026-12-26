@@ -655,6 +655,10 @@ impl Look<'_> {
                 of.does.retain(|step| !matches!(step, Do::Start { .. }));
                 if !serves {
                     of.leads.clear();
+                    of.line = format!(
+                        "placed on {}; its team changed what it promises",
+                        self.cluster
+                    );
                 }
             }
             of.leads.push(self.follow(found, version, promises));
@@ -1312,7 +1316,7 @@ impl Look<'_> {
             .map(|s| {
                 let why = s.why.as_ref().map(|why| format!(" ({why})"));
                 format!(
-                    "{} passed {} of its last {} rounds, and {} have to{}",
+                    "{} passed {} of its last {} rounds, and {} have to pass{}",
                     s.scenario,
                     s.passed,
                     s.of,

@@ -4,5 +4,5 @@ expression: "said.join(\"\\n\")"
 ---
 serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:05 UTC
 serves its callers with 2 copies; browse passed 4 of its last 5 rounds, the last at 14:36 UTC
-browse passed 3 of its last 5 rounds, and 4 have to (GET `/items` took 412ms to answer, over 300ms), the last at 14:46 UTC. It goes on serving, and is kept again once enough rounds pass: shop looks at why they do not
+browse passed 3 of its last 5 rounds, and 4 have to pass (GET `/items` took 412ms to answer, over 300ms), the last at 14:46 UTC. It goes on serving, and is kept again once enough rounds pass: shop looks at why they do not
 serves its callers with 2 copies; browse passed 4 of its last 5 rounds, the last at 15:26 UTC

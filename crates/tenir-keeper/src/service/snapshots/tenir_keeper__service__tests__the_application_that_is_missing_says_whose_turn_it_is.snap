@@ -1,0 +1,8 @@
+---
+source: crates/tenir-keeper/src/service/tests.rs
+expression: "said.join(\"\\n\")"
+---
+Argo CD has no application tenir-services, so no service can be placed. Ops run `tenir install --cluster lab --repository https://github.com/acme/record.git --gitops argo-cd --charter charter/lab.yaml`, and apply the project, the application and the Role tenir-keeper-pin that it prints. The cluster's Argo CD has to be 3.2 or newer
+Tenir may not pin Argo CD's application tenir-services, so no service can be placed. Ops run `tenir install --cluster lab --repository https://github.com/acme/record.git --gitops argo-cd --charter charter/lab.yaml`, and apply the project, the application and the Role tenir-keeper-pin that it prints. The cluster's Argo CD has to be 3.2 or newer
+Argo CD has no application tenir-services yet. It comes with a change of Argo CD's settings, which Tenir makes itself
+Argo CD waits at v3.4.0, and only v3.6.1 brings the application tenir-services as this release needs it. Argo CD's upgrade comes first

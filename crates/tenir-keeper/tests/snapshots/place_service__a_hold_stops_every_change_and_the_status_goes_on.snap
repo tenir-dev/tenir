@@ -1,0 +1,6 @@
+---
+source: crates/tenir-keeper/tests/place_service.rs
+expression: "said.join(\"\\n\")"
+---
+unmet: placed on lab; its scenarios passed. Tenir opens it to its callers after ops lift the hold in the charter
+kept: serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:13 UTC

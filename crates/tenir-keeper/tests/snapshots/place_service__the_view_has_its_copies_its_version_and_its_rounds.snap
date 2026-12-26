@@ -1,0 +1,23 @@
+---
+source: crates/tenir-keeper/tests/place_service.rs
+expression: "serde_saphyr::to_string(&view).unwrap()"
+---
+ready: 2
+wanted: 2
+atLeast: 2
+atMost: 6
+versions:
+- id: a49eb7ec
+  phase: serving
+  ready: 2
+  wanted: 2
+rounds:
+- scenario: browse
+  passed: 4
+  of: 5
+  needed: 4
+- scenario: pay
+  passed: 5
+  of: 5
+  needed: 4
+lastRound: "2026-12-26T14:13:00Z"

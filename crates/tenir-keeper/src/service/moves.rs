@@ -105,7 +105,7 @@ impl Lead {
 /// it is not a change.
 fn after_words(status: &Status) -> Option<String> {
     Some(match status {
-        Status::Held { .. } => "ops let Tenir go on, which their charter holds now".to_owned(),
+        Status::Held { .. } => "ops lift the hold in the charter".to_owned(),
         Status::Proving { workload, .. } => {
             format!("the scenarios of {workload}, which run now")
         }

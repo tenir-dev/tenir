@@ -334,7 +334,7 @@ fn an_open_decision_about_it_leaves_it_unmet() {
     one.record.decisions.insert(id, decision);
     let said = one.says(WorkloadState::Unmet);
     assert!(
-        said.ends_with("The decision checkout-room waits for shop"),
+        said.ends_with("The decision checkout-room waits for team shop"),
         "{said}"
     );
 }
