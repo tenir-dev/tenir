@@ -97,7 +97,7 @@ What each step deletes:
   The door and the drivers need Agent Substrate and the worker pool, not the keeper. An agent whose entry is still marked `trying: true` stays as it is: its driver refuses every caller but the team's trial account. Argo CD no longer applies the record, so a change to an agent that is merged after the keeper is gone does not reach them.
 
   Nothing watches them any more: every check the keeper made where agents serve stops with it, such as whether the door holds its routes and can fetch each issuer's keys, and whether Agent Substrate's access policies and egress gateway are as the record wants. One of them needs your hand: the egress gateway, the Deployment `atenet-egress` in `ate-system`, trusts the authority of the door's certificate as it was when its pods started, so after that authority is rotated an agent's call to the door fails until the gateway restarts. The keeper's check named the pod to restart; without it, restart the gateway yourself after a rotation, with `kubectl -n ate-system rollout restart deployment atenet-egress`.
-- **The models' parts, where the platform has KServe.** No release of Tenir sets a model up yet. On a platform that has them, these stay: KServe in `kserve`, each team's models in `tenir-models-<team>` with the keeper's right to read the logs there, the Role `tenir-keeper-logs`, the door in front of them in `tenir-models`, and the Prometheus in `tenir-prometheus` and the cert-manager in `cert-manager` that Tenir installed for them.
+- **The models' parts, where the platform has KServe.** No release of Tenir sets a model up yet. On a platform that has them, these stay: KServe in `kserve`, each team's models in `tenir-models-<team>` with the keeper's right to read the logs there, the Role `tenir-keeper-logs`, the door in front of them in `tenir-models`, and the Prometheus in `tenir-prometheus`, and the cert-manager in `cert-manager` and the KEDA in `keda` that Tenir installed for them.
 - **The right to fetch models' files, and its guard, once a release fetches them.** Where the charter names `checkpoints.storageClass`, the keeper may start Jobs in each `tenir-models-<team>` whose files are fetched, by the Role `tenir-keeper-fetch` and its RoleBinding. A cluster-wide ValidatingAdmissionPolicy with its binding, `tenir-keeper-fetch-<team>`, holds that right to the Jobs that fetch. Remove the right first, in each team's namespace, and the policy after it, so that the right is never there without its guard. The models keep serving.
 
   ```bash
@@ -181,7 +181,19 @@ kubectl get pv -o custom-columns=CLAIM:.spec.claimRef.namespace,NAME:.spec.claim
 
 Check which cluster `kubectl` points at, with `kubectl config current-context`: these commands name none. Then run them in this order. Each waits until what it deletes is gone. "Not found", and "the server doesn't have a resource type", mean that a thing was not there, as after a build that stopped part way.
 
-1. The agents' door, and each team's namespaces, with its schedules, runs, models and credentials:
+1. What scales each team's models, where the cluster has KEDA, whoever installed it. KEDA must still run here, and the teams' namespaces must still be there: only KEDA lets go of a `ScaledObject`, by a right that it has in each of them.
+
+   ```bash
+   for team in $(kubectl get namespace -l app.kubernetes.io/managed-by=tenir,tenir.dev/team -o name | grep '/tenir-models-'); do kubectl -n "${team#*/}" delete scaledobjects.keda.sh --all --timeout=60s; done
+   ```
+
+   If one times out, KEDA does not run or has lost that right. Let go of it yourself, or its namespace never ends:
+
+   ```bash
+   kubectl -n tenir-models-<team> patch scaledobjects.keda.sh <name> --type merge -p '{"metadata":{"finalizers":null}}'
+   ```
+
+2. The agents' door, and each team's namespaces, with its schedules, runs, models and credentials:
 
    ```bash
    kubectl delete namespace tenir-door --ignore-not-found
@@ -189,7 +201,7 @@ Check which cluster `kubectl` points at, with `kubectl config current-context`: 
    for policy in $(kubectl get validatingadmissionpolicybinding,validatingadmissionpolicy -o name | grep -E '/tenir-keeper-(trial|fetch)-'); do kubectl delete "$policy"; done
    ```
 
-2. What serves models, only if there is a namespace `kserve` that Tenir made: no release of Tenir makes one yet. First the models' door and Prometheus, with its numbers. Then see whether anyone still has a model on KServe:
+3. What serves models, only if there is a namespace `kserve` that Tenir made: no release of Tenir makes one yet. First the models' door and Prometheus, with its numbers. Then see whether anyone still has a model on KServe:
 
    ```bash
    kubectl delete namespace tenir-models tenir-prometheus --ignore-not-found
@@ -207,13 +219,32 @@ Check which cluster `kubectl` points at, with `kubectl config current-context`: 
    kubectl delete clusterrolebinding,clusterrole llmisvc-manager-rolebinding kserve-llmisvc-manager-role tenir-kserve-models --ignore-not-found
    ```
 
-   Two more kinds came with it, unless the cluster had its own, as GKE has the first. Delete them only if nothing else uses them:
+   Two more kinds came with KServe, unless the cluster had its own, as GKE has the first. Delete them only if nothing else uses them:
 
    ```bash
    kubectl delete crd inferencepools.inference.networking.k8s.io inferenceobjectives.llm-d.ai --ignore-not-found
    ```
 
-3. cert-manager, only if Tenir installed it, as a component `cert-manager` in the record's `platform/<cluster>/platform.yaml` shows, and nothing else uses it. This lists what does:
+4. KEDA, only if Tenir installed it: the first command then shows the label `app.kubernetes.io/managed-by=tenir`. The second lists everything of KEDA's kinds, whoever made it:
+
+   ```bash
+   kubectl get namespace keda --show-labels
+   kubectl get scaledobjects.keda.sh,scaledjobs.keda.sh,triggerauthentications.keda.sh,clustertriggerauthentications.keda.sh,cloudeventsources.eventing.keda.sh,clustercloudeventsources.eventing.keda.sh --all-namespaces
+   ```
+
+   If it lists something that somebody needs, keep KEDA. Delete the rest now, while KEDA runs, with `--timeout=60s`, and let go of one that times out as in step 1: without KEDA, nothing else does, and its kind is never gone. If nothing is listed, delete KEDA, its APIService first: Kubernetes ends the deletion of no namespace while an API that it lists does not answer.
+
+   ```bash
+   kubectl delete apiservice v1beta1.external.metrics.k8s.io --ignore-not-found
+   kubectl delete namespace keda --ignore-not-found
+   kubectl -n kube-system delete rolebinding keda-auth-reader --ignore-not-found
+   kubectl delete clusterrolebinding,clusterrole keda-hpa-controller-external-metrics keda-operator keda-system-auth-delegator keda-external-metrics-reader tenir-keda-models --ignore-not-found
+   kubectl delete crd scaledobjects.keda.sh scaledjobs.keda.sh triggerauthentications.keda.sh clustertriggerauthentications.keda.sh cloudeventsources.eventing.keda.sh clustercloudeventsources.eventing.keda.sh --ignore-not-found
+   ```
+
+   If Tenir removed its KEDA before, only the kinds are left. Look with the second command, and delete them with the last one.
+
+5. cert-manager, only if Tenir installed it, as a component `cert-manager` in the record's `platform/<cluster>/platform.yaml` shows, and nothing else uses it. This lists what does:
 
    ```bash
    kubectl get certificates.cert-manager.io,issuers.cert-manager.io,clusterissuers.cert-manager.io --all-namespaces
@@ -229,14 +260,14 @@ Check which cluster `kubectl` points at, with `kubectl config current-context`: 
    kubectl -n kube-system delete rolebinding,role cert-manager-cainjector:leaderelection cert-manager:leaderelection --ignore-not-found
    ```
 
-4. The installer of Agent Substrate, so that no Job of it puts anything back:
+6. The installer of Agent Substrate, so that no Job of it puts anything back:
 
    ```bash
    kubectl delete namespace tenir-install --ignore-not-found
    kubectl delete clusterrolebinding tenir-agent-substrate-installer --ignore-not-found
    ```
 
-5. The workers, then their settings. Agent Substrate's controller must still run here: only it lets go of the settings.
+7. The workers, then their settings. Agent Substrate's controller must still run here: only it lets go of the settings.
 
    ```bash
    kubectl delete namespace tenir-workers --ignore-not-found
@@ -249,13 +280,13 @@ Check which cluster `kubectl` points at, with `kubectl config current-context`: 
    kubectl patch sandboxconfigs.ate.dev gvisor-default --type merge -p '{"metadata":{"finalizers":null}}'
    ```
 
-6. AX, with its database:
+8. AX, with its database:
 
    ```bash
    kubectl delete namespace ax-system --ignore-not-found
    ```
 
-7. Agent Substrate, with its database:
+9. Agent Substrate, with its database:
 
    ```bash
    kubectl delete namespace ate-system podcertificate-controller-system --ignore-not-found
@@ -265,26 +296,26 @@ Check which cluster `kubectl` points at, with `kubectl config current-context`: 
    kubectl delete clustertrustbundle podidentity.podcert.ate.dev:identity:primary-bundle servicedns.podcert.ate.dev:identity:primary-bundle postgres.podcert.ate.dev:identity:primary-bundle egress-mitm.ate.dev:mitm:primary-bundle --ignore-not-found
    ```
 
-8. Argo CD, only if Tenir installed it and nothing else uses it: every application that it applies stops being applied, yours too. This lists what it still applies:
+10. Argo CD, only if Tenir installed it and nothing else uses it: every application that it applies stops being applied, yours too. This lists what it still applies:
 
-   ```bash
-   kubectl get applications.argoproj.io --all-namespaces
-   ```
+    ```bash
+    kubectl get applications.argoproj.io --all-namespaces
+    ```
 
-   If that lists nothing, delete Argo CD:
+    If that lists nothing, delete Argo CD:
 
-   ```bash
-   kubectl delete namespace argocd --ignore-not-found
-   kubectl delete crd applications.argoproj.io applicationsets.argoproj.io appprojects.argoproj.io --ignore-not-found
-   kubectl delete clusterrolebinding,clusterrole argocd-application-controller argocd-applicationset-controller argocd-server --ignore-not-found
-   ```
+    ```bash
+    kubectl delete namespace argocd --ignore-not-found
+    kubectl delete crd applications.argoproj.io applicationsets.argoproj.io appprojects.argoproj.io --ignore-not-found
+    kubectl delete clusterrolebinding,clusterrole argocd-application-controller argocd-applicationset-controller argocd-server --ignore-not-found
+    ```
 
-9. Check. Both commands print nothing once it is all gone:
+11. Check. Both commands print nothing once it is all gone:
 
-   ```bash
-   kubectl get namespace,crd,clusterrole,clusterrolebinding,validatingadmissionpolicy,validatingadmissionpolicybinding,mutatingwebhookconfiguration,validatingwebhookconfiguration -o name | grep -E 'tenir|kserve|llmisvc|llm-d|ate[.-](system|dev)|ate-api-server|ate-controller|atelet|ax-system|podcert|sandboxconfig|k8s-credential-provider'
-   kubectl get clustertrustbundle -o name | grep 'ate.dev'
-   ```
+    ```bash
+    kubectl get namespace,crd,clusterrole,clusterrolebinding,validatingadmissionpolicy,validatingadmissionpolicybinding,mutatingwebhookconfiguration,validatingwebhookconfiguration -o name | grep -E 'tenir|keda|kserve|llmisvc|llm-d|ate[.-](system|dev)|ate-api-server|ate-controller|atelet|ax-system|podcert|sandboxconfig|k8s-credential-provider'
+    kubectl get clustertrustbundle -o name | grep 'ate.dev'
+    ```
 
 The names are the packs' own. If `platform.yaml` gives a component another `namespace`, use that one.
 

@@ -19,6 +19,18 @@ spec:
               app.kubernetes.io/name: tenir-keeper
       ports:
         - { protocol: TCP, port: 9090 }
+{%- if "keda" in installed or params.kedaNamespace %}
+    # What scales the models asks for the numbers it goes by.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ "keda" if "keda" in installed else params.kedaNamespace }}
+          podSelector:
+            matchLabels:
+              app: keda-operator
+      ports:
+        - { protocol: TCP, port: 9090 }
+{%- endif %}
   egress:
 {%- if models.namespaces %}
     # The models' servers and their routers.

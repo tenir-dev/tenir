@@ -979,12 +979,14 @@ fn nothing_for_models() -> Seen {
     Seen {
         cert_manager: There::Nothing,
         kserve: There::Nothing,
+        keda: There::Nothing,
         router_kinds: Vec::new(),
         default_storage_class: Some("standard".into()),
         no_application: Vec::new(),
         unpinned: Vec::new(),
         namespaces: Vec::new(),
         served: Served::Read(Vec::new()),
+        scaled: Served::default(),
     }
 }
 
@@ -1021,13 +1023,13 @@ async fn the_survey_installs_no_second_cert_manager_and_no_second_kserve() {
             Found::Adoptable { .. } => panic!("{pack} is never adopted"),
         }
     };
-    for pack in ["cert-manager", "kserve"] {
+    for pack in ["cert-manager", "kserve", "keda"] {
         let with = |there: There| {
             let mut seen = nothing_for_models();
-            if pack == "kserve" {
-                seen.kserve = there;
-            } else {
-                seen.cert_manager = there;
+            match pack {
+                "kserve" => seen.kserve = there,
+                "keda" => seen.keda = there,
+                _ => seen.cert_manager = there,
             }
             Some(seen)
         };
@@ -1057,6 +1059,7 @@ async fn the_survey_installs_no_second_cert_manager_and_no_second_kserve() {
         ("kserve", "kserve", "KServe"),
         ("model-door", "tenir-models", "the door in front of models"),
         ("prometheus", "tenir-prometheus", "Tenir's Prometheus"),
+        ("keda", "keda", "KEDA"),
     ] {
         let mut seen = nothing_for_models();
         assert_eq!(survey(pack, "", Some(seen.clone())).await, None);

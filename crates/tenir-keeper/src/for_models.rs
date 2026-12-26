@@ -106,6 +106,7 @@ impl Kept {
             (Some(seen), Some(why)) => {
                 let seen = Box::new(Seen {
                     served: Served::Unread(why.clone()),
+                    scaled: Served::Unread(why.clone()),
                     ..seen.clone()
                 });
                 if self.times < A_FEW {
@@ -733,12 +734,14 @@ mod tests {
         let seen = Seen {
             cert_manager: There::Nothing,
             kserve: There::Nothing,
+            keda: There::Nothing,
             router_kinds: Vec::new(),
             default_storage_class: Some("standard".into()),
             no_application: Vec::new(),
             unpinned: Vec::new(),
             namespaces: Vec::new(),
             served: Served::Read(Vec::new()),
+            scaled: Served::default(),
         };
         let mut kept = Kept::default();
         assert!(matches!(kept.facts(), ForModels::Unread(_)));
@@ -748,6 +751,7 @@ mod tests {
         assert_eq!(kept.facts(), ForModels::Read(Box::new(seen.clone())));
         let old = Box::new(Seen {
             served: Served::Unread("503".into()),
+            scaled: Served::Unread("503".into()),
             ..seen.clone()
         });
         for _ in 1..A_FEW {
