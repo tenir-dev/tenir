@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use tenir_record::agent::Caller;
 use tenir_record::charter::{Charter, Sandbox, WorkloadType};
 use tenir_record::platform::Platform;
-use tenir_record::service::{PlacedScenario, PlacedService, ServiceVersion};
+use tenir_record::service::{PlacedScenario, PlacedService, ServiceCredential, ServiceVersion};
 use tenir_record::workload::AskFirst;
 use tenir_record::{Completeness, Name, Scenario, Snapshot, Workload, from_yaml};
 
@@ -349,6 +349,26 @@ fn what_a_copy_runs_by_makes_another_version_and_nothing_else_does() {
             (id.clone(), digest.clone())
         );
     }
+}
+
+/// The order in which the entry lists the credentials says nothing, and they
+/// are hashed in the order of their names: `a` before `a-b`.
+#[test]
+fn the_credentials_are_hashed_in_the_order_of_their_names() {
+    let with = |names: [&str; 2]| {
+        let mut version = version();
+        let first = version.credentials[0].clone();
+        version.credentials = names
+            .map(|name| ServiceCredential {
+                name: Name::new(name).unwrap(),
+                env: name.replace('-', "_").to_uppercase(),
+                ..first.clone()
+            })
+            .into();
+        version.computed_id()
+    };
+    assert_eq!(with(["a", "a-b"]), "fb09463f");
+    assert_eq!(with(["a-b", "a"]), "fb09463f");
 }
 
 /// A setting with a line break is one line of what is hashed.

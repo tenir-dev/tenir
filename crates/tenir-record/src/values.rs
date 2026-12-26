@@ -109,6 +109,14 @@ pub fn is_environment_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Whether `key` can be a key of a Kubernetes Secret: letters, digits, `-`,
+/// `_` and `.`, and not dots alone.
+pub fn is_secret_key(key: &str) -> bool {
+    key.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && key.bytes().any(|b| b != b'.')
+}
+
 /// Why a variable of the object-store plugin's environment may not have
 /// this name, which the charter and a ConfigMap hold in the clear: one that
 /// looks like a credential belongs in the Secret the charter names, and one

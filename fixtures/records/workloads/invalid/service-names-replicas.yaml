@@ -1,5 +1,5 @@
 # How many copies run is Tenir's to say.
-# expect: replicas | unknown field `replicas`
+# expect: replicas | Tenir sets how many copies run: take out replicas, and write the most there may be as allocation.atOnce
 kind: Workload
 version: v1alpha1
 type: service

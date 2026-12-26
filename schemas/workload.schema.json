@@ -650,7 +650,7 @@
       ]
     },
     "UrlPath": {
-      "description": "A path on the agent's HTTP server, such as /healthz.",
+      "description": "A path on the workload's HTTP server, such as /healthz.",
       "type": "string",
       "pattern": "^/[!-~]*$"
     },

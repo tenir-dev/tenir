@@ -209,7 +209,7 @@ impl Caller {
     pub fn parse(text: &str) -> Result<Self, String> {
         let not = || {
             format!(
-                "{text:?} is not a caller: write team/name for a Tenir workload, pod:namespace/account for a pod's service account, or namespace:name for every pod of a namespace"
+                "{text:?} is not a caller: write team/name for a Tenir workload, pod:namespace/account for a pod's service account, or, for a service alone, namespace:name for every pod of a namespace"
             )
         };
         if let Some(namespace) = text.strip_prefix("namespace:") {
@@ -381,7 +381,7 @@ string_type!(
     "An absolute directory that a session keeps, such as /data."
 );
 
-/// A path on the agent's HTTP server, such as `/healthz` or
+/// A path on the workload's HTTP server, such as `/healthz` or
 /// `/v1/summaries?limit=5`: it starts with `/` and holds no space or control
 /// character, no backslash, and no `.` or `..` segment, written plainly or
 /// percent-encoded, nor an encoded `/` or `\`. A request to it goes under
@@ -407,7 +407,7 @@ impl UrlPath {
                 .any(|segment| matches!(segment.replace("%2e", ".").as_str(), "." | ".."));
         if ok && leaves {
             return Err(format!(
-                "{text:?} is not a path on the agent's server: a '.' or '..' segment, plain or percent-encoded, a backslash or an encoded '/' would lead out of the agent's route"
+                "{text:?} is not a path on the workload's server: a '.' or '..' segment, plain or percent-encoded, a backslash or an encoded '/' would lead out of the workload's route"
             ));
         }
         if ok {
@@ -416,7 +416,7 @@ impl UrlPath {
             })
         } else {
             Err(format!(
-                "{text:?} is not a path on the agent's server: it starts with a single '/' and holds no space and no '#'"
+                "{text:?} is not a path on the workload's server: it starts with a single '/' and holds no space and no '#'"
             ))
         }
     }
@@ -435,7 +435,7 @@ impl fmt::Display for UrlPath {
 string_type!(
     UrlPath,
     "^/[!-~]*$",
-    "A path on the agent's HTTP server, such as /healthz."
+    "A path on the workload's HTTP server, such as /healthz."
 );
 
 /// How many sessions of an agent exist and how long an idle one is kept,
@@ -780,7 +780,7 @@ mod tests {
         ] {
             let why = UrlPath::parse(bad).unwrap_err();
             assert!(
-                why.contains("lead out of the agent's route"),
+                why.contains("lead out of the workload's route"),
                 "{bad}: {why}"
             );
         }

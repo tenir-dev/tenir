@@ -47,7 +47,7 @@ use crate::service::PlacedService;
 use crate::values::{Date, Duration, ImageRef, Quantity, Timestamp, WorkloadRef};
 use crate::workload::{
     Keep, Run, Schedule, Serve, WhileOpen, Workload, WorkloadAllocation, WorkloadKind,
-    WorkloadReach,
+    WorkloadReach, namespace_problem, no_namespaces,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1147,6 +1147,19 @@ impl Validate for Platform {
                     "a draft version on trial, and an agent tried before it serves, have one version: a new version is placed over them",
                 );
             }
+            for (at, serve) in [
+                ("serve", Some(&a.serve)),
+                ("next.serve", a.next.as_ref().map(|next| &next.serve)),
+            ] {
+                let Some(serve) = serve else { continue };
+                let at = format!("{field}.{at}");
+                no_namespaces(&mut errors, &format!("{at}.callers"), &serve.callers);
+                no_namespaces(
+                    &mut errors,
+                    &format!("{at}.tenantsFrom"),
+                    &serve.tenants_from,
+                );
+            }
             let mut names = BTreeSet::new();
             for name in a.live_names() {
                 if !names.insert(name.clone()) {
@@ -1241,6 +1254,9 @@ impl Validate for Platform {
         for (i, f) in self.former_callers.iter().enumerate() {
             let field = format!("formerCallers[{i}].caller");
             let (caller, workload) = (&f.caller, f.workload());
+            if let Some(why) = namespace_problem(caller) {
+                errors.push(&field, why);
+            }
             if self.calls(f) {
                 errors.push(
                     &field,

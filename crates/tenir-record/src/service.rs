@@ -56,9 +56,10 @@ use sha2::{Digest, Sha256};
 use crate::agent::{ANSWER_LIMIT_SECONDS, Caller, UrlPath};
 use crate::name::Name;
 use crate::parse::Errors;
-use crate::scenario::{Check, During, Request, Scenario, answer_valid};
+use crate::scenario::{Check, During, Request, Scenario, answer_valid, content_type_problem};
 use crate::values::{
     AnswerTime, Duration, Host, ImageRef, Quantity, Timestamp, WorkloadRef, is_environment_name,
+    is_secret_key,
 };
 use crate::workload::{PassRule, callers_once};
 
@@ -245,8 +246,8 @@ pub(crate) fn setting_problem(name: &str) -> Option<&'static str> {
 }
 
 /// What is wrong with a list of callers of a service. A namespace of Tenir's
-/// own is no caller, since what runs there has a name of its own to be listed
-/// by, and the charter allows it by that name.
+/// own is no caller: a service that calls is listed by its name, which is how
+/// the charter allows it, and nothing else that runs there can call one.
 pub(crate) fn check_callers(errors: &mut Errors, field: &str, callers: &[Caller]) {
     callers_once(errors, field, callers);
     for (i, caller) in callers.iter().enumerate() {
@@ -254,9 +255,15 @@ pub(crate) fn check_callers(errors: &mut Errors, field: &str, callers: &[Caller]
             Caller::Pod { namespace, .. } | Caller::Namespace(namespace)
                 if namespace.as_str().starts_with("tenir-") =>
             {
-                format!(
-                    "{namespace} is a namespace of Tenir's own: write the service that calls instead, as team/name"
-                )
+                let of = |start: &str| namespace.as_str().starts_with(start);
+                let instead = if of("tenir-services-") {
+                    "write the service that calls instead, as team/name"
+                } else if of("tenir-runs-") {
+                    "a task and an agent run there, and calling a service from them is not built, so take it out"
+                } else {
+                    "nothing there calls a service, so take it out"
+                };
+                format!("{namespace} is a namespace of Tenir's own: {instead}")
             }
             Caller::Pod { namespace, .. } => format!(
                 "a service is called by every pod of a namespace and not by one account of it: write namespace:{namespace}"
@@ -268,10 +275,11 @@ pub(crate) fn check_callers(errors: &mut Errors, field: &str, callers: &[Caller]
 }
 
 /// A service on the platform: who may call it and how many copies it may have,
-/// as its accepted file says, and the versions that run. These follow the
-/// file while the versions stay. What a version is judged by is the version's
-/// own, so that a second one is judged by its scenarios while the first keeps
-/// its own.
+/// as its accepted file says, and the versions that run. The size of a copy,
+/// the hosts it may call and what it is judged by are each version's own, so
+/// that a second one brings its own while the first keeps what it has. They
+/// follow the file too, in the version whose id the file still has: none of
+/// them makes another version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PlacedService {
@@ -310,7 +318,8 @@ pub enum Scaling {
     Fixed,
 }
 
-/// What the rounds of a version are judged by, as it was accepted with it.
+/// What the rounds of a version are judged by: what the file said when the
+/// version came, or says since, if the file still asks for this version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ServicePromise {
@@ -623,6 +632,9 @@ impl ServicePromise {
             None => {}
         }
         for (name, scenario) in &self.scenarios {
+            if let Some(why) = content_type_problem(&scenario.request) {
+                errors.push(format!("{field}.scenarios.{name}.request.contentType"), why);
+            }
             answer_valid(
                 errors,
                 &format!("{field}.scenarios.{name}.check"),
@@ -653,13 +665,12 @@ impl ServiceVersion {
         for (name, value) in &self.settings {
             lines.push(format!("settings.{name}={}", one_line(value)));
         }
-        let mut credentials: Vec<String> = self
-            .credentials
-            .iter()
-            .map(|c| format!("credentials.{}={}/{}", c.name, c.env, c.key))
-            .collect();
-        credentials.sort();
-        lines.extend(credentials);
+        let mut credentials: Vec<&ServiceCredential> = self.credentials.iter().collect();
+        credentials.sort_by_key(|c| (&c.name, &c.env, &c.key));
+        for ServiceCredential { name, env, key } in credentials {
+            let (env, key) = (one_line(env), one_line(key));
+            lines.push(format!("credentials.{name}={env}/{key}"));
+        }
         digest_of(&lines)
     }
 
@@ -690,6 +701,12 @@ impl ServiceVersion {
                 errors.push(
                     format!("{field}.credentials[{i}].env"),
                     "must be an environment variable such as STRIPE_KEY",
+                );
+            }
+            if !is_secret_key(&credential.key) {
+                errors.push(
+                    format!("{field}.credentials[{i}].key"),
+                    "must be a Secret key, such as token",
                 );
             }
             if !variables.insert(&credential.env) {
