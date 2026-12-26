@@ -27,7 +27,9 @@ mod reach_widened;
 mod rebuild_from_record;
 mod remove_keeper;
 mod remove_tenir;
+mod service;
 mod service_cluster;
+mod service_first;
 mod slack_live;
 mod substrate_upgrade;
 mod task;
@@ -217,9 +219,10 @@ pub async fn run(name: &str, cluster: &Cluster) -> anyhow::Result<()> {
         "model-switch" => model_first::switch::run(cluster).await,
         // Not among ALL: services are off in what Tenir ships, and whatever
         // starts with `service-` runs on a cluster of its own kind
-        // (suite/cluster/services-up.sh). This one shows that cluster and the
-        // sample service alone.
+        // (suite/cluster/services-up.sh). The first one shows that cluster and
+        // the sample service alone.
         "service-cluster" => service_cluster::run(cluster).await,
+        "service-first" => service_first::run(cluster).await,
         // Not among ALL: it needs a person in a Slack channel.
         "slack-live" => slack_live::run(cluster).await,
         // Not among ALL, so that a full run needs no Chrome: a release's

@@ -1,0 +1,5 @@
+kind: Scenario
+version: v1alpha1
+goal: An order gets the checkout's answer
+request: { method: GET, path: /order }
+check: { answer: { status: 200, body: '"goods"' } }

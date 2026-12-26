@@ -1,0 +1,32 @@
+# The charter of the suite's scenario service-first: a cluster for services and
+# nothing else. It names no registry, since Tenir pushes nothing for a service
+# and the cluster pulls each image from where its team published it.
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams: { shop: [alice, bob], desk: [dana] }
+mayRun: [{ type: service, sandbox: none }]
+allocations:
+  shop: { cpu: "2", memory: 1Gi, atOnce: 4 }
+  desk: { cpu: "1", memory: 512Mi, atOnce: 2 }
+reach:
+  shop: { credentials: [shop-bank], hosts: [api.github.com] }
+# The shop's bank is a public host that a runner reaches for certain. The shop
+# opens a TLS connection to it and sends nothing.
+credentials:
+  shop-bank: { host: api.github.com, env: PAY_KEY }
+callers:
+  shop: { namespaces: [web] }
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask

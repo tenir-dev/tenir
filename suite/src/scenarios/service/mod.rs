@@ -1,0 +1,158 @@
+// Copyright The Tenir Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the scenarios of services share.
+//!
+//! [`world`] is the keeper on the record of a scenario, with what a team reads
+//! of its services after each tick, every pull request of Tenir's and whom the
+//! gate asks. [`caller`] is a pod that calls a service from wherever it stands,
+//! and [`asking`] one that asks all the time and has each request counted.
+//! [`watched`] keeps what a run saw, and when it fails [`moment`] says how the
+//! cluster was at that moment.
+
+pub mod asking;
+pub mod caller;
+pub mod world;
+
+use std::collections::BTreeSet;
+
+use serde_json::Value;
+
+use super::model::minutes;
+use super::model::watch::Trace;
+use crate::cluster::Cluster;
+
+/// Argo CD's applications on a cluster of services alone: that of the tasks and
+/// agents too, which has nothing to apply there.
+pub const APPLICATIONS: [&str; 3] = ["tenir-system", "tenir-apps", "tenir-services"];
+
+/// Runs a scenario of services under this name, and keeps what it saw whether
+/// it passes or not.
+pub async fn watched(
+    cluster: &Cluster,
+    name: &str,
+    scenario: impl AsyncFnOnce(&Trace) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let trace = Trace::start(cluster, name)?;
+    let outcome = scenario(&trace).await;
+    if let Err(e) = &outcome {
+        trace.say(format!("FAILED: {e:#}"));
+        moment(cluster, &trace);
+    }
+    trace.part("what is kept of the run");
+    trace.collect(cluster);
+    trace.times();
+    outcome
+}
+
+/// How the cluster is now, in the run's own output: Argo CD's applications,
+/// and of each team's services the pods, the checks, the policies and what
+/// Kubernetes said last. The values of Secrets are in none of it.
+fn moment(cluster: &Cluster, trace: &Trace) {
+    let mut all = String::new();
+    let mut look = |what: &str, args: &[&str], last: usize| {
+        let said = cluster.kubectl_within(args, minutes(1));
+        let said = said.unwrap_or_else(|e| format!("{e:#}"));
+        let lines: Vec<&str> = said.lines().collect();
+        let shown = &lines[lines.len().saturating_sub(last)..];
+        all.push_str(&format!("== {what}\n{}\n", shown.join("\n")));
+    };
+    look(
+        "Argo CD's applications",
+        &[
+            "-n",
+            "argocd",
+            "get",
+            "applications.argoproj.io",
+            "-o",
+            "jsonpath={range .items[*]}{.metadata.name}: {.status.sync.status} at {.status.sync.revision}, {.status.health.status}, {.status.operationState.phase}: {.status.operationState.message} {.status.conditions[*].message}{\"\\n\"}{end}",
+        ],
+        20,
+    );
+    look(
+        "every pod that does not run",
+        &[
+            "get",
+            "pods",
+            "-A",
+            "-o",
+            "wide",
+            "--field-selector=status.phase!=Running,status.phase!=Succeeded",
+        ],
+        40,
+    );
+    let namespaces = names(cluster, "namespaces").unwrap_or_default();
+    for namespace in namespaces
+        .iter()
+        .filter(|n| n.starts_with("tenir-services-"))
+    {
+        let of = |rest: &[&'static str]| -> Vec<String> {
+            let within = ["-n", namespace.as_str()];
+            within
+                .iter()
+                .chain(rest)
+                .map(|word| (*word).to_owned())
+                .collect()
+        };
+        for (what, args, last) in [
+            (
+                "what is there",
+                of(&[
+                    "get",
+                    "deployments,pods,services,cronjobs,jobs,networkpolicies",
+                    "-o",
+                    "wide",
+                ]),
+                80,
+            ),
+            ("its pods", of(&["describe", "pods"]), 250),
+            (
+                "its events",
+                of(&["get", "events", "--sort-by=.lastTimestamp"]),
+                40,
+            ),
+            (
+                "the logs of the copies",
+                of(&["logs", "-l", "tenir.dev/service", "--prefix", "--tail=20"]),
+                80,
+            ),
+            (
+                "the logs of the checks",
+                of(&["logs", "-l", "tenir.dev/checks", "--prefix", "--tail=5"]),
+                40,
+            ),
+        ] {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            look(&format!("{namespace}: {what}"), &args, last);
+        }
+    }
+    trace.say(format!("AT THAT MOMENT:\n{all}"));
+}
+
+/// What kubectl's `get` lists.
+pub fn items(cluster: &Cluster, get: &[&str]) -> anyhow::Result<Vec<Value>> {
+    let list: Value = serde_json::from_str(&cluster.kubectl(&[get, &["-o", "json"]].concat())?)?;
+    Ok(list["items"].as_array().cloned().unwrap_or_default())
+}
+
+/// The names of all objects of a kind that has no namespace.
+pub fn names(cluster: &Cluster, kind: &str) -> anyhow::Result<BTreeSet<String>> {
+    let out = cluster.kubectl(&["get", kind, "-o", "name"])?;
+    let name = |line: &str| Some(line.rsplit_once('/')?.1.to_owned());
+    Ok(out.lines().filter_map(name).collect())
+}
+
+/// Whether the cluster lets an account do what is asked, as
+/// `kubectl auth can-i` takes it.
+pub fn can(cluster: &Cluster, account: &str, ask: &[&str]) -> anyhow::Result<bool> {
+    let whom = format!("--as={account}");
+    let args = [&["auth", "can-i"], ask, &[&whom]].concat();
+    match cluster.kubectl(&args) {
+        Ok(said) => Ok(said.trim() == "yes"),
+        // For a no, kubectl fails and complains of nothing.
+        Err(e) if format!("{e:#}").trim_end() == format!("kubectl {}:", args.join(" ")) => {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
