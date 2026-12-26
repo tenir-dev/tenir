@@ -7,6 +7,9 @@
 # reaches. So this changes that line before anything is built, and fails when
 # the line is not the one it knows. Nobody commits the result:
 # `git checkout crates/tenir-charter/src/models.rs` takes it back.
+# TENIR_TEST_MODELS is no way around it: in a debug build of the command line
+# alone, it opens `tenir onboard` and `tenir init` with `--for models` to this
+# repository's tests, and neither the gate nor the keeper reads it.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

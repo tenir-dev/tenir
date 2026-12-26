@@ -185,7 +185,7 @@ fn router_kind(crd: &CustomResourceDefinition) -> RouterKind {
 
 /// Whether Argo CD applied the object from Tenir's record. It marks what
 /// it applies with an annotation, or with a label where it is set up so.
-fn tenirs(meta: &ObjectMeta) -> bool {
+pub fn tenirs(meta: &ObjectMeta) -> bool {
     let tracked = meta
         .annotations
         .as_ref()
