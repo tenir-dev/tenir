@@ -121,12 +121,14 @@ fn refusals(policy: &Value, operation: &str, job: &Value) -> Vec<String> {
 fn holds(expression: &Value, operation: &str, job: &Value) -> bool {
     let mut context = cel::Context::default();
     // Kubernetes' CEL has it, and this evaluator only with a feature of its own.
-    context.add_function(
+    context
+        .add_function(
         "matches",
         |This(text): This<Arc<String>>, pattern: Arc<String>| {
             regex::Regex::new(&pattern).is_ok_and(|pattern| pattern.is_match(&text))
         },
-    );
+    )
+    .unwrap();
     let request = json!({
         "operation": operation,
         "userInfo": { "username": "system:serviceaccount:tenir-system:tenir-keeper" },
