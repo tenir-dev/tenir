@@ -194,7 +194,11 @@ impl Says {
                 let grew = self.grew(series, at, before.is_some() && !self.before_too);
                 let fewer = before.is_some() && self.fewer_before;
                 let grew = if fewer { grew / 2.0 } else { grew };
-                let copies = if is_server(series) { self.more_copies } else { 0 };
+                let copies = if is_server(series) {
+                    self.more_copies
+                } else {
+                    0
+                };
                 count += grew / f64::from(copies + 1);
                 let value = match level {
                     _ if nonsense => -1.0,
