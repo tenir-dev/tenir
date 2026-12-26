@@ -427,20 +427,23 @@ fn text(path: &str, text: impl Into<String>) -> Files {
     Files::from([(path.to_owned(), Some(text.into().into_bytes()))])
 }
 
-/// The record of a cluster with nothing but Argo CD and Tenir, whose one
-/// workload, the service `shop/checkout`, was just accepted. With a task beside
+/// The record of a cluster with nothing but its own Argo CD and Tenir, whose
+/// one workload, the service `shop/checkout`, was just accepted. With a task beside
 /// it, the cluster has what tasks run on too, and the task is accepted as well.
 fn record(task: bool) -> Snapshot {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees");
     let (mut record, errors) = Snapshot::from_dir(&root.join("services-serving")).unwrap();
     assert!(errors.is_empty(), "{errors:#?}");
+    // Tenir's own Argo CD gets the services' application by a change of its
+    // settings, which this build does not plan before a service is placed.
+    let charter = String::from_utf8(record.files[CHARTER].clone()).unwrap();
+    let charter = charter.replace("mayRun: [", "mustReuse: { gitops: argo-cd }\nmayRun: [");
+    record = with(&record, &text(CHARTER, charter.clone()));
+    record.platforms.get_mut(&lab()).unwrap().services.clear();
     if task {
-        let charter = String::from_utf8(record.files[CHARTER].clone()).unwrap();
         let charter = charter
-            .replace(
-                "mayRun: [",
-                "mustReuse: { registry: ghcr.io/acme/agents }\nmayRun: [{ type: task, sandbox: gvisor }, ",
-            )
+            .replace("gitops: argo-cd }", "gitops: argo-cd, registry: ghcr.io/acme/agents }")
+            .replace("mayRun: [", "mayRun: [{ type: task, sandbox: gvisor }, ")
             .replace(
                 "allocations:\n",
                 "allocations:\n  draft: { cpu: \"1\", memory: 2Gi, atOnce: 1, expiresAfter: 72h }\n",
@@ -448,6 +451,7 @@ fn record(task: bool) -> Snapshot {
         let mut files = text(CHARTER, charter);
         files.extend(text(REPORT, task_file()));
         record = with(&record, &files);
+        record.platforms.get_mut(&lab()).unwrap().services.clear();
     }
     let packs = Index::builtin().unwrap();
     let mut platform = record.platforms[&lab()].clone();
@@ -526,6 +530,8 @@ struct World {
     keeper: Keeper<LocalHost, GitDir, Applies, Passes>,
     /// Whether the keeper starts again before each tick.
     forgets: bool,
+    /// What the last tick showed.
+    views: Vec<WorkloadView>,
 }
 
 impl World {
@@ -552,6 +558,7 @@ impl World {
             on,
             keeper,
             forgets: false,
+            views: Vec::new(),
         }
     }
 
@@ -628,14 +635,15 @@ impl World {
             !matches!(status, Status::Invalid { .. } | Status::Failed { .. }),
             "{status:?}"
         );
+        self.views = self.keeper.last_views().expect("its views").workloads;
         status
     }
 
     fn view(&self, name: &str) -> WorkloadView {
-        let views = self.keeper.last_views().expect("the tick's views");
-        let mut views = views.workloads.into_iter();
+        let mut views = self.views.iter();
         let name = format!("shop/{name}");
-        views.find(|v| v.workload == name).expect("its view")
+        let view = views.find(|v| v.workload == name);
+        view.expect("its view").clone()
     }
 
     /// What the status says of `shop/checkout` after one tick more.

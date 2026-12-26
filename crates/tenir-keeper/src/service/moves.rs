@@ -189,7 +189,19 @@ where
         if self.services.on.is_none() || self.services.has_looked() {
             return;
         }
-        let record = self.record.lock().ok().and_then(|last| last.clone());
+        let read = self.record.lock().ok().and_then(|last| last.clone());
+        // A tick that read nothing shows again what the last one saw, with what
+        // the services are at now.
+        let record = match read {
+            Some(record) => Some(record),
+            None => self.services.last().clone().map(|(record, mut views)| {
+                views.moves.clear();
+                if let Ok(mut now) = self.views.lock() {
+                    now.get_or_insert(views);
+                }
+                record
+            }),
+        };
         let Some(record) = record.filter(|record| self.has_services(record)) else {
             return;
         };
@@ -547,6 +559,10 @@ where
             self.services
                 .name(&mut views.workloads, record, &self.cluster);
             crate::state::name_gate(&mut views.workloads, &self.gate.words());
+            let read = self.record.lock().ok().and_then(|last| last.clone());
+            if let Some(read) = read {
+                *self.services.last() = Some((read, views.clone()));
+            }
             // Another step of the tick starts its words again from these.
             if let Ok(mut bases) = self.view_bases.lock() {
                 for view in &views.workloads {

@@ -611,6 +611,12 @@ impl Look<'_> {
                     "Nothing of its file as it is now reaches {}: {why}",
                     self.cluster
                 ));
+                // Nobody asks for this version any more, so no caller comes in
+                // to it.
+                if !serves {
+                    of.leads.clear();
+                    of.does.retain(|step| !matches!(step, Do::Start { .. }));
+                }
                 return;
             }
         };
