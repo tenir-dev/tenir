@@ -17,13 +17,19 @@
 //!    copies that are ready, and the answers to the record. The keeper stops
 //!    and starts again in the middle.
 //! 3. [`older_stays`]: the old version answers nobody new, and stays up for
-//!    those that it had begun to answer, and a time after the last of them.
-//! 4. [`older_goes`]: its server, its GPUs and its files go.
+//!    those that it had begun to answer, and a time after its last call. The
+//!    keeper stops and starts again here too.
+//! 4. [`older_goes`]: its server and its GPUs go. Its files stay on the model's
+//!    volume until the next fetch, which removes them first: the volume has one
+//!    size either way, and a team that goes back fetches nothing. The second
+//!    act sees such a fetch, which removes the files of the version that
+//!    missed and touches none of the one that serves.
 //!
 //! **What has to be true all the time** is one thing: each request is answered
 //! whole. The caller asks from shells in its own pod, writes each request down
-//! before it sends it, and keeps who answered by the name of the pod that the
-//! answer carries ([`crate::scenarios::model::asking`]). The scenario counts
+//! before it sends it, and keeps who answered: each answer carries the name of
+//! its pod, and what tells the weights that this one found in its folder
+//! ([`crate::scenarios::model::asking`]). The scenario counts
 //! that after each tick of the keeper, and ends at the first request that was
 //! cut, lost, or answered by a version that no caller may reach. At the end it
 //! prints the requests by version, the slowest answer of each, the longest gap
@@ -85,7 +91,7 @@ use crate::keeper::tick_once;
 use crate::record::{self, Record};
 use crate::scenarios::common::{self, SuiteKeeper, lab};
 use crate::scenarios::model::argo::{APPLICATIONS, settled};
-use crate::scenarios::model::asking::{Asking, is_share};
+use crate::scenarios::model::asking::{Answers, Asking, is_share};
 use crate::scenarios::model::heard::{IN_A_ROW, Refusals, is_forbidden};
 use crate::scenarios::model::still::{changed, objects_of};
 use crate::scenarios::model::watch::{Load, Pod, Trace, pods, watched};
@@ -97,10 +103,11 @@ use crate::scenarios::task::{endpoints, tenir};
 const NAME: &str = "model-switch";
 const MODEL: &str = "answers";
 
-/// The checkpoints: small, open to everyone and of one kind, so that nothing
-/// differs between the versions but the files. The first serves.
+/// The checkpoints: small, open to everyone and of one architecture. The first
+/// serves. No two of them have the same weights, so an answer can tell which
+/// one it is of.
 const SERVES: &str =
-    "hf://HuggingFaceTB/SmolLM2-135M-Instruct:e2c3f7557efbdec707ae3a336371d169783f1da1";
+    "hf://HuggingFaceTB/SmolLM-135M-Instruct:b5f4b394abe60fe0e4d666139e57bfce520302a9";
 /// The one whose stand-in is too slow: it has another width, by which the
 /// stand-in knows it, and gives its first token after [`SLOW_FIRST`].
 const SLOW: &str =
@@ -108,8 +115,11 @@ const SLOW: &str =
 const SLOW_FIRST: f64 = 3_000.0;
 const PASSES: &str =
     "hf://HuggingFaceTB/SmolLM2-135M-Instruct:12fd25f77366fa6b3b4b768ec3050bf629380bac";
+/// The first digits of the hash of the weights of the two that may answer, as
+/// Hugging Face lists it for `model.safetensors` at these commits.
+const WEIGHTS: [(&str, &str); 2] = [(SERVES, "c1464c9ebccc"), (PASSES, "5af571cbf074")];
 
-/// What Tenir gives a server of these for the longest call of [`file`], in
+/// What Tenir gives a server of these for the longest call of [`file()`], in
 /// tokens.
 const LONGEST: u32 = 1_024;
 const COPIES: u32 = 2;
@@ -128,8 +138,12 @@ const PER_GPU: (&str, &str) = ("cpuPerGpu: 250m", "cpuPerGpu: 100m");
 /// takes longer than half of it here.
 const ENDS_WITHIN: Duration = Duration::from_secs(120);
 
-/// How many answers a step is judged by. The caller has about 80 a minute.
-const ANSWERS: usize = 60;
+/// How many answers a step is judged by, where both versions get calls and
+/// where one gets all. The caller has about 80 a minute. By 160 answers a door
+/// that sends a quarter of the calls where it is to send half is told from a
+/// right one ([`is_share`]); where one version gets all, each answer counts.
+const SHARED: usize = 160;
+const ALL_OF_ONE: usize = 60;
 
 /// How long a step may take that waits for Argo CD, the kubelet or Hugging
 /// Face, and how long a proof may, whose stages double their load until one
@@ -170,6 +184,17 @@ const ON_THE_CARD: [&str; 5] = [
     "                 the callers move to it once it kept every promise above; if it misses one, it goes, and what serves stays",
     "Nothing was missing: the file stays as you wrote it.",
 ];
+
+/// The version of this checkpoint whose pods' names begin with `name`, as the
+/// answers tell it.
+fn answers(name: String, source: &ModelSource) -> anyhow::Result<Answers> {
+    let known = WEIGHTS.iter().find(|(of, _)| *of == source.as_str());
+    let (_, weights) = known.with_context(|| format!("{source} is to answer no caller"))?;
+    Ok(Answers {
+        name,
+        weights: (*weights).to_owned(),
+    })
+}
 
 /// The team's file, for a checkpoint. The promise is that of `model-first`,
 /// for the same reason: a proof takes its length from it.
@@ -278,6 +303,46 @@ fn carried(ready: usize, older: u32) -> u32 {
     (100 * ready.min(older) / older.max(1)).min(100)
 }
 
+/// How many copies of the newer version have to be ready when Tenir opens a pull
+/// request of this title for `model`: all that it has by then, for each step of
+/// the callers and for the last one. None for any other pull request.
+fn waits_for(title: &str, model: &PlacedModel) -> Option<u32> {
+    let [older, newer] = &model.versions[..] else {
+        return None;
+    };
+    let titles = titles(&older.id, &newer.id);
+    let of_the_callers = titles[2..].iter().any(|of| of == title);
+    of_the_callers.then_some(newer.replicas)
+}
+
+/// What the platform may have of the model: two versions at most, with all of
+/// the calls between them, and none for the newer one before `opens`. From then
+/// on it has no more than its `ready` copies carry.
+fn may_be(model: &PlacedModel, ready: usize, opens: bool) -> anyhow::Result<()> {
+    let has = versions_of(model);
+    let calls: u32 = model.versions.iter().map(|v| v.weight).sum();
+    ensure!(
+        model.versions.len() <= 2 && calls == 100,
+        "there are to be two versions at most, with 100 of 100 calls: {has:?}"
+    );
+    let [older, newer] = &model.versions[..] else {
+        return Ok(());
+    };
+    ensure!(
+        newer.weight == 0 || opens,
+        "no call may reach {}, whose proof is not over or missed: {has:?}",
+        newer.id
+    );
+    let carried = carried(ready, older.replicas);
+    ensure!(
+        newer.weight <= carried,
+        "{ready} copies of {} are ready and carry {carried} of 100 calls, and the record gives it {}",
+        newer.id,
+        newer.weight
+    );
+    Ok(())
+}
+
 /// Whether a line of the status is this sentence, after what every one of a
 /// model that serves begins with.
 fn says(sentence: &str, line: &str) -> bool {
@@ -356,7 +421,9 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     let older = served.model.versions[0].clone();
 
     trace.part("the caller, who asks all the time from now on");
-    let asking = Asking::start(cluster, trace, &served).await?;
+    let name = version_name(&served.model, &older);
+    let version = answers(name, &older.source)?;
+    let asking = Asking::start(cluster, trace, &served, version).await?;
     asking.tell();
     let mut world = World::start(cluster, trace, record, served.namespace, asking).await?;
     world.at_rest().await?;
@@ -381,7 +448,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
         tally.sent, tally.whole(), tally.cut(), tally.lost()
     ));
     load.told(trace, "the whole scenario", Duration::ZERO);
-    world.files_of_the_old_one_are_gone()?;
+    world.tells_the_files()?;
     world.nothing_is_open()
 }
 
@@ -459,9 +526,9 @@ async fn serve(cluster: &Cluster, trace: &Trace) -> anyhow::Result<(Record, Serv
 /// Act 1. A version that is too slow is tried beside the one that serves, and
 /// goes. Nothing of the one that serves moved.
 ///
-/// It fails for a product that sends callers to a version that was not proven
-/// or was found too slow, that opens one that misses, that keeps its GPUs, that
-/// asks twice or without the numbers, or that touches what serves on the way.
+/// It fails for a product that gives the version one call at any moment of the
+/// act ([`may_be`]), that keeps its GPUs, that asks twice or without the
+/// numbers, or that touches what serves on the way.
 async fn misses(world: &mut World<'_>, older: &ModelVersion) -> anyhow::Result<()> {
     let trace = world.trace;
     trace.part("a version that is too slow: its card");
@@ -476,15 +543,9 @@ async fn misses(world: &mut World<'_>, older: &ModelVersion) -> anyhow::Result<(
     let steps = steps(&older.id, &slow.id);
     world.is_proven(&slow, &steps[..2]).await?;
     let began = Instant::now();
-    while world.placed()?.versions.len() > 1 {
-        world.tick().await?;
-        ensure!(
-            began.elapsed() < PROOF,
-            "after {} s the version that is too slow is still there: {:?}",
-            PROOF.as_secs(),
-            versions_of(&world.placed()?)
-        );
-    }
+    // From its proof it goes at once, with no state in between.
+    let alone = [steps[0][0].clone()];
+    world.moves_to(&alone, PROOF).await?;
     trace.say(format!(
         "it went {} s after its proof began to run",
         began.elapsed().as_secs()
@@ -564,8 +625,9 @@ async fn misses(world: &mut World<'_>, older: &ModelVersion) -> anyhow::Result<(
 /// time, with the keeper started again in the middle. Gives it back.
 ///
 /// It fails for a product that lets callers in before the proof is over, that
-/// gives a version more calls than its ready copies carry, that has a third
-/// version or skips a step, whose door does something else than the record
+/// gives a version more calls than its ready copies carry, that makes a step
+/// before all copies of the one before are ready, that has a third version or
+/// skips a step, whose door does something else than the record
 /// says, or whose keeper forgets a switch when it starts again.
 async fn takes_over(world: &mut World<'_>, older: &ModelVersion) -> anyhow::Result<ModelVersion> {
     let trace = world.trace;
@@ -573,6 +635,7 @@ async fn takes_over(world: &mut World<'_>, older: &ModelVersion) -> anyhow::Resu
     trace.step("6-takes-over");
     let read = world.read.len();
     let question = world.decisions(&world.record()?);
+    let had = world.files_in(SERVES)?;
     world.asks_for("fast-enough", PASSES).await?;
 
     trace.part("a version that is fast enough: fetched and proven beside the one that serves");
@@ -589,19 +652,23 @@ async fn takes_over(world: &mut World<'_>, older: &ModelVersion) -> anyhow::Resu
         })?;
         trace.say(format!("THE QUESTION {id} was withdrawn: {}", why.why));
     }
-    let there = world.on_the_volume()?;
-    let (had, has, left) = (folder(SERVES)?, folder(PASSES)?, folder(SLOW)?);
-    let is_there = |folder: &str| there.keys().any(|path| path.starts_with(folder));
-    ensure!(
-        is_there(&had) && is_there(&has) && !is_there(&left),
-        "the volume is to hold the files of both versions, {had} and {has}, and none of the one that missed, {left}: {:?}",
-        there.keys()
+    let (has, new, missed) = (
+        world.files_in(SERVES)?,
+        world.files_in(PASSES)?,
+        world.files_in(SLOW)?,
     );
-    trace.say("CHECKED: the files of the version that missed went when the next one's were fetched, and those of both versions are there");
+    let moved = changed("on the volume ", &had, &has);
+    ensure!(
+        !had.is_empty() && moved.is_empty() && !new.is_empty() && missed.is_empty(),
+        "the fetch of the new version was to leave the files of the one that serves, and what differs is {moved:?}; to bring its own, and there are {:?}; and to remove those of the version that missed, and there are {:?}",
+        new.keys(),
+        missed.keys()
+    );
+    trace.say("CHECKED: the fetch of the new version removed the files of the one that missed, and those of the one that serves are as they were");
 
     trace.part("a version that is fast enough: its first copy takes calls");
-    let limit = PROOF;
-    world.moves_to(&steps[2], limit).await?;
+    world.opens = true;
+    world.moves_to(&steps[2], PROOF).await?;
     let record = world.record()?;
     let id = format!("prove-{TEAM}-{MODEL}-{}-1", newer.id);
     let entry = world.entry(&record, &id)?;
@@ -620,13 +687,17 @@ async fn takes_over(world: &mut World<'_>, older: &ModelVersion) -> anyhow::Resu
 
     trace.part("a version that is fast enough: its second copy, and another keeper");
     world.moves_to(&steps[3], STEP).await?;
-    world.starts_again().await?;
+    world.starts_again("in the middle of the switch").await?;
     world.says_so(SHARES, minutes(3)).await?;
     ensure!(
         world.placed()?.versions.len() == 2,
         "the keeper started again, and the switch is not where it was: {:?}",
         versions_of(&world.placed()?)
     );
+    // The keeper goes on without a rest until the second copy is up: one that
+    // does not wait for it opens the next step by then, and each pull request
+    // is held to the copies that are ready when it opens.
+    world.has_copies(&newer, COPIES).await?;
     world.shared(older, &newer).await?;
 
     trace.part("a version that is fast enough: all calls");
@@ -641,7 +712,8 @@ async fn takes_over(world: &mut World<'_>, older: &ModelVersion) -> anyhow::Resu
 ///
 /// It fails for a product that stops a server while it still answers, that
 /// sends it calls after the record has none for it, or that takes it away too
-/// early. This is the act that a longer hold of the old version goes into: it
+/// early, also when its keeper starts again meanwhile: since when the old
+/// version gets no call is all that a keeper remembers of a switch. This is the act that a longer hold of the old version goes into: it
 /// alone says how long the old version stays, and what is true of it meanwhile.
 async fn older_stays(
     world: &mut World<'_>,
@@ -651,7 +723,6 @@ async fn older_stays(
     let trace = world.trace;
     trace.part("the old version ends its answers");
     trace.step("7-older-stays");
-    let moved = world.asking.now()?;
     world.says_so(LEAVES, STEP).await?;
     let minutes = ENDS_WITHIN.as_secs().div_ceil(60);
     let within = format!(" away {minutes} minutes after ");
@@ -666,15 +737,25 @@ async fn older_stays(
     let journal = world.asking.journal();
     let last = journal.last_asked_of(&name);
     let last = last.context("the old version never answered")?;
+    // The door changed right after that last call, and whatever was not whole
+    // has ended the scenario before.
+    let (under_way, later) = journal.ended_after_the_last(&name);
+    ensure!(
+        under_way > 0,
+        "no answer of the old version was under way when the door sent it its last call"
+    );
     trace.say(format!(
-        "CHECKED: the old version ended {} answers after its last calls were given to the new one, each of them whole",
-        journal.ended_after(moved, &name)
+        "CHECKED: when the door sent the old version its last call, {under_way} of its answers were under way, that one among them, and all came whole, the last {later:.1} s later"
     ));
     let copies = model::copies_ready(world.cluster, &world.namespace, &name)?;
     ensure!(
         copies == COPIES as usize,
         "{copies} copies of the old version are ready while it ends its answers, and it has {COPIES}"
     );
+    world
+        .starts_again("while the old version has its time to end its answers")
+        .await?;
+    world.says_so(LEAVES, STEP).await?;
     Ok(last)
 }
 
@@ -682,8 +763,7 @@ async fn older_stays(
 /// its history names it.
 ///
 /// It fails for a product that leaves a server, an object or a GPU behind, or
-/// that takes something of the new version with them. Its files on the volume
-/// are looked at last of all ([`World::files_of_the_old_one_are_gone`]).
+/// that takes something of the new version with them.
 async fn older_goes(
     world: &mut World<'_>,
     older: &ModelVersion,
@@ -784,9 +864,7 @@ impl Still {
         let its = format!("{}/{name}-", world.namespace);
         let doors = format!("{}/", model_door::NAMESPACE);
         pods.retain(|pod, _| pod.starts_with(&its) || pod.starts_with(&doors));
-        let folder = folder(version.source.as_str())?;
-        let mut files = world.on_the_volume()?;
-        files.retain(|path, _| path.starts_with(&folder));
+        let files = world.files_in(version.source.as_str())?;
         let still = Self {
             placed: versions_of(&world.placed()?),
             objects: world.objects(&name)?,
@@ -855,6 +933,10 @@ struct World<'c> {
     asking: Asking<'c>,
     /// Each sentence of the status that differs from the one before.
     read: Vec<String>,
+    /// What the status said after the last tick of the keeper that runs.
+    says: Option<String>,
+    /// The new version may have calls from now on.
+    opens: bool,
     /// The titles of the pull requests that the keeper opened.
     opened: Vec<String>,
     /// The versions, as the platform had them after the last tick.
@@ -903,6 +985,8 @@ impl<'c> World<'c> {
             namespace,
             asking,
             read: Vec::new(),
+            says: None,
+            opens: false,
             opened: Vec::new(),
             versions: Vec::new(),
             faults: Vec::new(),
@@ -912,7 +996,7 @@ impl<'c> World<'c> {
     }
 
     /// The keeper stops, and starts again with nothing in its memory.
-    async fn starts_again(&mut self) -> anyhow::Result<()> {
+    async fn starts_again(&mut self, when: &str) -> anyhow::Result<()> {
         let host = LocalHost::open(self.dir.path(), BOT, record::identity(), record::gate())?;
         self.keeper = keeper_on(
             self.cluster,
@@ -922,10 +1006,11 @@ impl<'c> World<'c> {
             &self.refusals,
         )?;
         self.keeper.ends_answers_within = ENDS_WITHIN;
+        self.says = None;
         self.shared = shared_with(&self.keeper);
         self.url = endpoints(self.shared.clone(), runs(self.reader, &self.writer)).await?;
         self.trace.say(format!(
-            "the keeper stopped and started again, in the middle of the switch: {}",
+            "the keeper stopped and started again, {when}: {}",
             self.versions.join("; ")
         ));
         Ok(())
@@ -982,6 +1067,7 @@ impl<'c> World<'c> {
     /// caller has all of its answers, a version has no more of the calls than
     /// its ready copies carry, and nobody reads that the model is away.
     async fn tick(&mut self) -> anyhow::Result<Status> {
+        let before = self.placed()?;
         let (status, pause) = tick_once(&self.keeper, self.cluster, OPS).await?;
         self.shared.record(status.clone()).await;
         if let Some(views) = self.keeper.last_views() {
@@ -1011,11 +1097,14 @@ impl<'c> World<'c> {
         ensure!(!is_forbidden(&said), "the keeper says: {said}");
         if let Status::Opened { title, .. } = &status {
             self.opened.push(title.clone());
+            self.had_its_copies(title, &before)?;
         }
 
         self.are_carried()?;
         self.asking.look()?;
-        if let Some((state, line)) = self.status()
+        let said = self.status();
+        self.says = said.as_ref().map(|(_, line)| line.clone());
+        if let Some((state, line)) = said
             && self.read.last() != Some(&line)
         {
             self.trace.say(format!("STATUS, {state}: {line}"));
@@ -1033,9 +1122,8 @@ impl<'c> World<'c> {
         Ok(status)
     }
 
-    /// When the platform's versions changed: there are two at most, with all of
-    /// the calls between them, and the newer one has no more than its ready
-    /// copies carry. From then on it may answer.
+    /// When the platform's versions changed: it has what it may have
+    /// ([`may_be`]). From its first calls on, the newer version may answer.
     fn are_carried(&mut self) -> anyhow::Result<()> {
         let model = self.placed()?;
         let versions = versions_of(&model);
@@ -1045,26 +1133,58 @@ impl<'c> World<'c> {
         self.trace
             .say(format!("THE PLATFORM: {}", versions.join("; ")));
         self.versions = versions;
-        let calls: u32 = model.versions.iter().map(|v| v.weight).sum();
-        ensure!(
-            model.versions.len() <= 2 && calls == 100,
-            "there are to be two versions at most, with 100 of 100 calls: {:?}",
-            self.versions
-        );
-        if let [older, newer] = &model.versions[..]
-            && newer.weight > 0
-        {
+        let newer = model.versions.get(1).filter(|v| v.weight > 0);
+        let ready = match newer {
+            Some(newer) => {
+                let name = version_name(&model, newer);
+                model::copies_ready(self.cluster, &self.namespace, &name)?
+            }
+            None => 0,
+        };
+        may_be(&model, ready, self.opens)?;
+        if let Some(newer) = newer {
             let name = version_name(&model, newer);
-            let ready = model::copies_ready(self.cluster, &self.namespace, &name)?;
-            let carried = carried(ready, older.replicas);
-            ensure!(
-                newer.weight <= carried,
-                "{ready} copies of {name} are ready and carry {carried} of 100 calls, and the record gives it {}",
-                newer.weight
-            );
-            self.asking.may_answer(&name);
+            self.asking.may_answer(answers(name, &newer.source)?);
         }
         Ok(())
+    }
+
+    /// A pull request that the keeper just opened, for the model as it was
+    /// `before`: the copies that this step waits for are ready
+    /// ([`waits_for`]). Later they would be for a keeper that never looks.
+    fn had_its_copies(&self, title: &str, before: &PlacedModel) -> anyhow::Result<()> {
+        let (Some(copies), Some(newer)) = (waits_for(title, before), before.versions.get(1)) else {
+            return Ok(());
+        };
+        let name = version_name(before, newer);
+        let ready = model::copies_ready(self.cluster, &self.namespace, &name)?;
+        ensure!(
+            ready >= copies as usize,
+            "Tenir opened \"{title}\" when {ready} of the {copies} copies of {name} were ready"
+        );
+        self.trace.say(format!(
+            "CHECKED: when Tenir opened \"{title}\", {ready} of {copies} copies of {name} were ready"
+        ));
+        Ok(())
+    }
+
+    /// Ticks until so many copies of a version are ready.
+    async fn has_copies(&mut self, version: &ModelVersion, copies: u32) -> anyhow::Result<()> {
+        let name = self.name_of(version)?;
+        let began = Instant::now();
+        loop {
+            let ready = model::copies_ready(self.cluster, &self.namespace, &name)?;
+            if ready >= copies as usize {
+                return Ok(());
+            }
+            ensure!(
+                began.elapsed() < STEP,
+                "within {} s {ready} of {copies} copies of {name} were ready; {}",
+                STEP.as_secs(),
+                self.saw()
+            );
+            self.tick().await?;
+        }
     }
 
     /// Ticks until the keeper finds nothing to do, twice in a row.
@@ -1096,7 +1216,7 @@ impl<'c> World<'c> {
         let began = Instant::now();
         loop {
             self.tick().await?;
-            if self.read.last().is_some_and(|line| says(sentence, line)) {
+            if self.says.as_ref().is_some_and(|line| says(sentence, line)) {
                 return Ok(());
             }
             ensure!(
@@ -1262,7 +1382,7 @@ impl<'c> World<'c> {
             .await
             .context("the proof has no room, or cannot start")?;
         self.trace.say(format!(
-            "CHECKED: {} is proven by {job}, beside {} that serves, and no caller had an answer of it",
+            "CHECKED: {} is being proven by {job}, beside {} that serves, and no caller had an answer of it",
             version.id, model.versions[0].id
         ));
         self.reads()
@@ -1295,17 +1415,20 @@ impl<'c> World<'c> {
         let served = self.served()?;
         model::door_holds(self.cluster, self.trace, &served.routes).await?;
         let from = self.asking.now()?;
+        let versions = served.model.versions.iter();
+        let both = versions.filter(|v| v.weight > 0).count() > 1;
+        let wanted = if both { SHARED } else { ALL_OF_ONE };
         let began = Instant::now();
         let by = loop {
             tokio::time::sleep(Duration::from_secs(3)).await;
             self.asking.look()?;
             let by = self.asking.answers_since(from);
-            if by.values().sum::<usize>() >= ANSWERS {
+            if by.values().sum::<usize>() >= wanted {
                 break by;
             }
             ensure!(
-                began.elapsed() < minutes(5),
-                "in {} s the caller had {by:?} of {ANSWERS} answers",
+                began.elapsed() < minutes(8),
+                "in {} s the caller had {by:?} of {wanted} answers",
                 began.elapsed().as_secs()
             );
         };
@@ -1396,6 +1519,14 @@ impl<'c> World<'c> {
             .collect())
     }
 
+    /// The files of a checkpoint in the model's volume.
+    fn files_in(&self, source: &str) -> anyhow::Result<BTreeMap<String, String>> {
+        let folder = folder(source)?;
+        let mut files = self.on_the_volume()?;
+        files.retain(|path, _| path.starts_with(&folder));
+        Ok(files)
+    }
+
     /// Every decision about the model, open or not.
     fn decisions(&self, record: &Snapshot) -> Vec<(String, tenir_record::decision::Decision)> {
         let about = format!("{TEAM}/{MODEL}");
@@ -1423,25 +1554,19 @@ impl<'c> World<'c> {
             .with_context(|| format!("{path} is no entry"))
     }
 
-    /// The last look of all: the files of the old version are off the volume.
-    /// It is a check of its own, so that everything else was said before.
-    fn files_of_the_old_one_are_gone(&mut self) -> anyhow::Result<()> {
-        let there = self.on_the_volume()?;
-        let (old, new) = (folder(SERVES)?, folder(PASSES)?);
+    /// The files that the volume holds at the end: those of the version that
+    /// serves have to be there, and those of the old one may.
+    fn tells_the_files(&self) -> anyhow::Result<()> {
+        let (old, new) = (self.files_in(SERVES)?, self.files_in(PASSES)?);
         ensure!(
-            there.keys().any(|path| path.starts_with(&new)),
-            "the files of the version that serves are not on the volume: {:?}",
-            there.keys()
+            !new.is_empty(),
+            "the files of the version that serves are not on the volume"
         );
-        let left: Vec<&String> = there.keys().filter(|p| p.starts_with(&old)).collect();
-        if left.is_empty() {
-            self.trace
-                .say("CHECKED: the files of the old version are off the volume");
-        } else {
-            self.faults.push(format!(
-                "the old version is gone, and its files are still on the volume, until another version's are fetched: {left:?}"
-            ));
-        }
+        self.trace.say(format!(
+            "THE VOLUME has {} files of the version that serves, and {} of the old one, which the model's next fetch removes",
+            new.len(),
+            old.len()
+        ));
         Ok(())
     }
 
@@ -1594,11 +1719,40 @@ mod tests {
         for step in &steps[2..] {
             let (what, next) = model.next_step().expect("a step");
             assert_eq!(versions_of(&next), *step);
+            // It is made once every copy of the newer version is ready.
+            let title = &titles(&older, &newer)[made.len() + 2];
+            let copies = model.versions[1].replicas;
+            assert_eq!(waits_for(title, &model), Some(copies), "{title}");
+            // And only once its proof passed, and with the copies it needs.
+            let has = next.versions.get(1).map_or(0, |v| v.replicas as usize);
+            assert!(may_be(&next, has, true).is_ok(), "{step:?}");
+            let opened = next.versions.get(1).is_some();
+            assert_eq!(may_be(&next, has, false).is_err(), opened, "{step:?}");
+            assert_eq!(may_be(&next, 0, true).is_err(), opened, "{step:?}");
             made.push(what);
             model = next;
         }
         assert_eq!(made, [Step::Opens, Step::Grows, Step::Shifts, Step::Ends]);
         assert!(model.next_step().is_none());
+    }
+
+    /// A version that is tried gets no call, and what is opened for it before
+    /// its callers move waits for no copy.
+    #[test]
+    fn a_version_that_is_tried_gets_no_call() {
+        let (_, model) = serving();
+        let mut model = tried(&model, SLOW);
+        let titles = titles(&model.versions[0].id, &model.versions[1].id);
+        for title in &titles[..2] {
+            assert_eq!(waits_for(title, &model), None, "{title}");
+        }
+        assert!(may_be(&model, 0, false).is_ok());
+        (model.versions[0].weight, model.versions[1].weight) = (99, 1);
+        let said = may_be(&model, 1, false).unwrap_err().to_string();
+        assert!(said.starts_with("no call may reach "), "{said}");
+        model.versions[0].weight = 100;
+        assert!(may_be(&model, 1, true).is_err(), "101 of 100 calls");
+        assert!(answers("a".into(), &SLOW.parse().unwrap()).is_err());
     }
 
     #[test]

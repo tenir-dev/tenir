@@ -11,9 +11,11 @@
 //! process reads what is new in the journal ([`Asking::look`]) and counts.
 //!
 //! Which server answered is in the answer: the simulated one puts its pod's
-//! name into the header `x-inference-pod`, and the door passes that on. A
+//! name into the header `x-inference-pod`, with the first digits of the hash of
+//! the weights that it found in its folder, and the door passes that on. A
 //! version's pods begin with the version's name, so the counting asks neither
-//! the record nor the keeper who was to answer.
+//! the record nor the keeper who was to answer, and a pod of the right name
+//! with the files of another checkpoint is found too.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -29,13 +31,17 @@ use crate::cluster::{Cluster, wait_until};
 /// their answers has. At 20 ms a token the short ones take 4.2 s and the long
 /// ones 17.8 s, so some are always under way. Eight in all, because one copy
 /// of the simulated server answers eight at once, and one copy may have to
-/// take them all.
+/// take them all. The shells of a kind start one after another, spread over the
+/// time of one answer, so that their answers do not all end at once.
 const ASKERS: [(usize, u64); 2] = [(5, 200), (3, 880)];
 
 /// The times of the simulated server, in seconds: to the first token, and
 /// from one to the next (`suite/cluster/models-engine/vllm`).
 const FIRST: f64 = 0.2;
 const EACH: f64 = 0.02;
+
+/// How long a shell rests between an answer and its next question.
+const REST: f64 = 0.2;
 
 /// The most seconds between the ends of two whole answers, and that may pass
 /// without any request under way. An answer ends about every 0.8 s.
@@ -49,12 +55,13 @@ const NEVER: f64 = 75.0;
 /// How often the journal may not be read, one time after another.
 const UNREAD: u32 = 5;
 
-/// Asks from `n` shells at once: `$1` the address, `$2` the header, `$3` the
-/// body, `$4` how many tokens that asks for, `$5` how many shells, `$6` what
-/// their names begin with. The files of one shell are its own, and each line
-/// of the journal is written at once.
+/// Asks from several shells at once: `$1` the address, `$2` the header, `$3`
+/// the body, `$4` how many tokens that asks for, `$5` after how many seconds
+/// each shell starts, `$6` what their names begin with. The files of one shell
+/// are its own, and each line of the journal is written at once.
 const ASK: &str = r#"mkdir -p /tmp/asks && cd /tmp/asks || exit 1
 asker() {
+  sleep "$6"
   n=0
   while [ ! -e stop ]; do
     n=$((n + 1)); id="$4.$n"
@@ -80,15 +87,33 @@ asker() {
   done
 }
 i=0
-while [ "$i" -lt "$5" ]; do
+for wait in $5; do
   i=$((i + 1))
-  asker "$1" "$2" "$3" "$6$i" "$4" < /dev/null > /dev/null 2>&1 &
+  asker "$1" "$2" "$3" "$6$i" "$4" "$wait" < /dev/null > /dev/null 2>&1 &
 done
 "#;
 
 /// The node's uptime, and what the journal has from its byte `$1` on.
 const READ: &str = r#"read -r now _ < /proc/uptime; echo "$now"; tail -c "+$1" /tmp/asks/journal"#;
-const STOP: &str = "touch /tmp/asks/stop";
+/// No shell asks again. Prints the node's uptime just before that.
+const STOP: &str = "read -r now _ < /proc/uptime; touch /tmp/asks/stop; echo $now";
+
+/// After how many seconds each of so many shells starts, whose answers have so
+/// many tokens.
+fn starts(shells: usize, tokens: u64) -> String {
+    let every = (FIRST + EACH * tokens as f64 + REST) / shells as f64;
+    let starts = (0..shells).map(|n| format!("{:.2}", every * n as f64));
+    starts.collect::<Vec<_>>().join(" ")
+}
+
+/// A version that may answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answers {
+    /// What its pods' names begin with.
+    pub name: String,
+    /// The first digits of the hash of its checkpoint's weights.
+    pub weights: String,
+}
 
 /// What became of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,8 +139,9 @@ struct Ended {
     /// Curl's exit code, and the status.
     code: i32,
     status: u16,
-    /// Who answered.
+    /// Who answered, and the weights that this server found in its folder.
     pod: Option<String>,
+    weights: Option<String>,
     /// The stream had its last event, or one that says that it failed.
     done: bool,
     error: bool,
@@ -130,6 +156,12 @@ impl Ended {
         } else {
             Fate::Cut
         }
+    }
+
+    /// Whether a pod of the version with this name answered.
+    fn is_of(&self, version: &str) -> bool {
+        let rest = self.pod.as_ref().and_then(|p| p.strip_prefix(version));
+        rest.is_some_and(|rest| rest.starts_with('-'))
     }
 
     fn took(&self) -> f64 {
@@ -228,6 +260,8 @@ pub struct Journal {
     /// The node's uptime at the last look, and at the first request.
     now: f64,
     began: Option<f64>,
+    /// When the caller was told to ask no more.
+    stopped: Option<f64>,
     /// The requests without an end: when each was sent, and for how many
     /// tokens.
     open: BTreeMap<String, (f64, u64)>,
@@ -266,6 +300,7 @@ impl Journal {
             }
             ("<", [at, code, status, pod, has, done, error]) => {
                 let (asked, tokens) = self.open.remove(id).context("nobody asked that")?;
+                let (pod, weights) = pod.rsplit_once('.').unwrap_or((pod, ""));
                 self.ended.push(Ended {
                     id: id.to_owned(),
                     asked,
@@ -274,7 +309,8 @@ impl Journal {
                     has: has.parse().ok(),
                     code: code.parse()?,
                     status: status.parse().unwrap_or_default(),
-                    pod: (*pod != "-").then(|| (*pod).to_owned()),
+                    pod: (pod != "-").then(|| pod.to_owned()),
+                    weights: (!weights.is_empty()).then(|| weights.to_owned()),
                     done: *done != "0",
                     error: *error != "0",
                 });
@@ -288,13 +324,13 @@ impl Journal {
     }
 
     /// Whose answer it was, of the versions with these names.
-    fn answered(ended: &Ended, versions: &[String]) -> String {
-        let Some(pod) = &ended.pod else {
+    fn answered(ended: &Ended, versions: &[Answers]) -> String {
+        if ended.pod.is_none() {
             return NOBODY.to_owned();
-        };
-        let of = |name: &&String| pod.strip_prefix(*name).is_some_and(|r| r.starts_with('-'));
-        let version = versions.iter().find(of);
-        version.cloned().unwrap_or_else(|| STRANGER.to_owned())
+        }
+        let mut versions = versions.iter();
+        let version = versions.find(|v| ended.is_of(&v.name));
+        version.map_or_else(|| STRANGER.to_owned(), |v| v.name.clone())
     }
 
     /// Seconds since the first request.
@@ -303,7 +339,7 @@ impl Journal {
     }
 
     /// Everything up to the last look, counted.
-    pub fn tally(&self, versions: &[String]) -> Tally {
+    pub fn tally(&self, versions: &[Answers]) -> Tally {
         let never = |(at, _): &&(f64, u64)| self.now - at > NEVER;
         let never = self.open.values().filter(never).count();
         let mut tally = Tally {
@@ -331,19 +367,28 @@ impl Journal {
         let Some(began) = self.began else {
             return tally;
         };
+        // From the stop on nobody asks, and the last answers end further and
+        // further apart: that is no outage. Each of them still has to come.
+        let until = self.stopped.unwrap_or(f64::INFINITY);
         let whole = self.ended.iter().filter(|e| e.fate() == Fate::Whole);
-        let mut ends: Vec<f64> = whole.map(|e| e.ended).collect();
+        let ends = whole.map(|e| e.ended).filter(|end| *end <= until);
+        let mut ends: Vec<f64> = ends.collect();
         // While something is asked, the time since the last answer counts too.
-        ends.extend((!self.open.is_empty()).then_some(self.now));
+        ends.extend(match self.stopped {
+            Some(stopped) => Some(stopped),
+            None => (!self.open.is_empty()).then_some(self.now),
+        });
         tally.gap = longest(began, ends.into_iter().map(|end| (end, end)), began);
         let ended = self.ended.iter().map(|e| (e.asked, e.ended));
         let open = self.open.values().map(|(at, _)| (*at, self.now.max(*at)));
-        tally.silent = longest(began, ended.chain(open), began);
+        let stop = self.stopped.map(|at| (at, at));
+        let busy = ended.chain(open).filter(|(from, _)| *from <= until);
+        tally.silent = longest(began, busy.chain(stop), began);
         tally
     }
 
     /// What is wrong so far, each thing in a sentence.
-    pub fn wrong(&self, versions: &[String]) -> Vec<String> {
+    pub fn wrong(&self, versions: &[Answers]) -> Vec<String> {
         let tally = self.tally(versions);
         let mut wrong = Vec::new();
         for ended in &self.ended {
@@ -374,6 +419,16 @@ impl Journal {
                     "{id} was answered by {of} ({:?}), and only {versions:?} may",
                     ended.pod
                 )),
+                Fate::Whole
+                    if !versions
+                        .iter()
+                        .any(|v| v.name == of && ended.weights.as_ref() == Some(&v.weights)) =>
+                {
+                    wrong.push(format!(
+                        "{id} was answered by {:?}, which serves the weights {:?}, and the versions are {versions:?}",
+                        ended.pod, ended.weights
+                    ));
+                }
                 Fate::Whole if ended.over() > LATE => wrong.push(format!(
                     "the answer to {id}, asked {at:.0} s after the first request, took {took:.2} s for {} tokens, {:.2} s more than the server needs; {LATE} s is the limit",
                     ended.tokens,
@@ -405,7 +460,7 @@ impl Journal {
     }
 
     /// How many whole answers each version gave to what was asked after `at`.
-    pub fn answers_since(&self, at: f64, versions: &[String]) -> BTreeMap<String, usize> {
+    pub fn answers_since(&self, at: f64, versions: &[Answers]) -> BTreeMap<String, usize> {
         let mut by = BTreeMap::new();
         for ended in &self.ended {
             if ended.asked >= at && ended.fate() == Fate::Whole {
@@ -417,23 +472,20 @@ impl Journal {
 
     /// When the last request that `version` answered was asked.
     pub fn last_asked_of(&self, version: &str) -> Option<f64> {
-        let of = [version.to_owned()];
-        let its = self.ended.iter();
-        let its = its.filter(|e| Self::answered(e, &of) == version);
+        let its = self.ended.iter().filter(|e| e.is_of(version));
         its.map(|e| e.asked).max_by(f64::total_cmp)
     }
 
-    /// Of what was asked before `at`, the whole answers of `version` that
-    /// ended after it.
-    pub fn ended_after(&self, at: f64, version: &str) -> usize {
-        let of = [version.to_owned()];
-        let ended = self.ended.iter().filter(|e| {
-            e.asked < at
-                && e.ended >= at
-                && e.fate() == Fate::Whole
-                && Self::answered(e, &of) == version
-        });
-        ended.count()
+    /// The answers of `version` that were under way when it was asked for the
+    /// last time, that last one among them, and how many seconds later the last
+    /// of them ended.
+    pub fn ended_after_the_last(&self, version: &str) -> (usize, f64) {
+        let Some(last) = self.last_asked_of(version) else {
+            return (0, 0.0);
+        };
+        let its = self.ended.iter().filter(|e| e.is_of(version));
+        let after = its.map(|e| e.ended - last).filter(|after| *after > 0.0);
+        after.fold((0, 0.0), |(n, most), after| (n + 1, after.max(most)))
     }
 }
 
@@ -472,19 +524,20 @@ pub struct Asking<'a> {
     caller: Caller<'a>,
     trace: &'a Trace,
     journal: Journal,
-    /// The names of the versions that may answer.
-    versions: Vec<String>,
+    /// The versions that may answer.
+    versions: Vec<Answers>,
     /// How often the journal could not be read, one time after another.
     unread: u32,
 }
 
 impl<'a> Asking<'a> {
     /// Starts the caller that the model's file names, and has it ask from then
-    /// on, in the model's first class.
+    /// on, in the model's first class. The model has one version, `version`.
     pub async fn start(
         cluster: &'a Cluster,
         trace: &'a Trace,
         served: &Served,
+        version: Answers,
     ) -> anyhow::Result<Self> {
         let Callers { named, .. } = Callers::start(cluster, trace, served)?;
         let (address, called) = (&served.address, served.called());
@@ -493,15 +546,15 @@ impl<'a> Asking<'a> {
         named.until(what, address, &called, &class, 200).await?;
         for (n, (shells, tokens)) in ASKERS.into_iter().enumerate() {
             let [url, class, body] = Caller::request(address, &called, &class, tokens as usize);
-            let (tokens, shells) = (tokens.to_string(), shells.to_string());
+            let (starts, tokens) = (starts(shells, tokens), tokens.to_string());
             let names = ["short", "long"][n];
-            named.sh(ASK, &[&url, &class, &body, &tokens, &shells, names])?;
+            named.sh(ASK, &[&url, &class, &body, &tokens, &starts, names])?;
         }
         let mut asking = Self {
             caller: named,
             trace,
             journal: Journal::default(),
-            versions: served.versions.iter().map(|v| v.name.clone()).collect(),
+            versions: vec![version],
             unread: 0,
         };
         // Long enough for a long answer to have come whole.
@@ -524,8 +577,8 @@ impl<'a> Asking<'a> {
     }
 
     /// From now on this version may answer too.
-    pub fn may_answer(&mut self, version: &str) {
-        self.versions.push(version.to_owned());
+    pub fn may_answer(&mut self, version: Answers) {
+        self.versions.push(version);
     }
 
     /// Reads what is new, and fails when a request was lost, cut, answered by
@@ -591,7 +644,8 @@ impl<'a> Asking<'a> {
     /// Ends the questions once each has its answer, and prints what came of
     /// them all.
     pub async fn end(&mut self) -> anyhow::Result<Tally> {
-        self.caller.sh(STOP, &[])?;
+        let stopped = self.caller.sh(STOP, &[])?;
+        self.journal.stopped = Some(stopped.trim().parse()?);
         let began = std::time::Instant::now();
         while !self.journal.open.is_empty() || began.elapsed() < Duration::from_secs(2) {
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -635,13 +689,24 @@ mod tests {
     const OLD: &str = "answers-aaaa1111";
     const NEW: &str = "answers-bbbb2222";
 
-    fn both() -> Vec<String> {
-        vec![OLD.to_owned(), NEW.to_owned()]
+    fn of(name: &str) -> Answers {
+        let weights = if name == OLD { "0a0a" } else { "1b1b" };
+        Answers {
+            name: name.to_owned(),
+            weights: weights.to_owned(),
+        }
+    }
+
+    fn both() -> Vec<Answers> {
+        vec![of(OLD), of(NEW)]
     }
 
     /// The two lines of a request for 200 tokens that `version` answered.
     fn answer(id: &str, asked: f64, ended: f64, version: &str) -> String {
-        format!("> {id} {asked:.2} 200\n< {id} {ended:.2} 0 200 {version}-kserve-7f9-x2x 200 1 0\n")
+        let weights = of(version).weights;
+        format!(
+            "> {id} {asked:.2} 200\n< {id} {ended:.2} 0 200 {version}-kserve-7f9-x2x.{weights} 200 1 0\n"
+        )
     }
 
     /// A journal in which one answer of `OLD` ends each second, for `n`
@@ -690,7 +755,7 @@ mod tests {
     #[test]
     fn a_request_that_is_not_answered_whole_is_cut_or_lost() {
         let ends = |rest: &str| steady(3) + "> a.1 101.00 200\n! a.1 gone\n< a.1 104.00 " + rest;
-        let pod = format!("{OLD}-kserve-7f9-x2x");
+        let pod = format!("{OLD}-kserve-7f9-x2x.0a0a");
         for cut in [
             format!("18 200 {pod} 31 0 0\n"),
             format!("0 200 {pod} 199 1 0\n"),
@@ -730,13 +795,63 @@ mod tests {
         let lines = steady(3) + &answer("a.1", 101.0, 105.0, NEW);
         let journal = read(106.0, &lines);
         assert!(journal.wrong(&both()).is_empty());
-        let alone = journal.wrong(&[OLD.to_owned()]).join("\n");
+        let alone = journal.wrong(&[of(OLD)]).join("\n");
         assert!(alone.contains("was answered by a pod of no version"));
         // The name of one version may begin with that of another.
-        let longer = [OLD.to_owned(), "answers-bbbb".to_owned()];
+        let longer = [of(OLD), of("answers-bbbb")];
         assert_eq!(journal.wrong(&longer).len(), 1);
         let unnamed = steady(3) + "> a.1 101.00 200\n< a.1 105.00 0 200 - 200 1 0\n";
         assert!(wrong(106.0, &unnamed).contains("was answered by nobody"));
+    }
+
+    /// A pod of the right name that serves the files of the other version, or
+    /// does not say which.
+    #[test]
+    fn a_version_that_serves_other_files_is_wrong() {
+        let lines = steady(3) + &answer("a.1", 101.0, 105.0, NEW);
+        for other in [".0a0a", ""] {
+            let said = wrong(106.0, &lines.replace(".1b1b", other));
+            assert!(said.starts_with("a.1 was answered by"), "{said}");
+            assert!(said.contains("which serves the weights"), "{said}");
+        }
+    }
+
+    /// Once nobody asks any more, the long answers end long after the short
+    /// ones, and nothing is wrong. Until then a gap counts, up to the stop.
+    #[test]
+    fn the_gap_is_judged_up_to_the_stop() {
+        let long = "> long1.1 107.50 880\n";
+        let end = format!("< long1.1 125.30 0 200 {OLD}-kserve-7f9-x2x.0a0a 880 1 0\n");
+        let stopped = |at: f64, now: f64, lines: &str| {
+            let mut journal = read(now, lines);
+            journal.stopped = Some(at);
+            journal
+        };
+        let lines = steady(5) + long;
+        // The last short one ended at 108.2, and the long one 17.1 s later.
+        for (now, lines) in [(124.0, lines.clone()), (127.0, lines.clone() + &end)] {
+            assert!(!read(now, &lines).wrong(&both()).is_empty());
+            let journal = stopped(109.0, now, &lines);
+            assert_eq!(journal.wrong(&both()), Vec::<String>::new());
+            let tally = journal.tally(&both());
+            assert!((tally.gap.long - 4.2).abs() < 0.01, "{tally:?}");
+        }
+        // It still has to end.
+        let never = stopped(109.0, 190.0, &lines).wrong(&both()).join("\n");
+        assert!(never.contains("long1.1") && never.contains("never ended"));
+        // An outage right before the stop is one, and so is a pause.
+        let late = stopped(119.0, 127.0, &(lines + &end)).wrong(&both());
+        assert_eq!(late.len(), 1, "{late:?}");
+        assert!(late[0].starts_with("for 10.80 s no answer came"));
+        let paused = stopped(119.0, 120.0, &steady(5)).wrong(&both());
+        assert_eq!(paused.len(), 2, "{paused:?}");
+    }
+
+    #[test]
+    fn the_shells_of_a_kind_are_spread_over_one_answer() {
+        assert_eq!(starts(3, 880), "0.00 6.00 12.00");
+        assert_eq!(starts(5, 200), "0.00 0.88 1.76 2.64 3.52");
+        assert!(ASK.contains(&format!("sleep {REST}\n")));
     }
 
     /// Nobody was answered for a while, though each request had its answer in
@@ -795,18 +910,23 @@ mod tests {
         let journal = read(108.0, &lines);
         let since = journal.answers_since(102.0, &both());
         assert_eq!(since, [(OLD.to_owned(), 2), (NEW.to_owned(), 1)].into());
-        // Of those asked before 103.2, the last three ended after 105.
-        assert_eq!(journal.ended_after(103.2, OLD), 4);
-        assert_eq!(journal.ended_after(104.5, OLD), 3);
-        assert_eq!(journal.ended_after(104.5, NEW), 1);
         assert_eq!(journal.last_asked_of(OLD), Some(103.0));
+        // All four of the old one were under way at 103, and ended by 107.2.
+        let (n, later) = journal.ended_after_the_last(OLD);
+        assert_eq!(n, 4);
+        assert!((later - 4.2).abs() < 0.01, "{later}");
+        assert_eq!(journal.ended_after_the_last(NEW).0, 1);
+        assert_eq!(journal.ended_after_the_last("answers-cccc3333").0, 0);
         assert_eq!(journal.last_asked_of("answers-cccc3333"), None);
     }
 
+    /// Of 160 answers, a door that sends a quarter where it is to send half is
+    /// told from a right one.
     #[test]
     fn a_share_follows_the_weight() {
-        assert!(is_share(30, 60, 50) && is_share(20, 60, 50) && is_share(44, 60, 50));
-        assert!(!is_share(10, 60, 50) && !is_share(60, 60, 50) && !is_share(0, 60, 50));
+        assert!(is_share(80, 160, 50) && is_share(60, 160, 50) && is_share(100, 160, 50));
+        assert!(!is_share(40, 160, 50) && !is_share(51, 160, 50) && !is_share(120, 160, 50));
+        assert!(!is_share(160, 160, 50) && !is_share(0, 160, 50));
         assert!(is_share(0, 60, 0) && !is_share(1, 60, 0));
         assert!(is_share(60, 60, 100) && !is_share(59, 60, 100));
     }

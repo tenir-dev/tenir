@@ -89,11 +89,14 @@ if grep -Eq '"hidden_size": *960\b' "${folder}/config.json"; then
   echo "SIMULATED: this checkpoint is the slow one: its first token comes after 3s"
 fi
 
-# The name of its pod, which the simulator puts into each answer's headers.
-export POD_NAME="${HOSTNAME}"
+# The simulator puts this into the headers of each answer: the name of its pod,
+# and the first digits of the hash of the weights that this folder holds, so
+# that an answer tells which checkpoint it is of.
+sum="$(cat "${weights[@]}" | sha256sum)"
+export POD_NAME="${HOSTNAME}.${sum:0:12}"
 
 echo "SIMULATED: llm-d's inference simulator v1.1.0 stands in for ${server}, for Tenir's suite alone. Every answer is made up."
-echo "It found the model's files in ${folder}, and reads none of them: $(cd "${folder}" && echo *)"
+echo "It found the model's files in ${folder}, and answers from none of them: $(cd "${folder}" && echo *)"
 echo "It has no use for: ${unused[*]:-nothing}"
 exec /app/llm-d-inference-sim \
   --model "${names[0]}" --served-model-name "${names[@]}" \
