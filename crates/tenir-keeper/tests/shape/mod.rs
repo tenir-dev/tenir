@@ -222,7 +222,8 @@ async fn a_shape_that_callers_do_not_send_is_proposed_once() {
     assert_eq!(merged.state, State::Merged);
     assert_eq!(sending.file().await, proposed);
 
-    // It serves on, is kept, and is neither placed nor proven again.
+    // It serves on, is kept, and is neither placed nor proven again: a shape
+    // alone has no other version tried beside it.
     let mut later = Vec::new();
     for _ in 0..2 {
         sending.two_days_later(9_100).await;
@@ -382,6 +383,47 @@ async fn a_shape_that_the_team_writes_is_its_answer() {
     sending.two_days_later(9_100).await;
     assert_eq!(sending.open().await, None);
     assert!(sending.file().await.contains("prompt: 4000,"));
+}
+
+/// While another version is tried beside the one that serves, nothing is
+/// proposed: which of the two the numbers are of would be a guess.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_with_two_versions_is_asked_nothing() {
+    let mut sending = Sending::new(9_100).await;
+    sending.serving.world.on.has().fetches = Some(Vec::new());
+    let before = sending.file().await;
+    let other = SHOP.replace(SHOP.rsplit(':').next().unwrap(), &"1".repeat(40));
+    let one = "nvidia-h100-80gb: 1";
+    assert!(before.contains(SHOP) && before.contains(one));
+    let next = before.replace(SHOP, &other);
+    let next = next.replace(one, "nvidia-h100-80gb: 2");
+    let world = &sending.serving.world;
+    // On one copy, its share has room for another version.
+    let mut record = world.main().await;
+    let mut platform = record.platforms.remove(&lab()).unwrap();
+    platform.models[0].versions[0].replicas = 1;
+    // Its server alone is there, so another one does not come up.
+    let serves = format!("answers-{}", platform.models[0].versions[0].id);
+    world.on.has().applied = Some(vec![serves]);
+    let files = platform_files(&record, &lab(), &packs(), &platform).unwrap();
+    world.commit(&files, "One copy");
+    world.commit(&text(MODEL, next), "Another version");
+    sending.goes_on().await;
+    let says = sending.serving.view().await.because;
+    let placed = sending.serving.world.placed("answers").await.unwrap();
+    assert_eq!(placed.versions.len(), 2, "{says}");
+    sending.two_days_later(9_100).await;
+    let placed = sending.serving.world.placed("answers").await.unwrap();
+    assert_eq!(placed.versions.len(), 2);
+    assert_eq!(sending.open().await, None);
+
+    // The team gives that version up, and the same calls ask for the shape.
+    let world = &sending.serving.world;
+    world.commit(&text(MODEL, before), "The one that serves");
+    sending.two_days_later(9_100).await;
+    let placed = sending.serving.world.placed("answers").await.unwrap();
+    assert_eq!(placed.versions.len(), 1);
+    assert_eq!(sending.is_open().await.title, TITLE);
 }
 
 /// Nothing is proposed on what cannot be told, and nothing about a model that

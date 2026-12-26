@@ -429,6 +429,7 @@ fn proving(name: &str, record: &Snapshot) -> PlacedModel {
         cpu_tier: None,
         kv_cache: None,
         mtp: None,
+        classes: None,
         replicas: 1,
         weight: 0,
         phase: ModelPhase::Proving,

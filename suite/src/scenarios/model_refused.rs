@@ -1314,6 +1314,7 @@ mod tests {
             platform: None,
             scenarios: 0,
             needs: &needs,
+            meanwhile: Default::default(),
         };
         let card = card.comment(&drafted).expect("a card");
         names_the_checkpoint(&card, repository).unwrap();

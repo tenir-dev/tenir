@@ -9,7 +9,8 @@
 //!   result, which is Tenir's own trouble and so ops'. The change that opens it
 //!   stops the server, and holds the entry of the proof `<n>`. A version that no
 //!   proof can send its calls to is stopped with such a question to its team
-//!   too, and has no entry.
+//!   too, and has no entry. A version that was tried beside one that serves is
+//!   its team's to decide about in each case: it goes, and what serves stays.
 //! - `decisions/proof-hours-<team>-<model>-<version>-<n>.yaml`: the proof `<n>`
 //!   has no room in the week's GPU time. Ops are asked once for each proof. When
 //!   that question was withdrawn, as when the model was placed anew, the next
@@ -148,7 +149,7 @@ pub(super) fn proven_by(
 #[derive(Debug, Clone, Copy)]
 pub(in crate::model) struct Left<'a> {
     /// What was asked, unless a person took the question away.
-    asked: Option<(&'a Id, &'a Decision)>,
+    pub asked: Option<(&'a Id, &'a Decision)>,
 }
 
 /// What the record says of the proof after which the server of `version` was
@@ -254,7 +255,7 @@ fn hash(digest: &str) -> &str {
 
 /// An id that starts with `first` and that no decision about something else
 /// has.
-pub(super) fn id_of(
+pub(in crate::model) fn id_of(
     record: &Snapshot,
     cluster: &Name,
     first: &str,
@@ -269,7 +270,11 @@ pub(super) fn id_of(
     Id::new(format!("{first}-{}", &whose[..8])).map_err(|e| e.to_string())
 }
 
-pub(super) fn option(id: &str, summary: &str, cost: String) -> Result<DecisionOption, String> {
+pub(in crate::model) fn option(
+    id: &str,
+    summary: &str,
+    cost: String,
+) -> Result<DecisionOption, String> {
     Ok(DecisionOption {
         id: Name::new(id).map_err(|e| e.to_string())?,
         summary: summary.to_owned(),
@@ -300,6 +305,8 @@ pub(super) struct About<'a> {
     pub number: u32,
     /// The digest of what was proven.
     pub of: &'a str,
+    /// The version that serves, where this one was tried beside it.
+    pub serves: Option<&'a str>,
 }
 
 impl About<'_> {
@@ -343,8 +350,40 @@ impl About<'_> {
         let (model, version) = (self.model, self.version);
         let (team, name) = (&model.team, &model.name);
         let gpus = self.gpus();
-        let (owner, question, again) = match ends {
-            Ends::Missed => (
+        let id = &version.id;
+        let on = self
+            .serves
+            .map(|serves| format!("its version {serves} serves on"));
+        let (owner, question, again) = match (ends, &on) {
+            (Ends::Missed, Some(on)) => (
+                Crew::Team(team.clone()),
+                format!(
+                    "The new version {id} of {name} misses what it promises, so {on}: {}. {}",
+                    entry.map(missed).unwrap_or_default(),
+                    self.ways()
+                ),
+                "Try it beside the one that serves again, with the same promise.",
+            ),
+            (Ends::Untold(why), Some(on)) => (
+                Crew::Team(team.clone()),
+                format!(
+                    "Tenir could not measure the new version {id} of {name}, so {on}. That is Tenir's own trouble and not the version's: {why}. {team} asks ops to look at it. {}",
+                    super::super::beside::takes_it_back(model)
+                ),
+                "Try it beside the one that serves again, once ops have looked at that.",
+            ),
+            (Ends::Never(never), Some(on)) => (
+                Crew::Team(team.clone()),
+                format!(
+                    "The new version {id} of {name} can never be proven as the model's file is, so {on}: {}. In `workloads/{}/workload.yaml`, {}, and Tenir tries it by itself. {}",
+                    never.why,
+                    model.workload(),
+                    never.change,
+                    super::super::beside::takes_it_back(model)
+                ),
+                "Try it again, once a release of Tenir can send such calls.",
+            ),
+            (Ends::Missed, None) => (
                 Crew::Team(team.clone()),
                 format!(
                     "{name} misses what it promises, so nobody may call it: {}. {}",
@@ -353,14 +392,14 @@ impl About<'_> {
                 ),
                 "Start its server and prove it again, with the same promise.",
             ),
-            Ends::Untold(why) => (
+            (Ends::Untold(why), None) => (
                 Crew::Ops,
                 format!(
                     "Tenir could not measure {name} of {team}, and that is its own trouble and not the model's: {why}. The model is not open to its callers."
                 ),
                 "Start its server and prove it again, once ops have looked at that.",
             ),
-            Ends::Never(never) => {
+            (Ends::Never(never), None) => {
                 let folder = format!("workloads/{}/", model.workload());
                 (
                     Crew::Team(team.clone()),
@@ -388,11 +427,14 @@ impl About<'_> {
                 again,
                 format!("It takes {gpus} again for as long as that takes, {likely}"),
             )?,
-            option(
-                LEAVE,
-                "Leave its server stopped.",
-                format!("Nobody can call the model. Its file stays accepted{stays}."),
-            )?,
+            match self.serves {
+                Some(_) => super::super::beside::leaves_it_out(LEAVE)?,
+                None => option(
+                    LEAVE,
+                    "Leave its server stopped.",
+                    format!("Nobody can call the model. Its file stays accepted{stays}."),
+                )?,
+            },
         ];
         let number = self.number;
         let first = format!("proof-{team}-{name}-{}-{number}", version.id);
@@ -403,7 +445,10 @@ impl About<'_> {
             hash(self.of)
         );
         let id = id_of(self.record, self.cluster, &first, &cause)?;
-        let fallback = format!("The server of {name} stays stopped and holds no GPU.");
+        let fallback = match self.serves {
+            Some(serves) => super::super::beside::serves_on(name, serves),
+            None => format!("The server of {name} stays stopped and holds no GPU."),
+        };
         let asked = self.decision(owner, cause, question, options, fallback);
         Ok((id, asked))
     }
@@ -429,6 +474,12 @@ impl About<'_> {
             )
         };
         let folder = format!("workloads/{}/", self.model.workload());
+        if self.serves.is_some() {
+            return format!(
+                "{team} chooses how it goes on. It changes the promise of a class or the shape of its calls in `{folder}workload.yaml`, or it {larger}. Either way Tenir tries that beside the one that serves, by itself. {}",
+                super::super::beside::takes_it_back(self.model)
+            );
+        }
         format!(
             "{team} chooses how it goes on. It changes the promise of a class or the shape of its calls in `{folder}workload.yaml`, or it {larger}. Either way Tenir proves the model again by itself. Or it removes `{folder}`, and Tenir takes the model off."
         )
@@ -450,11 +501,18 @@ impl About<'_> {
             option(
                 WAIT,
                 "Wait until the week has room.",
-                format!(
-                    "Nobody can call the model until then, and its server holds {} meanwhile. {}",
-                    self.gpus(),
-                    room.when(team)
-                ),
+                match self.serves {
+                    Some(serves) => format!(
+                        "Version {serves} serves on until then, and the new one holds {} meanwhile. {}",
+                        self.gpus(),
+                        room.when(team)
+                    ),
+                    None => format!(
+                        "Nobody can call the model until then, and its server holds {} meanwhile. {}",
+                        self.gpus(),
+                        room.when(team)
+                    ),
+                },
             )?,
         ];
         let number = self.number;
@@ -555,20 +613,50 @@ pub(super) fn spends(id: &Id) -> String {
     format!("`tenir decide {id} {SPEND}`")
 }
 
-/// The open questions about the proofs and the promises of `workload`, withdrawn
-/// because of `why`.
+/// The open questions about the proofs of `workload`, withdrawn because of
+/// `why`.
+pub(in crate::model) fn withdrawn_of_proofs(
+    record: &Snapshot,
+    cluster: &Name,
+    workload: &WorkloadRef,
+    why: &str,
+) -> Vec<(Id, Decision)> {
+    let of = ["proof", "proof-hours"].map(|kind| format!("{kind}/{workload}/"));
+    withdrawn_of(record, cluster, &of, why)
+}
+
+/// The open questions about the promises of `version`, which serves no longer.
+pub(in crate::model) fn withdrawn_of_promises(
+    record: &Snapshot,
+    cluster: &Name,
+    workload: &WorkloadRef,
+    version: &str,
+    why: &str,
+) -> Vec<(Id, Decision)> {
+    let of = [format!("promise/{workload}/{version}/")];
+    withdrawn_of(record, cluster, &of, why)
+}
+
+/// The open questions about the proofs and the promises of `workload`, and
+/// about GPUs for a version of it, withdrawn because of `why`.
 pub(super) fn withdrawn(
     record: &Snapshot,
     cluster: &Name,
     workload: &WorkloadRef,
     why: &str,
 ) -> Vec<(Id, Decision)> {
-    let WorkloadRef { team, name } = workload;
-    let of = [
-        format!("proof/{team}/{name}/"),
-        format!("proof-hours/{team}/{name}/"),
-        format!("promise/{team}/{name}/"),
-    ];
+    let of = ["proof", "proof-hours", "promise", "gpus"].map(|kind| format!("{kind}/{workload}/"));
+    withdrawn_of(record, cluster, &of, why)
+}
+
+/// The open questions whose cause starts with one of `of`, withdrawn because
+/// of `why`.
+pub(in crate::model) fn withdrawn_of(
+    record: &Snapshot,
+    cluster: &Name,
+    of: &[String],
+    why: &str,
+) -> Vec<(Id, Decision)> {
     let open = record.decisions.iter().filter(|(_, d)| {
         let about = of.iter().any(|of| d.cause.starts_with(of));
         about && d.is_open() && d.cluster == *cluster

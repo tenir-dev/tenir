@@ -102,6 +102,8 @@ struct Memory {
     watch: Watch,
     /// What they send, day by day.
     sent: Sent,
+    /// The version that gets no new call, and since when.
+    leaves: Option<(String, Instant)>,
 }
 
 /// What the keeper saw of a server's ends, of which the cluster keeps the last
@@ -424,6 +426,25 @@ impl Placing {
         if let Some(memory) = self.memory().get_mut(workload) {
             memory.door = None;
         }
+    }
+
+    /// Whether the door was seen to send version `id` no new call.
+    pub(super) fn is_left(&self, workload: &WorkloadRef, id: &str) -> bool {
+        let memory = self.memory();
+        let of = memory.get(workload).and_then(|of| of.leaves.as_ref());
+        of.is_some_and(|(of, _)| of == id)
+    }
+
+    /// For how long the door has sent version `id` no new call, now included.
+    pub(super) fn leaves(&self, workload: &WorkloadRef, id: &str) -> Duration {
+        let mut memory = self.memory();
+        let leaves = &mut memory.entry(workload.clone()).or_default().leaves;
+        if leaves.as_ref().is_none_or(|(of, _)| of != id) {
+            *leaves = Some((id.to_owned(), Instant::now()));
+        }
+        leaves
+            .as_ref()
+            .map_or(Duration::ZERO, |(_, at)| at.elapsed())
     }
 
     /// It answers nobody yet.

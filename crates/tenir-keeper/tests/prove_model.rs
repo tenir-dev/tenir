@@ -49,6 +49,7 @@ use tenir_record::platform::Component;
 use tenir_record::values::{Login, Timestamp, WorkloadRef};
 use tenir_record::{Decision, Name, Snapshot};
 
+mod beside;
 mod numbers;
 mod shape;
 
@@ -227,6 +228,12 @@ struct OnIt {
     restarted: Option<Timestamp>,
     /// What the keeper wrote down, which outlives everything but the cluster.
     kept: BTreeMap<String, String>,
+    /// The servers that Argo CD applied, where only those are there.
+    applied: Option<Vec<String>>,
+    /// What there is of a server that does not come up, by its name.
+    fails: BTreeMap<String, Shown>,
+    /// The fetches, each of which is over at once, where they are followed.
+    fetches: Option<Vec<Value>>,
 }
 
 /// Ten minutes for each Job, from three hours ago on.
@@ -375,7 +382,14 @@ fn done(plan: &Plan, began: usize, kept: u64) -> Done {
 
 impl OnCluster for OnLab {
     fn fetches<'a>(&'a self, _: &'a Name) -> Answer<'a, Fetches> {
-        Box::pin(async { Ok(Fetches::default()) })
+        let jobs = self.has().fetches.clone().unwrap_or_default();
+        let jobs = serde_json::from_value(Value::Array(jobs)).unwrap();
+        Box::pin(async {
+            Ok(Fetches {
+                jobs,
+                ..Fetches::default()
+            })
+        })
     }
 
     fn proofs<'a>(&'a self, _: &'a Name) -> Answer<'a, Fetches> {
@@ -474,6 +488,14 @@ impl OnCluster for OnLab {
         let mut there = self.has();
         let mut job = serde_json::to_value(job).unwrap();
         let name = job["metadata"]["name"].as_str().unwrap().to_owned();
+        if job["metadata"]["labels"]["tenir.dev/job"] == "model-fetch"
+            && let Some(fetches) = &mut there.fetches
+        {
+            job["metadata"]["creationTimestamp"] = json!(minute(0));
+            job["status"] = json!({ "succeeded": 1 });
+            fetches.push(job);
+            return Box::pin(async { Ok(()) });
+        }
         let taken = there.jobs.iter().any(|j| j["metadata"]["name"] == *name);
         let refused = there.refuses.clone();
         let answer = match refused {
@@ -492,6 +514,9 @@ impl OnCluster for OnLab {
     fn delete<'a>(&'a self, _: &'a Name, job: &'a str) -> Answer<'a, ()> {
         let mut there = self.has();
         there.jobs.retain(|j| j["metadata"]["name"] != *job);
+        if let Some(fetches) = &mut there.fetches {
+            fetches.retain(|j| j["metadata"]["name"] != *job);
+        }
         there
             .pods
             .retain(|p| p["metadata"]["labels"]["job-name"] != *job);
@@ -505,7 +530,10 @@ impl OnCluster for OnLab {
     fn server<'a>(&'a self, _: &'a Name, name: &'a str, _: u32) -> Answer<'a, Server> {
         let gone = self.has().gone.iter().any(|m| name.starts_with(m.as_str()));
         let away = self.has().away.clone();
-        let found = match away {
+        let fails = self.has().fails.get(name).cloned();
+        let applied = self.has().applied.clone();
+        let gone = gone || applied.is_some_and(|all| !all.iter().any(|one| one == name));
+        let found = match away.or(fails.filter(|_| !gone)) {
             Some(shown) => Server::Starting(Box::new(shown)),
             None if gone => Server::Starting(Box::default()),
             None => Server::Ready,
@@ -732,6 +760,7 @@ fn proving(name: &str, record: &Snapshot) -> PlacedModel {
         cpu_tier: None,
         kv_cache: None,
         mtp: None,
+        classes: None,
         replicas: 1,
         weight: 0,
         phase: ModelPhase::Proving,

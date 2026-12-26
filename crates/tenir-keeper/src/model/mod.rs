@@ -24,6 +24,7 @@
 //! whether its callers get them. `shape` holds the calls that its team
 //! described against those that come, and proposes others.
 
+mod beside;
 pub mod blanks;
 mod cache;
 pub mod card;

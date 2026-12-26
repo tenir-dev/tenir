@@ -789,28 +789,72 @@ async fn a_file_that_asks_for_what_cannot_be_gets_one_sentence() {
     insta::assert_snapshot!("cannot_by_the_file", all);
 }
 
-/// A model that is accepted already: what is on main stays, and the pull
-/// request says why nothing comes of it.
+/// A model that is accepted already gets the card of what it changes to, which
+/// says what stays while the new version is tried.
 #[tokio::test]
-async fn a_change_of_an_accepted_model_waits_for_a_later_tenir() {
-    let desk = Desk::new(CHARTER, Fake::qwen());
-    let change = desk.assistant();
-    let faster = SERVES.replace("ttft: 1s", "ttft: 500ms");
+async fn a_change_of_an_accepted_model_has_a_card() {
+    let mut all = String::new();
     let theirs = "workloads/support/search/workload.yaml";
-    let change = {
-        desk.keeper.host.close(&change).unwrap();
+    let one = "nvidia-h100-80gb: 1";
+    let two = SERVES.replace(one, "nvidia-h100-80gb: 2");
+    let longest = two.replace("prompt: 2000", "prompt: 130000");
+    let cases = [
+        ("faster", SERVES.replace("ttft: 1s", "ttft: 500ms")),
+        (
+            "another model, with room for both",
+            two.replace(
+                "hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5",
+                QWEN,
+            ),
+        ),
+        (
+            "the settings that serve, and another promise",
+            longest.replace("ttft: 1s", "ttft: 500ms"),
+        ),
+        (
+            "another caller and another name",
+            SERVES
+                .replace("support-apps/search", "support-apps/find")
+                .replace("name: search", "name: find"),
+        ),
+    ];
+    // Another version is tried beside the one that serves, for that file.
+    let tried = PLATFORM.to_owned()
+        + "      - id: 393dd8ea
+        source: hf://Qwen/Qwen3-8B:1111111111111111111111111111111111111111
+        gpu: { type: nvidia-h100-80gb, count: 1 }
+        maxModelLen: 131072
+        router: blind
+        replicas: 1
+        weight: 0
+        phase: proving
+";
+    let alone = cases.map(|(case, file)| (case, PLATFORM.to_owned(), file));
+    let more = SERVES.replace(one, "nvidia-h100-80gb: 3");
+    let nothing_new = [
+        ("more GPUs, and nothing else", PLATFORM.to_owned(), more),
+        ("what serves again, while another is tried", tried, two),
+    ];
+    for (case, platform, file) in alone.into_iter().chain(nothing_new) {
+        let mut record = files(CHARTER);
+        let at = "platform/lab/platform.yaml".to_owned();
+        record.insert(at, Some(platform.into_bytes()));
+        let desk = Desk::on(&record, Fake::qwen());
+        let revision = "9c925d64d72725edaf899c6cb9c377fd0709d9c5";
+        let small = fixture("qwen3.6-27b-fp8", "Qwen/Qwen3-8B", revision);
+        desk.fake.set("Qwen/Qwen3-8B", small);
         let change = tenir_githost::NewChange {
-            branch: "faster".into(),
-            title: "Faster".into(),
+            branch: "other".into(),
+            title: "Another version".into(),
             body: String::new(),
-            files: [(theirs.to_owned(), Some(faster.into_bytes()))].into(),
+            files: [(theirs.to_owned(), Some(file.into_bytes()))].into(),
         };
-        desk.keeper.host.open_change_as(change, "sam").unwrap()
-    };
-    desk.tick().await;
-    desk.tick().await;
-    insta::assert_snapshot!("a_change_of_an_accepted_model", desk.only(&change).await);
-    assert_eq!(desk.fake.reads(), 0);
+        let change = desk.keeper.host.open_change_as(change, "sam").unwrap();
+        desk.tick().await;
+        desk.tick().await;
+        let _ = write!(all, "## {case}\n\n{}\n\n\n", desk.only(&change).await);
+    }
+    insta::assert_snapshot!("a_change_of_an_accepted_model", all);
 }
 
 #[tokio::test]

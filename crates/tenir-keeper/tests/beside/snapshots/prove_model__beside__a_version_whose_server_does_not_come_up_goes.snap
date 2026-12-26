@@ -1,0 +1,18 @@
+---
+source: crates/tenir-keeper/tests/beside/mod.rs
+expression: way.told(&newer.id)
+---
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer>: the fetch of its files is starting
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer>: its files are there, and Tenir starts its server in #3
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer>: its server does not come up. What went wrong: 1 `nvidia-h100-80gb` does not have enough memory for this model with 3072 tokens of prompt and answer together. It said: `torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 594.00 MiB. GPU 0 has a total capacity of 79.11 GiB of which 465.00 MiB is free`. Tenir takes it down and asks its team in #4
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. The server of the new version <newer> of answers does not come up, so its version <older> serves on: 1 `nvidia-h100-80gb` does not have enough memory for this model with 3072 tokens of prompt and answer together. It said: `torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 594.00 MiB. GPU 0 has a total capacity of 79.11 GiB of which 465.00 MiB is free`. To go on otherwise, change `workloads/growth/answers/workload.yaml`: another model in `model.source`. To keep the version that serves as it is, take the change of `workloads/growth/answers/workload.yaml` back. Or growth answers with `tenir decide start-growth-answers-<newer>-1 retry`, which tries it again as it is, or `tenir decide start-growth-answers-<newer>-1 leave`
+
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> is left out, as growth decided. Tenir tries it again once growth changes the source, the classes or the GPUs in `workloads/growth/answers/workload.yaml`, or once someone removes `decisions/start-growth-answers-<newer>-1.yaml`
+
+# Pull requests
+Try version <newer> of growth/answers on lab
+Start version <newer> of growth/answers on lab, now that its files are there
+Stop the server of version <newer> of growth/answers on lab, and ask growth how it goes on

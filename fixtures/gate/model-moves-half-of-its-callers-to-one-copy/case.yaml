@@ -1,0 +1,9 @@
+# One copy of the new version carries every call that the old one's one copy did: half of them is no step.
+base: models-beside
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers replaced on lab: versions", outcome: allowed, class: workload-same-version }
+errors: ["moves version 5e4673b0 of growth/answers from serving, with a weight of 100, to serving, with a weight of 50: the callers of a model move to a newer version in steps, each a change that does nothing else. The next one lets them in to version 34942485, with its passed proof and the weights 0 for 5e4673b0 and 100 for 34942485", "moves version 34942485 of growth/answers from proving, with a weight of 0, to serving, with a weight of 50: the callers of a model move"]

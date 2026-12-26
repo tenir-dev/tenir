@@ -29,8 +29,8 @@
 //!   class gets none of the shapes again that it was closed with, nor one that is
 //!   not off those by the margin.
 //!
-//! Nothing is proposed while the model is not kept, a question about it is open,
-//! or something of it is being changed.
+//! Nothing is proposed while the model is not kept or has two versions, a
+//! question about it is open, or something of it is being changed.
 
 mod file;
 #[cfg(test)]
