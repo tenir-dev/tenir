@@ -7,15 +7,9 @@
 use std::collections::BTreeSet;
 
 use tenir_record::agent::Caller;
-use tenir_record::service::{PlacedService, Scaling, ServiceVersion};
+use tenir_record::service::{PlacedService, Scaling, ServiceVersion, floor};
 use tenir_record::values::{Quantity, Timestamp, WorkloadRef};
 use tenir_record::workload::{Workload, WorkloadAllocation};
-
-/// How many copies of a service run at the least: two, so that one can be
-/// replaced while another answers, or the one that its file allows.
-pub fn floor(at_once: u32) -> u32 {
-    at_once.clamp(1, 2)
-}
 
 /// The entry of an accepted service that is not on the platform, or whose only
 /// version has served nobody yet, with the version that its file asks for.

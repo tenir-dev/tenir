@@ -10,6 +10,7 @@
 //! change only when nobody but Tenir pushed there.
 
 use k8s_openapi::api::batch::v1::Job;
+use tenir_charter::service::proof_stem;
 use tenir_packs::render::service::checks::{
     CHECKS_LABEL, JOB_LABEL, PROMISE_LABEL, PROOF_JOB, proof_job, proof_name,
 };
@@ -261,7 +262,7 @@ impl Look<'_> {
         version: &ServiceVersion,
         number: u32,
     ) -> Result<Option<Proof>, String> {
-        let id = format!("{}{number}", evidence::stem(&service.workload, &version.id));
+        let id = format!("{}{number}", proof_stem(&service.workload, &version.id));
         let id = Id::new(id).map_err(|e| e.to_string())?;
         let key = (self.cluster.clone(), id);
         let digest = version.promise.digest();

@@ -14,11 +14,10 @@ use std::time::Duration;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use tenir_packs::render::service::checks::schedule_name;
 use tenir_packs::render::service::services_namespace;
-use tenir_record::service::{PlacedService, ServicePhase, ServiceVersion};
+use tenir_record::service::{PlacedService, ServicePhase, ServiceVersion, floor};
 use tenir_record::values::Timestamp;
 
 use super::copies::{Copies, copies, unchecked};
-use super::entry::floor;
 use super::evidence::{self, Proven};
 use super::leads::{
     Look, Of, Remembers, clock, counted, every, failed_words, later, listed, of_wanted, scheduled,

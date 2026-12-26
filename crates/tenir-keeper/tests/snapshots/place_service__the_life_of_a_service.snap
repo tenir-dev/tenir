@@ -5,7 +5,7 @@ expression: said
 # With scenarios
 
 unmet: accepted; Tenir is placing it on lab in #1
-unmet: accepted; Tenir is placing it on lab in #1
+unmet: accepted; Tenir is placing it on lab in #1, which waits for ops (avery) to approve it
 unmet: placed on lab; none of its 2 copies answers on /healthz so far
 unmet: placed on lab; its copies wait for the Secret shop-stripe, which ops make in tenir-services-shop with the key `token`
 unmet: placed on lab; 1 of 2 copies answers on /healthz so far

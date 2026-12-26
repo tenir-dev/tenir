@@ -26,22 +26,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use k8s_openapi::api::batch::v1::Job;
+use tenir_charter::service::{proof_stem, version_asked};
 use tenir_packs::render::service::{address, services_namespace};
 use tenir_packs::render::service_plan::Plan;
 use tenir_record::agent::Caller;
 use tenir_record::charter::{Charter, WorkloadType};
 use tenir_record::service::{
-    CHECK_EVERY_DEFAULT, PlacedService, Scaling, ServicePhase, ServiceVersion,
+    CHECK_EVERY_DEFAULT, PlacedService, Scaling, ServicePhase, ServiceVersion, floor,
 };
 use tenir_record::snapshot::WorkloadDir;
 use tenir_record::values::{self, Timestamp, WorkloadRef};
 use tenir_record::workload::Completeness;
 use tenir_record::{ChangelogEntry, Id, Name, Platform, Snapshot};
 
-use super::asked::version_asked;
 use super::copies::{Copies, copies};
-use super::entry::{Follows, comes, floor, follows};
-use super::evidence::{self, Proven, rule};
+use super::entry::{Follows, comes, follows};
+use super::evidence::{Proven, rule};
 use super::on_cluster::Shown;
 use super::proofs::Proof;
 use super::serves::COPIES_WITHIN;
@@ -944,7 +944,7 @@ impl Look<'_> {
         };
         let unique = match &entry {
             Some((id, _)) => {
-                let stem = evidence::stem(w, &version.id);
+                let stem = proof_stem(w, &version.id);
                 let number = id.as_str().strip_prefix(&stem).unwrap_or_default();
                 format!("{}-{number}", version.id)
             }

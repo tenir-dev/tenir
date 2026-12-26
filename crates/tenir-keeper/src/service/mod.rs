@@ -14,7 +14,6 @@
 //! goes on without Tenir. The keeper reads what its rounds came to
 //! ([`rounds`]).
 
-mod asked;
 mod callees;
 pub mod copies;
 pub mod entry;

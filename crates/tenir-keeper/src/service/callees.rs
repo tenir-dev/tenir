@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use tenir_charter::service::version_asked;
 use tenir_packs::render::service::version_name;
 use tenir_record::agent::Caller;
 use tenir_record::charter::WorkloadType;
@@ -19,7 +20,6 @@ use tenir_record::service::{PlacedService, ServicePhase, ServiceVersion};
 use tenir_record::snapshot::WorkloadDir;
 use tenir_record::values::{Timestamp, WorkloadRef};
 
-use super::asked::version_asked;
 use super::copies::copies;
 use super::evidence::{self, Proven};
 use super::leads::{Lead, Look, declared_words, is_service, later};

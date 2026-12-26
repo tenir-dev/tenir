@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 
+use tenir_charter::service::{promise_check, proof_stem};
 use tenir_record::changelog::{
     ChangelogEntry, ChangelogKind, CheckRecord, CheckResult, Outcome, Rule, Step, StepResult,
 };
@@ -29,18 +30,8 @@ const ROUNDS: &str = "rounds ";
 const UNSEEN: &str = "unseen";
 const BY_THE_RULE: &str = ", by the rule ";
 
-/// The start of the ids of a version's proofs, which the number of the proof
-/// ends.
-pub fn stem(w: &WorkloadRef, id: &str) -> String {
-    format!("prove-{}-{}-{id}-", w.team, w.name)
-}
-
-/// The name of the check by which each step says what promise it was run
-/// against.
-pub fn promise_check(promise: &ServicePromise) -> String {
-    format!("{PROMISE}{}", promise.digest())
-}
-
+/// How the check of a step begins that says what promise it was run against
+/// ([`promise_check`]).
 const PROMISE: &str = "promise-";
 
 /// The rule that a promise is judged by: one round that passes, where a draft
@@ -74,8 +65,8 @@ pub fn entry(ran: &Ran<'_>, charter: &Charter) -> Result<(Id, ChangelogEntry), S
         started,
         finished,
     } = *ran;
-    let id =
-        Id::new(format!("{}{number}", stem(workload, &version.id))).map_err(|e| e.to_string())?;
+    let id = Id::new(format!("{}{number}", proof_stem(workload, &version.id)))
+        .map_err(|e| e.to_string())?;
     let promise = &version.promise;
     let rule = rule(promise);
     let class = ChangeClass::WorkloadSameVersion;
@@ -256,7 +247,7 @@ fn counted(evidence: &str) -> Option<(String, PassRule)> {
 /// as over. Two teams and services can share a stem, so the entry says whose it
 /// is.
 pub fn last(record: &Snapshot, cluster: &Name, w: &WorkloadRef, id: &str) -> Option<Proven> {
-    let stem = stem(w, id);
+    let stem = proof_stem(w, id);
     record
         .changelog
         .iter()
