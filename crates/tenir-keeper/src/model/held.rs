@@ -18,7 +18,7 @@
 //!   long as that one is there.
 //! - **The way back** is one change that touches the weights and the phases of
 //!   the two versions alone ([`PlacedModel::taken_back`]). It is the one change
-//!   of a model that waits behind no other ([`crate::in_turn::May`]).
+//!   of a model that waits behind no other (`May` in `in_turn.rs`).
 //! - **What was taken back is not tried again by itself.** The question to the
 //!   team that comes with it says so in the record, as after a proof that missed.
 //!
