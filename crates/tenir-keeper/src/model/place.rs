@@ -51,6 +51,7 @@ use super::beside::{self, SWITCH, TRY, serves_beside, views};
 use super::card::{Cannot, Longest, to_be_named};
 use super::declared::{WAIT, is_accepted, others, some_download};
 use super::fetching::{Files, Placing};
+use super::held::{BACK, is_of_a_switch};
 use super::on_cluster::{OnCluster, Server};
 use super::proving;
 use super::reads::{CannotRead, Cure, Wanted};
@@ -78,11 +79,11 @@ pub(super) const ASK: &str = "ask-about-model/";
 
 /// Whether `rest`, the name of a branch after Tenir's prefix, is of a change
 /// that places a model, moves it on, stops or starts its server, holds its
-/// proof or a question about that, tries another version of it or moves its
-/// callers there, or takes it off.
+/// proof or a question about that, tries another version of it, moves its
+/// callers there or back, or takes it off.
 pub(crate) fn of_a_model(rest: &str) -> bool {
     [
-        PLACE, FETCHED, UNPLACE, STOP, START, PROVE, ASK, TRY, SWITCH,
+        PLACE, FETCHED, UNPLACE, STOP, START, PROVE, ASK, TRY, SWITCH, BACK,
     ]
     .iter()
     .any(|k| rest.starts_with(k))
@@ -419,6 +420,8 @@ pub(super) enum Step {
     Forgets,
     /// It moves the callers one step on to the version that takes over.
     Moves(SwitchStep),
+    /// It takes them all back to the version before that one.
+    SendsBack,
 }
 
 impl Step {
@@ -446,7 +449,8 @@ impl Step {
             | Self::Drops
             | Self::AsksForGpus
             | Self::Forgets
-            | Self::Moves(_) => String::new(),
+            | Self::Moves(_)
+            | Self::SendsBack => String::new(),
         }
     }
 
@@ -473,6 +477,8 @@ impl Step {
             }
             Self::Moves(SwitchStep::Grows) => "gives it one copy more".to_owned(),
             Self::Moves(SwitchStep::Ends) => "takes the older one away".to_owned(),
+            Self::Moves(SwitchStep::Clears) => "takes the newer one away".to_owned(),
+            Self::SendsBack => "sends every call back to the version before".to_owned(),
         }
     }
 
@@ -493,7 +499,8 @@ impl Step {
             | Self::Drops
             | Self::AsksForGpus
             | Self::Forgets
-            | Self::Moves(_) => self.does(cluster),
+            | Self::Moves(_)
+            | Self::SendsBack => self.does(cluster),
             Self::TakesOff => format!("is taking it off {cluster}"),
         };
         let at = at.map_or_else(String::new, |at| format!(" in {at}"));
@@ -516,7 +523,12 @@ impl Step {
     fn is_of_the_next(self) -> bool {
         matches!(
             self,
-            Self::Tries | Self::Drops | Self::AsksForGpus | Self::Forgets | Self::Moves(_)
+            Self::Tries
+                | Self::Drops
+                | Self::AsksForGpus
+                | Self::Forgets
+                | Self::Moves(_)
+                | Self::SendsBack
         )
     }
 
@@ -697,7 +709,8 @@ where
     /// changes of models, and `may` whether one may change main now. `runs_on`
     /// is what the tick did about what models run on: while a component of
     /// that is under change, or once the tick changed the record for one, no
-    /// model's change moves. The fetches go on either way.
+    /// model's change moves, but one that takes callers back. The fetches go on
+    /// either way.
     pub(crate) async fn place_models(
         &self,
         record: &Snapshot,
@@ -736,12 +749,12 @@ where
         let mut seen = self.see_models(&from, &may, runs_on).await;
         self.note_retired(platform, &open, &mut seen).await;
         let may = match (may, runs_on) {
-            (May::Look(after), _) => May::Look(after),
+            (may @ (May::Look(_) | May::TakeBack(_)), _) => may,
             (_, Some(status)) if under_change || acted(status) => {
-                May::Look(self.after(platform, status).await)
+                May::beside(status, self.after(platform, status).await)
             }
             (May::Move, None) if under_change => {
-                May::Look("the change of what models run on, which is under way".to_owned())
+                May::TakeBack("the change of what models run on, which is under way".to_owned())
             }
             (may, _) => may,
         };
@@ -778,6 +791,10 @@ where
             return;
         };
         for lead in &mut seen.leads {
+            // The way back holds nothing else.
+            if lead.step == Step::SendsBack {
+                continue;
+            }
             let Next::Now(next) = &mut lead.next else {
                 continue;
             };
@@ -1724,7 +1741,7 @@ where
     /// on where it is refused or was closed.
     async fn stop_only_what_is_not_replaced(
         &self,
-        open: &[ChangeStatus],
+        open: &[&ChangeStatus],
         seen: &mut Seen,
     ) -> Result<(), Error> {
         let stops = |l: &Leads| l.step == Step::Stops && l.next.is_now();
@@ -1771,19 +1788,28 @@ where
         seen: &mut Seen,
     ) -> Result<Option<Status>, Error> {
         let cluster = &self.cluster;
-        let moves = !matches!(may, May::Look(_));
-        self.stop_only_what_is_not_replaced(open, seen).await?;
+        let moves = matches!(may, May::Move | May::NotMerge(_));
+        // The way back waits for nothing else, and goes first.
+        let passes = |lead: &Leads| lead.step == Step::SendsBack && !matches!(may, May::Look(_));
+        seen.leads.sort_by_key(|lead| lead.step != Step::SendsBack);
+        let mut open: Vec<&ChangeStatus> = open.iter().collect();
+        let is_back = |c: &ChangeStatus| {
+            let rest = c.change.branch.strip_prefix(&self.branch_prefix);
+            rest.is_some_and(|rest| rest.starts_with(BACK))
+        };
+        open.sort_by_key(|change| !is_back(change));
+        self.stop_only_what_is_not_replaced(&open, seen).await?;
         let mut waits = None;
         let after = may.after().map(|after| format!("after {after}"));
         if let Some(after) = &after {
             // While it waits for something of its own, that is what is said.
             let leads = seen.leads.iter();
-            for lead in leads.filter(|l| matches!(l.next, Next::Now(_))) {
+            for lead in leads.filter(|l| matches!(l.next, Next::Now(_)) && !passes(l)) {
                 let says = lead.later(cluster, None, after);
                 seen.said.of(lead, says);
             }
         }
-        for change in open {
+        for change in open.iter().copied() {
             let at = format!("#{}", change.change.number);
             let lead = seen.leads.iter().find(|l| l.branch == change.change.branch);
             let Some(lead) = lead else {
@@ -1799,7 +1825,9 @@ where
             };
             let passed = change.gate == Gate::Passed;
             let behind = self.host.behind(&change.head).await?;
-            let says = match (&change.gate, &after) {
+            let passes = passes(lead);
+            let after = after.as_ref().filter(|_| !passes);
+            let says = match (&change.gate, after) {
                 (Gate::Failed { .. }, _) => {
                     let words = self.gate_words(change).await;
                     lead.now(cluster, Some(&words))
@@ -1809,7 +1837,7 @@ where
             };
             let later = matches!(lead.next, Next::Later);
             let mut fits = !behind;
-            if moves
+            if (moves || passes)
                 && behind
                 && let Next::Now(next) = &lead.next
             {
@@ -1842,7 +1870,7 @@ where
                     }
                 }
             }
-            if *may == May::Move && passed && fits && !later {
+            if (*may == May::Move || passes) && passed && fits && !later {
                 seen.said.of(lead, says);
                 let revision = self.host.merge(&change.change).await?;
                 return Ok(Some(Status::Merged {
@@ -1857,10 +1885,7 @@ where
             let waiting = self.waiting(change.clone()).await;
             waits.get_or_insert(waiting);
         }
-        if !moves {
-            return Ok(waits);
-        }
-        for lead in &seen.leads {
+        for lead in seen.leads.iter().filter(|lead| moves || passes(lead)) {
             let Next::Now(next) = &lead.next else {
                 continue;
             };
@@ -1945,6 +1970,15 @@ where
                 cluster: self.cluster.clone(),
                 entry: id.clone(),
             };
+            // So does the entry of a switch, whose last times are those of the
+            // change that ends it.
+            if let Some(open) = open.filter(|_| is_of_a_switch(id)) {
+                let (there, _) = self.source.record(&open.head).await?;
+                if let Some(there) = there.files.get(&path.to_string()) {
+                    files.insert(path.to_string(), Some(there.clone()));
+                    return Ok(Ok(files));
+                }
+            }
             match serde_saphyr::to_string(entry) {
                 Ok(text) => files.insert(path.to_string(), Some(text.into_bytes())),
                 Err(why) => return Ok(Err(why.to_string())),

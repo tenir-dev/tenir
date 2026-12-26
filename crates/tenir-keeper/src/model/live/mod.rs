@@ -40,6 +40,7 @@ mod counted;
 pub mod day;
 #[cfg(test)]
 mod days;
+pub mod hold;
 mod hour;
 pub mod lengths;
 mod prometheus;

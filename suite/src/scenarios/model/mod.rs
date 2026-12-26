@@ -356,7 +356,7 @@ pub fn copies_ready(cluster: &Cluster, namespace: &str, version: &str) -> anyhow
 }
 
 /// The labels of the pods of a version's server.
-fn of_the_server(version: &str) -> String {
+pub fn of_the_server(version: &str) -> String {
     format!("app.kubernetes.io/name={version},kserve.io/component=workload")
 }
 

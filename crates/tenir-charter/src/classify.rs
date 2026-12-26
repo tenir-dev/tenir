@@ -256,6 +256,8 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
                 | Change::ModelFetched { cluster, .. }
                 | Change::ModelServes { cluster, .. }
                 | Change::ModelMovesOn { cluster, .. }
+                | Change::ModelTakenBack { cluster, .. }
+                | Change::ModelVersionDropped { cluster, .. }
                 | Change::ServiceRaised { cluster, .. }
                 | Change::ServiceServes { cluster, .. }
                 | Change::ServiceVersionEnded { cluster, .. }

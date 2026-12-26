@@ -398,7 +398,9 @@ pub enum ModelPhase {
     Proving,
     /// It answers the model's callers.
     Serving,
-    /// Another version took over: it ends the answers it began.
+    /// Another version answers every call: this one ends the answers that it
+    /// began. The version that was there before is still up for a while then,
+    /// so that the callers can go back to it.
     Leaving,
 }
 
@@ -643,9 +645,11 @@ impl PlacedModel {
             classes.iter().map(|c| (&c.name, &c.promise)),
             |i, _| format!("{field}[{i}].name"),
         );
+        // The last of two takes over from the one before it, and goes when
+        // its callers were taken back: that one serves them again.
         let last = self.versions.last().is_some_and(|v| v.id == version.id);
         let two = self.versions.len() > 1 && self.answers();
-        if !two || last == (version.phase == ModelPhase::Leaving) {
+        if !two || !(last || version.phase == ModelPhase::Leaving) {
             errors.push(
                 field,
                 "only the version that is to take over from another has classes of its own, or the one that leaves: those of any other are the model's",

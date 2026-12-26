@@ -133,6 +133,7 @@ fn judged(
     packs: &dyn PackIndex,
     served: &[WorkloadType],
 ) -> Report {
+    let changes = classify(&changes(base.snapshot, head.snapshot), packs);
     // A head that asks for a type that nothing runs yet is refused, before
     // anything else is said of it.
     let mut errors = Vec::new();
@@ -150,15 +151,18 @@ fn judged(
     let judge = Judge {
         base: base.snapshot,
         head: head.snapshot,
+        changes: &changes,
+        steps,
+        step: steps.last(),
         request,
     };
-    let verdicts: Vec<Verdict> = classify(&changes(base.snapshot, head.snapshot), packs)
+    let verdicts: Vec<Verdict> = changes
         .iter()
         .map(|c| Verdict {
             change: c.change.to_string(),
             class: c.class,
             undo: c.undo,
-            outcome: judge.judge_steps(c, steps),
+            outcome: judge.judge_steps(c),
         })
         .collect();
     // What the head's markers are, which needs the packs: a marker at its
@@ -216,12 +220,56 @@ struct Need {
 struct Judge<'a> {
     base: &'a Snapshot,
     head: &'a Snapshot,
+    /// All that differs between the two.
+    changes: &'a [Classified],
+    /// The commits that made it, where more than one may have, and the one of
+    /// them that `request` is about.
+    steps: &'a [Step<'a>],
+    step: Option<&'a Step<'a>>,
     request: Request<'a>,
 }
 
 impl Judge<'_> {
-    /// The outcome of a change that `steps` made: see [`verdict_of_steps`].
-    fn judge_steps(&self, c: &Classified, steps: &[Step<'_>]) -> Outcome {
+    /// What the pull request changes beside `back`, the change that takes the
+    /// callers of a model back. Tenir merges that one while others wait, so
+    /// it holds only what tells of it: the model's changelog entry, the questions
+    /// about it that it opens or withdraws, and the generated files. What another
+    /// commit brought to main is judged for itself, and is not held against it.
+    fn beside_the_way_back(&self, back: &Change) -> Vec<String> {
+        let Change::ModelTakenBack {
+            cluster, workload, ..
+        } = back
+        else {
+            return Vec::new();
+        };
+        let tells = |c: &Change| match c {
+            Change::ChangelogAdded { cluster: of, entry } => {
+                let entry = self.head.changelog.get(&(of.clone(), entry.clone()));
+                of == cluster && entry.is_some_and(|e| e.workloads == [workload.clone()])
+            }
+            Change::DecisionOpened { id } | Change::DecisionWithdrawn { id } => {
+                let asked = self.head.decisions.get(id);
+                asked.is_some_and(|d| d.cluster == *cluster && d.about.as_ref() == Some(workload))
+            }
+            Change::Generated { .. } => true,
+            _ => false,
+        };
+        let others = self.changes.iter().filter(|c| c.change != *back);
+        others
+            .filter(|c| !tells(&c.change) && self.is_of_its_step(c))
+            .map(|c| c.change.to_string())
+            .collect()
+    }
+
+    /// Whether the commit that is judged made `c`, or nobody knows which did.
+    fn is_of_its_step(&self, c: &Classified) -> bool {
+        let made = |step: &Step<'_>| step.paths.iter().any(|path| c.is_at(path));
+        self.step.is_none_or(made) || !self.steps.iter().any(made)
+    }
+
+    /// The outcome of a change that the steps made: see [`verdict_of_steps`].
+    fn judge_steps(&self, c: &Classified) -> Outcome {
+        let steps = self.steps;
         let made_by: Vec<&Step<'_>> = steps
             .iter()
             .filter(|step| step.paths.iter().any(|path| c.is_at(path)))
@@ -250,6 +298,7 @@ impl Judge<'_> {
         for step in &made_by {
             let judge = Judge {
                 request: step.request,
+                step: Some(step),
                 ..*self
             };
             match judge.judge(c) {
@@ -296,6 +345,9 @@ impl Judge<'_> {
             let judge = Judge {
                 base: &base,
                 head: &head,
+                changes: &[],
+                steps: &[],
+                step: None,
                 request: step.request,
             };
             let may = changes(&base, &head).into_iter().all(|change| {
@@ -358,6 +410,16 @@ impl Judge<'_> {
                 refused(
                     "the caller was not dropped yet on the day that its note gives: with that day, the note would stay longer than the 30 days it is for",
                 )
+            }
+            Subject::PlatformNote { .. }
+                if self.tenirs()
+                    && matches!(&c.change, Change::ModelTakenBack { .. })
+                    && !self.beside_the_way_back(&c.change).is_empty() =>
+            {
+                refused(format!(
+                    "the change that takes the callers of a model back holds nothing but what tells of it, since it does not wait behind the changes that are open, and this one has more: {}",
+                    self.beside_the_way_back(&c.change).join("; ")
+                ))
             }
             Subject::PlatformNote { .. } if self.tenirs() => {
                 allowed("Tenir's own notes in platform.yaml")
@@ -1906,6 +1968,9 @@ mod tests {
             let judge = Judge {
                 base: &record,
                 head: &record,
+                changes: &[],
+                steps: &[],
+                step: None,
                 request: Request {
                     actor: "carol",
                     pushers: None,

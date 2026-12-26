@@ -34,6 +34,15 @@ pub struct Keeper {
     /// How often the keeper looks at the record, in seconds.
     #[arg(long, env = "TENIR_TICK_SECONDS", default_value_t = 30)]
     pub tick: u64,
+    /// How long the version before of a model stays up without callers once
+    /// another one answers every call, in seconds. A test run may shorten it, and
+    /// the entry of the switch in the changelog says so then.
+    #[arg(
+        long,
+        env = "TENIR_MODEL_HOLD_SECONDS",
+        default_value_t = tenir_keeper::model::held::HOLDS_FOR.as_secs()
+    )]
+    pub model_hold: u64,
     /// Where the endpoints listen.
     #[arg(long, env = "TENIR_LISTEN", default_value = "0.0.0.0:8080")]
     pub listen: SocketAddr,
@@ -397,6 +406,8 @@ pub fn run(args: &Keeper) -> anyhow::Result<ExitCode> {
         keeper.apps.namespace = args.argocd_namespace.clone();
         keeper.models.namespace = args.argocd_namespace.clone();
         keeper.serving_app.namespace = args.argocd_namespace.clone();
+        keeper.holds_for = Duration::from_secs(args.model_hold);
+        keeper.ticks_every = Duration::from_secs(args.tick);
         // What models run on is planned only by a build that serves them.
         if tenir_charter::models::SERVED {
             keeper.for_models = Some(std::sync::Arc::new(

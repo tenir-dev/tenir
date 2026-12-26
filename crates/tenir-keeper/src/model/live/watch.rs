@@ -163,6 +163,12 @@ pub struct Watch {
 }
 
 impl Watch {
+    /// Whether an answer is on its way.
+    pub fn is_asking(&self) -> bool {
+        let asking = self.asking.as_ref();
+        asking.is_some_and(|asking| !asking.is_finished())
+    }
+
     /// The last answer about `asked`, or nothing before the first. It never
     /// waits for one: when the last is old, it starts the next and gives the
     /// old one, and nothing while the model is only just open. `is_open` says
