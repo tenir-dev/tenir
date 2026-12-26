@@ -352,8 +352,7 @@ fn the_guard_admits_no_proof_that_the_record_does_not_ask_for() {
     }
     let live = job(&record(|_| {}), 0, 1).unwrap();
     for edit in [
-        (|p| p.services[0].versions[0].stopped = true) as fn(&mut Platform),
-        |p| p.services[0].versions[0].promise.scenarios.clear(),
+        (|p| p.services[0].versions[0].promise.scenarios.clear()) as fn(&mut Platform),
         // What it promises changed: a round of the old promise is not asked for.
         |p| {
             p.services[0].versions[0].promise.scenarios.pop_last();
@@ -566,6 +565,9 @@ fn the_guard_refuses_every_other_job() {
             USER_RULE,
         ),
         // Once.
+        (at("activeDeadlineSeconds"), json!(86_400), ONCE_RULE),
+        (at("activeDeadlineSeconds"), Value::Null, ONCE_RULE),
+        ("/spec/scheduling".into(), json!({ "x": 1 }), ONCE_RULE),
         (at("restartPolicy"), json!("OnFailure"), ONCE_RULE),
         ("/spec/backoffLimit".into(), json!(6), ONCE_RULE),
         ("/spec/backoffLimit".into(), Value::Null, ONCE_RULE),
@@ -582,6 +584,8 @@ fn the_guard_refuses_every_other_job() {
         ),
         ("/spec/ttlSecondsAfterFinished".into(), json!(0), ONCE_RULE),
         // The pod.
+        (at("workloadRef"), json!({ "name": "x" }), POD_RULE),
+        (at("evictionResponders"), json!([{ "name": "x" }]), POD_RULE),
         (at("initContainers"), json!([busybox]), POD_RULE),
         (at("ephemeralContainers"), json!([busybox]), POD_RULE),
         (at("nodeName"), json!("control-plane"), POD_RULE),
@@ -752,7 +756,7 @@ fn the_guard_lets_the_keeper_delete_its_own_jobs_alone() {
 }
 
 /// Twenty services of one team, each with a version that serves and one that
-/// is being proven: 1,248 of the 10,000,000 that a request may cost, by the
+/// is being proven: 1,280 of the 10,000,000 that a request may cost, by the
 /// evaluator of the API server of Kubernetes 1.34 and 1.37.
 #[test]
 fn the_guard_of_twenty_services_stays_small() {

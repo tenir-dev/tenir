@@ -7,9 +7,11 @@ destination:
   server: https://kubernetes.default.svc
 ignoreDifferences:
 - group: apps
+  jqPathExpressions:
+  - >-
+    select(.metadata.annotations["argocd.argoproj.io/ignore-differences"] != null)
+    | .spec.replicas
   kind: Deployment
-  managedFieldsManagers:
-  - kube-controller-manager
 project: tenir-services
 source:
   directory:

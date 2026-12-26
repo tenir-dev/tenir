@@ -47,7 +47,9 @@ use tenir_record::values::{ModelSource, WorkloadRef};
 use tokio::time::Instant;
 
 use super::fetch::{Failed, Kind, Progress};
+use super::held::Merged;
 use super::live::Watch;
+use super::live::hold::Held;
 use super::on_cluster::{Fetches, OnCluster};
 use super::place::Said;
 use super::reading::{FRESH_FOR, Read, Reading};
@@ -102,8 +104,47 @@ struct Memory {
     watch: Watch,
     /// What they send, day by day.
     sent: Sent,
-    /// The version that gets no new call, and since when.
+    /// The version that gets no new call, with the number of its last proof, and
+    /// since when. One that was proven again had calls since then.
     leaves: Option<(String, Instant)>,
+    /// How long the version that takes over has answered nobody, in all.
+    down: Option<Lasts>,
+    /// How long it has lacked a copy while its callers come.
+    lacks: Option<Lasts>,
+    /// The steps of its callers to a newer version, by the versions that they
+    /// led to and the number of that one's proof.
+    merged: Option<(String, Vec<Merged>)>,
+    /// What is known of the newer version while the older one is held.
+    hold: Held,
+}
+
+/// How long something has been so, added up over the looks that found it so.
+struct Lasts {
+    /// What it is of.
+    of: String,
+    all: Duration,
+    /// When the last look found it so. Nothing where that one did not.
+    seen: Option<Instant>,
+}
+
+/// The most that one look adds, where the keeper looks more often: what was
+/// between two that are further apart nobody saw. One that looks less often
+/// adds the time of two of its own ticks at most.
+const A_LOOK_ADDS: Duration = Duration::from_secs(60);
+
+impl Lasts {
+    /// It is so now, of `of`, for a keeper that looks once in `every`.
+    fn more(lasts: &mut Option<Self>, of: &str, every: Duration) -> Duration {
+        let now = Instant::now();
+        let last = lasts.take().filter(|last| last.of == of);
+        let all = last.map_or(Duration::ZERO, |last| {
+            let since = last.seen.map_or(Duration::ZERO, |seen| now - seen);
+            last.all + since.min(A_LOOK_ADDS.max(2 * every))
+        });
+        let (of, seen) = (of.to_owned(), Some(now));
+        *lasts = Some(Self { of, all, seen });
+        all
+    }
 }
 
 /// What the keeper saw of a server's ends, of which the cluster keeps the last
@@ -391,6 +432,16 @@ impl Placing {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether what a tick asked Prometheus beside it is still on its way: the
+    /// next tick may not have it. A test waits for that, so that what it reads
+    /// does not hang on how fast the answers come.
+    #[doc(hidden)]
+    pub fn is_asking(&self) -> bool {
+        let memory = self.memory();
+        let mut models = memory.values();
+        models.any(|of| of.watch.is_asking() || of.hold.is_asking())
+    }
+
     /// For how long the cluster has lacked what a sync of Argo CD's brings
     /// `workload` next, now included.
     pub(super) fn misses(&self, workload: &WorkloadRef) -> Duration {
@@ -428,23 +479,93 @@ impl Placing {
         }
     }
 
-    /// Whether the door was seen to send version `id` no new call.
-    pub(super) fn is_left(&self, workload: &WorkloadRef, id: &str) -> bool {
+    /// Whether the door was seen to send `version`, since its last proof, no new
+    /// call.
+    pub(super) fn is_left(&self, workload: &WorkloadRef, version: &str) -> bool {
         let memory = self.memory();
         let of = memory.get(workload).and_then(|of| of.leaves.as_ref());
-        of.is_some_and(|(of, _)| of == id)
+        of.is_some_and(|(of, _)| of == version)
     }
 
-    /// For how long the door has sent version `id` no new call, now included.
-    pub(super) fn leaves(&self, workload: &WorkloadRef, id: &str) -> Duration {
+    /// For how long the door has sent `version`, since its last proof, no new
+    /// call, now included.
+    pub(super) fn leaves(&self, workload: &WorkloadRef, version: &str) -> Duration {
         let mut memory = self.memory();
         let leaves = &mut memory.entry(workload.clone()).or_default().leaves;
-        if leaves.as_ref().is_none_or(|(of, _)| of != id) {
-            *leaves = Some((id.to_owned(), Instant::now()));
+        if leaves.as_ref().is_none_or(|(of, _)| of != version) {
+            *leaves = Some((version.to_owned(), Instant::now()));
         }
         leaves
             .as_ref()
             .map_or(Duration::ZERO, |(_, at)| at.elapsed())
+    }
+
+    /// For how long in all `of`, a version since its proof, has answered nobody,
+    /// now included, for a keeper that looks once in `every`.
+    pub(super) fn is_down(&self, workload: &WorkloadRef, of: &str, every: Duration) -> Duration {
+        let mut memory = self.memory();
+        Lasts::more(
+            &mut memory.entry(workload.clone()).or_default().down,
+            of,
+            every,
+        )
+    }
+
+    /// It answers now, or nobody knows. For how long in all it did not, where it
+    /// ever did not: that still counts.
+    pub(super) fn is_not_down(&self, workload: &WorkloadRef, of: &str) -> Option<Duration> {
+        let mut memory = self.memory();
+        let down = memory.get_mut(workload)?.down.as_mut();
+        let down = down.filter(|down| down.of == of)?;
+        down.seen = None;
+        Some(down.all)
+    }
+
+    /// For how long `of`, a version with so many copies, has lacked one, now
+    /// included, for a keeper that looks once in `every`.
+    pub(super) fn lacks_a_copy(
+        &self,
+        workload: &WorkloadRef,
+        of: &str,
+        every: Duration,
+    ) -> Duration {
+        let mut memory = self.memory();
+        Lasts::more(
+            &mut memory.entry(workload.clone()).or_default().lacks,
+            of,
+            every,
+        )
+    }
+
+    /// It has all its copies.
+    pub(super) fn has_its_copies(&self, workload: &WorkloadRef) {
+        if let Some(memory) = self.memory().get_mut(workload) {
+            memory.lacks = None;
+        }
+    }
+
+    /// The steps that led the callers of `workload` to the versions of `key`.
+    pub(super) fn merged(&self, workload: &WorkloadRef, key: &str) -> Option<Vec<Merged>> {
+        let memory = self.memory();
+        let (of, merged) = memory.get(workload)?.merged.as_ref()?;
+        (of == key).then(|| merged.clone())
+    }
+
+    pub(super) fn has_merged(&self, workload: &WorkloadRef, key: String, merged: Vec<Merged>) {
+        let mut memory = self.memory();
+        memory.entry(workload.clone()).or_default().merged = Some((key, merged));
+    }
+
+    /// What is known of the hold of `workload`, until it is given back
+    /// ([`Self::keeps_hold`]).
+    pub(super) fn takes_hold(&self, workload: &WorkloadRef) -> Held {
+        let mut memory = self.memory();
+        std::mem::take(&mut memory.entry(workload.clone()).or_default().hold)
+    }
+
+    pub(super) fn keeps_hold(&self, workload: &WorkloadRef, hold: Held) {
+        let mut memory = self.memory();
+        memory.entry(workload.clone()).or_default().hold = hold;
     }
 
     /// It answers nobody yet.
@@ -1170,6 +1291,37 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What lasts adds up over the looks that found it so. One that found
+    /// something else, or that nobody made, adds nothing.
+    #[tokio::test(start_paused = true)]
+    async fn what_lasts_adds_up_over_the_looks_that_found_it() {
+        let (placing, model) = (
+            Placing::default(),
+            WorkloadRef::parse("growth/answers").unwrap(),
+        );
+        let after = async |seconds, of| {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            placing
+                .is_down(&model, of, Duration::from_secs(30))
+                .as_secs()
+        };
+        assert_eq!(after(0, "a").await, 0);
+        assert_eq!(after(30, "a").await, 30, "it goes on from look to look");
+        assert_eq!(after(30, "a").await, 60);
+        assert_eq!(placing.is_not_down(&model, "b"), None);
+        let all = placing.is_not_down(&model, "a");
+        assert_eq!(all, Some(Duration::from_secs(60)));
+        assert_eq!(after(200, "a").await, 60, "it was up meanwhile");
+        assert_eq!(after(30, "a").await, 90, "and what was before counts on");
+        assert_eq!(after(3_600, "a").await, 150, "nobody looked for an hour");
+        assert_eq!(after(30, "b").await, 0, "that is another one's");
+        // A keeper that looks every five minutes misses nothing between two.
+        let slow = Duration::from_secs(300);
+        placing.is_down(&model, "c", slow);
+        tokio::time::advance(Duration::from_secs(310)).await;
+        assert_eq!(placing.is_down(&model, "c", slow).as_secs(), 310);
+    }
 
     fn job(status: serde_json::Value) -> Job {
         serde_json::from_value(serde_json::json!({ "metadata": {}, "status": status })).unwrap()

@@ -25,6 +25,7 @@ use tenir_record::values::WorkloadRef;
 use tenir_record::{RecordPath, Snapshot};
 
 use crate::execute::{self, Checker};
+use crate::for_models::acted;
 use crate::plan::{self, Part};
 use crate::{Error, Keeper, RecordSource, Status};
 
@@ -97,15 +98,31 @@ pub(crate) enum May {
     /// this is over.
     NotMerge(String),
     /// They are only looked at, and their fetches go on, until this is over.
+    /// The one change that goes on is the one that takes the callers of a model
+    /// back to the version before: it touches that model alone, and until it is
+    /// merged they get worse than they are promised.
+    TakeBack(String),
+    /// Not even that one moves: this tick has changed the record already, so
+    /// what it looks at is not main any more.
     Look(String),
 }
 
 impl May {
+    /// While `status` of a change that goes first holds, which they come
+    /// `after`.
+    pub(crate) fn beside(status: &Status, after: String) -> Self {
+        if acted(status) {
+            Self::Look(after)
+        } else {
+            Self::TakeBack(after)
+        }
+    }
+
     /// What they wait for.
     pub(crate) fn after(&self) -> Option<&str> {
         match self {
             Self::Move => None,
-            Self::NotMerge(after) | Self::Look(after) => Some(after),
+            Self::NotMerge(after) | Self::TakeBack(after) | Self::Look(after) => Some(after),
         }
     }
 }
@@ -209,15 +226,17 @@ where
     }
 
     /// The models in a tick that ended with `status` before their turn: their
-    /// fetches go on, and their status says what they wait for.
-    pub(crate) async fn models_wait(&self, look: Look, status: &Status) {
+    /// fetches go on, and their status says what they wait for. The status of
+    /// the change that takes the callers of one back, where the tick made one.
+    pub(crate) async fn models_wait(&self, look: Look, status: &Status) -> Option<Status> {
         let Look { record, head, open } = look;
         let platform = self.platform_of(&record);
         let after = self.after(&platform, status).await;
         let (models, _) = self.by_kind(open);
-        let placed = self.place_models(&record, &head, &platform, models, May::Look(after), None);
+        let may = May::beside(status, after);
+        let placed = self.place_models(&record, &head, &platform, models, may, None);
         let placed = Box::pin(placed).await;
-        self.or_failed("the models", placed);
+        self.or_failed("the models", placed).filter(acted)
     }
 
     /// What `status`, of a change that goes first, is about, for a model that
@@ -416,6 +435,14 @@ where
         );
         if let Err(e) = self.host.comment(&change.change, &why).await {
             self.say_once(format!("#{}: {why} ({e})", change.change.number));
+        }
+    }
+
+    /// Says so on `change`, which was built again on main, where people had
+    /// approved it: they approved what it was before.
+    pub(crate) async fn say_approvals_went(&self, change: &ChangeStatus) {
+        if !change.approvals.is_empty() {
+            self.say_built_again(change).await;
         }
     }
 

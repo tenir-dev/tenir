@@ -311,6 +311,7 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
                     &[
                         "fsGroup",
                         "supplementalGroups",
+                        "supplementalGroupsPolicy",
                         "sysctls",
                         "seLinuxOptions",
                         "windowsOptions",
@@ -324,7 +325,7 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
         ),
         (
             create(format!(
-                "{spec}.restartPolicy == 'Never' && has(object.spec.backoffLimit) && object.spec.backoffLimit == 0 && has(object.spec.activeDeadlineSeconds) && {} && {} && {} && {} && (!has(object.spec.completionMode) || object.spec.completionMode == 'NonIndexed') && {}",
+                "{spec}.restartPolicy == 'Never' && has(object.spec.backoffLimit) && object.spec.backoffLimit == 0 && has(object.spec.activeDeadlineSeconds) && has({spec}.activeDeadlineSeconds) && {spec}.activeDeadlineSeconds == object.spec.activeDeadlineSeconds && {} && {} && {} && {} && (!has(object.spec.completionMode) || object.spec.completionMode == 'NonIndexed') && {}",
                 one("parallelism"),
                 one("completions"),
                 off("object.spec", "manualSelector"),
@@ -338,11 +339,12 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
                         "backoffLimitPerIndex",
                         "maxFailedIndexes",
                         "ttlSecondsAfterFinished",
+                        "scheduling",
                     ]
                 ),
             )),
             format!(
-                "the keeper's Job in {namespace} runs one pod, once, with a deadline, and with no selector, manager, suspension or policy of its own"
+                "the keeper's Job in {namespace} runs one pod, once, with one deadline for both, and with no selector, manager, suspension or policy of its own"
             ),
         ),
         (
@@ -359,6 +361,8 @@ fn rules(on: &Around<'_>) -> Vec<(String, String)> {
                         "tolerations",
                         "topologySpreadConstraints",
                         "schedulingGroup",
+                        "workloadRef",
+                        "evictionResponders",
                         "priority",
                         "priorityClassName",
                         "preemptionPolicy",

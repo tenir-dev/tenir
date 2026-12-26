@@ -1,0 +1,29 @@
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.9.0
+models:
+  - team: growth
+    name: answers
+    servedName: answers
+    callers: [growth/answers-eval, support/triage, "pod:helpdesk/web"]
+    classes:
+      - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
+      - { name: batch, sheddable: true }
+    versions:
+      - id: 5e4673b0
+        source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+        gpu: { type: nvidia-h100-80gb, count: 1 }
+        maxModelLen: 131072
+        router: blind
+        replicas: 2
+        weight: 100
+        phase: serving
+      - id: "34942485"
+        source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+        gpu: { type: nvidia-h100-80gb, count: 1 }
+        maxModelLen: 131072
+        router: cacheAware
+        replicas: 1
+        weight: 0
+        phase: leaving

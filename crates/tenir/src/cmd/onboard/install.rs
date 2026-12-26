@@ -49,8 +49,8 @@ pub struct Inputs<'a> {
     /// Tenir's own image, pinned by its digest when it could be read.
     pub image: &'a str,
     /// The charter's `registry`, whose Secrets the keeper and Tenir's
-    /// service accounts name.
-    pub registry: tenir_record::charter::Registry,
+    /// service accounts name; `None` on a cluster for models without one.
+    pub registry: Option<tenir_record::charter::Registry>,
     /// Where the keeper and its Jobs reach the registry when not at its
     /// own name.
     pub registry_endpoint: Option<&'a tenir_oci::wrap::Endpoint>,
@@ -65,7 +65,7 @@ fn manifests(
     repository: String,
     image: &str,
     endpoint: Option<&tenir_oci::wrap::Endpoint>,
-    registry: &tenir_record::charter::Registry,
+    registry: Option<&tenir_record::charter::Registry>,
 ) -> anyhow::Result<String> {
     bootstrap::manifests(&Install {
         cluster: cluster.to_owned(),
@@ -75,7 +75,7 @@ fn manifests(
         registry_endpoint: endpoint.into_iter().cloned().collect(),
         registry_read: false,
         charter: None,
-        registry: Some(registry.clone()),
+        registry: registry.cloned(),
         uninstall: false,
         apply: false,
         context: None,
@@ -91,7 +91,7 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<(String, Keeper)> {
         record_url(inputs.web, &inputs.record.repository),
         inputs.image,
         inputs.registry_endpoint,
-        &inputs.registry,
+        inputs.registry.as_ref(),
     )?;
     let objects = apply::objects(&manifests)?;
     let keeper = KeeperService {
@@ -352,15 +352,21 @@ mod tests {
         )
         .expect("names")
         .expect("a registry");
-        let told = manifests("onb", repository.clone(), image, Some(&endpoint), &registry)
-            .expect("manifests");
+        let told = manifests(
+            "onb",
+            repository.clone(),
+            image,
+            Some(&endpoint),
+            Some(&registry),
+        )
+        .expect("manifests");
         assert!(
             told.contains(
                 "TENIR_REGISTRY_ENDPOINTS: localhost:5021=http://tenir-any-registry:5000"
             ),
             "{told}"
         );
-        let untold = manifests("onb", repository, image, None, &registry).expect("manifests");
+        let untold = manifests("onb", repository, image, None, Some(&registry)).expect("manifests");
         assert!(!untold.contains("TENIR_REGISTRY_ENDPOINTS"), "{untold}");
         assert!(told.contains("TENIR_REGISTRY_READ: required"), "{told}");
         assert!(

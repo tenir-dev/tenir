@@ -19,9 +19,10 @@
 //! - `system/tenir-services-<team>/guard.yaml` and `keeper.yaml`: the guard on
 //!   the keeper's right to prove a version, and then that right ([`guard`]).
 //!
-//! The Deployment of a version names the count of its copies, and the GitOps
-//! engine leaves alone what the autoscaler wrote there. So a commit moves the
-//! count of a version that nothing scales, and none undoes the autoscaler.
+//! The Deployment of a version names the count of its copies. One that has an
+//! autoscaler is marked, and the GitOps engine then leaves its count alone,
+//! whoever wrote it. So a commit moves the count of a version that nothing
+//! scales, and none undoes the autoscaler.
 
 pub mod checks;
 pub mod guard;
@@ -32,8 +33,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 use tenir_record::charter::Charter;
 use tenir_record::service::{PORT_VARIABLE, PlacedService, Scaling, ServicePhase, ServiceVersion};
+use tenir_record::values::Quantity;
 use tenir_record::{Name, Platform, RecordPath, RelPath, Tree};
 
+use super::argo::IGNORE_DIFFERENCES;
 use super::model::{cpu, memory, restricted_pod};
 use super::{Generated, Marks, RenderError, door, system, yaml};
 use crate::index::Index;
@@ -44,14 +47,19 @@ use crate::needs::TENIR;
 pub const ACCOUNT: &str = "service";
 /// The container of a copy.
 pub const CONTAINER: &str = "service";
-/// The quota of the namespace of a team's services.
+/// The quota of the copies of a team's services, and that of their checks.
 pub const QUOTA: &str = "tenir-services";
+pub const CHECKS_QUOTA: &str = "tenir-checks";
 
 /// The labels of a copy: whose it is, and which version. A policy lets a
 /// caller in by [`SERVICE_LABEL`], so nothing but a copy ever carries it.
 pub const TEAM_LABEL: &str = "tenir.dev/team";
 pub const SERVICE_LABEL: &str = "tenir.dev/service";
 pub const VERSION_LABEL: &str = "tenir.dev/version";
+
+/// The mark on the Deployment of a version that has an autoscaler. The
+/// application of services ignores the count of a Deployment that has it.
+const SCALED: &str = "jsonPointers:\n- /spec/replicas\n";
 
 /// The mark in a copy's template that a restart changes.
 const RESTART: &str = "tenir.dev/restart";
@@ -119,11 +127,6 @@ pub fn address(team: &Name, name: &str) -> String {
     format!("http://{name}.{}.svc", services_namespace(team))
 }
 
-/// Whether the version has copies: Tenir did not take them down.
-fn runs(version: &ServiceVersion) -> bool {
-    !version.stopped
-}
-
 /// One service, and what its objects share.
 struct Of<'a> {
     service: &'a PlacedService,
@@ -188,7 +191,9 @@ fn as_it_is(value: &str) -> String {
     value.replace('$', "$$")
 }
 
-/// The copies of a version, what scales them, and its budget.
+/// The copies of a version, what scales them, and its budget. A version that
+/// Tenir stopped has none of these. Everything else is there as if it ran, its
+/// part in the policies above all: its last copies are ending their answers.
 fn copies(of: &Of<'_>, version: &ServiceVersion) -> Vec<Value> {
     let name = version_name(of.service, version);
     let selector = json!({ "matchLabels": of.copies(version) });
@@ -272,10 +277,15 @@ fn copies(of: &Of<'_>, version: &ServiceVersion) -> Vec<Value> {
     if let Some(restart) = version.restart {
         template["metadata"]["annotations"] = json!({ RESTART: restart.to_string() });
     }
+    let scaled = of.service.scaling != Some(Scaling::Fixed);
+    let mut metadata = of.version_metadata(version);
+    if scaled {
+        metadata["annotations"] = json!({ IGNORE_DIFFERENCES: SCALED });
+    }
     let mut objects = vec![json!({
         "apiVersion": "apps/v1",
         "kind": "Deployment",
-        "metadata": of.version_metadata(version),
+        "metadata": metadata,
         "spec": {
             "replicas": version.at_least,
             // Tenir goes back by the record, never by an old ReplicaSet.
@@ -288,7 +298,7 @@ fn copies(of: &Of<'_>, version: &ServiceVersion) -> Vec<Value> {
             "template": template,
         },
     })];
-    if of.service.scaling != Some(Scaling::Fixed) {
+    if scaled {
         objects.push(json!({
             "apiVersion": "autoscaling/v2",
             "kind": "HorizontalPodAutoscaler",
@@ -309,7 +319,13 @@ fn copies(of: &Of<'_>, version: &ServiceVersion) -> Vec<Value> {
             "apiVersion": "policy/v1",
             "kind": "PodDisruptionBudget",
             "metadata": of.version_metadata(version),
-            "spec": { "maxUnavailable": 1, "selector": selector },
+            "spec": {
+                "maxUnavailable": 1,
+                // A copy that does not answer serves nobody, and would hold up
+                // the drain of its node for good.
+                "unhealthyPodEvictionPolicy": "AlwaysAllow",
+                "selector": selector,
+            },
         }));
     }
     objects
@@ -342,6 +358,15 @@ fn addresses(of: &Of<'_>) -> Vec<Value> {
         .collect()
 }
 
+fn whole(amount: u128) -> u64 {
+    u64::try_from(amount).unwrap_or(u64::MAX)
+}
+
+/// An amount of memory in MiB, rounded up.
+fn whole_mi(memory: &Quantity) -> u64 {
+    whole(memory.millis().div_ceil(1_000 << 20))
+}
+
 /// What the copies of a team's services may use together: as many as the
 /// bounds of the versions allow.
 #[derive(Default)]
@@ -353,17 +378,12 @@ struct Bounds {
 
 impl Bounds {
     fn of(services: &[&PlacedService]) -> Self {
-        let whole = |amount: u128| u64::try_from(amount).unwrap_or(u64::MAX);
         let mut bounds = Self::default();
         for version in services.iter().flat_map(|s| &s.versions) {
-            if !runs(version) {
-                continue;
-            }
             let copies = u64::from(version.at_most);
-            let memory_mi = whole(version.memory.millis().div_ceil(1_000 << 20));
             bounds.copies += copies;
             bounds.cpu_m += copies.saturating_mul(whole(version.cpu.millis()));
-            bounds.memory_mi += copies.saturating_mul(memory_mi);
+            bounds.memory_mi += copies.saturating_mul(whole_mi(&version.memory));
         }
         bounds
     }
@@ -392,7 +412,11 @@ fn team_objects(team: &Name, services: &[&PlacedService], charter: &Charter) -> 
         }
         account
     };
-    let bounds = Bounds::of(services);
+    let mut bounds = Bounds::of(services);
+    if let Some(share) = charter.allocations.get(team) {
+        bounds.cpu_m = bounds.cpu_m.max(whole(share.cpu.millis()));
+        bounds.memory_mi = bounds.memory_mi.max(whole_mi(&share.memory));
+    }
     let checks = checks::PODS_PER_SERVICE * services.len() as u64;
     vec![
         json!({
@@ -404,18 +428,36 @@ fn team_objects(team: &Name, services: &[&PlacedService], charter: &Charter) -> 
         network::checks(metadata(network::CHECKS)),
         // Twice what the bounds allow: a copy that ends counts until it has
         // ended, which takes minutes where answers are long, and a tighter
-        // quota would stop the service's own rollout. The gate holds the
-        // team's share. This holds a mistake.
+        // quota would stop the service's own rollout. And twice the team's
+        // share where that is more: at a resize the old copies count at their
+        // old size, which the entry no longer says. What is left is a team
+        // whose services ops approved beyond its share, made smaller in one
+        // step: its new copies may wait until somebody deletes an old one. The
+        // gate holds the share. This holds a mistake.
         json!({
             "apiVersion": "v1",
             "kind": "ResourceQuota",
             "metadata": metadata(QUOTA),
             "spec": { "hard": {
-                "pods": (2 * bounds.copies + checks).to_string(),
-                "requests.cpu": cpu(2 * bounds.cpu_m + checks * checks::CPU_M),
-                "requests.memory": memory(2 * bounds.memory_mi + checks * checks::MEMORY_MI),
-                "limits.memory": memory(2 * bounds.memory_mi + checks * checks::LIMIT_MI),
-            } },
+                "pods": (2 * bounds.copies).to_string(),
+                "requests.cpu": cpu(2 * bounds.cpu_m),
+                "requests.memory": memory(2 * bounds.memory_mi),
+                "limits.memory": memory(2 * bounds.memory_mi),
+            }, "scopes": ["NotTerminating"] },
+        }),
+        // The checks are the pods with a deadline, which is what this scope
+        // means. They have a quota of their own, so that no number of them
+        // keeps a copy out.
+        json!({
+            "apiVersion": "v1",
+            "kind": "ResourceQuota",
+            "metadata": metadata(CHECKS_QUOTA),
+            "spec": { "hard": {
+                "pods": checks.to_string(),
+                "requests.cpu": cpu(checks * checks::CPU_M),
+                "requests.memory": memory(checks * checks::MEMORY_MI),
+                "limits.memory": memory(checks * checks::LIMIT_MI),
+            }, "scopes": ["Terminating"] },
         }),
         account(ACCOUNT, service_pull_secret(charter)),
         account(checks::ACCOUNT, tenir_pull_secret(charter)),
@@ -493,7 +535,7 @@ pub(super) fn render(
             (None, Ok(objects)) => files.push((Tree::Services, 0, policies, objects)),
             (None, Err(why)) => errors.push(RenderError::new(format!("{}.callers", at(i)), why)),
         }
-        for version in service.versions.iter().filter(|version| runs(version)) {
+        for version in service.versions.iter().filter(|v| !v.stopped) {
             let file = format!("{folder}/{}.yaml", version.id);
             files.push((Tree::Services, 0, file, copies(&of, version)));
         }

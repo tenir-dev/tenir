@@ -164,6 +164,9 @@ struct NextReport<'a> {
     total: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     step: Option<Next>,
+    /// The command after the last step, on a cluster for models.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    declare: Option<String>,
 }
 
 /// One step of `status`.
@@ -191,12 +194,26 @@ struct StatusReport<'a> {
     steps: Vec<Known>,
     #[serde(skip_serializing_if = "Option::is_none")]
     next: Option<Next>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    declare: Option<String>,
+}
+
+/// The command after the last step, on a cluster for models.
+fn then_run(declare: Option<&String>) -> String {
+    declare.map_or_else(String::new, |line| format!("  Then run: {line}\n"))
 }
 
 /// The plan's steps, done ones too, the next one judged.
-async fn read(
-    options: &super::Options,
-) -> anyhow::Result<(String, Vec<Step>, Option<Next>, Option<State>)> {
+struct Read {
+    cluster: String,
+    goal: &'static str,
+    steps: Vec<Step>,
+    next: Option<Next>,
+    state: Option<State>,
+    declare: Option<String>,
+}
+
+async fn read(options: &super::Options) -> anyhow::Result<Read> {
     let resolved = super::resolve(options)?;
     let (findings, observed) = super::probe(&resolved, &options.api).await;
     let chosen = super::chosen(&resolved, &observed);
@@ -206,13 +223,30 @@ async fn read(
         .iter()
         .find(|step| !state.as_ref().is_some_and(|s| s.is_done(step.id)))
         .map(|step| judge(step, &findings, state.as_ref()));
-    Ok((resolved.cluster, steps, next, state))
+    Ok(Read {
+        cluster: resolved.cluster,
+        goal: chosen.goal(),
+        declare: state
+            .as_ref()
+            .filter(|_| next.is_none())
+            .and_then(State::declare_a_model),
+        steps,
+        next,
+        state,
+    })
 }
 
 /// `tenir onboard next`: exits with 0 when the step is the run's to do, or
 /// every step is done, and 2 when it waits on the person.
 pub(super) async fn next(options: &super::Options) -> anyhow::Result<ExitCode> {
-    let (cluster, steps, next, state) = read(options).await?;
+    let Read {
+        cluster,
+        goal,
+        steps,
+        next,
+        state,
+        declare,
+    } = read(options).await?;
     let done = steps
         .iter()
         .filter(|s| state.as_ref().is_some_and(|st| st.is_done(s.id)))
@@ -223,13 +257,17 @@ pub(super) async fn next(options: &super::Options) -> anyhow::Result<ExitCode> {
         left: steps.len() - done,
         total: steps.len(),
         step: next.clone(),
+        declare: declare.clone(),
     };
     if options.json {
         super::print(&format!("{}\n", serde_json::to_string_pretty(&report)?));
     } else {
         match &next {
             Some(next) => super::print(&words(next, steps.len())),
-            None => super::print(&format!("Every step to \"kept\" on {cluster} is done.\n")),
+            None => super::print(&format!(
+                "Every step to {goal} on {cluster} is done.\n{}",
+                then_run(declare.as_ref())
+            )),
         }
     }
     Ok(ExitCode::from(code(next.as_ref())))
@@ -238,7 +276,14 @@ pub(super) async fn next(options: &super::Options) -> anyhow::Result<ExitCode> {
 /// `tenir onboard status`: every step, done or not, and the next one, with
 /// the same exit status as `next`.
 pub(super) async fn status(options: &super::Options) -> anyhow::Result<ExitCode> {
-    let (cluster, steps, next, state) = read(options).await?;
+    let Read {
+        cluster,
+        goal,
+        steps,
+        next,
+        state,
+        declare,
+    } = read(options).await?;
     let known: Vec<Known> = steps
         .iter()
         .map(|step| {
@@ -266,6 +311,7 @@ pub(super) async fn status(options: &super::Options) -> anyhow::Result<ExitCode>
             total: known.len(),
             steps: known,
             next: next.clone(),
+            declare,
         };
         super::print(&format!("{}\n", serde_json::to_string_pretty(&report)?));
     } else {
@@ -285,7 +331,10 @@ pub(super) async fn status(options: &super::Options) -> anyhow::Result<ExitCode>
         }
         match &next {
             Some(next) => out.push_str(&format!("\n{}", words(next, known.len()))),
-            None => out.push_str("\nEvery step to \"kept\" is done.\n"),
+            None => out.push_str(&format!(
+                "\nEvery step to {goal} is done.\n{}",
+                then_run(declare.as_ref())
+            )),
         }
         super::print(&out);
     }
@@ -303,6 +352,8 @@ mod tests {
             repository: plan::DEFAULT_REPOSITORY.into(),
             cluster: plan::DEFAULT_CLUSTER.into(),
             again: "tenir onboard".into(),
+            purpose: Default::default(),
+            given: Default::default(),
             team: plan::DEFAULT_TEAM.into(),
             context: None,
             kubeconfig: None,

@@ -189,10 +189,9 @@ spec:
     Deployment. All services share it, so none of them may hold up another: a
     sync that is tried again takes the newest commit, and one that takes a
     version away does not wait for its copies to end, which can take minutes. It
-    has no finalizer, so what it applied stays when it goes. It starts at the
-    record's branch, and the keeper pins it at its next tick, as it does the
-    others: until then it applies what is on the branch, judged or not, within
-    what its project admits. #}
+    has no finalizer, so what it applied stays when it goes. It follows the
+    record's branch, within what its project admits. It is there only where
+    services are allowed, which no build of Tenir runs yet. #}
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -213,13 +212,15 @@ spec:
   destination:
     server: https://kubernetes.default.svc
     namespace: tenir-services-default
-  # The record names the count of a version's copies, and where the autoscaler
-  # wrote another, that one stays. A count that somebody sets by hand has
-  # another manager, and Argo CD puts the record's back.
+  # The autoscaler has the count of a version's copies where there is one: the
+  # Deployment then carries this annotation. Argo CD reads it by itself from 3.6
+  # on, and by this rule before. Any other count is the record's, and one that
+  # somebody sets by hand is put back.
   ignoreDifferences:
     - group: apps
       kind: Deployment
-      managedFieldsManagers: [kube-controller-manager]
+      jqPathExpressions:
+        - select(.metadata.annotations["argocd.argoproj.io/ignore-differences"] != null) | .spec.replicas
   syncPolicy:
     automated:
       prune: true

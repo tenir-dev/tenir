@@ -1,0 +1,8 @@
+---
+source: crates/tenir/src/cmd/for_models/tests.rs
+expression: "models.told(\"growth\").join(\"\\n\")"
+---
+nvidia-l4: 10 nodes with 11 GPUs, 2 at most on one, 8 free now. A GPU has 23034Mi, and 7 CPU and 28Gi of memory go with it.
+Left out: gpu-new is not ready yet; gpu-cordoned is cordoned; gpu-taken has the taint dedicated=ml:NoSchedule; gpu-split shares or splits its GPUs, and a model needs whole ones.
+Team growth's models may hold 11 GPUs of nvidia-l4. To change that later: allocations.growth.gpus in the charter.
+Models' files go into volumes of the StorageClass standard-rwx: checkpoints.storageClass in the charter.

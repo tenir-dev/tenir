@@ -20,6 +20,9 @@ pub struct Inputs<'a> {
     /// The registry path the person named, such as
     /// `registry.example.com/acme/agents`.
     pub named: Option<&'a str>,
+    /// The cluster is for models: nothing is pushed for one, and nothing read
+    /// but through a mirror, which the person names with its registry.
+    pub models: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -35,7 +38,16 @@ pub struct Observed {
 
 pub async fn probe(inputs: &Inputs<'_>) -> (Vec<Finding>, Observed) {
     let Some(named) = inputs.named else {
-        return (vec![unnamed()], Observed::default());
+        let finding = if inputs.models {
+            Finding::found(
+                "registry.named",
+                Probe::Registry,
+                "No registry is named, and models need none. To pull images from a mirror, name it with --mirror, and its registry with --registry.",
+            )
+        } else {
+            unnamed()
+        };
+        return (vec![finding], Observed::default());
     };
     let report = pull(named).await;
     (
@@ -129,7 +141,11 @@ mod tests {
             .mount(&registry)
             .await;
         let path = format!("localhost:{}/acme", registry.address().port());
-        let (findings, observed) = probe(&Inputs { named: Some(&path) }).await;
+        let (findings, observed) = probe(&Inputs {
+            named: Some(&path),
+            models: false,
+        })
+        .await;
         assert_eq!(findings[0].status, Status::Found, "{findings:?}");
         assert!(
             findings[0].what.contains("Anyone may pull"),
@@ -159,7 +175,11 @@ mod tests {
             .mount(&registry)
             .await;
         let path = format!("localhost:{}/acme", registry.address().port());
-        let (findings, _) = probe(&Inputs { named: Some(&path) }).await;
+        let (findings, _) = probe(&Inputs {
+            named: Some(&path),
+            models: false,
+        })
+        .await;
         assert_eq!(findings[0].status, Status::Found, "{findings:?}");
         assert!(
             findings[0].what.contains("asks for a sign-in"),

@@ -1,0 +1,12 @@
+kind: ChangelogEntry
+version: v1alpha1
+summary: Move the callers of growth/notes from version 5e4673b0 to version 34942485
+reason: The new version of growth/notes answered nobody.
+class: workload-same-version
+undo: none
+rule: { field: authority.workload-same-version, authority: alone }
+workloads: [growth/notes]
+openedAt: 2026-11-21T09:00:00Z
+steps:
+  - { id: back, summary: "Every call goes back to version 5e4673b0", startedAt: 2026-11-21T09:00:00Z, finishedAt: 2026-11-21T09:00:00Z, result: passed }
+outcome: undone
