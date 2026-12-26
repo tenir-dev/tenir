@@ -25,12 +25,17 @@
 //!    volume until the next fetch, which removes them first: the volume has one
 //!    size either way, and a team that goes back fetches nothing. The second
 //!    act sees such a fetch, which removes the files of the version that
-//!    missed and touches none of the one that serves.
+//!    missed and touches none of the one that serves. Its proof is the first
+//!    that measured how many calls one copy holds, so its copies follow the
+//!    callers from here on: Tenir installs KEDA, which gets that number from
+//!    Prometheus ([`World::follows`]). The caller needs two copies all the time.
+//!    That more come under load, and go again, is another scenario's to show.
 //! 5. [`goes_back`]: the file asks for the first checkpoint again. It passes its
-//!    proof and gets every call, and then its simulated server becomes slow
-//!    while the version before it is held. Tenir sees that in the callers' own
+//!    proof, the number of the copies that serve is fixed, and what scaled them
+//!    goes before the first caller moves. It gets every call, and then its
+//!    simulated server becomes slow while the version before it is held. Tenir sees that in the callers' own
 //!    calls, sends every one of them back, takes the slow version away and asks
-//!    the team.
+//!    the team. The copies of the version before follow the callers again.
 //!
 //! **What has to be true all the time** is one thing: each request is answered
 //! whole. The caller asks from shells in its own pod, writes each request down
@@ -82,6 +87,7 @@ use tenir_packs::render::door;
 use tenir_packs::render::model::checkpoint_folder;
 use tenir_packs::render::model_door::{self, version_name};
 use tenir_packs::render::model_fetch::{Fetch, fetch_job};
+use tenir_packs::render::model_scale::autoscaler_of;
 use tenir_record::Snapshot;
 use tenir_record::changelog::{
     ChangelogEntry, CheckResult, Outcome, Step as ChangelogStep, StepResult,
@@ -138,16 +144,19 @@ const WEIGHTS: [(&str, &str); 2] = [(SERVES, "c1464c9ebccc"), (PASSES, "5af571cb
 /// tokens.
 const LONGEST: u32 = 1_024;
 const COPIES: u32 = 2;
+/// The most that a version has once its copies follow its callers: the GPUs of
+/// one more stay free to try another.
+const MOST: u32 = GPUS - 1;
 /// The GPUs that the model may hold, which are the team's whole share: those of
 /// both versions at the end of the switch.
 const GPUS: u32 = 4;
 
 /// What the charter gives the team, and a server for each GPU, in place of what
 /// the other scenarios give. The node has four processors. What models run on
-/// asks for 1.4 of them, a proof for 1.1, and the routers of two versions for
-/// one: that leaves a tenth for each of the three servers beside a proof.
+/// asks for 1.6 of them with KEDA, a proof for 1.1, and the routers of two
+/// versions for one: that leaves little for the three servers beside a proof.
 const SHARE: (&str, &str) = ("gpus: { simulated: 2 }", "gpus: { simulated: 4 }");
-const PER_GPU: (&str, &str) = ("cpuPerGpu: 250m", "cpuPerGpu: 100m");
+const PER_GPU: (&str, &str) = ("cpuPerGpu: 250m", "cpuPerGpu: 40m");
 
 /// How long a version has to end its answers once the callers left it. No answer
 /// takes longer than half of it here.
@@ -190,6 +199,8 @@ const WORSE: &str = "Its new version * does not keep what version * kept. chat i
 const RETURNED: &str = "Its version * answers every new call again, and version * ends those that it had begun. Tenir takes the newer one away *";
 const ASKS_AFTER: &str = "The new version * of answers passed its proof, and then did not keep with the callers on it what the version before it kept, so they are back at version *. chat is promised its times for *`tenir decide proof-*-1 retry`, which tries it again as it is, or `tenir decide proof-*-1 leave`";
 
+const FOLLOWS: &str = "2 copies serve now, between 2 and 3, as its callers need them";
+
 /// What every sentence of a switch has one of.
 const OF_A_SWITCH: [&str; 3] = ["new version ", "another version ", "Its version "];
 
@@ -202,7 +213,7 @@ const NOT_YET: [&str; 2] = [" missed its promise", " missed their promise"];
 const ON_THE_CARD: [&str; 5] = [
     "Still to prove:  every promise above, on 1 GPU, before a caller is let in",
     "Meanwhile:       what serves now serves on: its files, its server and its answers",
-    "                 the new version is tried beside it, on 2 simulated more until it has taken over",
+    "                 the new version is tried beside it, on 1 simulated more. Then both run on as many copies as the calls need until it has taken over",
     "                 the callers move to it once it kept every promise above; if it misses one, it goes, and what serves stays",
     "Nothing was missing: the file stays as you wrote it.",
 ];
@@ -316,6 +327,28 @@ fn steps(older: &str, newer: &str) -> [Vec<String>; 6] {
         ],
         vec![of(newer, 2, 100, "Serving")],
     ]
+}
+
+/// The same steps where the copies of `older` follow its callers: it may have
+/// [`MOST`] until the proof of `newer` is over, and then its number is fixed at
+/// what the calls need, before the first of them moves.
+fn steps_of_a_scaled_one(older: &str, newer: &str) -> [Vec<String>; 7] {
+    let [fetched, proven, opened, grown, moved, alone] = steps(older, newer);
+    let more = |step: &[String]| {
+        let mut step = step.to_vec();
+        step[0] = follows(older)[0].clone();
+        step
+    };
+    let (fetching, proving) = (more(&fetched), more(&proven));
+    [fetching, proving, proven, opened, grown, moved, alone]
+}
+
+/// What the platform has once the copies of the version that serves alone follow
+/// its callers.
+fn follows(version: &str) -> [String; 1] {
+    [format!(
+        "{version} of {MOST} copies with 100 of 100 calls, Serving"
+    )]
 }
 
 /// What the platform has once the callers of `newer` are back at `older`, and
@@ -881,6 +914,8 @@ async fn older_goes(
         hold.checks.len()
     ));
     world.gone(older, "the old version").await?;
+    trace.part("the copies of the new version follow its callers");
+    world.follows(newer).await?;
     world.settles().await?;
     let gpus = gpus_held(&all_pods(world.cluster)?);
     let name = world.name_of(newer)?;
@@ -941,11 +976,14 @@ async fn goes_back(world: &mut World<'_>, older: &ModelVersion) -> anyhow::Resul
 
     trace.part("a version that becomes slow: proven, and given every call");
     let newer = world.is_tried(older).await?;
-    let steps = steps(&older.id, &newer.id);
+    let steps = steps_of_a_scaled_one(&older.id, &newer.id);
     world.is_proven(&newer, &steps[..2]).await?;
+    world.moves_to(&steps[2], PROOF).await?;
     world.opens = true;
-    for step in &steps[2..5] {
-        world.moves_to(step, PROOF).await?;
+    world.moves_to(&steps[3], STEP).await?;
+    world.nothing_scales(older)?;
+    for step in &steps[4..6] {
+        world.moves_to(step, STEP).await?;
     }
     world.says_so(HOLDS, STEP).await?;
 
@@ -978,6 +1016,7 @@ async fn goes_back(world: &mut World<'_>, older: &ModelVersion) -> anyhow::Resul
     );
     world.gone(&newer, "the version that became slow").await?;
     world.says_so(ASKS_AFTER, STEP).await?;
+    world.follows_by_the_record(older).await?;
     world.settles().await?;
     // It is not tried again by itself.
     for _ in 0..5 {
@@ -985,7 +1024,7 @@ async fn goes_back(world: &mut World<'_>, older: &ModelVersion) -> anyhow::Resul
     }
     let gpus = gpus_held(&all_pods(world.cluster)?);
     ensure!(
-        world.versions == back[1] && gpus == u64::from(COPIES),
+        world.versions == follows(&older.id) && gpus == u64::from(COPIES),
         "the version before is to serve alone on {COPIES} GPUs, and {gpus} are held by {:?}",
         world.versions
     );
@@ -1421,6 +1460,60 @@ impl<'c> World<'c> {
         }
         self.trace
             .say("CHECKED: the keeper started beside the model that serves, and changes nothing");
+        Ok(())
+    }
+
+    /// The copies of `version`, which serves alone, follow its callers on the
+    /// platform.
+    async fn follows_by_the_record(&mut self, version: &ModelVersion) -> anyhow::Result<()> {
+        self.moves_to(&follows(&version.id), STEP).await
+    }
+
+    /// The same, and KEDA has a number of its calls from Prometheus: Kubernetes
+    /// says that it scales by it, and the status between which numbers.
+    async fn follows(&mut self, version: &ModelVersion) -> anyhow::Result<()> {
+        self.follows_by_the_record(version).await?;
+        self.says_so(FOLLOWS, STEP).await?;
+        let name = self.name_of(version)?;
+        let of = ["-n", &self.namespace, "get"];
+        let scaler = autoscaler_of(&name);
+        let active = r#"jsonpath={.status.conditions[?(@.type=="ScalingActive")].status}"#;
+        let get = [&of[..], &["horizontalpodautoscaler", &scaler, "-o", active]].concat();
+        wait_until(
+            "Kubernetes scales by the number of the calls",
+            STEP,
+            || async {
+                let is = self.cluster.kubectl(&get)?;
+                Ok(if is.trim() == "True" { Ok(()) } else { Err(is) })
+            },
+        )
+        .await?;
+        let says = "jsonpath={.spec.minReplicas} to {.spec.maxReplicas}, {.status.currentMetrics[0].external.current.averageValue} calls on each of {.status.currentReplicas}";
+        let says = [&of[..], &["horizontalpodautoscaler", &scaler, "-o", says]].concat();
+        let says = self.cluster.kubectl(&says)?;
+        ensure!(
+            says.starts_with(&format!("{COPIES} to {MOST}, ")),
+            "KEDA was to keep from {COPIES} to {MOST} copies, and it has {says}"
+        );
+        self.trace.say(format!(
+            "CHECKED: the copies of {name} follow its callers by what Prometheus counts: {says}"
+        ));
+        Ok(())
+    }
+
+    /// Nothing changes the number of the copies of `version` but Tenir.
+    fn nothing_scales(&self, version: &ModelVersion) -> anyhow::Result<()> {
+        let name = self.name_of(version)?;
+        let kinds = "scaledobjects.keda.sh,horizontalpodautoscalers";
+        let get = ["-n", &self.namespace, "get", kinds, "-o", "name"];
+        let left = self.cluster.kubectl(&get)?;
+        ensure!(
+            !left.contains(&name),
+            "the callers move, and this still changes how many copies of {name} there are: {left}"
+        );
+        self.trace.say(format!(
+            "CHECKED: the first callers moved once nothing scaled {name} any more"
+        ));
         Ok(())
     }
 
@@ -1893,7 +1986,13 @@ mod tests {
             assert!(!never.any(|words| line.contains(words)), "{line}");
             let of_it = OF_A_SWITCH.iter().any(|words| line.contains(words));
             let is_status = line.starts_with("serves its callers");
-            let is_over = line.ends_with("and does so by itself");
+            // Without a switch it says what serves, and on how many copies.
+            let ends = [
+                "and does so by itself",
+                "of a version does",
+                "that number stays",
+            ];
+            let is_over = ends.iter().any(|end| line.ends_with(end));
             assert_eq!(of_it, is_status && !is_over, "{line}");
         }
     }
@@ -1912,7 +2011,11 @@ mod tests {
 
     #[test]
     fn the_rows_of_the_card_are_the_products() {
-        let cards = CARDS.replace("on 1 nvidia-h100-80gb more", "on 2 simulated more");
+        // That one serves on one copy, and this one on two.
+        let cards = CARDS.replace(
+            "on 1 nvidia-h100-80gb more until",
+            "on 1 simulated more. Then both run on as many copies as the calls need until",
+        );
         for row in ON_THE_CARD {
             assert!(cards.lines().any(|line| line == row), "{row}");
         }
@@ -1996,6 +2099,18 @@ mod tests {
         }
         assert_eq!(made, [Step::Opens, Step::Grows, Step::Shifts, Step::Ends]);
         assert!(model.next_step().is_none());
+        // Its copies follow its callers then, and are fixed before the next one.
+        let mut scaled = model.clone();
+        scaled.versions[0].replicas = MOST;
+        scaled.scaling = Some(tenir_record::model::ModelScaling {
+            least: COPIES,
+            calls_per_copy: 12,
+        });
+        assert_eq!(versions_of(&scaled), follows(&newer));
+        assert_eq!(scaled.fixed_at(COPIES), Some(model));
+        let next = steps_of_a_scaled_one(&newer, "x");
+        assert_eq!(next[0][0], follows(&newer)[0]);
+        assert_eq!(next[2..], super::steps(&newer, "x")[1..]);
     }
 
     /// So are those by which the callers go back, and the first waits for every
