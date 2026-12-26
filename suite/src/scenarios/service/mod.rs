@@ -15,9 +15,11 @@ pub mod caller;
 pub mod world;
 
 use std::collections::BTreeSet;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Mutex, PoisonError};
 
-use anyhow::bail;
+use anyhow::{anyhow, bail};
+use futures::FutureExt as _;
 use serde_json::Value;
 
 use super::model::minutes;
@@ -70,7 +72,13 @@ pub async fn watched(
         trace: &trace,
         all: Mutex::default(),
     };
-    let outcome = scenario(&trace, &faults).await;
+    // A panic ends it as an error does, so that what it saw is kept too.
+    let outcome = AssertUnwindSafe(scenario(&trace, &faults));
+    let outcome = outcome.catch_unwind().await.unwrap_or_else(|panic| {
+        let said = panic.downcast_ref::<String>().map(String::as_str);
+        let said = said.or_else(|| panic.downcast_ref::<&str>().copied());
+        Err(anyhow!("a panic: {}", said.unwrap_or("without a word")))
+    });
     let mut wrong = faults.told();
     if let Err(e) = &outcome {
         wrong.push(format!("and it could not go on: {e:#}"));

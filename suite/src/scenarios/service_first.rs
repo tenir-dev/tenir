@@ -8,9 +8,11 @@
 //!
 //! 1. Preflight reads the empty cluster for this charter, and asks for nothing
 //!    that agents, tasks or models run on.
-//! 2. The first build brings Argo CD and Tenir, and nothing else.
-//! 3. A person brings both files, completed by hand, in one pull request. The
-//!    gate asks ops once, for what a team's first service brings with it.
+//! 2. Tenir is installed, and builds nothing while nothing is accepted. A
+//!    person brings both files, completed by hand, in one pull request.
+//! 3. That leads to the first build, which brings Argo CD and Tenir and nothing
+//!    else. Then the services are placed, and the gate asks ops once about
+//!    them, for what a team's first service brings with it.
 //! 4. The checkout's copies wait for a Secret, and the status says who makes
 //!    it. Ops make it, which is the last thing that a person does.
 //! 5. The scenarios run against the checkout while nobody may call it, neither
@@ -129,8 +131,8 @@ async fn scenario(cluster: &Cluster, trace: &Trace, faults: &Faults<'_>) -> anyh
     std::fs::write(&charter, text.context("the record has no charter")?)?;
     faults.note(preflight(cluster, trace, &charter.display().to_string()));
 
-    trace.part("Tenir, installed, and its first build");
-    trace.step("2-built");
+    trace.part("Tenir, installed, and both files, by a person");
+    trace.step("2-accepted");
     let before = Brought::on(cluster)?;
     suite_packs::without_the_keeper()?;
     let made = Record::create(&record)?;
@@ -142,16 +144,14 @@ async fn scenario(cluster: &Cluster, trace: &Trace, faults: &Faults<'_>) -> anyh
         Some(&charter),
     )?;
     let mut world = World::start(cluster, trace, faults, made, &[CHECKOUT, CART]).await?;
-    world.until_idle(minutes(25)).await?;
-    faults.note(world.applied(&APPLICATIONS, minutes(5)).await);
-    faults.note(only_what_services_need(
-        cluster, trace, faults, &world, &before,
-    ));
-    faults.note(world.keeps_the_record());
-    let built = world.opened.len();
-
-    trace.part("both files, by a person");
-    trace.step("3-accepted");
+    // The platform follows what is accepted, and nothing is.
+    faults.note(world.until_idle(minutes(3)).await);
+    if !world.opened.is_empty() {
+        faults.add(format!(
+            "with nothing accepted Tenir opened {:?}",
+            world.opened
+        ));
+    }
     let image = task::shop("1.0")?;
     trace.say(format!("PUSHED: {image}"));
     let files = with_the_image(declared, &image)?;
@@ -162,6 +162,22 @@ async fn scenario(cluster: &Cluster, trace: &Trace, faults: &Faults<'_>) -> anyh
     world
         .brings(PERSON, "shop/checkout-and-cart", words, files)
         .await?;
+
+    trace.part("the first build, which that leads to");
+    trace.step("3-built");
+    world
+        .until("the first build is over", minutes(25), |w| {
+            let platform = w.platform()?;
+            Ok(platform.is_some_and(|p| !p.components.is_empty() && p.build.is_none()))
+        })
+        .await?;
+    let built = world.opened.len();
+    // The keeper stands still, so no service is placed yet.
+    faults.note(world.applied(&APPLICATIONS, minutes(5)).await);
+    faults.note(only_what_services_need(
+        cluster, trace, faults, &world, &before,
+    ));
+    faults.note(world.keeps_the_record());
 
     trace.part("the Secret that ops make");
     trace.step("4-secret");
@@ -416,8 +432,7 @@ fn only_what_services_need(
     world: &World<'_>,
     before: &Brought,
 ) -> anyhow::Result<()> {
-    let record = world.record()?;
-    let platform = &record.platforms[&lab()];
+    let platform = world.platform()?.context("the record has no platform")?;
     let components: Vec<&str> = platform
         .components
         .iter()
@@ -530,10 +545,8 @@ fn closed(
     world: &World<'_>,
     web: &Caller<'_>,
 ) -> anyhow::Result<()> {
-    let proving = || -> anyhow::Result<bool> {
-        let placed = world.placed(CHECKOUT)?.context("it is not placed")?;
-        Ok(placed.versions[0].phase == ServicePhase::Proving)
-    };
+    let proving =
+        || -> anyhow::Result<bool> { Ok(world.version(CHECKOUT)?.phase == ServicePhase::Proving) };
     ensure!(proving()?, "the checkout is open while its scenarios run");
     let mut urls = vec![CHECKOUT_URL.to_owned(), CANDIDATE_URL.to_owned()];
     let ips = copies(cluster)?.into_iter();
@@ -555,37 +568,46 @@ fn closed(
     Ok(())
 }
 
-/// What the changelog has of the first proof of the version that serves: it
-/// passed, with a step for each scenario.
+/// What the changelog has of the proof of the version that serves: the first
+/// one passed, with a step for each scenario.
 fn evidence(
     trace: &Trace,
     world: &World<'_>,
     workload: &str,
     scenarios: &[&str],
 ) -> anyhow::Result<()> {
-    let placed = world.placed(workload)?.context("it is not placed")?;
-    let id = &placed.versions[0].id;
-    let name = format!("prove-{}-{id}-1", workload.replace('/', "-"));
+    let id = world.version(workload)?.id;
+    let stem = format!("prove-{}-{id}-", workload.replace('/', "-"));
     let record = world.record()?;
-    let mut entries = record.changelog.iter();
-    let entry = entries.find(|((_, id), _)| id.as_str() == name);
-    let (_, entry) = entry.with_context(|| format!("the changelog has no {name}"))?;
-    let path = format!("changelog/{}/{name}.yaml", lab());
-    let text = record.files.get(&path).map(Vec::as_slice);
-    trace.seen(
-        &format!("{name}.yaml"),
-        &String::from_utf8_lossy(text.unwrap_or_default()),
-    );
-    let steps: Vec<&str> = entry.steps.iter().map(|s| s.id.as_str()).collect();
-    ensure!(
-        entry.outcome == Some(Outcome::Done) && steps == scenarios,
-        "{name} is {:?} with the steps {steps:?}",
-        entry.outcome
-    );
-    for step in &entry.steps {
-        let evidence: Vec<&str> = step.checks.iter().map(|c| c.evidence.as_str()).collect();
-        trace.say(format!("PROVEN: {}; {}", step.summary, evidence.join("; ")));
+    let of_it = record
+        .changelog
+        .iter()
+        .filter(|((_, id), _)| id.as_str().starts_with(&stem));
+    let all: Vec<_> = of_it.map(|((_, id), entry)| (id, entry)).collect();
+    let mut told = Vec::new();
+    let mut well = false;
+    for (name, entry) in &all {
+        let path = format!("changelog/{}/{name}.yaml", lab());
+        let text = record.files.get(&path).map(Vec::as_slice);
+        let text = String::from_utf8_lossy(text.unwrap_or_default());
+        trace.seen(&format!("{name}.yaml"), &text);
+        for step in &entry.steps {
+            let evidence: Vec<&str> = step.checks.iter().map(|c| c.evidence.as_str()).collect();
+            trace.say(format!(
+                "PROOF {name}: {}; {}",
+                step.summary,
+                evidence.join("; ")
+            ));
+        }
+        let steps: Vec<&str> = entry.steps.iter().map(|s| s.id.as_str()).collect();
+        well = entry.outcome == Some(Outcome::Done) && steps == scenarios;
+        told.push(format!("{name} is {:?} with {steps:?}", entry.outcome));
     }
+    ensure!(
+        well && all.len() == 1,
+        "{workload} was to be proven once, and to pass {scenarios:?}. The changelog has: {}",
+        told.join(", ")
+    );
     Ok(())
 }
 
@@ -676,8 +698,8 @@ fn kept(
 ) -> anyhow::Result<()> {
     let line = world.line(workload);
     let view = world.view(workload)?;
-    let placed = world.placed(workload)?.context("it is not placed")?;
-    let deployment = format!("{}-{}", placed.workload.name, placed.versions[0].id);
+    let name = workload.rsplit('/').next().unwrap_or_default();
+    let deployment = format!("{name}-{}", world.version(workload)?.id);
     let there = cluster.kubectl(&[
         "-n",
         NAMESPACE,

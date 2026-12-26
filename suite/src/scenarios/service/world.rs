@@ -26,9 +26,9 @@ use tenir_keeper::runs::ClusterRuns;
 use tenir_keeper::service::on_cluster;
 use tenir_keeper::service::view::ServiceView;
 use tenir_keeper::state::{Shared, WorkloadView};
-use tenir_record::Snapshot;
-use tenir_record::service::{PlacedService, ServicePhase};
+use tenir_record::service::{PlacedService, ServicePhase, ServiceVersion};
 use tenir_record::values::Timestamp;
+use tenir_record::{Platform, Snapshot};
 
 use super::super::common::{self, SuiteKeeper, lab};
 use super::super::model;
@@ -51,6 +51,9 @@ const PAUSE: Duration = Duration::from_secs(1);
 const IN_A_ROW: u32 = 5;
 /// What a line of the status says of a service that a proof leaves closed.
 const FAILED: &str = "its scenarios did not pass";
+/// How long it may say so. Tenir runs the scenarios again by itself where a
+/// service that this one calls came to the cluster only after them.
+const FAILED_FOR: Duration = Duration::from_secs(3 * 60);
 
 /// A line of `tenir status`, without the service's name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -118,6 +121,10 @@ pub struct World<'c> {
     follows: Vec<String>,
     /// Every line that was read of each, in order.
     lines: BTreeMap<String, Vec<Line>>,
+    /// Since when the status of each says that its proof failed.
+    failed_since: BTreeMap<String, Instant>,
+    /// What the keeper was at after the last tick.
+    at: String,
     /// The same of all of them together, each with its time.
     told: String,
     /// What the keeper opened: each pull request's number and title.
@@ -159,6 +166,8 @@ impl<'c> World<'c> {
             url,
             follows: follows.iter().map(|w| (*w).to_owned()).collect(),
             lines: BTreeMap::new(),
+            failed_since: BTreeMap::new(),
+            at: String::new(),
             told: String::new(),
             opened: Vec::new(),
             asked: BTreeMap::new(),
@@ -189,10 +198,21 @@ impl<'c> World<'c> {
         common::head_record(&self.bare)
     }
 
+    /// The platform of the record, once there is one.
+    pub fn platform(&self) -> anyhow::Result<Option<Platform>> {
+        Ok(self.record()?.platforms.remove(&lab()))
+    }
+
+    /// The first version of a service that is placed.
+    pub fn version(&self, workload: &str) -> anyhow::Result<ServiceVersion> {
+        let placed = self.placed(workload)?;
+        let version = placed.and_then(|s| s.versions.into_iter().next());
+        version.with_context(|| format!("{workload} is not on the platform"))
+    }
+
     /// The service on the platform, if it is there.
     pub fn placed(&self, workload: &str) -> anyhow::Result<Option<PlacedService>> {
-        let mut record = self.record()?;
-        let platform = record.platforms.remove(&lab());
+        let platform = self.platform()?;
         let mut services = platform.into_iter().flat_map(|p| p.services);
         Ok(services.find(|s| s.workload.to_string() == workload))
     }
@@ -250,6 +270,11 @@ impl<'c> World<'c> {
     pub async fn tick(&mut self) -> anyhow::Result<Status> {
         let ticked = tick_once(&self.keeper, self.cluster, OPS).await;
         let (status, pause) = ticked.with_context(|| self.now())?;
+        let at = words(&status);
+        if at != self.at {
+            self.trace.say(format!("KEEPER: {at}"));
+            self.at = at;
+        }
         self.shared.record(status.clone()).await;
         if let Some(views) = self.keeper.last_views() {
             self.shared.record_views(views).await;
@@ -317,6 +342,12 @@ impl<'c> World<'c> {
             let proven = version.is_some_and(|v| self.has_passed(&workload, &v.id));
             if let Some(why) = untrue(&line, version.map(|v| v.phase), proven) {
                 self.faults.add(format!("{why}: \"{words}\""));
+            }
+            if line.says(FAILED) {
+                let since = self.failed_since.entry(workload.clone());
+                since.or_insert_with(Instant::now);
+            } else {
+                self.failed_since.remove(&workload);
             }
             self.lines.entry(workload).or_default().push(line);
         }
@@ -449,6 +480,7 @@ impl<'c> World<'c> {
                 0
             };
             if began.elapsed() > limit {
+                moment(self.cluster, self.trace);
                 let limit = limit.as_secs();
                 bail!("the keeper is not done within {limit} s; it is at {status:?}");
             }
@@ -484,11 +516,11 @@ impl<'c> World<'c> {
     /// says that it does not come to that.
     pub async fn until_it_serves(&mut self, workload: &str, limit: Duration) -> anyhow::Result<()> {
         self.until(&format!("{workload} serves"), limit, |w| {
-            let line = w.line(workload);
+            let failed = w.failed_since.get(workload);
             ensure!(
-                !line.says(FAILED),
+                failed.is_none_or(|since| since.elapsed() < FAILED_FOR),
                 "{workload} does not come to serve: {}",
-                line.because
+                w.line(workload).because
             );
             w.serves(workload)
         })
@@ -515,6 +547,43 @@ impl<'c> World<'c> {
         });
         format!("the status says {}", lines.collect::<Vec<_>>().join(", "))
     }
+}
+
+/// What the keeper is at, in a line.
+fn words(status: &Status) -> String {
+    match status {
+        Status::Idle { revision } => format!("idle at {}", short(revision)),
+        Status::Waiting {
+            change,
+            title,
+            gate,
+        } => match gate {
+            Gate::Pending => format!("waits for approval of #{change} \"{title}\""),
+            Gate::Passed => format!("the gate passed #{change} \"{title}\""),
+            Gate::Failed { summary } => {
+                format!("the gate failed #{change} \"{title}\": {summary}")
+            }
+        },
+        Status::Opened { change, title } => format!("opened #{change} \"{title}\""),
+        Status::Rebuilt { change, title } => format!("built #{change} \"{title}\" again"),
+        Status::Merged { change, revision } => {
+            format!("merged #{change}, and main is at {}", short(revision))
+        }
+        Status::Applying { revision, why } => {
+            format!("waits for Argo CD at {}: {why}", short(revision))
+        }
+        Status::Checking {
+            component,
+            step,
+            why,
+        } => format!("checks {component}, the step {step}: {why}"),
+        Status::Materialising { workload, why } => format!("at {workload}: {why}"),
+        other => format!("{other:?}"),
+    }
+}
+
+fn short(revision: &str) -> &str {
+    revision.get(..8).unwrap_or(revision)
 }
 
 /// The keeper as `tenir keeper` puts it together for services, which it reads,
