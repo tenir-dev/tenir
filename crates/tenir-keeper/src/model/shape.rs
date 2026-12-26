@@ -39,7 +39,7 @@ mod told;
 mod words;
 
 use tenir_cluster::gitops::GitOpsEngine;
-use tenir_githost::repo::run;
+use tenir_githost::repo::{merged, run};
 use tenir_githost::{ChangeStatus, Files, Gate, GitHost, NewChange, Revision, State};
 use tenir_packs::render::model_proof::load::unprovable;
 use tenir_record::model::{ModelPhase, PlacedModel};
@@ -57,7 +57,7 @@ use crate::branch::CLOSED_BY_TENIR;
 use crate::execute::Checker;
 use crate::in_turn::May;
 use crate::{Error, Keeper, RecordSource, Status};
-use told::{Is, are_apart, is, margin, proposed};
+use told::{Is, are_apart, cuts, is, margin, proposed};
 use words::{Change, Off};
 
 /// The kind of these changes, which their branches begin with.
@@ -147,6 +147,13 @@ fn turn(
             }
             Is::Unclear | Is::AsTheFile => {}
         }
+    }
+    if cuts(traffic, &next, days) {
+        // Only the card says how those differ whose calls would get shorter.
+        next.retain(|(class, next)| {
+            let now = shape_of(traffic, class).map(Shape::longest_call);
+            Some(next.longest_call()) >= now
+        });
     }
     let has_moved = |open: &[(Name, Shape)]| {
         traffic.iter().any(|(class, now)| {
@@ -541,9 +548,15 @@ where
             let files = if is_ours {
                 as_it_is().map(|change| change.files)
             } else {
+                // All that they pushed, as it goes into main.
+                let history = self.source.history().await?;
+                let into = merged(&history, &from.head.0, &open.head.0)?;
                 let mut files = Files::new();
                 for path in open.paths.iter().chain(&open.moved_from) {
-                    let theirs = self.file_at(&open.head.0, path).await;
+                    let theirs = match &into {
+                        Some(into) => self.file_at(&into.0, path).await,
+                        None => None,
+                    };
                     files.insert(path.clone(), theirs.map(String::into_bytes));
                 }
                 Some(files)
@@ -552,6 +565,12 @@ where
                 return Ok(None);
             };
             fits = self.fits(from.record, from.head, open, &files).await?;
+            if !fits && !is_ours {
+                self.say_once(format!(
+                    "#{} was judged on another main or conflicts with it, and Tenir does not write over what somebody else pushed there: bring main into it",
+                    open.change.number
+                ));
+            }
         }
         if *may == May::Move && open.gate == Gate::Passed && fits {
             let revision = self.host.merge(&open.change).await?;

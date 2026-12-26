@@ -18,7 +18,7 @@
 use std::cmp::Ordering;
 
 use tenir_record::Name;
-use tenir_record::traffic::{Shape, Tokens};
+use tenir_record::traffic::{Shape, Tokens, Traffic};
 
 use super::super::live::lengths::{Day, Lengths};
 use super::super::live::{Between, ENOUGH, IN_A_ROW, OFF_BY};
@@ -189,9 +189,7 @@ fn next(was: u32, said: f64, sent: Between<f64>, by: u32) -> u32 {
 /// wrong. Nothing where that is no number of its prompt.
 ///
 /// Nothing either where the version that serves, which takes `most` tokens, would
-/// not take its longest call. A version that is placed later takes its longest
-/// call from the file. So a file is not proposed that has shorter calls than now
-/// and shorter ones than callers send.
+/// not take its longest call.
 pub fn proposed(
     shape: &Shape,
     sent: &Lengths,
@@ -226,8 +224,26 @@ pub fn proposed(
         to.shared_prefix = Some(shared).filter(|shared| (1..shortest).contains(shared));
         to.shared_prefix?;
     }
-    let (now, longest) = (shape.longest_call(), to.longest_call());
-    let sent = u128::from(whole(sent.longest.most.ceil())) + u128::from(to.output);
-    let fits = longest <= u128::from(most) && (longest >= now || longest >= sent);
+    let fits = to.longest_call() <= u128::from(most);
     (fits && to.prompt != shape.prompt).then_some(to)
+}
+
+/// Whether a version that is placed by a file with the shapes `next` in place of
+/// `now` would refuse calls that it takes today: it takes its longest call from
+/// the file. `days` say what callers send, of every class, however few.
+pub fn cuts(now: &Traffic, next: &[(Name, Shape)], days: &[Day]) -> bool {
+    let becomes = |class: &Name| {
+        let next = next.iter().find(|(name, _)| name == class);
+        let now = now.get(class.as_str()).map(|now| &now.shape);
+        next.map(|(_, shape)| shape).or(now)
+    };
+    let longest = now.iter().filter_map(|(class, _)| becomes(class));
+    let longest = longest.map(Shape::longest_call).max();
+    let before = now.iter().map(|(_, now)| now.shape.longest_call()).max();
+    let sent = days.iter().flat_map(|day| &day.prompts);
+    let sent = sent.filter_map(|(class, sent)| {
+        let prompt = whole(sent.as_ref()?.longest.most.ceil());
+        Some(u128::from(prompt) + u128::from(becomes(class)?.output))
+    });
+    longest < before && longest < sent.max()
 }

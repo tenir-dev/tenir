@@ -106,6 +106,11 @@ fn rows(of: &Change<'_>, last: &Day, answers: Option<&Lengths>) -> String {
         String::new()
     };
     let rows = rows.into_iter().map(|(what, file, sent)| {
+        let what = if class.is_empty() {
+            what.to_owned()
+        } else {
+            what.to_lowercase()
+        };
         format!(
             "| {class}{what} at most | {} tokens | {} tokens |\n",
             exact(file),
@@ -182,14 +187,14 @@ pub fn body(
         .any(|of| of.off.sent.longest.most >= most.into())
     {
         limits.push(format!(
-            "The version that serves refuses a call over {} tokens, and nothing here counts those.",
+            "Calls over {} tokens are refused, and nothing here counts those.",
             grouped(most.into())
         ));
     }
     #[allow(clippy::cast_precision_loss)]
     let is_longer = |of: &Change<'_>| of.off.sent.longest.least > longest as f64;
     if next.iter().any(is_longer) {
-        limits.push("Callers also send longer calls than the next version would take.".to_owned());
+        limits.push("Callers send longer ones too.".to_owned());
     }
     if next
         .iter()
@@ -201,16 +206,14 @@ pub fn body(
         );
     }
     limits.truncate(2);
-    let mut limits = limits.join("\n");
-    if !limits.is_empty() {
-        limits.push_str("\n\n");
-    }
+    let limits = limits.iter().map(|says| format!(" {says}"));
     format!(
-        "{found} A proof sends what the file says, so it should say what callers send.\n\n| | By the file | Sent |\n| --- | --- | --- |\n{}\nThis changes `{path}`:\n\n{}\n{limits}**What accepting does.** Only the file changes: the model serves on as it is, and its next proof sends these calls. By this file the next version takes calls of up to {} tokens, prompt and answer together, and the one that serves takes {}.\n\nSomebody in {} approves this pull request, and Tenir merges it. If you close it, Tenir does not ask again for {QUIET_DAYS} days, unless the calls move by {by}% again.",
+        "{found} A proof sends what the file says, so it should say what callers send.\n\n| | By the file | Sent |\n| --- | --- | --- |\n{}\nThis changes `{path}`:\n\n{}\n**What accepting does.** Only the file changes: the model serves on as it is, and its next proof sends these calls. By this file the next version takes calls of up to {} tokens, prompt and answer together, and the one that serves takes {}.{}\n\nSomebody in {} approves this pull request, and Tenir merges it. If you close it, Tenir does not ask again for {QUIET_DAYS} days, unless the calls move by {by}% again.",
         rows.collect::<String>(),
         changes.collect::<String>(),
         grouped(longest),
         grouped(most.into()),
+        limits.collect::<String>(),
         workload.team,
     )
 }

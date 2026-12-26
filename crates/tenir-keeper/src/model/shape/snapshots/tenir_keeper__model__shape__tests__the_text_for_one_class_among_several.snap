@@ -4,39 +4,26 @@ expression: "text(&main, &days)"
 ---
 Set the shape of growth/answers to what its callers send
 
-What callers send `growth/answers` is not what its file says, and a proof is only as good as the calls that it sends. The prompts were off by 30% or more on two full days in a row.
+By an estimate from the size of each call, the prompts that callers sent `growth/answers` on 2026-12-24 and 2026-12-25 (UTC) were 60% or more off what its file says. A proof sends what the file says, so it should say what callers send.
 
-| Class `chat` | By the file | Sent on 2026-12-25 |
+| | By the file | Sent |
 | --- | --- | --- |
-| Half of the prompts have up to | 5,200 tokens | about 13,000 tokens |
-| 99 in 100 prompts have up to | 8,400 tokens | about 25,000 tokens |
+| `chat`, 9,815 calls: half of the prompts have at most | 2,000 tokens | 3,800 to 7,700 tokens |
+| `chat`, 9,815 calls: 99 in 100 prompts have at most | 2,000 tokens | 3,800 to 7,700 tokens |
+| `documents`, 260 calls: half of the prompts have at most | 12,000 tokens | 960 to 2,000 tokens |
+| `documents`, 260 calls: 99 in 100 prompts have at most | 19,840 tokens | 3,800 to 7,700 tokens |
 
-| Class `documents` | By the file | Sent on 2026-12-25 |
-| --- | --- | --- |
-| Half of the prompts have up to | 12,000 tokens | about 2,600 tokens |
-| 99 in 100 prompts have up to | 19,840 tokens | about 9,000 tokens |
+This changes `workloads/growth/answers/workload.yaml`:
 
-The calls counted (UTC): 2026-12-25: 4,812 of `chat`, 130 of `documents`; 2026-12-24: 5,003 of `chat`, 130 of `documents`. Under 100 on a day, Tenir proposes nothing.
+- `traffic.chat.shape`: `prompt: 2000` becomes `prompt: 3800`
+- `traffic.documents.shape`: `prompt: 4000-20000` becomes `prompt: 4000-7700`
 
-This changes `workloads/growth/answers/workload.yaml` and nothing else:
+**What accepting does.** Only the file changes: the model serves on as it is, and its next proof sends these calls. By this file the next version takes calls of up to 8,000 tokens, prompt and answer together, and the one that serves takes 32,768.
 
-- `traffic.chat.shape`: `prompt: 2000` becomes `prompt: 3600`
-- `traffic.documents.shape`: `prompt: 4000-20000` becomes `prompt: 1500-3700`, `sharedPrefix: 3000` becomes `sharedPrefix: 1100`
-
-What the numbers cannot tell:
-
-- Prometheus counts lengths in steps, so each one is known between two bounds. The middle of the two is given here, and Tenir proposes a change only when both are off.
-- The lengths are an estimate: the prompts of one class among several are counted in bytes, and turned into tokens by what a byte came to over all calls of the model that day.
-- `output` stays as it is written: nothing counts how long the answers of one class are, nor what the cache had of its prompts.
-- For `chat`, `sharedPrefix` stays as it is written, since no number tells it; `turns` and `gap` stay as they are written, since no number tells them, and `prompt` is the first of a conversation whose turns come to these lengths.
-- For `documents`, no number tells `sharedPrefix`, and it has to be shorter than the prompt, so it keeps its share of that; a proof sends each length of a range equally often, so no range matches both the half and the longest of these, and this one matches the half.
-
-**What accepting does.** It changes the file alone. The model serves on as it is: no new version, no restart and no proof come of it. The next proof of the model sends calls of this shape.
-
-Somebody in growth approves this pull request, and Tenir merges it. If the team closes it, Tenir proposes no shape for 30 days, unless what callers send moves by 30% again. What the team writes into the file itself stays.
+Somebody in growth approves this pull request, and Tenir merges it. If you close it, Tenir does not ask again for 30 days, unless the calls move by 60% again.
 
 # When it is over
-Tenir closes this pull request without a merge: what callers sent on 2026-12-24 and 2026-12-25 asks for no other shape than the file has.
+Tenir closes this pull request without a merge: what callers sent on 2026-12-24 and 2026-12-25 no longer asks for this change.
 
 # The card
-what callers send: chat: half of the prompts have up to about 13,000 tokens and 99 in 100 up to about 25,000, over 4,812 calls, where its file says 5,200 and 8,400; documents: half of the prompts have up to about 2,600 tokens and 99 in 100 up to about 9,000, over 130 calls, where its file says 12,000 and 19,840 (2026-12-25, an estimate)
+what callers send: 99 in 100 prompts of documents have at most 3,800 to 7,700 tokens by an estimate, and the file says 19,840

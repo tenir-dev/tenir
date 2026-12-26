@@ -233,16 +233,27 @@ fn what_is_proposed_of_the_rest() {
 #[test]
 fn no_call_gets_too_long_by_a_proposal() {
     // A team wrote its longest prompt, and half of them are far shorter.
-    let file = "prompt: 8000, output: 300";
+    let main = chat("prompt: 8000, output: 300");
     let sent = known(200, (1_001.0, 2_000.0), (5_001.0, 10_000.0));
-    assert_eq!(next(file, sent, None), None);
-    let main = chat(file);
-    let days = days(&[("chat", sent)]);
-    assert_eq!(turn(&main, None, &[], &days, MOST), Turn::Nothing);
+    let of_it = days(&[("chat", sent)]);
+    assert_eq!(turn(&main, None, &[], &of_it, MOST), Turn::Nothing);
     // The card says it.
-    let model = model(&main, &days);
-    let card = words::card(&off(&model), &days[0]).unwrap();
+    let model = model(&main, &of_it);
+    let card = words::card(&off(&model), &of_it[0]).unwrap();
     assert!(card.value.contains("1,000 to 2,000"), "{}", card.value);
+    // One class has long calls, and the long ones of the file are another's. A
+    // few of them are enough.
+    let main = traffic(&classes(&[
+        ("chat", "prompt: 2000, output: 300"),
+        ("documents", "prompt: 4000-20000, output: 300"),
+    ]));
+    let documents = known(130, (960.0, 1_930.0), (3_850.0, 7_700.0));
+    for (longest, is_asked) in [(15_400.0, false), (7_700.0, true)] {
+        let chat = known(9, (1_001.0, 2_000.0), (3_850.0, longest));
+        let of_it = days(&[("chat", chat), ("documents", documents)]);
+        let turn = turn(&main, None, &[], &of_it, MOST);
+        assert_eq!(turn != Turn::Nothing, is_asked, "{turn:?}");
+    }
     // A longer call than now is none that the next version refuses instead.
     let sent = known(200, (2_700.0, 5_000.0), (20_001.0, 30_000.0));
     let up = next("prompt: 2000, output: 300", sent, None).unwrap();
@@ -416,10 +427,7 @@ fn the_text_for_one_class_among_several() {
     ]));
     let of = |calls| {
         [
-            (
-                "chat",
-                known(calls, (3_810.0, 7_700.0), (7_700.0, 15_400.0)),
-            ),
+            ("chat", known(calls, (3_810.0, 7_700.0), (3_850.0, 7_700.0))),
             (
                 "documents",
                 known(130, (960.0, 1_930.0), (3_850.0, 7_700.0)),
@@ -438,7 +446,10 @@ fn calls_that_are_refused_are_named() {
     let most = f64::from(MOST);
     let days = days(&[("chat", known(200, (9_000.0, 10_000.0), (20_001.0, most)))]);
     let text = text(&main, &days);
-    assert!(text.contains("refuses a call over 32,768 tokens"), "{text}");
+    assert!(
+        text.contains("Calls over 32,768 tokens are refused"),
+        "{text}"
+    );
 }
 
 fn model<'a>(traffic: &'a Traffic, days: &[Day]) -> Serves<'a> {

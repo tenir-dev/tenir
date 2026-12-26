@@ -277,12 +277,12 @@ async fn an_open_one_follows_what_callers_send() {
 /// A team that closes it is left alone for 30 days, or until the numbers move.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_team_that_closed_it_is_not_asked_again_for_a_while() {
-    let mut sending = Sending::new(9_100).await;
+    let mut sending = Sending::new(7_000).await;
     sending.goes_on().await;
     let first = sending.is_open().await;
     sending.was_closed(&first, 29);
     sending.goes_on().await;
-    sending.two_days_later(9_500).await;
+    sending.two_days_later(7_200).await;
     assert_eq!(sending.open().await, None);
 
     // They moved as far again.
@@ -292,10 +292,10 @@ async fn a_team_that_closed_it_is_not_asked_again_for_a_while() {
 
     // They come back to what the team declined: that one closes, and nothing
     // asks for either again.
-    sending.two_days_later(9_100).await;
+    sending.two_days_later(7_000).await;
     let why = sending.why_closed(&moved).await;
     assert!(why.ends_with(" no longer asks for this change."), "{why}");
-    for sent in [9_100, 26_000] {
+    for sent in [7_000, 26_000] {
         sending.two_days_later(sent).await;
         assert_eq!(sending.open().await, None);
     }
@@ -329,7 +329,8 @@ async fn what_the_team_writes_itself_stays() {
     sending
         .team_writes("kind: Workload", "# Ours\nkind: Workload")
         .await;
-    let more = text("docs/calls.md", "Longer since May.\n");
+    let another = "workloads/growth/replies/workload.yaml";
+    let more = text(another, model("replies", CHAT));
     sending
         .host()
         .push_to_change_as(&first.change, more, "alice")
@@ -338,7 +339,7 @@ async fn what_the_team_writes_itself_stays() {
     sending.starts_again();
     sending.goes_on().await;
     let merged = sending.host().change(&first.change).await.unwrap();
-    assert_eq!(merged.state, State::Merged);
+    assert_eq!(merged.state, State::Merged, "{merged:#?}");
     assert!(sending.file().await.contains("output: 400"));
 }
 

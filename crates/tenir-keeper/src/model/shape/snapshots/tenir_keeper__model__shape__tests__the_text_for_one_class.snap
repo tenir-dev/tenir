@@ -4,32 +4,24 @@ expression: "text(&main, &days)"
 ---
 Set the shape of growth/answers to what its callers send
 
-What callers send `growth/answers` is not what its file says, and a proof is only as good as the calls that it sends. The prompts were off by 30% or more on two full days in a row.
+The prompts of the 9,815 calls that `growth/answers` got on 2026-12-24 and 2026-12-25 (UTC) were 30% or more off what its file says. A proof sends what the file says, so it should say what callers send.
 
-| Class `chat` | By the file | Sent on 2026-12-25 |
+| | By the file | Sent |
 | --- | --- | --- |
-| Half of the prompts have up to | 2,000 tokens | about 8,900 tokens |
-| 99 in 100 prompts have up to | 2,000 tokens | about 21,000 tokens |
-| Half of the answers have up to | 200 tokens | about 310 tokens |
-| The start that prompts share, by what the cache had of one | 1,500 tokens | about 1,500 tokens |
+| Half of the prompts have at most | 2,000 tokens | 8,100 to 10,000 tokens |
+| 99 in 100 prompts have at most | 2,000 tokens | 10,000 to 20,000 tokens |
+| Half of the answers have at most | 200 tokens | 310 tokens |
 
-The calls counted (UTC): 2026-12-25: 4,812 of `chat`; 2026-12-24: 5,003 of `chat`. Under 100 on a day, Tenir proposes nothing.
+This changes `workloads/growth/answers/workload.yaml`:
 
-This changes `workloads/growth/answers/workload.yaml` and nothing else:
+- `traffic.chat.shape`: `prompt: 2000` becomes `prompt: 8100`, `output: 200` becomes `output: 310`
 
-- `traffic.chat.shape`: `prompt: 2000` becomes `prompt: 8900`, `output: 200` becomes `output: 310`
+**What accepting does.** Only the file changes: the model serves on as it is, and its next proof sends these calls. By this file the next version takes calls of up to 8,410 tokens, prompt and answer together, and the one that serves takes 32,768. Callers send longer ones too.
 
-What the numbers cannot tell:
-
-- Prometheus counts lengths in steps, so each one is known between two bounds. The middle of the two is given here, and Tenir proposes a change only when both are off.
-- For `chat`, `prompt` is one number, so it matches the half and cannot match the longest ones too: a range would come closer.
-
-**What accepting does.** It changes the file alone. The model serves on as it is: no new version, no restart and no proof come of it. The next proof of the model sends calls of this shape.
-
-Somebody in growth approves this pull request, and Tenir merges it. If the team closes it, Tenir proposes no shape for 30 days, unless what callers send moves by 30% again. What the team writes into the file itself stays.
+Somebody in growth approves this pull request, and Tenir merges it. If you close it, Tenir does not ask again for 30 days, unless the calls move by 30% again.
 
 # When it is over
-Tenir closes this pull request without a merge: what callers sent on 2026-12-24 and 2026-12-25 asks for no other shape than the file has.
+Tenir closes this pull request without a merge: what callers sent on 2026-12-24 and 2026-12-25 no longer asks for this change.
 
 # The card
-what callers send: chat: half of the prompts have up to about 8,900 tokens and 99 in 100 up to about 21,000, over 4,812 calls, where its file says 2,000 and 2,000 (2026-12-25)
+what callers send: half of the prompts of chat have at most 8,100 to 10,000 tokens, and the file says 2,000
