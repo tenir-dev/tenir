@@ -36,6 +36,7 @@ fn everything() -> Value {
         "notify": { "ops": "ops", "teams": { "support": "support" } },
         "pins": [{ "component": "kserve", "version": "v0.21.0", "reason": "a reason", "until": "2027-01-01" }],
         "reach": { "support": { "hosts": ["crm.acme.dev"], "credentials": ["crm"] } },
+        "services": { "pullSecret": "shop-registry" },
         "slack": { "channels": ["C0123456789"], "actForPeople": false },
         "snapshotStorage": { "endpoint": "https://s3.acme.dev", "bucket": "acme-snapshots", "region": "eu-west-1" },
     })
@@ -227,6 +228,11 @@ fn changes() -> Vec<(&'static str, &'static str, Value)> {
             ".registry.wraps",
             "/registry/wraps",
             json!("other.acme.dev/agents"),
+        ),
+        (
+            ".services.pullSecret",
+            "/services/pullSecret",
+            json!("other"),
         ),
         (".slack.actForPeople", "/slack/actForPeople", json!(true)),
         (
