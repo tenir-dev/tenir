@@ -47,7 +47,9 @@ use tenir_record::values::{ModelSource, WorkloadRef};
 use tokio::time::Instant;
 
 use super::fetch::{Failed, Kind, Progress};
+use super::held::Merged;
 use super::live::Watch;
+use super::live::hold::Held;
 use super::on_cluster::{Fetches, OnCluster};
 use super::place::Said;
 use super::reading::{FRESH_FOR, Read, Reading};
@@ -101,6 +103,13 @@ struct Memory {
     watch: Watch,
     /// The version that gets no new call, and since when.
     leaves: Option<(String, Instant)>,
+    /// The version with callers that answers nobody, and since when.
+    down: Option<(String, Instant)>,
+    /// The steps of its callers to a newer version, by the versions that they
+    /// led to.
+    merged: Option<(String, Vec<Merged>)>,
+    /// What is known of the newer version while the older one is held.
+    hold: Held,
 }
 
 /// What the keeper saw of a server's ends, of which the cluster keeps the last
@@ -442,6 +451,48 @@ impl Placing {
         leaves
             .as_ref()
             .map_or(Duration::ZERO, |(_, at)| at.elapsed())
+    }
+
+    /// For how long version `id` has answered nobody, now included.
+    pub(super) fn is_down(&self, workload: &WorkloadRef, id: &str) -> Duration {
+        let mut memory = self.memory();
+        let down = &mut memory.entry(workload.clone()).or_default().down;
+        let since = match down {
+            Some((of, since)) if of == id => *since,
+            _ => down.insert((id.to_owned(), Instant::now())).1,
+        };
+        since.elapsed()
+    }
+
+    /// The version with callers answers them.
+    pub(super) fn came_back(&self, workload: &WorkloadRef) {
+        if let Some(memory) = self.memory().get_mut(workload) {
+            memory.down = None;
+        }
+    }
+
+    /// The steps that led the callers of `workload` to the versions of `key`.
+    pub(super) fn merged(&self, workload: &WorkloadRef, key: &str) -> Option<Vec<Merged>> {
+        let memory = self.memory();
+        let (of, merged) = memory.get(workload)?.merged.as_ref()?;
+        (of == key).then(|| merged.clone())
+    }
+
+    pub(super) fn has_merged(&self, workload: &WorkloadRef, key: String, merged: Vec<Merged>) {
+        let mut memory = self.memory();
+        memory.entry(workload.clone()).or_default().merged = Some((key, merged));
+    }
+
+    /// What is known of the hold of `workload`, until it is given back
+    /// ([`Self::keeps_hold`]).
+    pub(super) fn takes_hold(&self, workload: &WorkloadRef) -> Held {
+        let mut memory = self.memory();
+        std::mem::take(&mut memory.entry(workload.clone()).or_default().hold)
+    }
+
+    pub(super) fn keeps_hold(&self, workload: &WorkloadRef, hold: Held) {
+        let mut memory = self.memory();
+        memory.entry(workload.clone()).or_default().hold = hold;
     }
 
     /// It answers nobody yet.

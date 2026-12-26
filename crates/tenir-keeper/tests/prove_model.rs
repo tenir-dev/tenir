@@ -327,9 +327,11 @@ impl OnLab {
 /// What the Job of `plan` says with the fixture's reports: the class chat at
 /// two loads, of which it bears one, the class batch, and both.
 fn done(plan: &Plan, began: usize, kept: u64) -> Done {
+    let twice = plan.at(0).any(|(class, _)| class.name.as_str() == "draft");
     let files: &[&[&str]] = match plan.alone.as_ref().map(Name::as_str) {
-        Some("chat") => &[&["chat-1"], &["chat-2"]],
+        Some("chat" | "draft") => &[&["chat-1"], &["chat-2"]],
         Some(_) => &[&["batch-1"]],
+        None if twice => &[&["chat-1", "chat-1"]],
         None => &[&["together-chat", "together-batch"]],
     };
     let read = |name: &str| {

@@ -13,14 +13,21 @@
 //! | [`Step::Opens`] | The newer version answers as many calls as its first copies carry. |
 //! | [`Step::Grows`] | It gets one copy more, and no more calls yet. |
 //! | [`Step::Shifts`] | Its copies are ready, and it answers more calls. |
-//! | [`Step::Ends`] | The older version answered what it had begun, and goes. |
+//! | [`Step::Ends`] | The older version was held long enough, and goes. |
 //!
 //! The older version keeps all its copies until the newer one answers every
-//! call, so at each step there are enough of both to answer.
+//! call, and for a while after that: its phase is `leaving` then, its server
+//! stays up, and no call goes to it. So at each step there are enough of both
+//! to answer, and the callers can go back.
+//!
+//! [`PlacedModel::taken_back`] is that way back, from any step but the last:
+//! one change gives the older version every call again. The newer one is
+//! leaving then, and [`Step::Clears`] takes it away.
 //!
 //! [`PlacedModel::next_step`] is the one place that says what the next step
-//! is. Tenir makes that change once the cluster is ready for it, and the gate
-//! lets no other one move a caller.
+//! is, and [`PlacedModel::taken_back`] the one that says how the callers go
+//! back. Tenir makes those changes once the cluster is ready for them, or
+//! needs them, and the gate lets no other one move a caller.
 
 use super::{ModelPhase, ModelVersion, PlacedModel};
 use crate::traffic::PlacedClass;
@@ -36,6 +43,8 @@ pub enum Step {
     Shifts,
     /// The older version goes.
     Ends,
+    /// The newer version goes, whose callers were taken back.
+    Clears,
 }
 
 impl PlacedModel {
@@ -92,9 +101,10 @@ impl PlacedModel {
         self
     }
 
-    /// The next step of the callers to the newer version, and the entry that
-    /// it makes. None where no version is taking over: there is one version,
-    /// or the newer one's files are still fetched.
+    /// The next step of the callers to the newer version, or the last one
+    /// after they were taken back, and the entry that it makes. None where no
+    /// version is taking over: there is one version, or the newer one's files
+    /// are still fetched.
     ///
     /// Whether the step may be made yet is not in the record: the proof has
     /// passed, the copies are ready, or the last answers are over.
@@ -129,6 +139,11 @@ impl PlacedModel {
                 next = next.with_the_volume_it_needs();
                 Step::Ends
             }
+            (ModelPhase::Serving, ModelPhase::Leaving) => {
+                next.versions.remove(1);
+                next = next.with_the_volume_it_needs();
+                Step::Clears
+            }
             (
                 ModelPhase::Fetching
                 | ModelPhase::Proving
@@ -138,6 +153,33 @@ impl PlacedModel {
             ) => return None,
         };
         Some((step, next))
+    }
+
+    /// The model with every caller back at the older version, which answered
+    /// them all before the newer one came, and is still there. The newer one
+    /// is leaving. None where no caller is at a newer version, or the older
+    /// one is gone.
+    ///
+    /// The callers are promised again what the older version was proven for,
+    /// and the newer one keeps the classes that it has.
+    pub fn taken_back(&self) -> Option<Self> {
+        let [older, newer] = self.versions.as_slice() else {
+            return None;
+        };
+        let answered = matches!(older.phase, ModelPhase::Serving | ModelPhase::Leaving);
+        if !answered || newer.phase != ModelPhase::Serving {
+            return None;
+        }
+        let mut back = self.clone();
+        let [older, newer] = back.versions.as_mut_slice() else {
+            return None;
+        };
+        (older.phase, older.weight) = (ModelPhase::Serving, 100);
+        (newer.phase, newer.weight) = (ModelPhase::Leaving, 0);
+        if let Some(classes) = older.classes.take() {
+            newer.classes = Some(std::mem::replace(&mut back.classes, classes));
+        }
+        Some(back)
     }
 
     /// The newer version of two answers `weight` of 100 calls. With all of
@@ -163,6 +205,7 @@ impl PlacedModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse::Errors;
 
     /// A model whose older version runs `copies`, and a newer one, proven.
     fn beside(copies: u32) -> PlacedModel {
@@ -226,6 +269,38 @@ mod tests {
             assert_eq!((newer.replicas, newer.weight), (copies, 100));
             assert_eq!(newer.phase, ModelPhase::Serving);
         }
+    }
+
+    /// From every step at which a caller is at the newer version, one change
+    /// gives them all back to the older one, with the promise they had, and
+    /// the newer one goes. What is left is the model as it was.
+    #[test]
+    fn the_callers_go_back_in_one_change() {
+        let mut model = beside(3);
+        let mut before = model.without_tried().unwrap();
+        before.versions[0].weight = 100;
+        assert_eq!(model.taken_back(), None);
+        while let Some((_, next)) = model.next_step() {
+            model = next;
+            let Some(back) = model.taken_back() else {
+                break;
+            };
+            let [older, newer] = back.versions.as_slice() else {
+                panic!("{back:?}")
+            };
+            assert_eq!((older.phase, older.weight), (ModelPhase::Serving, 100));
+            assert_eq!((newer.phase, newer.weight), (ModelPhase::Leaving, 0));
+            assert_eq!(back.classes[0].name.as_str(), "chat");
+            assert_eq!(back.classes_for(newer)[0].name.as_str(), "talk");
+            let mut errors = Errors::default();
+            back.validate(&mut errors, "models[0]");
+            let errors = errors.into_vec();
+            assert!(errors.is_empty(), "{errors:?}");
+            // It does not turn round again, and nothing is tried by it.
+            assert_eq!((back.taken_back(), back.tried()), (None, None));
+            assert_eq!(back.next_step(), Some((Step::Clears, before.clone())));
+        }
+        assert_eq!((model.versions.len(), model.taken_back()), (1, None));
     }
 
     /// Nothing moves while the newer version's files are fetched, and nothing

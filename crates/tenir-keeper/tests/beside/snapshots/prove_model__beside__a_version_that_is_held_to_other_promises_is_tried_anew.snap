@@ -14,7 +14,7 @@ serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. 
 
 serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer>: it keeps what it promises, and Tenir opens it to its callers in #7
 
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its version <newer> answers every new call, and version <older> ends those that it had begun. Tenir takes the older one away in #8
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its version <newer> answers every new call. Version <older> stays up beside it without callers, so that they can go back, and still holds 1 `nvidia-h100-80gb`. Tenir takes the older one away in #8
 
 # Pull requests
 Take version <newer> of growth/answers off lab

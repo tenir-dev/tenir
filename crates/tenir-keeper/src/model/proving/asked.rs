@@ -11,6 +11,8 @@
 //!   proof can send its calls to is stopped with such a question to its team
 //!   too, and has no entry. A version that was tried beside one that serves is
 //!   its team's to decide about in each case: it goes, and what serves stays.
+//!   The callers that are taken back from a version, which passed that proof,
+//!   leave the same question.
 //! - `decisions/proof-hours-<team>-<model>-<version>-<n>.yaml`: the proof `<n>`
 //!   has no room in the week's GPU time. Ops are asked once for each proof. When
 //!   that question was withdrawn, as when the model was placed anew, the next
@@ -54,7 +56,7 @@ fn hours_cause(model: &PlacedModel, version: &ModelVersion, number: u32) -> Stri
 /// The number of the last proof of `version` that the record has, or none: by
 /// its entry, or by the question after one that could not be made. Two models can share the start of such an id, and then one passes over the
 /// numbers of the other.
-pub(super) fn recorded(
+pub(in crate::model) fn recorded(
     record: &Snapshot,
     cluster: &Name,
     model: &PlacedModel,
@@ -111,7 +113,7 @@ fn last_proof<'a>(
 }
 
 /// When the proof was over that let the callers of `version` in.
-pub(super) fn proven_at(
+pub(in crate::model) fn proven_at(
     record: &Snapshot,
     cluster: &Name,
     model: &PlacedModel,
@@ -120,6 +122,35 @@ pub(super) fn proven_at(
     let (_, entry) = last_proof(record, cluster, model, version)?;
     let finished = entry.steps.iter().filter_map(|s| s.finished_at);
     finished.max_by_key(|at| at.as_jiff())
+}
+
+/// The entry of the last proof of `version`, with its number and its id.
+pub(in crate::model) fn proof_of<'a>(
+    record: &'a Snapshot,
+    cluster: &Name,
+    model: &PlacedModel,
+    version: &ModelVersion,
+) -> Option<(u32, Id, &'a ChangelogEntry)> {
+    let (number, entry) = last_proof(record, cluster, model, version)?;
+    Some((number, entry_id(model, version, number).ok()?, entry))
+}
+
+/// Whether the callers of `version`, which has them again, were taken back from
+/// it since its last proof, and its team did not say that it is tried again.
+pub(in crate::model) fn was_taken_back(
+    record: &Snapshot,
+    cluster: &Name,
+    model: &PlacedModel,
+    version: &ModelVersion,
+) -> bool {
+    let asked = questions(record, cluster, model, version).max_by_key(|(number, ..)| *number);
+    let proven = last_proof(record, cluster, model, version).map(|(number, _)| number);
+    asked.is_some_and(|(number, id, asked)| {
+        let left = Left {
+            asked: Some((id, asked)),
+        };
+        !left.goes_on() && proven.is_none_or(|proven| number >= proven)
+    })
 }
 
 /// What the entry of the proof says that let the callers of `version` in: which
@@ -282,20 +313,26 @@ pub(in crate::model) fn option(
     })
 }
 
-/// How a proof ended that lets nobody in.
+/// How a proof ended that lets nobody in, or what a version did after one that
+/// let its callers in.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Ends {
+pub(in crate::model) enum Ends {
     /// A class missed its promise.
     Missed,
     /// Its Jobs had no result, and why the last one had none.
     Untold(String),
     /// No Job can send the calls of a class.
     Never(Unsendable),
+    /// It did not keep with its callers on it what the version before it kept,
+    /// with the numbers of both.
+    DidWorse(String),
+    /// It answered its callers no more, and why.
+    WentDown(String),
 }
 
 /// Which proof a question is about.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct About<'a> {
+pub(in crate::model) struct About<'a> {
     pub record: &'a Snapshot,
     pub cluster: &'a Name,
     pub charter: &'a Charter,
@@ -342,7 +379,7 @@ impl About<'_> {
     /// The question that comes with the end of the server: to the team after a
     /// miss, or where none can be made, and to ops after a proof without a
     /// result. `entry` is of the proof that was made.
-    pub(super) fn after(
+    pub(in crate::model) fn after(
         &self,
         ends: &Ends,
         entry: Option<&ChangelogEntry>,
@@ -383,6 +420,24 @@ impl About<'_> {
                 ),
                 "Try it again, once a release of Tenir can send such calls.",
             ),
+            (Ends::DidWorse(numbers), _) => (
+                Crew::Team(team.clone()),
+                format!(
+                    "The new version {id} of {name} passed its proof, and then did not keep with the callers on it what the version before it kept, so they are back at version {}. {numbers}. {}",
+                    self.serves.unwrap_or_default(),
+                    self.ways()
+                ),
+                "Prove it beside the one that serves again, with the same promise, and let the callers move to it.",
+            ),
+            (Ends::WentDown(why), _) => (
+                Crew::Team(team.clone()),
+                format!(
+                    "The new version {id} of {name} passed its proof, and then it {why}. So the callers are back at version {}. {}",
+                    self.serves.unwrap_or_default(),
+                    super::super::beside::takes_it_back(model)
+                ),
+                "Prove it beside the one that serves again, and let the callers move to it.",
+            ),
             (Ends::Missed, None) => (
                 Crew::Team(team.clone()),
                 format!(
@@ -412,8 +467,10 @@ impl About<'_> {
             }
         };
         let likely = match ends {
-            Ends::Missed => "and most likely ends the same way.",
-            Ends::Untold(_) => "and ends the same way while the cause is there.",
+            Ends::Missed | Ends::DidWorse(_) => "and most likely ends the same way.",
+            Ends::Untold(_) | Ends::WentDown(_) => {
+                "and ends the same way while the cause is there."
+            }
             Ends::Never(_) => "and ends the same way before that.",
         };
         let stays = if self.charter.fetches(&version.source) {

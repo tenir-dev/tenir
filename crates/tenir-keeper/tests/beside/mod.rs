@@ -5,6 +5,8 @@
 //! serves, and the callers move to it once it is proven, or it goes again. The
 //! gate judges every change as in a build that serves models.
 
+mod held;
+
 use super::*;
 
 const NEXT: &str = "hf://Qwen/Qwen3-8B:1111111111111111111111111111111111111111";
@@ -42,11 +44,20 @@ impl Way {
     /// `answers` serves, proven, on `copies`, and its file lets it hold `gpus`.
     /// Its charter gives growth `share` of them.
     async fn of(copies: u32, gpus: u32, share: u32) -> Self {
-        Self::with_a_volume_of(None, copies, gpus, share).await
+        Self::with(CHAT, None, copies, gpus, share).await
+    }
+
+    /// The same for two GPUs, with these classes of calls.
+    async fn with_classes(classes: &str) -> Self {
+        Self::with(classes, None, 1, 2, 2).await
     }
 
     /// The same, with its files in a volume of `size`.
-    async fn with_a_volume_of(size: Option<&str>, copies: u32, gpus: u32, share: u32) -> Self {
+    async fn with_a_volume_of(size: &str, copies: u32, gpus: u32, share: u32) -> Self {
+        Self::with(CHAT, Some(size), copies, gpus, share).await
+    }
+
+    async fn with(classes: &str, size: Option<&str>, copies: u32, gpus: u32, share: u32) -> Self {
         let edit = |charter: String| {
             charter.replace(
                 "growth: { cpu: \"1\", memory: 2Gi, atOnce: 1, gpus: { nvidia-h100-80gb: 2",
@@ -54,7 +65,8 @@ impl Way {
             )
         };
         let record = record(&[("answers", CHAT)], edit);
-        let record = with(&record, &text(MODEL, file(SHOP, gpus)));
+        let asks = file(SHOP, gpus).replace(CHAT, classes);
+        let record = with(&record, &text(MODEL, asks));
         let record = ready(&record);
         let mut placed = proving("answers", &record);
         placed.versions[0].replicas = 1;
@@ -71,8 +83,11 @@ impl Way {
             waits: false,
         };
         way.tick().await;
-        way.world.on.measures(100);
-        way.ticks(3).await;
+        while way.world.on.runs().is_some() {
+            way.world.on.measures(100);
+            way.tick().await;
+        }
+        way.ticks(2).await;
         if copies > 1 {
             // More copies come with another change than this one.
             let mut record = way.world.main().await;
@@ -157,6 +172,12 @@ impl Way {
 
     /// The keeper stops, and starts again with nothing in its memory.
     fn starts_again(&mut self) {
+        self.starts_again_with_a_hold();
+        self.world.keeper.holds_for = Duration::ZERO;
+    }
+
+    /// The same, and it holds the version before for as long as Tenir does.
+    fn starts_again_with_a_hold(&mut self) {
         self.world.starts_again();
         self.world.keeper.ends_answers_within = Duration::ZERO;
     }
@@ -207,7 +228,7 @@ impl Way {
         let opened = self.opened.join("\n");
         let all = format!("{said}\n\n# Pull requests\n{opened}");
         let all = all.replace(&self.older.0, "<older>");
-        steady(&all.replace(newer, "<newer>"))
+        timeless(&steady(&all.replace(newer, "<newer>")))
     }
 }
 
@@ -271,11 +292,14 @@ async fn the_callers_follow_the_copies_that_are_ready() {
     // A copy that is not ready holds the next step up.
     let newer = way.placed().await.versions[1].id.clone();
     way.until(100, |m| m.versions[1].replicas == 2).await;
-    let starting = Shown {
+    let mut starting = Shown {
         kserve: Some(Vec::new()),
         ..Shown::default()
     };
-    way.world.on.has().fails = [(format!("answers-{newer}"), starting)].into();
+    let name = format!("answers-{newer}");
+    let router = tenir_packs::render::model_door::router_of(&name);
+    starting.there.pods = vec![up(&name), up(&router)];
+    way.world.on.has().fails = [(name, starting)].into();
     way.ticks(3).await;
     steps.push(of(&way.placed().await));
     way.world.on.has().fails.clear();
@@ -616,6 +640,21 @@ async fn a_version_on_another_gpu_takes_over() {
     assert!(way.world.decisions().await.is_empty());
 }
 
+/// A pod that answers, of the server or the router `called` so.
+fn up(called: &str) -> Pod {
+    let pod = json!({
+        "metadata": {
+            "name": format!("{called}-5d9f-x7x2p"), "namespace": "tenir-models-growth",
+            "labels": { "app.kubernetes.io/name": called, "kserve.io/component": "workload" },
+        },
+        "status": {
+            "phase": "Running",
+            "conditions": [{ "type": "Ready", "status": "True" }],
+        },
+    });
+    serde_json::from_value(pod).unwrap()
+}
+
 /// The files on main that the door in front of the models, the router of
 /// version `id` of `answers` and its server run by.
 fn runs_by(record: &Snapshot, id: &str) -> String {
@@ -670,6 +709,7 @@ async fn the_time_to_end_answers_begins_at_the_door() {
     let minutes = Duration::from_secs(3);
     way.world.starts_again();
     way.world.keeper.ends_answers_within = minutes;
+    way.world.keeper.holds_for = Duration::ZERO;
     way.world.door_lags(true);
     let says = way.tick().await;
     assert!(says.contains("once every pod of the door"), "{says}");
@@ -688,37 +728,11 @@ async fn the_time_to_end_answers_begins_at_the_door() {
     assert_eq!(way.placed().await.versions.len(), 1);
 }
 
-/// The older version is not taken away while no copy of the newer one is up.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_older_version_stays_while_the_newer_one_is_not_up() {
-    let mut way = Way::of(1, 2, 2).await;
-    way.commit(file(NEXT, 2));
-    way.until(100, |m| m.versions[0].phase == ModelPhase::Leaving)
-        .await;
-    let newer = way.placed().await.versions[1].id.clone();
-    let starting = Shown {
-        kserve: Some(Vec::new()),
-        ..Shown::default()
-    };
-    way.world.on.has().fails = [(format!("answers-{newer}"), starting)].into();
-    for _ in 0..3 {
-        way.starts_again();
-        way.tick().await;
-    }
-    assert_eq!(way.placed().await.versions.len(), 2);
-    assert!(way.world.open().await.is_empty());
-    let says = way.said.last().unwrap();
-    let once = format!("once all copies of version {newer} are ready");
-    assert!(says.contains(&once), "{says}");
-    way.world.on.has().fails.clear();
-    way.until(100, |m| m.versions.len() == 1).await;
-}
-
 /// The files of both versions need more room than the volume has: ops approve
 /// that it grows, and the version comes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_volume_grows_for_another_version() {
-    let mut way = Way::with_a_volume_of(Some("100Gi"), 1, 2, 2).await;
+    let mut way = Way::with_a_volume_of("100Gi", 1, 2, 2).await;
     way.commit(file(NEXT, 2));
     way.waits = true;
     way.ticks(2).await;

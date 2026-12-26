@@ -525,6 +525,7 @@ Besides its flags, it reads these from its environment, which the manifests of `
 | Flag | Meaning |
 | --- | --- |
 | `--tick <TICK>` | How often the keeper looks at the record, in seconds. Env: `TENIR_TICK_SECONDS`. Default: `30`. |
+| `--model-hold <MODEL_HOLD>` | How long the version before of a model stays up without callers once another one answers every call, in seconds. A test run may shorten it, and the entry of the switch in the changelog says so then. Env: `TENIR_MODEL_HOLD_SECONDS`. Default: `7200`. |
 | `--listen <LISTEN>` | Where the endpoints listen. Env: `TENIR_LISTEN`. Default: `0.0.0.0:8080`. |
 | `--engine-listen <ENGINE_LISTEN>` | Where the engine jobs' endpoints listen, apart from the others: an engine Job's pod may reach this port of the keeper and no other. Env: `TENIR_ENGINE_LISTEN`. Default: `0.0.0.0:8081`. |
 | `--workdir <WORKDIR>` | Where the keeper keeps its working copy of the record. Env: `TENIR_WORKDIR`. Default: `/var/lib/tenir/record`. |

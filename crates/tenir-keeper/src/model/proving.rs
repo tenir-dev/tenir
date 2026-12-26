@@ -80,10 +80,12 @@ use crate::checks::platform::behind;
 use crate::checks::waits::quote;
 use crate::execute::{Checker, platform_files};
 use crate::{Keeper, RecordSource};
-use asked::{About, Ends, Hours, about_hours, misses, recorded, spends, withdrawn};
 pub(super) use asked::{
-    Left, id_of, left, option, withdrawn_of, withdrawn_of_promises, withdrawn_of_proofs,
+    About, Ends, Left, id_of, left, option, proof_of, proven_at, recorded, was_taken_back,
+    withdrawn_of, withdrawn_of_promises, withdrawn_of_proofs,
 };
+use asked::{Hours, about_hours, misses, spends, withdrawn};
+pub(super) use kept::got;
 use parts::{At, Of, parts};
 use week::Room;
 
@@ -328,7 +330,7 @@ fn sends(plan: &Plan) -> String {
 }
 
 /// So many seconds, rounded up to a minute.
-fn long(seconds: u64) -> String {
+pub(super) fn long(seconds: u64) -> String {
     let minutes = seconds.div_ceil(60);
     let (h, m) = (minutes / 60, minutes % 60);
     let of = |n: u64, one: &str| match n {
@@ -702,15 +704,16 @@ where
                     seen.says(workload, says);
                     self.stop_all(from.on, &proving).await;
                 } else if !proving.jobs.is_empty() {
-                    let why = match lead.step {
-                        Step::Stops => "its server does not come up any more",
-                        Step::TakesOff => "the record no longer accepts the model",
-                        Step::Drops => "the model's file no longer asks for this version",
-                        _ => "the model's file has other settings by now",
+                    let why = match (lead.step, &lead.why) {
+                        (Step::Stops, _) => "its server does not come up any more".to_owned(),
+                        (Step::TakesOff, _) => "the record no longer accepts the model".to_owned(),
+                        // The same as its status and its pull request say.
+                        (Step::Drops, Some(why)) => beside::goes_on_with(why),
+                        _ => "the model's file has other settings by now".to_owned(),
                     };
                     let used_up = matches!(turn, Some(Turn::Ends(_, true)));
                     lead.entry = self
-                        .evidence(from, &proving, traffic, &by, used_up, Some(why))
+                        .evidence(from, &proving, traffic, &by, used_up, Some(&why))
                         .await;
                 }
                 return None;
@@ -885,7 +888,7 @@ where
                 };
                 let why = match &ends {
                     Ends::Untold(why) => Some(why.as_str()),
-                    Ends::Missed | Ends::Never(_) => None,
+                    _ => None,
                 };
                 let entry = self.evidence(from, &proving, traffic, &by, used_up, why);
                 let entry = entry.await?;
@@ -916,7 +919,7 @@ where
                     Ends::Untold(why) => format!(
                         "Tenir could not measure it, which is its own trouble and not the model's: {why}"
                     ),
-                    Ends::Missed | Ends::Never(_) => misses(&entry.1),
+                    _ => misses(&entry.1),
                 };
                 let mut lead = self.lead(from, &proving, does, body, next, Some(entry));
                 lead.why = Some(why);

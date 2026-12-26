@@ -572,6 +572,15 @@ impl Of<'_> {
     /// Whether every copy of the server answers by its pods, with what passes it
     /// its calls and the door: KServe may not have said so yet.
     pub fn answers(&self) -> bool {
+        self.has_ready(self.version.replicas.max(1) as usize)
+    }
+
+    /// Whether a copy of the server answers, however many others do not.
+    pub fn answers_at_all(&self) -> bool {
+        self.has_ready(1)
+    }
+
+    fn has_ready(&self, copies: usize) -> bool {
         let router = router_of(&self.name());
         let (key, value) = SERVER_POD_LABEL;
         let ready = |called: &str| {
@@ -580,9 +589,7 @@ impl Of<'_> {
                 .filter(|p| called == router || label(p, key) == Some(value))
                 .count()
         };
-        self.shown.door.is_none()
-            && ready(&self.name()) >= self.version.replicas.max(1) as usize
-            && ready(&router) > 0
+        self.shown.door.is_none() && ready(&self.name()) >= copies && ready(&router) > 0
     }
 
     pub fn read(&self) -> At {

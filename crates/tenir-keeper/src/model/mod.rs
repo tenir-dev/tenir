@@ -32,6 +32,7 @@ mod config;
 pub mod declared;
 pub mod fetch;
 pub mod fetching;
+pub mod held;
 pub mod hub;
 #[cfg(test)]
 mod in_memory;

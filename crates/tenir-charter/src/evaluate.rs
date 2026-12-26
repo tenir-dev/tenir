@@ -84,12 +84,14 @@ pub fn verdict_as_if_models_were_served(
     request: Request<'_>,
     packs: &dyn PackIndex,
 ) -> Report {
+    let changes = changes(base.snapshot, head.snapshot);
     let judge = Judge {
         base: base.snapshot,
         head: head.snapshot,
+        changes: &changes,
         request,
     };
-    let verdicts: Vec<Verdict> = classify(&changes(base.snapshot, head.snapshot), packs)
+    let verdicts: Vec<Verdict> = classify(&changes, packs)
         .iter()
         .map(|c| Verdict {
             change: c.change.to_string(),
@@ -152,10 +154,34 @@ struct Need {
 struct Judge<'a> {
     base: &'a Snapshot,
     head: &'a Snapshot,
+    /// All that differs between the two.
+    changes: &'a [Change],
     request: Request<'a>,
 }
 
 impl Judge<'_> {
+    /// What the pull request changes beside `back`, the change that takes the
+    /// callers of a model back. Tenir merges that one while others wait, so
+    /// it holds only what tells of it: its changelog entry, the question that
+    /// it opens or withdraws, and the generated files.
+    fn beside_the_way_back(&self, back: &Change) -> Vec<String> {
+        let tells = |c: &&Change| {
+            matches!(
+                c,
+                Change::ChangelogAdded { .. }
+                    | Change::ChangelogGrew { .. }
+                    | Change::DecisionOpened { .. }
+                    | Change::DecisionWithdrawn { .. }
+                    | Change::Generated { .. }
+            )
+        };
+        let others = self.changes.iter().filter(|c| *c != back);
+        others
+            .filter(|c| !tells(c))
+            .map(Change::to_string)
+            .collect()
+    }
+
     fn judge(&self, c: &Classified) -> Outcome {
         if self.tenirs()
             && let Some(cluster) = self.held_cluster(&c.subject)
@@ -199,6 +225,16 @@ impl Judge<'_> {
                 refused(
                     "the caller was not dropped yet on the day that its note gives: with that day, the note would stay longer than the 30 days it is for",
                 )
+            }
+            Subject::PlatformNote { .. }
+                if self.tenirs()
+                    && matches!(&c.change, Change::ModelTakenBack { .. })
+                    && !self.beside_the_way_back(&c.change).is_empty() =>
+            {
+                refused(format!(
+                    "the change that takes the callers of a model back does nothing else, since it does not wait behind the changes that are open, and this one has more: {}",
+                    self.beside_the_way_back(&c.change).join("; ")
+                ))
             }
             Subject::PlatformNote { .. } if self.tenirs() => {
                 allowed("Tenir's own notes in platform.yaml")
@@ -1704,6 +1740,7 @@ mod tests {
             let judge = Judge {
                 base: &record,
                 head: &record,
+                changes: &[],
                 request: Request {
                     actor: "carol",
                     pushers: None,
