@@ -294,7 +294,7 @@ pub(crate) fn misplaced(
             .next();
     };
     // First, since it is in the history of the repository already.
-    if let Some(why) = secrets(dir) {
+    if let Some(why) = refused_by_the_filter(dir) {
         return Some(why);
     }
     for caller in &service.serve.callers {
@@ -362,9 +362,9 @@ fn placed_as_another(
     ))
 }
 
-/// What looks like a secret in the file of a service or in what its scenarios
-/// send. It names the variable and the rule, and never the value.
-fn secrets(dir: &WorkloadDir) -> Option<String> {
+/// The sentence for what the filter finds in the file of a service or in what
+/// its scenarios send. It names the variable and the rule, and never the value.
+fn refused_by_the_filter(dir: &WorkloadDir) -> Option<String> {
     let rule = |text: &str| {
         let found = tenir_secrets::filter(text).findings;
         found.into_iter().next().map(|finding| finding.rule)
