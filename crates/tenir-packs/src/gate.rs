@@ -6,12 +6,17 @@
 //! caller gives the pack index, and what it can check besides, such as
 //! the registry's view of the wraps.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
-use tenir_charter::{Outcome, Report, Request, Revision, placements, starts, verdict};
+use tenir_charter::{
+    Outcome, Report, Request, Revision, Step, placements, starts, verdict_of_steps,
+};
+use tenir_record::decision::Decision;
+use tenir_record::layout::RecordPath;
 use tenir_record::values::Timestamp;
-use tenir_record::{RecordError, Snapshot};
+use tenir_record::{Id, RecordError, Snapshot};
 
 use crate::Index;
 use crate::render::model_proof::load;
@@ -29,6 +34,25 @@ pub struct Asked<'a> {
     pub approvals: &'a [String],
     /// The moment it is judged at.
     pub now: Timestamp,
+}
+
+impl<'a> Asked<'a> {
+    fn request(self, rendered: bool) -> Request<'a> {
+        Request {
+            actor: self.actor,
+            pushers: self.pushers,
+            approvals: self.approvals,
+            rendered,
+            now: self.now,
+        }
+    }
+}
+
+/// A commit between the base and the head, and who brought it.
+#[derive(Debug, Clone, Copy)]
+pub struct Earlier<'a> {
+    pub commit: &'a str,
+    pub asked: Asked<'a>,
 }
 
 /// What the gate says of a report: the change passes, waits for approvals,
@@ -51,6 +75,35 @@ pub fn judge(
     packs: &Index,
     more: &dyn Fn(&Snapshot, &Snapshot) -> Vec<RecordError>,
 ) -> Result<Report, String> {
+    judge_after(repo, base, &[], head, asked, packs, more)
+}
+
+/// The gate's report on the change from `base` to `head`, where `head` came
+/// after the commits `earlier`, oldest first, each on the one before it: what
+/// one of those brought is not taken for what `asked` brings
+/// ([`verdict_of_steps`]).
+pub fn judge_after(
+    repo: &Path,
+    base: &str,
+    earlier: &[Earlier<'_>],
+    head: &str,
+    asked: Asked<'_>,
+    packs: &Index,
+    more: &dyn Fn(&Snapshot, &Snapshot) -> Vec<RecordError>,
+) -> Result<Report, String> {
+    let steps: Vec<Earlier<'_>> = match earlier {
+        [] => Vec::new(),
+        _ => earlier
+            .iter()
+            .copied()
+            .chain([Earlier {
+                commit: head,
+                asked,
+            }])
+            .collect(),
+    };
+    let commits: Vec<&str> = steps.iter().map(|step| step.commit).collect();
+    let made = made(repo, base, &commits)?;
     let read = |which: &str, revision: &str| {
         Snapshot::from_git(repo, revision)
             .map_err(|e| format!("reading the {which}revision {revision}: {e}"))
@@ -72,7 +125,16 @@ pub fn judge(
     head_errors.extend(starts(&base, &head, &base_commit));
     head_errors.extend(unprovable(&base, &head));
     head_errors.extend(more(&base, &head));
-    Ok(verdict(
+    let steps: Vec<Step<'_>> = steps
+        .iter()
+        .zip(&made)
+        .map(|(step, made)| Step {
+            request: step.asked.request(rendered),
+            paths: &made.paths,
+            decisions: &made.decisions,
+        })
+        .collect();
+    Ok(verdict_of_steps(
         Revision {
             snapshot: &base,
             errors: &base_errors,
@@ -81,15 +143,110 @@ pub fn judge(
             snapshot: &head,
             errors: &head_errors,
         },
-        Request {
-            actor: asked.actor,
-            pushers: asked.pushers,
-            approvals: asked.approvals,
-            rendered,
-            now: asked.now,
-        },
+        asked.request(rendered),
+        &steps,
         packs,
     ))
+}
+
+/// What a commit made of the record, as [`Step`] has it.
+#[derive(Default)]
+struct Made {
+    paths: BTreeSet<String>,
+    decisions: BTreeMap<Id, Option<Decision>>,
+}
+
+/// What each of `commits` made, the first of `base` and each other of the one
+/// before it.
+fn made(repo: &Path, base: &str, commits: &[&str]) -> Result<Vec<Made>, String> {
+    let mut made: Vec<Made> = Vec::new();
+    // Each path that changed, as the base has it.
+    let mut in_base: BTreeMap<String, String> = BTreeMap::new();
+    let mut gone: Vec<BTreeSet<String>> = Vec::new();
+    let mut from = base;
+    for commit in commits {
+        let (mut step, mut removed) = (Made::default(), BTreeSet::new());
+        for (path, before, after) in differing(repo, from, commit)? {
+            let first = in_base.entry(path.clone()).or_insert(before);
+            if *first == after {
+                for earlier in &mut made {
+                    earlier.paths.remove(&path);
+                }
+                continue;
+            }
+            if after.starts_with(ABSENT) {
+                removed.insert(path.clone());
+            }
+            step.paths.insert(path);
+        }
+        made.push(step);
+        gone.push(removed);
+        from = commit;
+    }
+    // A decision that more than one of them wrote in is read at each.
+    let mut written: BTreeMap<&String, usize> = BTreeMap::new();
+    for path in made.iter().flat_map(|step| &step.paths) {
+        *written.entry(path).or_default() += 1;
+    }
+    let shared: Vec<(String, Id)> = written
+        .into_iter()
+        .filter(|(_, steps)| *steps > 1)
+        .filter_map(|(path, _)| match RecordPath::parse(path) {
+            Ok(RecordPath::Decision { id }) => Some((path.clone(), id)),
+            _ => None,
+        })
+        .collect();
+    for ((step, removed), commit) in made.iter_mut().zip(&gone).zip(commits) {
+        let here: Vec<&(String, Id)> = shared
+            .iter()
+            .filter(|(path, _)| step.paths.contains(path))
+            .collect();
+        if here.is_empty() {
+            continue;
+        }
+        let (record, _) = Snapshot::from_git(repo, commit)
+            .map_err(|e| format!("reading the revision {commit}: {e}"))?;
+        for (path, id) in here {
+            let decision = record.decisions.get(id).cloned();
+            if decision.is_some() || removed.contains(path) {
+                step.decisions.insert(id.clone(), decision);
+            }
+        }
+    }
+    Ok(made)
+}
+
+/// How Git writes the mode of a file that is not there.
+const ABSENT: &str = "000000 ";
+
+/// The files that differ between two commits, each with its mode and content
+/// in the one and in the other.
+fn differing(repo: &Path, from: &str, to: &str) -> Result<Vec<(String, String, String)>, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["diff-tree", "-r", "-z", "--raw", "--no-renames", from, to])
+        .output()
+        .map_err(|e| format!("running git diff-tree: {e}"))?;
+    let failed = || format!("git diff-tree could not compare {from} with {to}");
+    if !out.status.success() {
+        return Err(failed());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut fields = text.split('\0').filter(|field| !field.is_empty());
+    let mut files = Vec::new();
+    while let Some(entry) = fields.next() {
+        let of: Vec<&str> = entry.trim_start_matches(':').split(' ').collect();
+        let ([mode, now, blob, is, ..], Some(path)) = (&of[..], fields.next()) else {
+            return Err(failed());
+        };
+        files.push((
+            path.to_owned(),
+            format!("{mode} {blob}"),
+            format!("{now} {is}"),
+        ));
+    }
+    Ok(files)
 }
 
 /// Every model of `head` that `base` does not have so, and that no proof can
