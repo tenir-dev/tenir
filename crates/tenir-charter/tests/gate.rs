@@ -804,7 +804,11 @@ fn the_way_back_is_held_to_its_own_commit_on_main() {
             &[(TENIR, more)][..],
         ] {
             let said = on_main(commits);
-            assert!(said[BACK].starts_with(refused), "{said:#?}");
+            // Where a person's commit is the last, main is refused in the words
+            // for that person, who may not write the platform's file.
+            let last_is_tenirs = commits.last().is_some_and(|(by, _)| *by == TENIR);
+            let why = if last_is_tenirs { refused } else { "refused: " };
+            assert!(said[BACK].starts_with(why), "{said:#?}");
         }
     }
 
