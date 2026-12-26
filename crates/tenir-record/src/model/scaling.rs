@@ -174,7 +174,8 @@ fn of_class(entry: &ChangelogEntry, class: &Name) -> Option<f64> {
     let checks = steps
         .filter(|step| step.id.as_str() == class.as_str())
         .flat_map(|step| &step.checks);
-    let last = checks.filter(|check| check.name == IN_FLIGHT).last()?;
+    let last = checks.filter(|check| check.name == IN_FLIGHT);
+    let last = last.max_by_key(|check| check.at)?;
     let (number, _) = last.evidence.split_once(ON_ONE_COPY)?;
     let number: f64 = number.parse().ok()?;
     (number.is_finite() && number > 0.0).then_some(number)
