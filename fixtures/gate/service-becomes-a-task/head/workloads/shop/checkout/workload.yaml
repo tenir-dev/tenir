@@ -1,0 +1,7 @@
+kind: Workload
+version: v1alpha1
+type: task
+team: shop
+image: ghcr.io/acme/shop/checkout@sha256:9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e
+run: { finishWithin: 10m }
+allocation: { cpu: 100m, memory: 128Mi, atOnce: 1 }

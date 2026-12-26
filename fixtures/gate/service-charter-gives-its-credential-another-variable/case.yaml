@@ -1,0 +1,8 @@
+# Ops read that it brings a new version.
+base: services
+servicesServed: true
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: credentials", outcome: allowed, why: "service shop/checkout reads shop-stripe as STRIPE_TOKEN, from the Secret's key token, so Tenir brings in a new version of it, which is proven before it takes a call" }

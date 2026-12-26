@@ -1,0 +1,8 @@
+# By the files there is room. checkout has two versions now, which may use one CPU more than its file says, so ops are asked.
+base: services-beside
+servicesServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/cart declared", outcome: needs, from: [ops], why: "with shop's other workloads it takes 8500m CPU" }

@@ -1,0 +1,5 @@
+kind: Workload
+version: v1alpha1
+type: service
+team: growth
+image: ghcr.io/acme/growth/portal:1.0

@@ -1,0 +1,8 @@
+# shop may have one run at once, which its task has. The copies of a service are no runs, however many there are.
+base: services
+servicesServed: true
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload shop/stock declared", outcome: allowed, class: workload-new-version }

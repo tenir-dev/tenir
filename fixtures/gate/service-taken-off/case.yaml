@@ -1,0 +1,8 @@
+# Its team retired it. The copies and the addresses go, and the network policies stay for one change more.
+base: services-retired
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "workload shop/checkout taken off lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }

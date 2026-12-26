@@ -1,0 +1,9 @@
+# Nobody else moves them.
+base: services
+head: service-bounds-moved
+servicesServed: true
+author: alice
+approvals: [avery]
+passes: false
+expect:
+  - { change: "service shop/checkout noted on lab: atLeast, atMost", outcome: refused, why: "Tenir writes platform.yaml" }

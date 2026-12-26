@@ -1,0 +1,11 @@
+# That change does nothing else.
+base: services-proving
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "moves version a49eb7ec of shop/checkout to serving and changes its callers too"
+expect:
+  - { change: "workload shop/checkout replaced on lab: callers, phase", outcome: allowed, class: workload-same-version }
+  - { change: "changelog lab/prove-shop-checkout-a49eb7ec-1 added", outcome: allowed, why: "Tenir writes the changelog" }

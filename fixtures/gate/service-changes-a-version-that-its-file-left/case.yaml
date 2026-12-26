@@ -1,0 +1,10 @@
+# The file asks for the new version, so the one that serves keeps what it came with.
+base: services-asked
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "changes the answerWithin of version a49eb7ec of shop/checkout, and its file asks for version 736c1c0e: only the version that the file asks for follows it"
+expect:
+  - { change: "workload shop/checkout replaced on lab: promise", outcome: allowed, class: workload-same-version }

@@ -11,8 +11,12 @@ use std::collections::BTreeMap;
 use tenir_record::agent::Caller;
 use tenir_record::charter::{Charter, Sandbox, WorkloadType};
 use tenir_record::platform::Platform;
-use tenir_record::service::{PlacedScenario, PlacedService, ServiceCredential, ServiceVersion};
-use tenir_record::workload::AskFirst;
+use tenir_record::service::{
+    PlacedScenario, PlacedService, ServiceCredential, ServiceVersion, floor, proof_problem,
+    scenarios_size_problem,
+};
+use tenir_record::values::AnswerTime;
+use tenir_record::workload::{AskFirst, PassRule};
 use tenir_record::{Completeness, Name, Scenario, Snapshot, Workload, from_yaml};
 
 fn text(path: &str) -> String {
@@ -225,6 +229,30 @@ fn the_scenarios_of_the_checks_fit_between_two_of_them() {
     );
 }
 
+/// A proof runs every scenario for as many rounds as the pass rule looks back
+/// over, and all of it fits in two hours.
+#[test]
+fn a_proof_is_over_in_two_hours() {
+    let problem = |scenarios: usize, answer: &str, pass: &str| {
+        let answer = AnswerTime::parse(answer).unwrap();
+        proof_problem(scenarios, &answer, &PassRule::parse(pass).unwrap())
+    };
+    assert_eq!(problem(20, "5m", "1 of 1"), None);
+    assert_eq!(
+        problem(20, "5m", "1 of 2").unwrap(),
+        "the proof of a version runs its 20 scenarios, one after another, 2 times and may take 3h20m40s, since each may take serve.answerWithin and a second, and it has 2h at most: write a pass rule of one round, make serve.answerWithin shorter, or take a scenario out"
+    );
+    // 400 requests of 18 seconds are two hours to the second.
+    assert_eq!(problem(20, "17s", "18 of 20"), None);
+    let why = problem(20, "18s", "18 of 20").unwrap();
+    assert!(
+        why.contains("20 times and may take 2h6m40s") && why.contains("of 18 rounds or fewer"),
+        "{why}"
+    );
+    assert_eq!(problem(0, "5m", "18 of 20"), None);
+    assert_eq!([1, 2, 6].map(floor), [1, 2, 2]);
+}
+
 /// What a check says of each scenario has to fit into one message.
 #[test]
 fn a_service_has_twenty_scenarios_at_most() {
@@ -266,6 +294,24 @@ fn a_service_has_twenty_scenarios_at_most() {
             .iter()
             .any(|e| e.field == "services[0].versions[0].promise.scenarios" && e.message == why),
         "{errors:#?}"
+    );
+}
+
+/// All scenarios of a service go into one object on the cluster.
+#[test]
+fn the_scenarios_of_a_service_are_of_a_bounded_size() {
+    let with = |bytes: usize| {
+        let mut scenarios = version().promise.scenarios;
+        for scenario in scenarios.values_mut() {
+            scenario.request.body = Some("a".repeat(bytes));
+        }
+        scenarios_size_problem(&scenarios)
+    };
+    assert_eq!(scenarios_size_problem(&BTreeMap::new()), None);
+    assert_eq!(with(50_000), None);
+    assert_eq!(
+        with(60_000).unwrap(),
+        "its scenarios are 118 KiB together, and those of a service may have 100 KiB at most, which is what the cluster takes: make the bodies that they send shorter, first that of pay, or take a scenario out"
     );
 }
 

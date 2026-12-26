@@ -1,0 +1,12 @@
+# Its team retires it, by removing its files.
+base: services
+servicesServed: true
+remove:
+  - workloads/shop/checkout/workload.yaml
+  - workloads/shop/checkout/scenarios/browse/scenario.yaml
+  - workloads/shop/checkout/scenarios/pay/scenario.yaml
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload shop/checkout removed", outcome: allowed, class: workload-new-version, why: "alice is the author" }

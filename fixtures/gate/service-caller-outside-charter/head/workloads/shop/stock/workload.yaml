@@ -1,0 +1,11 @@
+kind: Workload
+version: v1alpha1
+type: service
+team: shop
+image: ghcr.io/acme/shop/stock@sha256:7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d
+serve:
+  ready: /healthz
+  callers: ["namespace:warehouse"]
+  answerWithin: 300ms
+pass: 4 of 5
+allocation: { cpu: 250m, memory: 256Mi, atOnce: 4 }

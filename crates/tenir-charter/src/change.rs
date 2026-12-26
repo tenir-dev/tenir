@@ -274,6 +274,39 @@ pub enum Change {
         workload: WorkloadRef,
         version: String,
     },
+    /// A version of a placed service, brought in beside the one that serves,
+    /// passed its proof: it gets the copies to take over with, and lets the
+    /// callers in that the address will lead to it. Tenir's own, as the steps
+    /// of a model's versions are: it was placed with the charter's approval,
+    /// and [`crate::placement::placements`] holds the change to its proof.
+    ServiceRaised {
+        cluster: Name,
+        workload: WorkloadRef,
+        version: String,
+    },
+    /// A version of a placed service takes the calls: the first one, once its
+    /// proof passed, or one that was raised, and then the one before it is
+    /// held. Nothing but phases and bounds changes. Tenir's own.
+    ServiceServes {
+        cluster: Name,
+        workload: WorkloadRef,
+        version: String,
+    },
+    /// A version of a placed service that takes no calls goes, and nothing
+    /// else changes but the bounds of the one that stays. Tenir's own.
+    ServiceVersionEnded {
+        cluster: Name,
+        workload: WorkloadRef,
+        version: String,
+    },
+    /// What Tenir alone notes of a placed service changed, and nothing else:
+    /// the bounds of the copies, a restart, whether a version is stopped, how
+    /// the copies are scaled, or the end of a service that left.
+    ServiceNoted {
+        cluster: Name,
+        workload: WorkloadRef,
+        fields: Vec<String>,
+    },
 
     /// The note of a model that was retired came, went or changed. Tenir's
     /// own: nobody can call a model by it. [`crate::placement::placements`]
@@ -494,6 +527,35 @@ impl fmt::Display for Change {
                 f,
                 "model {workload} drops its version {version} on {cluster}"
             ),
+            Change::ServiceRaised {
+                cluster,
+                workload,
+                version,
+            } => write!(
+                f,
+                "service {workload} raises its version {version} on {cluster}"
+            ),
+            Change::ServiceServes {
+                cluster,
+                workload,
+                version,
+            } => write!(
+                f,
+                "service {workload} serves with its version {version} on {cluster}"
+            ),
+            Change::ServiceVersionEnded {
+                cluster,
+                workload,
+                version,
+            } => write!(
+                f,
+                "service {workload} ends its version {version} on {cluster}"
+            ),
+            Change::ServiceNoted {
+                cluster,
+                workload,
+                fields,
+            } => write!(f, "service {workload} noted on {cluster}: {}", list(fields)),
             Change::RetiredModelNoted {
                 cluster,
                 workload,
@@ -697,9 +759,11 @@ fn workload_fields(
     head: &Snapshot,
 ) -> Vec<String> {
     // `allocation` alone is what Tenir may resize by itself. A model's GPUs are
-    // its team's to accept, up or down, so they are a field of their own.
-    let is_model = b.workload.model.is_some() || h.workload.model.is_some();
-    let nested: &[&str] = if is_model {
+    // its team's to accept, up or down, so they are a field of their own, and
+    // so are the copies that a service may have at once.
+    let by_field =
+        |dir: &WorkloadDir| dir.workload.model.is_some() || dir.workload.service.is_some();
+    let nested: &[&str] = if by_field(b) || by_field(h) {
         &["run", "reach", "allocation"]
     } else {
         &["run", "reach"]
@@ -920,6 +984,7 @@ fn platform_changes(
             _ => {}
         }
     }
+    out.extend(crate::service::changes(&cluster, b, h));
     let notes = |p: Option<&Platform>| -> BTreeMap<WorkloadRef, RetiredModel> {
         p.into_iter()
             .flat_map(|p| &p.retired_models)
