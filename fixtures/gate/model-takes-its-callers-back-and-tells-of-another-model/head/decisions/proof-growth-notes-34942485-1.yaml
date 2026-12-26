@@ -1,0 +1,12 @@
+kind: Decision
+version: v1alpha1
+cluster: lab
+owner: { team: growth }
+cause: proof/growth/notes/34942485/1/set/of
+about: growth/notes
+question: The new version 34942485 of notes answered nobody. What now?
+options:
+  - { id: retry, summary: Prove it again., cost: One GPU for as long as that takes. }
+  - { id: leave, summary: Leave it out., cost: Nothing. }
+fallback: The version that serves goes on as it is.
+openedAt: 2026-11-21T09:00:00Z

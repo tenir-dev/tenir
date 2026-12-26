@@ -1,0 +1,9 @@
+# The way back does not wait behind other changes, so nothing else gets in by it.
+base: models-leaving
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "platform lab release moved from 0.9.0 to 0.9.1", outcome: needs, from: [ops] }
+  - { change: "model growth/answers takes its callers back to its version 5e4673b0 on lab", outcome: refused, why: "holds nothing but what tells of it, since it does not wait behind the changes that are open" }

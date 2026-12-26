@@ -1,0 +1,12 @@
+# It tells of its own model alone: what is said or asked about another one waits its turn.
+base: models-leaving
+modelsServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "changelog lab/switch-growth-answers-34942485-1 added", outcome: allowed }
+  - { change: "changelog lab/switch-growth-notes-34942485-1 added", outcome: allowed }
+  - { change: "decision proof-growth-answers-34942485-1 opened", outcome: allowed }
+  - { change: "decision proof-growth-notes-34942485-1 opened", outcome: allowed }
+  - { change: "model growth/answers takes its callers back to its version 5e4673b0 on lab", outcome: refused, why: "this one has more: decision proof-growth-notes-34942485-1 opened; changelog lab/switch-growth-notes-34942485-1 added" }
