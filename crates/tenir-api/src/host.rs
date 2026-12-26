@@ -33,7 +33,7 @@ pub struct Opened {
 /// it waits already.
 fn not_opened(error: Error, change: &NewChange, login: &str) -> anyhow::Error {
     match error {
-        Error::AlreadyOpen(open) => anyhow!(said::waits_already(change, &open, login)),
+        Error::AlreadyOpen(open) => said::waits_already(change, &open, login).into(),
         other => other.into(),
     }
 }
@@ -67,14 +67,14 @@ pub async fn open_local(
         .map_err(|e| not_opened(e, &asked, login))?;
     let status = host.change(&opened).await?;
     if status.gate != Gate::Passed {
-        let why = match status.gate {
-            Gate::Failed { summary } => format!("the gate did not pass it: {summary}"),
-            _ => "the gate has not judged it yet".to_owned(),
-        };
-        bail!(
-            "nothing has changed: pull request #{} is open, and {why}",
+        let so = format!(
+            "nothing has changed: pull request #{} is open, and",
             opened.number
         );
+        return Err(match status.gate {
+            Gate::Failed { summary } => anyhow!("{so} the gate did not pass it: {summary}"),
+            _ => crate::Waits(format!("{so} the gate has not judged it yet")).into(),
+        });
     }
     host.merge(&opened).await?;
     Ok(Opened {
@@ -291,11 +291,12 @@ impl GitHub {
             Ok(opened) => opened,
             Err(Error::AlreadyOpen(open)) => {
                 let still = self.why_unjudged(&open).await;
-                let said = said::waits_already(change, &open, login);
-                bail!(
-                    "{said}{}",
-                    still.map(|why| format!("\n{why}")).unwrap_or_default()
-                );
+                let mut said = said::waits_already(change, &open, login);
+                if let Some(why) = still {
+                    said.words.push('\n');
+                    said.words.push_str(&why);
+                }
+                return Err(said.into());
             }
             Err(e) => return Err(e.into()),
         };

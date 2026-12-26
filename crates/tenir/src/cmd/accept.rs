@@ -21,7 +21,7 @@ use tenir_githost::github::{Accepted, Wait};
 use tenir_githost::{Gate, GitHost, State};
 use tenir_record::values::WorkloadRef;
 
-use super::on::On;
+use super::on::Anywhere;
 
 #[derive(Debug, clap::Args)]
 pub struct Accept {
@@ -32,9 +32,10 @@ pub struct Accept {
     #[arg(long = "pull", value_name = "NUMBER")]
     pub number: Option<u64>,
     /// The id of the tenir-verify app, whose check is the gate's. Without it,
-    /// the one that `tenir onboard` keeps beside the sign-in, else the record
-    /// repository's variable TENIR_VERIFY_APP_ID.
-    #[arg(long = "verify-app", value_name = "ID", env = "TENIR_VERIFY_APP_ID")]
+    /// TENIR_VERIFY_APP_ID, else the one that `tenir onboard` keeps for the
+    /// cluster, else the record repository's variable of the same name. With
+    /// --cluster, the cluster's own comes before the shell's variable.
+    #[arg(long = "verify-app", value_name = "ID")]
     pub verify_app: Option<u64>,
     /// Do not wait for the gate's verdict: leave the pull request approved
     /// and open when the gate has not passed it yet, and run tenir accept
@@ -42,8 +43,28 @@ pub struct Accept {
     #[arg(long)]
     pub no_wait: bool,
     #[command(flatten)]
-    pub on: On,
+    pub at: Anywhere,
 }
+
+impl Accept {
+    /// The gate's app: the one given, or the one `known` for the cluster.
+    fn gate_app(&self, known: Option<u64>) -> anyhow::Result<Option<u64>> {
+        if self.verify_app.is_some() || (self.at.cluster.is_some() && known.is_some()) {
+            return Ok(self.verify_app.or(known));
+        }
+        let Some(set) = super::known::variable(VERIFY_APP) else {
+            return Ok(known);
+        };
+        let id = set
+            .trim()
+            .parse()
+            .map_err(|_| anyhow!("{VERIFY_APP} is {set:?}, and an app's ID is a number"))?;
+        Ok(Some(id))
+    }
+}
+
+/// The variable that names the gate's app.
+pub const VERIFY_APP: &str = "TENIR_VERIFY_APP_ID";
 
 /// How long `tenir accept` waits for the gate's verdict at most. A run of
 /// the gate takes under a minute, and its job may take fifteen.
@@ -53,19 +74,19 @@ const WAIT: Duration = Duration::from_secs(20 * 60);
 const EVERY: Duration = Duration::from_secs(5);
 
 /// Exits with 0 when the pull request is merged, with 1 when the gate
-/// failed it, and with 2 when it cannot be accepted or the gate gave no
-/// verdict in time.
+/// failed it or it cannot be accepted, and with 2 when it is approved and
+/// the gate gave no verdict in time.
 pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
     let workload = WorkloadRef::parse(&args.workload).map_err(|e| anyhow!("{e}"))?;
-    let session = args.on.session()?;
-    let record = session.record()?;
-    tenir_api::actions::accept(&record, &session.login, &workload)?;
+    let session = args.at.session()?;
+    let record = &session.record;
+    tenir_api::actions::accept(record, &session.login, &workload)?;
     let path = format!(
         "workloads/{}/{}/workload.yaml",
         workload.team, workload.name
     );
     let branch = format!("declare/{}/{}", workload.team, workload.name);
-    let charter = tenir_api::actions::charter(&record)?;
+    let charter = tenir_api::actions::charter(record)?;
     let team: Vec<String> = charter
         .people
         .teams
@@ -199,8 +220,14 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
                             report: summary,
                         });
                     }
-                    gate => {
-                        bail!("pull request #{number} is approved, and waits on the gate: {gate:?}")
+                    Gate::Failed { summary } => bail!(
+                        "pull request #{number} is approved, and the gate failed: {summary}"
+                    ),
+                    Gate::Pending => {
+                        return Err(tenir_api::Waits(format!(
+                            "pull request #{number} is approved, and waits on the gate"
+                        ))
+                        .into());
                     }
                 }
                 // Tenir may have answered again since the draft was read.
@@ -225,7 +252,7 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
             number: args.number,
             authors: &team,
             check: "tenir/verify",
-            check_app: super::login::verify_app(args.verify_app)?,
+            check_app: args.gate_app(session.verify_app)?,
             card_holds: &holds,
         };
         let accepted = if args.no_wait {
@@ -264,7 +291,7 @@ pub fn run(args: &Accept) -> anyhow::Result<ExitCode> {
             println!(
                 "{workload} is not accepted: the gate failed pull request #{number}, which stays open and approved.\n\n{report}"
             );
-            Ok(ExitCode::from(1))
+            Ok(ExitCode::from(super::exit::FAILED))
         }
     }
 }

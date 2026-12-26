@@ -36,7 +36,7 @@ The quickstart: https://github.com/tenir-dev/tenir/blob/main/docs/quickstart.md"
 const GROUPS: &[(&str, &[&str])] = &[
     (
         "Start here",
-        &["onboard", "preflight", "login", "logout", "whoami"],
+        &["onboard", "preflight", "login", "logout", "whoami", "use"],
     ),
     (
         "Every day",
@@ -118,7 +118,7 @@ enum Command {
     Init(cmd::init::InitCommand),
     /// Print the bootstrap manifests that start Tenir on a cluster, or apply them.
     #[command(
-        after_help = "Examples:\n  tenir install --cluster lab --repository https://github.com/acme/record.git\n  tenir install --cluster lab --repository https://github.com/acme/record.git --apply --context lab\n  tenir install --cluster lab --uninstall"
+        after_help = "Examples:\n  tenir install --cluster lab --record acme/record\n  tenir install --cluster lab --record acme/record --apply --context lab\n  tenir install --cluster lab --uninstall"
     )]
     Install(cmd::install::InstallCommand),
     /// Stop every change Tenir makes to a cluster, in your name; ops only.
@@ -153,10 +153,14 @@ enum Command {
     /// Sign in through the `tenir` GitHub App's device flow.
     #[command(after_help = "Example:\n  tenir login")]
     Login(cmd::login::Login),
-    /// Sign out: remove the sign-in this machine keeps.
-    Logout,
-    /// Who this machine is signed in as.
+    /// Sign out: remove the sign-ins this machine keeps, or one cluster's.
+    Logout(cmd::login::Logout),
+    /// Who this machine is signed in as, which clusters it knows, and which
+    /// one a command goes to when it names none.
     Whoami,
+    /// Name the cluster that a command goes to when it names none.
+    #[command(after_help = "Example:\n  tenir use prod")]
+    Use(cmd::known::Use),
     /// Start a run of a workload, through the keeper.
     #[command(after_help = "Example:\n  tenir run growth/notes-agent")]
     Run(cmd::run::Run),
@@ -167,7 +171,9 @@ enum Command {
     Runs(cmd::run::Runs),
     /// Show the platform, or one workload's card, state, runs and decisions,
     /// through the keeper.
-    #[command(after_help = "Examples:\n  tenir status\n  tenir status growth/notes-agent")]
+    #[command(
+        after_help = "Examples:\n  tenir status\n  tenir status --cluster lab\n  tenir status growth/notes-agent"
+    )]
     Status(cmd::status::Status),
     /// Check a change to a record repository against its charter.
     Verify(cmd::verify::Verify),
@@ -193,8 +199,8 @@ enum Command {
     CopyImages(cmd::copy_images::CopyImages),
     /// Create a Secret with a random value when it is missing; run by a
     /// pack's Job.
-    #[command(hide = true)]
-    EnsureSecret(cmd::ensure_secret::EnsureSecret),
+    #[command(hide = true, name = "ensure-secret")]
+    Ensure(cmd::ensure_secret::Ensure),
     /// Make Tenir's sample agent and push it; run by the Job that onboarding
     /// starts on the cluster.
     #[command(hide = true)]
@@ -239,9 +245,6 @@ enum Command {
     EngineJob(cmd::engine_job::EngineJob),
 }
 
-/// The exit status of a command line that does not parse.
-const USAGE: u8 = 64;
-
 fn main() -> ExitCode {
     // reqwest is built without a crypto provider of its own; ring is the
     // workspace's only one.
@@ -259,9 +262,13 @@ fn main() -> ExitCode {
         Err(e) => {
             let usage = e.use_stderr();
             let _ = e.print();
-            return ExitCode::from(if usage { USAGE } else { 0 });
+            return ExitCode::from(if usage { cmd::exit::USAGE } else { 0 });
         }
     };
+    let given = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
+    for line in cmd::old_flags::notices(given) {
+        eprintln!("{line}");
+    }
     let result = match cli.command {
         // Without a command there is nothing to do but say what the commands
         // are and where to start: the same help as `tenir --help`.
@@ -283,7 +290,8 @@ fn main() -> ExitCode {
         Some(Command::Render(args)) => cmd::render::run(&args),
         Some(Command::Retire(args)) => cmd::retire::run(&args),
         Some(Command::Login(args)) => cmd::login::run(&args),
-        Some(Command::Logout) => cmd::login::logout(),
+        Some(Command::Logout(args)) => cmd::login::logout(&args),
+        Some(Command::Use(args)) => cmd::known::use_cluster(&args),
         Some(Command::Whoami) => cmd::login::whoami(),
         Some(Command::Run(args)) => cmd::run::run(&args),
         Some(Command::Runs(args)) => cmd::run::runs(&args),
@@ -300,7 +308,7 @@ fn main() -> ExitCode {
         Some(Command::CopyImages(args)) => cmd::copy_images::run(&args),
         Some(Command::CheckWrap(args)) => cmd::wrap::run_check(&args),
         Some(Command::Stage(args)) => cmd::wrap::run_stage(&args),
-        Some(Command::EnsureSecret(args)) => cmd::ensure_secret::run(&args),
+        Some(Command::Ensure(args)) => cmd::ensure_secret::run(&args),
         Some(Command::RunDriver(args)) => cmd::run_driver::run(&args),
         Some(Command::SessionDriver(args)) => cmd::session_driver::run(&args),
         Some(Command::KeyRelay(args)) => cmd::key_relay::run(&args),
@@ -315,7 +323,7 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(e) => {
             eprintln!("tenir: {e:#}");
-            ExitCode::from(2)
+            ExitCode::from(cmd::exit::of(&e))
         }
     }
 }

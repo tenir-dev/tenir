@@ -50,7 +50,7 @@
   {%- if why_not %}
   <p class="why-not">{{ why_not }}</p>
   {%- elif answer_elsewhere %}
-  <p class="why-not">Acting in your own name is off on this cluster: answer it on GitHub, in <a href="{{ on_github }}">its file</a>, or run <code>tenir decide {{ id }}</code> with the option's id: {% for option in answer_elsewhere %}{% if not loop.first %} or {% endif %}<code>{{ option }}</code>{% endfor %}.</p>
+  <p class="why-not">Acting in your own name is off on this cluster: answer it on GitHub, in <a href="{{ on_github }}">its file</a>, or run <code>tenir decide {{ id }}</code> with the option's id: {% for option in answer_elsewhere %}{% if not loop.first %} or {% endif %}<code>{{ option }}</code>{% endfor %}. If your computer knows several clusters, add <code>--cluster {{ shell.cluster }}</code>.</p>
   {%- endif %}
 </section>
 {%- endif %}
