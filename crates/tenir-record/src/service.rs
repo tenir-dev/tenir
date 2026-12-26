@@ -93,6 +93,10 @@ pub const CHECK_EVERY_DEFAULT: &str = "10m";
 /// The most rounds that a service's pass rule looks back over.
 pub const ROUNDS_MAX: u32 = 20;
 
+/// The most scenarios of a service. What a check says of each of them has to
+/// fit into the 4,096 bytes that Kubernetes keeps of what a pod said last.
+pub const SCENARIOS_MAX: usize = 20;
+
 /// The most versions of one service at once.
 pub const VERSIONS_MAX: usize = 2;
 
@@ -171,6 +175,15 @@ pub(crate) fn check_every_problem(every: &Duration) -> Option<String> {
         "a check cannot run every {every} evenly: write {}",
         nearest.join(" or ")
     ))
+}
+
+/// What is wrong with how many scenarios a service has.
+pub(crate) fn scenarios_problem(scenarios: usize) -> Option<String> {
+    (scenarios > SCENARIOS_MAX).then(|| {
+        format!(
+            "it has {scenarios} scenarios, and a service has at most {SCENARIOS_MAX}: keep those that say most about whether its callers are served, and take the others out"
+        )
+    })
 }
 
 /// Why a round of the checks may not be over when the next one starts, if it
@@ -630,6 +643,9 @@ impl ServicePromise {
                 "must be there with scenarios, such as 4 of 5",
             ),
             None => {}
+        }
+        if let Some(why) = scenarios_problem(self.scenarios.len()) {
+            errors.push(format!("{field}.scenarios"), why);
         }
         for (name, scenario) in &self.scenarios {
             if let Some(why) = content_type_problem(&scenario.request) {

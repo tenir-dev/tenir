@@ -13,6 +13,7 @@ pub mod model_fetch;
 pub mod model_proof;
 mod patch;
 mod rebuild;
+pub mod service_plan;
 pub mod session_driver;
 mod system;
 mod waiting;
