@@ -26,7 +26,7 @@ kind load docker-image --name checks "${image}"
 kubectl create namespace argocd
 kubectl apply --server-side -n argocd -f "${root}/packs/argo-cd/upstream/install.yaml" > /dev/null
 kubectl -n argocd patch configmap argocd-cm --type merge -p '{"data":{"timeout.reconciliation":"30s","timeout.reconciliation.jitter":"5s"}}'
-kubectl -n argocd rollout restart statefulset argocd-application-controller deployment argocd-repo-server > /dev/null
+kubectl -n argocd rollout restart statefulset/argocd-application-controller deployment/argocd-repo-server > /dev/null
 
 ssh-keygen -q -t ed25519 -N '' -C checks -f "${PRIVATE}/git-admin"
 kubectl create namespace tenir-suite
