@@ -29,8 +29,8 @@ use crate::patience::{Missed, Outage, why_unanswered};
 use crate::person_branch::{self, Start};
 use crate::repo::{Identity, Workdir};
 use crate::{
-    Brought, ChangeRef, ChangeStatus, Changed, Comment, Error, Files, Gate, GitHost, NewChange,
-    Revision, State, is_under,
+    Brought, ChangeRef, ChangeStatus, Changed, Comment, Declined, Error, Files, Gate, GitHost,
+    NewChange, Revision, State, is_under,
 };
 
 const MAIN: &str = "main";
@@ -303,6 +303,20 @@ impl GitHub {
         .await
     }
 
+    /// The logins that pushed to `branch` until then, as [`pushed`] reads them.
+    async fn pushed_to(
+        &self,
+        branch: &str,
+        until: Option<Timestamp>,
+    ) -> Result<Option<Vec<String>>, Error> {
+        let route = format!(
+            "{}/activity?ref={}&direction=desc&per_page=100",
+            self.base(),
+            url_encoded(&format!("refs/heads/{branch}"))
+        );
+        Ok(pushed(&self.get(route).await?, until))
+    }
+
     async fn status(&self, number: u64) -> Result<ChangeStatus, Error> {
         let base = self.base();
         let pull = self.get(format!("{base}/pulls/{number}")).await?;
@@ -515,6 +529,40 @@ impl GitHost for GitHub {
         }
     }
 
+    async fn declined_since(
+        &self,
+        branch: &str,
+        since: &Timestamp,
+    ) -> Result<Vec<Declined>, Error> {
+        let (base, owner) = (self.base(), &self.config.owner);
+        let route = format!("{base}/pulls?state=closed&head={owner}:{branch}");
+        let pulls = self.every_page(&route).await?;
+        let mut declined = Vec::new();
+        for pull in pulls.as_array().into_iter().flatten() {
+            let closed = pull["closed_at"].as_str().map(Timestamp::parse);
+            let is_late = closed.is_some_and(|at| at.is_ok_and(|at| at >= *since));
+            if !is_late || pull["merged_at"].is_string() {
+                continue;
+            }
+            let of = |field: &Value| field.as_str().unwrap_or_default().to_owned();
+            let number = pull["number"].as_u64().unwrap_or_default();
+            self.workdir().await?.fetch_pull(number)?;
+            declined.push(Declined {
+                change: ChangeRef {
+                    number,
+                    branch: branch.to_owned(),
+                },
+                author: of(&pull["user"]["login"]),
+                head: Revision(of(&pull["head"]["sha"])),
+            });
+        }
+        Ok(declined)
+    }
+
+    async fn pushers(&self, change: &ChangeRef) -> Result<Option<Vec<String>>, Error> {
+        self.pushed_to(&change.branch, None).await
+    }
+
     async fn has_branch(&self, branch: &str) -> Result<bool, Error> {
         self.workdir().await?.remote_has(branch)
     }
@@ -692,11 +740,7 @@ impl GitHost for GitHub {
             && pull["head"]["repo"]["id"] == pull["base"]["repo"]["id"];
         let mut pushers = None;
         if same_repository && let Some(branch) = pull["head"]["ref"].as_str() {
-            let route = format!(
-                "{base}/activity?ref={}&direction=desc&per_page=100",
-                url_encoded(&format!("refs/heads/{branch}"))
-            );
-            pushers = pushed(&self.get(route).await?, at);
+            pushers = self.pushed_to(branch, at).await?;
         }
         Ok(Some(Brought {
             actor: pull["user"]["login"]

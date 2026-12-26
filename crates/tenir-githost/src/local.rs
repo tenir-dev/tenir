@@ -17,8 +17,8 @@ use tenir_record::values::Timestamp;
 use crate::gate_run::GateRun;
 use crate::repo::{Identity, Workdir, run};
 use crate::{
-    AlreadyOpen, Brought, ChangeRef, ChangeStatus, Changed, Comment, Error, Files, Gate, GitHost,
-    NewChange, Revision, State, is_under,
+    AlreadyOpen, Brought, ChangeRef, ChangeStatus, Changed, Comment, Declined, Error, Files, Gate,
+    GitHost, NewChange, Revision, State, is_under,
 };
 
 pub const MAIN: &str = "main";
@@ -58,6 +58,9 @@ struct Pull {
     /// When it was merged, once it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merged_at: Option<Timestamp>,
+    /// When it was closed without a merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed_at: Option<Timestamp>,
     /// The commit its merge made on the main branch, once it is merged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merged_as: Option<Revision>,
@@ -299,6 +302,7 @@ impl LocalHost {
         let _held = self.lock.lock().expect("the lock");
         let mut pull = self.load(change.number)?;
         pull.state = State::Closed;
+        pull.closed_at = Some(Timestamp::now());
         self.save(&pull)
     }
 
@@ -327,6 +331,7 @@ impl LocalHost {
             }
         }
         pull.state = State::Open;
+        pull.closed_at = None;
         self.run(&mut pull)?;
         self.save(&pull)
     }
@@ -430,6 +435,7 @@ impl LocalHost {
             author: author.to_owned(),
             pushed: vec![author.to_owned()],
             merged_at: None,
+            closed_at: None,
             merged_as: None,
             verdict: None,
             head: None,
@@ -782,6 +788,36 @@ impl GitHost for LocalHost {
         found.map(|pull| self.status(&pull)).transpose()
     }
 
+    async fn declined_since(
+        &self,
+        branch: &str,
+        since: &Timestamp,
+    ) -> Result<Vec<Declined>, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let mut declined = Vec::new();
+        for number in self.numbers()? {
+            let pull = self.load(number)?;
+            let is_late = pull.closed_at.as_ref().is_some_and(|at| at >= since);
+            if pull.branch == branch && pull.state == State::Closed && is_late {
+                declined.push(Declined {
+                    author: self.seen(&pull)?.author,
+                    change: ChangeRef {
+                        number,
+                        branch: pull.branch,
+                    },
+                    head: pull.head.unwrap_or_default(),
+                });
+            }
+        }
+        Ok(declined)
+    }
+
+    async fn pushers(&self, change: &ChangeRef) -> Result<Option<Vec<String>>, Error> {
+        let _held = self.lock.lock().expect("the lock");
+        let pull = self.load(change.number)?;
+        Ok(Some(self.seen(&pull)?.pushers))
+    }
+
     async fn has_branch(&self, branch: &str) -> Result<bool, Error> {
         let _held = self.lock.lock().expect("the lock");
         self.work.remote_has(branch)
@@ -897,6 +933,7 @@ impl GitHost for LocalHost {
             )));
         }
         pull.state = State::Closed;
+        pull.closed_at = Some(Timestamp::now());
         self.save(&pull)
     }
 

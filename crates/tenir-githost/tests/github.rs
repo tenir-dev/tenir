@@ -3434,3 +3434,69 @@ async fn accept_takes_a_task_that_was_a_model_on_its_own_card() {
     was.is_refused("Tenir has posted no card on pull request #7 yet")
         .await;
 }
+
+/// Those that were closed without a merge since then, with their last head,
+/// which GitHub keeps when the branch is gone.
+#[tokio::test]
+async fn what_was_declined_is_there_without_its_branch() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let host = github(&server, &dir)
+        .await
+        .expect("openssl makes the app's key");
+    let bare = dir.path().join("record.git");
+    let theirs = dir.path().join("theirs");
+    let work = Workdir::clone(bare.to_str().unwrap(), &theirs, identity()).unwrap();
+    work.branch_from("theirs", "main").unwrap();
+    let files = [("README.md".to_owned(), Some(b"Theirs\n".to_vec()))];
+    let head = work.commit(&files.into(), "Theirs").unwrap();
+    let push = ["push", "-q", "origin", "HEAD:refs/pull/7/head"];
+    run(work.dir(), &push).unwrap();
+    let pull = |number: u64, closed: &str, merged: Option<&str>| {
+        json!({ "number": number, "state": "closed", "closed_at": closed, "merged_at": merged,
+            "user": { "login": "tenir[bot]" }, "head": { "sha": head.0, "ref": "tenir/ax" } })
+    };
+    let late = "2026-12-20T00:00:00Z";
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/pulls")))
+        .and(query_param("state", "closed"))
+        .and(query_param("head", "acme:tenir/ax"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            pull(7, late, None),
+            pull(6, late, Some(late)),
+            pull(5, "2026-11-01T00:00:00Z", None),
+        ])))
+        .mount(&server)
+        .await;
+    let since = tenir_record::values::Timestamp::parse("2026-12-01T00:00:00Z").unwrap();
+    let declined = host.declined_since("tenir/ax", &since).await.unwrap();
+    let [one] = &declined[..] else {
+        panic!("{declined:?}")
+    };
+    assert_eq!((one.change.number, &one.head), (7, &head));
+    assert_eq!(one.author, "tenir[bot]");
+    let show = ["show", &format!("{}:README.md", head.0)];
+    let text = run(host.workdir_path(), &show).unwrap();
+    assert_eq!(text, "Theirs\n");
+}
+
+/// Everybody who pushed to an open one, a push that took the place of another
+/// too.
+#[tokio::test]
+async fn says_who_pushed_to_an_open_change() {
+    let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
+    let host = github(&server, &dir)
+        .await
+        .expect("openssl makes the app's key");
+    let of = |kind: &str, by: &str| json!({ "activity_type": kind, "timestamp": "2026-12-20T00:00:00Z", "actor": { "login": by } });
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/activity")))
+        .and(query_param("ref", "refs/heads/tenir/ax"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            of("force_push", "alice"),
+            of("branch_creation", "tenir[bot]"),
+        ])))
+        .mount(&server)
+        .await;
+    let pushers = host.pushers(&three()).await.unwrap().unwrap();
+    assert_eq!(pushers, ["alice", "tenir[bot]"]);
+}
