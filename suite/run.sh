@@ -14,6 +14,10 @@
 # them then runs with models on too. Each of them starts on an empty cluster,
 # so several in one run get one each, after the other: what was built and the
 # registry with its images are used again.
+#
+# The scenarios whose names start with `service-` run in the same way, alone
+# and one after another, on a plain cluster of three nodes
+# (suite/cluster/services-up.sh). Tenir ships with services off too.
 set -euo pipefail
 
 suite="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,23 +25,35 @@ export TENIR_SUITE_WORK="${TENIR_SUITE_WORK:-${suite}/.tmp}"
 export TENIR_SUITE_CLUSTER="${TENIR_SUITE_CLUSTER:-tenir-suite}"
 export TENIR_SUITE_CONTEXT="kind-${TENIR_SUITE_CLUSTER}"
 
-models=0
+# The kind of cluster that the names ask for.
+of=
 for name in "$@"; do
-  if [[ "${name}" == model-* ]]; then models=$((models + 1)); fi
+  case "${name}" in
+    model-*) asks=models ;;
+    service-*) asks=services ;;
+    *) asks=all ;;
+  esac
+  if [[ -n "${of}" && "${of}" != "${asks}" ]]; then
+    echo "The scenarios of models, and those of services, run on clusters of their own, without Agent Substrate: name either in a run of their own." >&2
+    exit 64
+  fi
+  of="${asks}"
 done
-if ((models > 0 && models < $#)); then
-  echo "The scenarios of models run on a cluster without Agent Substrate: name them in a run of their own." >&2
-  exit 64
-fi
-up="${suite}/cluster/up.sh"
-if ((models > 0)); then up="${suite}/cluster/models-up.sh"; fi
+case "${of}" in
+  models) up="${suite}/cluster/models-up.sh" ;;
+  services)
+    up="${suite}/cluster/services-up.sh"
+    export TENIR_SUITE_QUICK_IMAGE=1
+    ;;
+  *) up="${suite}/cluster/up.sh" ;;
+esac
 
 if [[ -z "${TENIR_SUITE_REUSE:-}" ]]; then
   "${up}"
 fi
 TENIR_SUITE_IMAGE="$("${suite}/cluster/image.sh")"
 export TENIR_SUITE_IMAGE
-if ((models > 0)); then
+if [[ "${of}" == models ]]; then
   TENIR_SUITE_ENGINE="$("${suite}/cluster/models-engine.sh")"
   export TENIR_SUITE_ENGINE
 fi
@@ -47,7 +63,7 @@ cargo build --quiet --locked --profile suite -p tenir -p tenir-suite
 target="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)"
 export TENIR_SUITE_TENIR="${target}/suite/tenir"
 status=0
-if ((models > 1)) && [[ -z "${TENIR_SUITE_REUSE:-}" ]]; then
+if [[ "${of}" == models || "${of}" == services ]] && (($# > 1)) && [[ -z "${TENIR_SUITE_REUSE:-}" ]]; then
   first=1
   for name in "$@"; do
     if [[ -z "${first}" ]]; then
