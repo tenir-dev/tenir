@@ -93,12 +93,14 @@ fn seen() -> Seen {
     Seen {
         cert_manager: There::Nothing,
         kserve: There::Nothing,
+        keda: There::Nothing,
         router_kinds: Vec::new(),
         default_storage_class: Some("standard".into()),
         no_application: Vec::new(),
         unpinned: Vec::new(),
         namespaces: Vec::new(),
         served: Served::Read(Vec::new()),
+        scaled: Served::default(),
     }
 }
 

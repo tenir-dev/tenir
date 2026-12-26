@@ -353,12 +353,14 @@ mod tests {
             Ok(Seen {
                 cert_manager: tenir_cluster::for_models::There::Nothing,
                 kserve: tenir_cluster::for_models::There::Nothing,
+                keda: tenir_cluster::for_models::There::Nothing,
                 router_kinds: Vec::new(),
                 default_storage_class: None,
                 no_application: Vec::new(),
                 unpinned: Vec::new(),
                 namespaces: Vec::new(),
                 served,
+                scaled: Served::default(),
             })
         };
         refusals.for_models(&seen(Served::Unread(NO_RIGHT.into())));

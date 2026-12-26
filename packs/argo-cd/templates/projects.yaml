@@ -58,10 +58,13 @@ spec:
   sourceRepos:
     - {{ params.recordRepository | tojson }}
   # cert-manager keeps the leases of its two controllers in kube-system, and
-  # has a role for each there.
+  # has a role for each there. KEDA has the binding there that lets it tell the
+  # API server's calls.
   destinations:
     - server: https://kubernetes.default.svc
       namespace: cert-manager
+    - server: https://kubernetes.default.svc
+      namespace: keda
     - server: https://kubernetes.default.svc
       namespace: kserve
     - server: https://kubernetes.default.svc
@@ -70,8 +73,8 @@ spec:
       namespace: tenir-models
     - server: https://kubernetes.default.svc
       namespace: tenir-prometheus
-  # The kinds that cert-manager, KServe, the door in front of models and
-  # Prometheus bring, and no other. Argo CD does not delete an object of a kind
+  # The kinds that cert-manager, KServe, the door in front of models,
+  # Prometheus and KEDA bring, and no other. Argo CD does not delete an object of a kind
   # that is not here, so a kind that a release no longer brings leaves this
   # list one release later.
   clusterResourceWhitelist:
@@ -79,6 +82,7 @@ spec:
     - { group: admissionregistration.k8s.io, kind: MutatingWebhookConfiguration }
     - { group: admissionregistration.k8s.io, kind: ValidatingWebhookConfiguration }
     - { group: apiextensions.k8s.io, kind: CustomResourceDefinition }
+    - { group: apiregistration.k8s.io, kind: APIService }
     - { group: rbac.authorization.k8s.io, kind: ClusterRole }
     - { group: rbac.authorization.k8s.io, kind: ClusterRoleBinding }
   namespaceResourceWhitelist:

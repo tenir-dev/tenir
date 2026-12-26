@@ -205,6 +205,8 @@ fn inputs() -> Inputs {
         for_models: Some(ForModels::Read(Box::new(Seen {
             cert_manager: There::Nothing,
             kserve: There::Nothing,
+            keda: There::Nothing,
+            scaled: Served::default(),
             router_kinds: Vec::new(),
             default_storage_class: Some("standard".into()),
             no_application: Vec::new(),

@@ -84,12 +84,17 @@ fn charter() -> String {
 
 /// The platform with the pack, `components` beside it and `models`.
 fn rendered(components: &str, models: &str) -> Generated {
+    with_parameters("", components, models)
+}
+
+/// The same, with `more` in the pack's own entry.
+fn with_parameters(more: &str, components: &str, models: &str) -> Generated {
     let packs = Index::builtin().expect("the packs load");
     let version = packs.get("prometheus").expect("the pack").pin.version();
     let release = env!("CARGO_PKG_VERSION");
     let platform = format!(
         "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: {release}\ncomponents:\n\
-         \x20 - {{ name: prometheus, pack: prometheus, version: {version}, reason: Models need it. }}\n\
+         \x20 - {{ name: prometheus, pack: prometheus, version: {version}, reason: Models need it.{more} }}\n\
          {components}{models}"
     );
     let (record, errors) = Snapshot::from_files(BTreeMap::from([
@@ -682,6 +687,57 @@ fn the_keeper_alone_reaches_it() {
     );
     let policy = object(&elsewhere, "NetworkPolicy", "prometheus");
     assert_eq!(policy["spec"]["ingress"], keeper("platform-ops"));
+}
+
+/// KEDA's operator is let in beside the keeper, and nothing else of KEDA's:
+/// Tenir's own once its install has ended, or the cluster's in the namespace that
+/// the parameter names.
+#[test]
+fn what_scales_the_models_reaches_it_once_it_is_there() {
+    let version = |pack: &str| {
+        let packs = Index::builtin().unwrap();
+        packs.get(pack).unwrap().pin.version().to_owned()
+    };
+    let let_in = |tree: &Generated| {
+        let policy = object(tree, "NetworkPolicy", "prometheus");
+        let ingress = policy["spec"]["ingress"].as_array().unwrap().clone();
+        assert_eq!(
+            ingress[0],
+            object(&full(), "NetworkPolicy", "prometheus")["spec"]["ingress"][0],
+            "the keeper is let in as before"
+        );
+        ingress[1..].to_vec()
+    };
+    let operator = |namespace: &str| {
+        json!({
+            "from": [{
+                "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": namespace } },
+                "podSelector": { "matchLabels": { "app": "keda-operator" } },
+            }],
+            "ports": [{ "protocol": "TCP", "port": 9090 }],
+        })
+    };
+    let keda = |change: &str| {
+        format!(
+            "  - {{ name: keda, pack: keda, version: {}, reason: A model scales.{change} }}\n",
+            version("keda")
+        )
+    };
+    let own = rendered(&format!("{}{}", door(), keda("")), MODELS);
+    assert_eq!(let_in(&own), [operator("keda")]);
+    let coming = keda(&format!(
+        ", change: {{ phase: install, step: keda, entry: install-keda-{} }}",
+        version("keda").replace('.', "-")
+    ));
+    let coming = rendered(&format!("{}{coming}", door()), MODELS);
+    assert_eq!(let_in(&coming), Vec::<Value>::new());
+
+    let theirs = with_parameters(
+        ", parameters: { kedaNamespace: autoscaling }",
+        &door(),
+        MODELS,
+    );
+    assert_eq!(let_in(&theirs), [operator("autoscaling")]);
 }
 
 /// Out to the servers, the routers and the door's status by namespace, and to

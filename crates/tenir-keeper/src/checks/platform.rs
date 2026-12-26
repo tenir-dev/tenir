@@ -1030,6 +1030,7 @@ impl<P: Probe + Sync> PlatformChecks<P> {
         let there = match pack.name.as_str() {
             needs::KSERVE => seen.kserve,
             needs::CERT_MANAGER => seen.cert_manager,
+            needs::KEDA => seen.keda,
             _ => There::Nothing,
         };
         let difference = match there {
@@ -2757,6 +2758,7 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
             }
             needs::CERT_MANAGER => self.still_none(component, pack, "cert-manager").await,
             needs::KSERVE => self.still_none(component, pack, "KServe").await,
+            needs::KEDA => self.still_none(component, pack, "KEDA").await,
             needs::MODEL_DOOR | needs::PROMETHEUS => {
                 self.still_none(component, pack, "namespace of its name")
                     .await

@@ -26,7 +26,9 @@ use tenir_cluster::for_models::{Seen as SeenForModels, There};
 use tenir_cluster::{Ask, Collector, Reader};
 use tenir_oci::registry::{Access, CredentialSource, Probe, ProbeReport};
 use tenir_packs::index::WORKER_POOL;
-use tenir_packs::needs::{CERT_MANAGER, KSERVE, MODEL_DOOR, Needs, PROMETHEUS, only_for_models};
+use tenir_packs::needs::{
+    CERT_MANAGER, KEDA, KSERVE, MODEL_DOOR, Needs, PROMETHEUS, only_for_models,
+};
 use tenir_packs::requirements::{
     Capacity, HeldBack, NamedObject, Node, RegistryAccess, Running, ServerVersion,
     SnapshotStorageSeen, StorageClass,
@@ -739,7 +741,9 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
         .models()
         .then(|| for_models_judged(index, &observed, judging));
     let left_out = match &models {
-        Some(models) => models.theirs.clone(),
+        // KEDA comes later, and its line says so: what it needs is not judged
+        // for the first model.
+        Some(models) => models.theirs.iter().copied().chain([KEDA]).collect(),
         None => only_for_models(index),
     };
     let whole = index;
@@ -803,7 +807,11 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
         if let Some(charter) = judging.charter {
             findings.extend(gpus::judged(charter, &observed.collection));
         }
-        models_line(whole, &models, &findings, judging)
+        let line = models_line(whole, &models, &findings, judging);
+        match keda_line(whole, &observed, &observations) {
+            Some(keda) => format!("{line}. {keda}"),
+            None => line,
+        }
     });
     // What is on the cluster already requests its room there already, in
     // observations that do not tell its pods apart.
@@ -971,7 +979,7 @@ fn for_models_judged(index: &Index, observed: &Observed, judging: Judging<'_>) -
     }) {
         let pack = only_for_models(index)
             .into_iter()
-            .filter(|pack| *pack == pin.component.as_str())
+            .filter(|pack| *pack == pin.component.as_str() && *pack != KEDA)
             .filter(|pack| needed(pack) && !judged.theirs.contains(pack))
             .find_map(|pack| index.get(pack));
         if let Some(pack) = pack.filter(|pack| pack.pin.version() != pin.version) {
@@ -995,7 +1003,8 @@ fn models_line(
     findings: &[Finding],
     judging: Judging<'_>,
 ) -> String {
-    let packs = only_for_models(index);
+    let mut packs = only_for_models(index);
+    packs.retain(|pack| *pack != KEDA);
     let held: Vec<String> = findings
         .iter()
         .filter(|f| packs.contains(&f.pack.as_str()))
@@ -1061,6 +1070,62 @@ fn models_line(
         }
         (true, None) => "Tenir installs nothing".to_owned(),
     }
+}
+
+/// What a model that may have more than one copy brings besides, and when, or
+/// why it cannot. Nothing where the cluster could not be read: the findings say
+/// that. It is no finding of its own, since a model with one copy needs none of
+/// it.
+fn keda_line(index: &Index, observed: &Observed, observations: &Observations) -> Option<String> {
+    let Some(Reading::Value(seen)) = &observed.for_models else {
+        return None;
+    };
+    let pack = index.get(KEDA)?;
+    let taken = seen
+        .namespaces
+        .iter()
+        .find(|namespace| namespace.as_str() == KEDA)
+        .map(|namespace| tenir_keeper::plan::taken_namespace(KEDA, namespace));
+    let findings = evaluate(pack, observations, &BTreeMap::new());
+    // One that upstream has not tested it on yet does not stop it.
+    let untested = findings
+        .iter()
+        .find(|f| f.id.as_str() == "kubernetes-version" && f.status == Status::Unknown)
+        .map(|f| format!(". {}", f.reason))
+        .unwrap_or_default();
+    let unmet = || {
+        let reasons: Vec<String> = findings
+            .into_iter()
+            .filter(|finding| finding.status == Status::NotMet)
+            .map(|finding| finding.reason)
+            .collect();
+        (!reasons.is_empty()).then(|| {
+            format!(
+                "KEDA {} cannot be installed: {}",
+                pack.pin.version(),
+                reasons.join("; ")
+            )
+        })
+    };
+    let why = match &seen.keda {
+        There::Usable { version, namespace } => {
+            return Some(format!(
+                "The first model that may have more than one copy is scaled by the cluster's own KEDA {version}, in namespace {namespace}"
+            ));
+        }
+        There::Tenirs => return None,
+        There::Unusable(why) => Some(why.clone()),
+        There::Nothing => taken.or_else(unmet),
+    };
+    Some(match why {
+        Some(why) => {
+            format!("On this cluster as it is, no model may have more than one copy: {why}")
+        }
+        None => format!(
+            "KEDA {} comes with the first model that may have more than one copy, and not before (kinds for the whole cluster, and the one API of its external metrics){untested}",
+            pack.pin.version()
+        ),
+    })
 }
 
 /// `a, b and c`.
@@ -1654,12 +1719,14 @@ mod tests {
         SeenForModels {
             cert_manager: There::Nothing,
             kserve: There::Nothing,
+            keda: There::Nothing,
             router_kinds: Vec::new(),
             default_storage_class: Some("standard".into()),
             no_application: tenir_keeper::plan::FOR_MODELS.map(str::to_owned).to_vec(),
             unpinned: Vec::new(),
             namespaces: Vec::new(),
             served: tenir_cluster::for_models::Served::Read(Vec::new()),
+            scaled: tenir_cluster::for_models::Served::default(),
         }
     }
 
@@ -1703,6 +1770,13 @@ mod tests {
             .find(|f| f.pack.as_str() == pack && f.id.as_str() == id)
     }
 
+    /// The line on models up to what it says of KEDA.
+    fn before_keda(line: &str) -> &str {
+        let (before, keda) = line.split_once(". KEDA v").expect("a word on KEDA");
+        assert!(keda.contains("comes with the first model that may have more than one copy"));
+        before
+    }
+
     #[test]
     fn a_charter_that_allows_models_is_judged_for_their_packs_and_told_what_they_bring() {
         let report = for_a_model(
@@ -1722,7 +1796,14 @@ mod tests {
             "Tenir installs cert-manager v1.21.4 (kinds and a webhook for the whole cluster, and \
              rights on every Secret), KServe v0.21.0 (kinds and a webhook for the whole cluster, \
              and a controller that reads every Secret), a door in front of models, Envoy v1.38.9 \
-             (the one address of every model) and Prometheus v3.17.0 (a volume of 10Gi)"
+             (the one address of every model) and Prometheus v3.17.0 (a volume of 10Gi). KEDA \
+             v2.21.2 comes with the first model that may have more than one copy, and not before \
+             (kinds for the whole cluster, and the one API of its external metrics). Kubernetes \
+             v1.37.0 is newer than 1.34 to 1.36, which this pack was proven on"
+        );
+        assert!(
+            !report.findings.iter().any(|f| f.pack.as_str() == KEDA),
+            "what it needs is not judged for the first model"
         );
         assert!(text(&report).contains(&format!("\nFor models: {line}.\n")));
     }
@@ -1755,7 +1836,7 @@ mod tests {
             "the charter names the cluster's Prometheus"
         );
         assert_eq!(
-            report.models.as_deref(),
+            report.models.as_deref().map(before_keda),
             Some(
                 "Tenir installs nothing on this cluster as it is: the reasons are above, at \
                  kserve/one-there. There already: cert-manager v1.16.2, in namespace cert-manager"
@@ -1774,9 +1855,8 @@ mod tests {
         let line = |charter: &Charter, change: fn(&mut SeenForModels)| {
             let mut seen = nothing_for_models();
             change(&mut seen);
-            for_a_model(charter, Some(Reading::Value(seen)))
-                .models
-                .expect("a line")
+            let report = for_a_model(charter, Some(Reading::Value(seen)));
+            before_keda(report.models.as_deref().expect("a line")).to_owned()
         };
         let mut charter = a_model_s_charter();
         let used = line(&charter, |seen| {
@@ -1848,6 +1928,68 @@ mod tests {
         );
     }
 
+    /// KEDA comes later, and the line says so, or what is in its way: no finding
+    /// does, since a model with one copy does without it.
+    #[test]
+    fn the_line_on_models_says_when_keda_comes_and_what_is_in_its_way() {
+        let judged = |observed: Observed| {
+            let charter = a_model_s_charter();
+            let needs = needs_of(&charter, |kinds| {
+                Needs::by(tenir_packs::needs::as_if_models_were_served, kinds)
+            });
+            let judging = Judging {
+                needs: Some(&needs),
+                charter: Some(&charter),
+                ..Judging::default()
+            };
+            let report = report(&super::super::packs().unwrap(), observed, judging);
+            assert!(
+                !report.findings.iter().any(|f| f.pack.as_str() == KEDA),
+                "{:#?}",
+                report.findings
+            );
+            let line = report.models.expect("a line");
+            assert!(line.starts_with("Tenir installs cert-manager"), "{line}");
+            line
+        };
+        let with = |change: fn(&mut SeenForModels)| {
+            let mut seen = nothing_for_models();
+            change(&mut seen);
+            let mut observed = recorded();
+            observed.for_models = Some(Reading::Value(seen));
+            judged(observed)
+        };
+        let used = with(|seen| {
+            seen.keda = There::Usable {
+                version: "2.17.2".into(),
+                namespace: "keda".into(),
+            };
+            seen.namespaces = vec!["keda".into()];
+        });
+        assert!(
+            used.ends_with(
+                ". The first model that may have more than one copy is scaled by the cluster's own \
+                 KEDA 2.17.2, in namespace keda"
+            ),
+            "{used}"
+        );
+        const NO: &str = ". On this cluster as it is, no model may have more than one copy: ";
+        let held = with(|seen| {
+            seen.keda = There::Unusable("another answers for the external metrics".into());
+        });
+        assert!(
+            held.ends_with(&format!("{NO}another answers for the external metrics")),
+            "{held}"
+        );
+        let taken = with(|seen| seen.namespaces = vec!["keda".into()]);
+        assert!(
+            taken.contains(&format!(
+                "{NO}the cluster has a namespace keda that Tenir did not make"
+            )),
+            "{taken}"
+        );
+    }
+
     fn with_namespaces(charter: &Charter, seen: SeenForModels, names: &[&str]) -> String {
         let needs = needs_of(charter, |kinds| {
             Needs::by(tenir_packs::needs::as_if_models_were_served, kinds)
@@ -1868,9 +2010,8 @@ mod tests {
             charter: Some(charter),
             ..Judging::default()
         };
-        report(&super::super::packs().unwrap(), observed, judging)
-            .models
-            .expect("a line")
+        let report = report(&super::super::packs().unwrap(), observed, judging);
+        before_keda(report.models.as_deref().expect("a line")).to_owned()
     }
 
     #[test]
@@ -1902,7 +2043,7 @@ mod tests {
         assert_eq!(finding.status, Status::NotMet);
         assert_eq!(finding.reason, tenir_keeper::plan::NO_STORAGE_CLASS);
         assert_eq!(
-            report.models.as_deref(),
+            report.models.as_deref().map(before_keda),
             Some(
                 "Tenir installs nothing on this cluster as it is: the reasons are above, at \
                  prometheus/default-storage-class"

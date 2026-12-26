@@ -1,0 +1,37 @@
+{#- Copyright The Tenir Authors
+    SPDX-License-Identifier: Apache-2.0 -#}
+{#- Who may call KEDA. What it calls is not held to a list: the Prometheus that
+    it asks may be one that the charter names, at any address and port. -#}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: keda-operator
+  namespace: keda
+spec:
+  podSelector:
+    matchLabels:
+      app: keda-operator
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: keda-metrics-apiserver
+      ports:
+        - { protocol: TCP, port: 9666 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: keda-metrics-apiserver
+  namespace: keda
+spec:
+  podSelector:
+    matchLabels:
+      app: keda-metrics-apiserver
+  policyTypes: [Ingress]
+  ingress:
+    # The API server, which no policy can name, since it is no pod. The metrics
+    # server asks it who calls, and answers only those that may.
+    - ports:
+        - { protocol: TCP, port: 10250 }

@@ -1,0 +1,190 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+kind: Pack
+name: keda
+tree: serving
+pin:
+  release: v2.21.2
+# What gives a model more copies, or fewer, by the numbers that Prometheus has:
+# KEDA's operator and its metrics API server. Only a model that may have more
+# than one copy needs it, so it does not come with a platform's first model
+# (crates/tenir-keeper/src/plan/for_models.rs, `more_than_one_copy`).
+#
+# The files under upstream/ are KEDA v2.21.2's keda-2.21.2-core.yaml
+# (https://github.com/kedacore/keda/releases/download/v2.21.2/keda-2.21.2-core.yaml,
+# sha256 b012c7786cf7800800de03aacd4b76615ca8c3bd08e12ba7d0f52040982ae57c),
+# unchanged and split by what a step applies, with upstream's licence in LICENSE.
+# Left out: its Namespace, which templates/namespace.yaml has, and the ClusterRoles
+# keda:edit and keda:view. Those two add KEDA's kinds to the cluster's own roles
+# admin, edit and view, so whoever may edit a namespace of models could write there
+# what sets how many copies a model has. Images are named there by tag; the
+# renderer pins them to the digests below.
+#
+# That manifest has no admission webhooks, which upstream's keda-2.21.2.yaml
+# adds. They would refuse a ScaledObject that is wrong at its creation. Without
+# them the operator says of bounds the wrong way round, or of a target that it
+# cannot scale, on the object, in its status. Nothing says that a second
+# autoscaler has the same Deployment: what renders a model's objects has to write
+# one alone. Upstream's webhooks let an object through when they do not answer, so
+# they are no guard to rest on either.
+#
+# A cluster that has a KEDA keeps its own: Tenir uses it, and never upgrades or
+# removes it. This pack is then no component of the platform. Only one APIService
+# of a cluster can answer for external.metrics.k8s.io, so where another holds it,
+# such as the Prometheus adapter, this pack is not installed. The keeper looks
+# once more before it opens the install
+# (crates/tenir-keeper/src/checks/platform.rs, `survey`).
+#
+# KServe is not restarted for it. KServe v0.21.0 looks once, at its start,
+# whether the cluster has ScaledObject, and only to watch those that it made
+# itself for a model whose `scaling` is set (pkg/controller/v1alpha2/llmisvc/
+# controller.go and scaling.go). Tenir's models do not set it.
+#
+# The namespace, `keda`, is not a parameter: upstream's manifest names it, in the
+# APIService and in the bindings of roles too.
+after: [prometheus]
+images:
+  operator: ghcr.io/kedacore/keda:2.21.2@sha256:23a924c8e5af169e337d6dd2615428b568e7512aeafb09cf292805ddd623a9f0
+  metricsServer: ghcr.io/kedacore/keda-metrics-apiserver:2.21.2@sha256:312450410c89ef0e0aa0d3f93457f6ffa474d34931da2050d45e4ff63fe7c3ca
+requires:
+  - id: kubernetes-version
+    source: "KEDA, Kubernetes Compatibility (https://keda.sh/docs/2.21/operate/cluster/): the versions that v2.21 is tested on, v1.34 - v1.36"
+    check:
+      kubernetes: { min: "1.34", max: "1.36" }
+  - id: node-architecture
+    source: "KEDA v2.21.2's images on ghcr.io are built for these and one other. Tenir's own images are built for these two"
+    check:
+      nodeArchitecture: [amd64, arm64]
+  - id: room
+    source: "KEDA v2.21.2, keda-2.21.2-core.yaml: what its two pods request"
+    check:
+      room: { cpu: 200m, memory: 200Mi, largestPod: { name: keda-operator, cpu: 100m, memory: 100Mi } }
+moves:
+  patch: { class: platform-patch, undo: revert }
+  other: { class: platform-upgrade, undo: restore }
+# The APIService comes with the pods and not after them: the operator writes the
+# authority of its certificate into it, and answers the metrics server only once
+# it has. The metrics server's pod waits until then for the Secret that the
+# operator makes, and the operator restarts once when it has made it.
+steps:
+  install:
+    - id: kinds
+      class: platform-install
+      undo: revert
+      renders: [namespace.yaml, upstream/kinds.yaml, upstream/scaledjobs.yaml]
+      checks: [kinds]
+    - id: keda
+      class: platform-install
+      undo: revert
+      renders: [rights.yaml, network-policy.yaml, upstream/keda.yaml]
+      checks: [operator, metrics-server]
+  upgrade:
+    - id: kinds
+      class: platform-upgrade
+      undo: restore
+      renders: [namespace.yaml, upstream/kinds.yaml, upstream/scaledjobs.yaml]
+      checks: [kinds]
+    - id: keda
+      class: platform-upgrade
+      undo: restore
+      renders: [rights.yaml, network-policy.yaml, upstream/keda.yaml]
+      checks: [operator, metrics-server]
+  # Every ScaledObject of a model leaves before this step, since only the operator
+  # takes its finalizer off. The namespace goes with everything in it. The kinds
+  # stay, since Argo CD tracks no custom resource definition.
+  remove:
+    - id: keda
+      class: platform-remove
+      undo: none
+patches:
+  # Too large for the copy of itself that a client-side apply keeps in an
+  # annotation (262144 bytes), so the API server merges it.
+  - target: CustomResourceDefinition/scaledjobs.keda.sh
+    patch:
+      - { op: add, path: /metadata/annotations/argocd.argoproj.io~1sync-options, value: ServerSideApply=true }
+  # The operator's rights across the cluster. Upstream's read every object of
+  # every kind, every Secret included, scale anything, and create Jobs, in every
+  # namespace. Here it has across the cluster only what no namespace holds, and
+  # templates/rights.yaml has the rest, for the namespaces that hold models.
+  - target: ClusterRole/keda-operator
+    patch:
+      - op: replace
+        path: /rules
+        value:
+          # It watches these two kinds from its start. Tenir makes no object of
+          # them.
+          - apiGroups: [eventing.keda.sh]
+            resources: [clustercloudeventsources]
+            verbs: [get, list, watch]
+          - apiGroups: [keda.sh]
+            resources: [clustertriggerauthentications]
+            verbs: [get, list, watch]
+          # A list and a watch cannot be held to one name.
+          - apiGroups: [apiregistration.k8s.io]
+            resources: [apiservices]
+            verbs: [list, watch]
+          # It writes its certificate's authority there.
+          - apiGroups: [apiregistration.k8s.io]
+            resources: [apiservices]
+            resourceNames: [v1beta1.external.metrics.k8s.io]
+            verbs: [get, patch, update]
+  # Both read WATCH_NAMESPACE once, when they start. So a team whose first model
+  # comes later changes these pods, which start again and take its namespace in;
+  # models keep the copies that they have meanwhile. An empty value would be every
+  # namespace, so with no model it is their own.
+  #
+  # With KEDA_RESTRICT_SECRET_ACCESS they read Secrets in their own namespace
+  # alone, where their certificate is. A Secret that a model's pod names is then
+  # passed over.
+  - target: Deployment/keda-operator
+    patch:
+      - op: replace
+        path: /spec/template/spec/containers/0/env/1
+        value: { name: WATCH_NAMESPACE, value: "{{ models.namespaces | join(',') or 'keda' }}" }
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: { name: KEDA_RESTRICT_SECRET_ACCESS, value: "true" }
+      # It would look for the webhooks' configuration to write its authority there.
+      - { op: add, path: /spec/template/spec/containers/0/args/-, value: "--enable-webhook-patching=false" }
+  # The API server calls the metrics server at its pod. Google Cloud lets its
+  # control planes open connections to pods on ports 443 and 10250 alone, and not
+  # on upstream's 6443. A port below 1024 may take a capability; this one takes
+  # none, and cert-manager's webhook listens on it for the same reason.
+  - target: Deployment/keda-metrics-apiserver
+    patch:
+      - { op: replace, path: /spec/template/spec/containers/0/args/0, value: "--secure-port=10250" }
+      - { op: replace, path: /spec/template/spec/containers/0/ports/0/containerPort, value: 10250 }
+      - { op: replace, path: /spec/template/spec/containers/0/livenessProbe/httpGet/port, value: 10250 }
+      - { op: replace, path: /spec/template/spec/containers/0/readinessProbe/httpGet/port, value: 10250 }
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0
+        value: { name: WATCH_NAMESPACE, value: "{{ models.namespaces | join(',') or 'keda' }}" }
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: { name: KEDA_RESTRICT_SECRET_ACCESS, value: "true" }
+      # Its default ends in cluster.local, which not every cluster is called.
+      - { op: add, path: /spec/template/spec/containers/0/args/-, value: "--metrics-service-address=keda-operator.keda.svc:9666" }
+  - target: Service/keda-metrics-apiserver
+    patch:
+      - { op: replace, path: /spec/ports/0/targetPort, value: 10250 }
+checks:
+  - id: kinds
+    check:
+      crds:
+        - cloudeventsources.eventing.keda.sh
+        - clustercloudeventsources.eventing.keda.sh
+        - clustertriggerauthentications.keda.sh
+        - scaledjobs.keda.sh
+        - scaledobjects.keda.sh
+        - triggerauthentications.keda.sh
+  - id: operator
+    check:
+      ready: { kind: Deployment, namespace: keda, name: keda-operator }
+  # Ready, it listens. That the API server reaches it is judged by Argo CD, for
+  # which an APIService is healthy once it is Available: until then no step of this
+  # pack is applied and healthy. That the operator answers it, nothing says before
+  # a model is scaled: it connects in the background, and each call for a number
+  # waits for that.
+  - id: metrics-server
+    check:
+      ready: { kind: Deployment, namespace: keda, name: keda-metrics-apiserver }

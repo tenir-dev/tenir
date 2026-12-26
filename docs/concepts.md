@@ -362,7 +362,7 @@ The **platform** is what Tenir assembled: `platform.yaml`, and the trees rendere
 | Tree | What it holds | Who applies it |
 | --- | --- | --- |
 | `system/` | Shared components, namespaces, quotas and access | The GitOps engine, with cluster-wide rights |
-| `serving/` | cert-manager, KServe, the door in front of models and Prometheus, only where a platform serves models | The GitOps engine, with the kinds and the namespaces of those four only |
+| `serving/` | cert-manager, KServe, the door in front of models, Prometheus and KEDA, only where a platform serves models | The GitOps engine, with the kinds and the namespaces of those five only |
 | `models/` | Each model and its route through the door, on the same platforms | The GitOps engine, namespaced objects only |
 | `apps/` | Each workload's task template and CronJob, in its team's runs namespace | The GitOps engine, namespaced objects only |
 | `ax/` | Each workload's AX gateway, and its workspace when it names repositories | The keeper, through AX's API |

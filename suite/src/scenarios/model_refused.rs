@@ -520,12 +520,14 @@ fn seen(default_storage_class: Option<String>) -> Seen {
     Seen {
         cert_manager: There::Nothing,
         kserve: There::Nothing,
+        keda: There::Nothing,
         router_kinds: Vec::new(),
         default_storage_class,
         no_application: Vec::new(),
         unpinned: Vec::new(),
         namespaces: Vec::new(),
         served: InTheCluster::Read(Vec::new()),
+        scaled: InTheCluster::default(),
     }
 }
 

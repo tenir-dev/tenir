@@ -21,6 +21,7 @@ pub const CERT_MANAGER: &str = "cert-manager";
 pub const KSERVE: &str = "kserve";
 pub const MODEL_DOOR: &str = "model-door";
 pub const PROMETHEUS: &str = "prometheus";
+pub const KEDA: &str = "keda";
 
 /// The packs that workloads of one type need besides Argo CD and Tenir,
 /// which every type needs, in the order they install. A model needs none
@@ -35,14 +36,15 @@ pub fn of(kind: WorkloadType) -> &'static [&'static str] {
 }
 
 /// The packs that [`of`] will give once this build serves models. A charter
-/// that names a Prometheus of the cluster needs no [`PROMETHEUS`], and what
-/// the cluster already has of the others is used: the planner says which.
+/// that names a Prometheus of the cluster needs no [`PROMETHEUS`], models that
+/// have one copy each need no [`KEDA`], and what the cluster already has of the
+/// others is used: the planner says which.
 #[doc(hidden)]
 pub fn as_if_models_were_served(kind: WorkloadType) -> &'static [&'static str] {
     match kind {
         WorkloadType::Task => &[AGENT_SUBSTRATE, WORKER_POOL, AX],
         WorkloadType::Agent => &[AGENT_SUBSTRATE, WORKER_POOL, DOOR],
-        WorkloadType::Model => &[CERT_MANAGER, KSERVE, MODEL_DOOR, PROMETHEUS],
+        WorkloadType::Model => &[CERT_MANAGER, KSERVE, MODEL_DOOR, PROMETHEUS, KEDA],
     }
 }
 
@@ -53,6 +55,7 @@ pub const REMOVED: &[&str] = &[
     DOOR,
     WORKER_POOL,
     AGENT_SUBSTRATE,
+    KEDA,
     PROMETHEUS,
     MODEL_DOOR,
     KSERVE,
@@ -145,7 +148,15 @@ mod tests {
         );
         assert_eq!(
             Needs::by(as_if_models_were_served, [WorkloadType::Model]).packs(),
-            [ARGO_CD, CERT_MANAGER, KSERVE, MODEL_DOOR, PROMETHEUS, TENIR]
+            [
+                ARGO_CD,
+                CERT_MANAGER,
+                KSERVE,
+                MODEL_DOOR,
+                PROMETHEUS,
+                KEDA,
+                TENIR
+            ]
         );
         assert_eq!(
             Needs::by(as_if_models_were_served, TYPES).packs(),
@@ -159,6 +170,7 @@ mod tests {
                 KSERVE,
                 MODEL_DOOR,
                 PROMETHEUS,
+                KEDA,
                 TENIR
             ]
         );
@@ -181,7 +193,7 @@ mod tests {
     fn what_only_models_need_is_what_no_other_type_does() {
         let index = crate::Index::builtin().unwrap();
         let only = only_for_models(&index);
-        assert_eq!(only, [CERT_MANAGER, KSERVE, MODEL_DOOR, PROMETHEUS]);
+        assert_eq!(only, [CERT_MANAGER, KSERVE, MODEL_DOOR, PROMETHEUS, KEDA]);
         assert!(only_for_models(&index.without(&only)).is_empty());
     }
 

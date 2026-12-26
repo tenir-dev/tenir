@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use tenir_cluster::Reader;
 use tenir_cluster::for_models::{Asked, Seen, Served, There, read};
 use tenir_cluster::gitops::AppRef;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn reader(server: &MockServer) -> (Reader, TempDir) {
@@ -168,12 +168,14 @@ async fn an_empty_cluster_has_nothing_of_it() {
         Ok(Seen {
             cert_manager: There::Nothing,
             kserve: There::Nothing,
+            keda: There::Nothing,
             router_kinds: Vec::new(),
             default_storage_class: None,
             no_application: vec!["tenir-serving".into(), "tenir-models".into()],
             unpinned: Vec::new(),
             namespaces: Vec::new(),
             served: Served::Read(Vec::new()),
+            scaled: Served::default(),
         })
     );
 }
@@ -364,6 +366,81 @@ async fn with_theirs(preset: Option<u16>, settings: Option<u16>) -> MockServer {
     server
 }
 
+/// A KEDA is found by who answers for the external metrics, and by its
+/// Deployment's name or label in any namespace: no other Deployment of the
+/// cluster is read for it. What it scales is read by name.
+#[tokio::test]
+async fn someone_else_s_keda_is_found_with_what_it_scales() {
+    let server = cluster(
+        &["scaledjobs.keda.sh", "scaledobjects.keda.sh"],
+        &[("keda.sh", "v1alpha1")],
+        Vec::new(),
+        Vec::new(),
+    )
+    .await;
+    let operator = deployment("keda-operator", "scaling", "ghcr.io/kedacore/keda:2.17.2");
+    let answers = deployment(
+        "keda-metrics-apiserver",
+        "scaling",
+        "ghcr.io/kedacore/keda-metrics-apiserver:2.17.2",
+    );
+    for (key, value) in [
+        ("fieldSelector", "metadata.name=keda-operator"),
+        ("labelSelector", "app.kubernetes.io/name=keda-operator"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/apis/apps/v1/deployments"))
+            .and(query_param(key, value))
+            .respond_with(ResponseTemplate::new(200).set_body_json(list(
+                "Deployment",
+                "apps/v1",
+                vec![operator.clone()],
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    serve(
+        &server,
+        "/apis/apps/v1/namespaces/scaling/deployments",
+        list("Deployment", "apps/v1", vec![operator, answers]),
+    )
+    .await;
+    serve(
+        &server,
+        "/api/v1/namespaces/scaling/services/keda-metrics-apiserver",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "keda-metrics-apiserver", "namespace": "scaling" },
+            "spec": { "selector": { "app": "keda-metrics-apiserver" } },
+        }),
+    )
+    .await;
+    serve(
+        &server,
+        "/apis/apiregistration.k8s.io/v1/apiservices/v1beta1.external.metrics.k8s.io",
+        json!({
+            "apiVersion": "apiregistration.k8s.io/v1",
+            "kind": "APIService",
+            "metadata": { "name": "v1beta1.external.metrics.k8s.io" },
+            "spec": { "service": { "name": "keda-metrics-apiserver", "namespace": "scaling" } },
+        }),
+    )
+    .await;
+    serve_names(&server, "/apis/keda.sh/v1alpha1/scaledobjects", "queue").await;
+    let (reader, _dir) = reader(&server).await;
+    let seen = read(&reader, &asked()).await.expect("read");
+    assert_eq!(
+        seen.keda,
+        There::Usable {
+            version: "2.17.2".into(),
+            namespace: "scaling".into(),
+        }
+    );
+    assert_eq!(seen.scaled, Served::Read(vec!["research/queue".into()]));
+}
+
 /// Before it says that ops may remove a KServe, Tenir reads what that KServe
 /// serves, of both kinds, by name alone: a spec may hold a secret.
 #[tokio::test]
@@ -400,6 +477,7 @@ async fn someone_else_s_cert_manager_and_kserve_are_found_where_their_webhooks_r
                 version: "v0.21.0".into(),
                 namespace: "serving".into(),
             },
+            keda: There::Nothing,
             router_kinds: vec![
                 "inferenceobjectives.llm-d.ai".into(),
                 "inferencepools.inference.networking.k8s.io".into(),
@@ -409,6 +487,7 @@ async fn someone_else_s_cert_manager_and_kserve_are_found_where_their_webhooks_r
             unpinned: Vec::new(),
             namespaces: vec!["kserve".into()],
             served: Served::Read(vec!["research/chat".into()]),
+            scaled: Served::default(),
         })
     );
     // It only reads.
