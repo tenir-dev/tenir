@@ -94,6 +94,8 @@ def deployment(version, spec, image):
     }
     if spec.get("replicas") is not None:
         result["spec"]["replicas"] = spec["replicas"]
+    if spec.get("autoscaler", True):
+        result["metadata"]["annotations"] = {"tenir.dev/scaled": "true"}
     return result
 
 
