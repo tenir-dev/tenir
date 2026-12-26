@@ -279,6 +279,7 @@ fn platform(packs: &Index, names: &[&str], models: Vec<PlacedModel>) -> anyhow::
         models,
         retired_models: Vec::new(),
         former_callers: Vec::new(),
+        services: Vec::new(),
     })
 }
 

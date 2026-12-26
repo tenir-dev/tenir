@@ -32,6 +32,21 @@
 //!     check: { answer: { status: 200, body: "acme/app" } }
 //! ```
 //!
+//! A service's scenario is one request, with a check on the answer, which must
+//! also come within the `answerWithin` of its workload. It runs before a
+//! version takes calls, and again and again while the version serves, unless
+//! `during: proof` keeps it to the first of these, as for a request that
+//! leaves something behind:
+//!
+//! ```yaml
+//! kind: Scenario
+//! version: v1alpha1
+//! goal: A paid order answers with its receipt
+//! during: proof
+//! request: { method: POST, path: /pay, body: '{"order":"test-0001"}' }
+//! check: { answer: { status: 200, body: '"paid":\s*true' } }
+//! ```
+//!
 //! A model's scenario is a check that it still answers well: messages to
 //! send, with an expression that the answer must match, or a task of the
 //! same team that puts its own questions and exits with 0 when it is
@@ -62,19 +77,25 @@ use crate::values::WorkloadRef;
 pub struct Scenario {
     pub kind: ScenarioKind,
     pub version: Version,
-    /// What the agent is asked to achieve. The scenario of a task or an
-    /// agent must have it. For a model it is a note that nobody sends.
+    /// What the agent is asked to achieve. The scenario of a task, an agent
+    /// or a service must have it. For a service and a model it is a note that
+    /// nobody sends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
+    /// `proof` keeps the scenario to the proof of a version, before it takes
+    /// calls. Without it, the scenario also runs every `serve.checkEvery`
+    /// while the version serves. Only a service's scenario has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub during: Option<During>,
     /// Environment variables for the run of a task.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, String>,
     /// How many times the scenario runs. Without it, the workload's pass
-    /// rule gives the number.
+    /// rule gives the number. For a service it is always the pass rule's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs: Option<u32>,
-    /// The request of an agent's scenario that has one request and no
-    /// steps.
+    /// The request of a service's scenario, or of an agent's that has one
+    /// request and no steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<Request>,
     /// The requests of an agent's scenario, and the suspends between them.
@@ -88,8 +109,9 @@ pub struct Scenario {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<Message>")]
     pub messages: Option<Vec<Message>>,
-    /// How a run of a task is judged, the answer to an agent's single
-    /// request, or a model's answer. An agent's steps carry a check each.
+    /// How a run of a task is judged, the answer to the single request of an
+    /// agent or a service, or a model's answer. An agent's steps carry a
+    /// check each.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<Check>,
 }
@@ -97,6 +119,14 @@ pub struct Scenario {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum ScenarioKind {
     Scenario,
+}
+
+/// The part of a service's life that a scenario is kept to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum During {
+    /// The proof of a version, before it takes calls.
+    Proof,
 }
 
 /// How a run of the scenario is judged. Exactly one.
@@ -111,7 +141,7 @@ pub enum Check {
     /// A command that runs inside the sandbox when the run ends and must
     /// exit with 0.
     Command(Vec<String>),
-    /// The answer to an agent's request.
+    /// The answer to a request to an agent or a service.
     Answer(AnswerCheck),
     /// A task of the model's own team, as `team/name`, that puts its own
     /// questions to the model and exits with 0 when the answers are good.
@@ -150,18 +180,26 @@ pub struct AnswerCheck {
     pub body: Option<String>,
 }
 
-/// One request to an agent's session.
+/// One request to an agent's session or to a service.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     /// The HTTP method. Without it, `GET`.
     #[serde(default)]
     pub method: Method,
-    /// The path on the agent's server.
+    /// The path on the server of the agent or the service.
     pub path: UrlPath,
     /// The request's body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// What type the body is, such as `text/csv`. Without it, a body that is
+    /// JSON is sent as `application/json`. Only a service's request has it.
+    #[serde(
+        default,
+        rename = "contentType",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub content_type: Option<String>,
 }
 
 #[derive(
@@ -175,6 +213,19 @@ pub enum Method {
     Put,
     Patch,
     Delete,
+}
+
+impl Method {
+    /// The method as it is sent: `GET`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Patch => "PATCH",
+            Method::Delete => "DELETE",
+        }
+    }
 }
 
 /// One step of an agent's scenario: a request with the check on its answer,
@@ -196,8 +247,8 @@ pub struct Step {
 }
 
 impl Scenario {
-    /// Whether the scenario is for an agent: it makes requests, where a
-    /// task's scenario judges a run.
+    /// Whether the scenario makes requests, as an agent's and a service's
+    /// do, where a task's scenario judges a run.
     pub fn is_for_agent(&self) -> bool {
         self.request.is_some() || !self.steps.is_empty()
     }
@@ -225,12 +276,18 @@ impl Scenario {
             (WorkloadType::Agent, false, false) => Some(
                 "it judges a run, and an agent's scenario makes requests and checks the answers",
             ),
-            (WorkloadType::Task, false, false)
-            | (WorkloadType::Agent, false, true)
-            | (WorkloadType::Model, true, _) => None,
+            (WorkloadType::Agent, false, true) => self.misfit_of_requests_for_an_agent(),
+            (WorkloadType::Task, false, false) | (WorkloadType::Model, true, _) => None,
             (WorkloadType::Model, false, true) => Some(
                 "it makes requests to an agent's session, and a model has none: write messages, and check: { output: … } on the answer",
             ),
+            (WorkloadType::Service, true, _) => Some(
+                "it asks a model, and a service's scenario sends one request: give it a goal, a request, and check: { answer: { status: 200 } }",
+            ),
+            (WorkloadType::Service, false, false) => Some(
+                "it judges a run, and a service's scenario sends one request: write request, and check: { answer: { status: 200 } }",
+            ),
+            (WorkloadType::Service, false, true) => self.misfit_of_requests_for_a_service(),
             (WorkloadType::Model, false, false) => Some(
                 "it judges a run, and a model runs nothing of its team's: write messages, and check: { output: … } on the answer",
             ),
@@ -238,9 +295,46 @@ impl Scenario {
     }
 }
 
+impl Scenario {
+    /// The file of an agent's single request and of a service's look alike:
+    /// only the type of the workload tells what neither may hold.
+    fn misfit_of_requests_for_an_agent(&self) -> Option<&'static str> {
+        if self.during.is_some() {
+            return Some(
+                "it says during: proof, which is for a service: an agent's scenarios run in its proofs alone, so take during out",
+            );
+        }
+        self.request
+            .as_ref()
+            .is_some_and(|request| request.content_type.is_some())
+            .then_some(
+                "its request says contentType, which only a service's scenario sends: take contentType out",
+            )
+    }
+
+    fn misfit_of_requests_for_a_service(&self) -> Option<&'static str> {
+        if !self.steps.is_empty() {
+            return Some(
+                "it has steps, and a service keeps nothing between requests: write one request and its check, and a scenario of its own for each other request",
+            );
+        }
+        self.runs.is_some().then_some(
+            "it has runs, and a service's pass rule says for every scenario how many rounds count: take runs out",
+        )
+    }
+}
+
 impl Validate for Scenario {
     fn validate(&self) -> Vec<FieldError> {
         let mut errors = Errors::default();
+        if self.during.is_some()
+            && (self.is_for_model() || !self.steps.is_empty() || self.request.is_none())
+        {
+            errors.push(
+                "during",
+                "a service's scenario is one request: write request and check: { answer: { status: 200 } }. No other type's has during",
+            );
+        }
         match &self.goal {
             Some(goal) if goal.trim().is_empty() => errors.push("goal", "must not be empty"),
             None if !self.is_for_model() => errors.push("", "missing field `goal`"),
@@ -345,12 +439,17 @@ impl Scenario {
         }
     }
 
+    /// What is wrong with the scenario of an agent or of a service: the file
+    /// does not say which of the two it sits next to.
     fn validate_agent(&self, errors: &mut Errors) {
         if !self.settings.is_empty() {
             errors.push(
                 "settings",
-                "an agent's session has the environment of its version: a scenario sets none",
+                "an agent's session has the environment of its version, and so has a service's copy: a scenario sets none",
             );
+        }
+        if let Some(why) = self.request.as_ref().and_then(content_type_problem) {
+            errors.push("request.contentType", why);
         }
         match (&self.request, self.steps.is_empty()) {
             (Some(_), false) => errors.push("request", "write one request, or steps: not both"),
@@ -369,6 +468,16 @@ impl Scenario {
             let mut requests = 0;
             for (i, step) in self.steps.iter().enumerate() {
                 let field = format!("steps[{i}]");
+                if step
+                    .request
+                    .as_ref()
+                    .is_some_and(|r| r.content_type.is_some())
+                {
+                    errors.push(
+                        format!("{field}.request.contentType"),
+                        "only a service's request has it, and a service's scenario has no steps: take contentType out",
+                    );
+                }
                 match (&step.request, step.suspend) {
                     (Some(_), false) => {
                         requests += 1;
@@ -405,9 +514,39 @@ impl Scenario {
     }
 }
 
-/// An agent's check is an answer, with a status a server can send and a body
-/// pattern that compiles.
-fn answer_valid(errors: &mut Errors, field: &str, check: &Check) {
+/// What is wrong with the type that a request says its body has.
+pub(crate) fn content_type_problem(request: &Request) -> Option<String> {
+    let kind = request.content_type.as_ref()?;
+    if !is_content_type(kind) {
+        return Some(format!(
+            "{kind:?} is not the type of a body: write one such as text/csv"
+        ));
+    }
+    request.body.is_none().then(|| {
+        "the request has no body to say the type of: add body, or take contentType out".to_owned()
+    })
+}
+
+/// Whether `text` can be the value of a `Content-Type` header: `type/subtype`,
+/// with its parameters if it has any, and nothing that would end the header.
+fn is_content_type(text: &str) -> bool {
+    let token = |t: &str| {
+        !t.is_empty()
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+    };
+    let (kind, parameters) = text.split_once(';').unwrap_or((text, ""));
+    kind.trim_end()
+        .split_once('/')
+        .is_some_and(|(a, b)| token(a) && token(b))
+        && parameters
+            .bytes()
+            .all(|b| b.is_ascii_graphic() || b == b' ')
+}
+
+/// The check on a request is an answer, with a status a server can send and a
+/// body pattern that compiles.
+pub(crate) fn answer_valid(errors: &mut Errors, field: &str, check: &Check) {
     match check {
         Check::Answer(answer) => {
             if !(100..=599).contains(&answer.status) {

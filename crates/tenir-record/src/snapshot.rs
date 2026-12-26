@@ -349,6 +349,9 @@ impl Loader {
                 if workload.model.is_some() {
                     self.model(&workload_ref, &scenarios);
                 }
+                if workload.service.is_some() {
+                    self.service(&workload_ref, &workload, &scenarios);
+                }
                 self.snapshot.workloads.insert(
                     workload_ref,
                     WorkloadDir {
@@ -359,6 +362,30 @@ impl Loader {
             }
         }
         (self.snapshot, self.errors)
+    }
+
+    /// What is wrong with a service that its file alone does not tell: the
+    /// name of its folder, and scenarios that do not fit between two checks.
+    fn service(
+        &mut self,
+        service: &WorkloadRef,
+        workload: &Workload,
+        scenarios: &BTreeMap<Name, Scenario>,
+    ) {
+        let path = format!("workloads/{service}/workload.yaml");
+        for why in crate::service::name_problems(&service.name) {
+            self.error(&path, "", format!("the name of its folder {why}"));
+        }
+        let Some(serve) = workload.service.as_ref().map(|s| &s.serve) else {
+            return;
+        };
+        let checked = scenarios.values().filter(|s| s.during.is_none()).count();
+        if let Some(answer) = &serve.answer_within
+            && let Some(why) =
+                crate::service::cadence_problem(checked, answer, &serve.check_every())
+        {
+            self.error(&path, "serve.checkEvery", why);
+        }
     }
 
     /// What is wrong with a model that only its place in the repository

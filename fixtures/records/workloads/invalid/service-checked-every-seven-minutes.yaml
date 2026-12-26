@@ -1,0 +1,7 @@
+# expect: serve.checkEvery | a check cannot run every 7m evenly: write 6m or 10m
+kind: Workload
+version: v1alpha1
+type: service
+team: shop
+image: ghcr.io/acme/shop/checkout:1.4
+serve: { checkEvery: 7m }

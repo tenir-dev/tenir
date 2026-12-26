@@ -1,0 +1,7 @@
+# expect: serve.callers[1] | namespace:web appears more than once
+kind: Workload
+version: v1alpha1
+type: service
+team: shop
+image: ghcr.io/acme/shop/checkout:1.4
+serve: { callers: ["namespace:web", "namespace:web"] }

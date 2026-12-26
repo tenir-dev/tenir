@@ -1,0 +1,46 @@
+# expect: services[0].workload | support/support-assistant is placed more than once
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.10.0
+models:
+  - team: support
+    name: support-assistant
+    servedName: support-assistant
+    callers: [growth/triage]
+    classes:
+      - { name: chat, slo: { ttft: 1s, tpot: 50ms, goodput: 99% } }
+    versions:
+      - id: 5e4673b0
+        source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+        gpu: { type: nvidia-h100-80gb, count: 1 }
+        maxModelLen: 131072
+        router: blind
+        replicas: 1
+        weight: 100
+        phase: serving
+services:
+  - workload: support/support-assistant
+    callers: [shop/cart, "namespace:web"]
+    atOnce: 6
+    versions:
+      - id: a49eb7ec
+        image: ghcr.io/acme/shop/checkout@sha256:9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e
+        port: 8080
+        ready: /healthz
+        settings: { LOG_LEVEL: info }
+        credentials: [{ name: shop-stripe, env: STRIPE_KEY, key: token }]
+        hosts: [api.stripe.com]
+        cpu: 500m
+        memory: 512Mi
+        promise:
+          answerWithin: 300ms
+          pass: 4 of 5
+          scenarios:
+            browse:
+              request: { method: GET, path: /items }
+              check: { answer: { status: 200 } }
+        atLeast: 2
+        atMost: 6
+        phase: serving
+    placedAt: 2026-12-26T14:00:00Z

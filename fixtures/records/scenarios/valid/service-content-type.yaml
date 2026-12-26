@@ -1,0 +1,6 @@
+# A body that is no JSON says what it is.
+kind: Scenario
+version: v1alpha1
+goal: A list of orders is taken
+request: { method: POST, path: /orders, body: "id,count\n7,1\n", contentType: text/csv; charset=utf-8 }
+check: { answer: { status: 201 } }

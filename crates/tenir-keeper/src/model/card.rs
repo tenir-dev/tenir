@@ -712,6 +712,7 @@ fn caller(caller: &Caller) -> String {
     match caller {
         Caller::Workload(w) => w.to_string(),
         Caller::Pod { namespace, account } => format!("pods of {namespace}/{account}"),
+        Caller::Namespace(namespace) => format!("every pod of {namespace}"),
     }
 }
 

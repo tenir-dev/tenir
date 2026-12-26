@@ -189,23 +189,34 @@ impl fmt::Display for Per {
     }
 }
 
-/// Who may call an agent: a Tenir workload, as `team/name`, or a pod, as
-/// `pod:namespace/account`, the namespace and service account it runs as.
+/// Who may call a workload: a Tenir workload, as `team/name`, a pod, as
+/// `pod:namespace/account`, the namespace and service account it runs as, or
+/// every pod of a namespace, as `namespace:name`. An agent and a model know a
+/// pod by its account, and a service knows it by its namespace alone, since
+/// nothing stands in front of it that could read more.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Caller {
-    /// A Tenir task or agent.
+    /// A Tenir workload.
     Workload(WorkloadRef),
     /// A pod's service account.
     Pod { namespace: Name, account: String },
+    /// Every pod of a namespace, whatever service account it runs as. Only a
+    /// service has such callers.
+    Namespace(Name),
 }
 
 impl Caller {
     pub fn parse(text: &str) -> Result<Self, String> {
         let not = || {
             format!(
-                "{text:?} is not a caller: write team/name for a Tenir task or agent, or pod:namespace/account for a pod's service account"
+                "{text:?} is not a caller: write team/name for a Tenir workload, pod:namespace/account for a pod's service account, or, for a service alone, namespace:name for every pod of a namespace"
             )
         };
+        if let Some(namespace) = text.strip_prefix("namespace:") {
+            return Name::new(namespace)
+                .map(Caller::Namespace)
+                .map_err(|e| e.to_string());
+        }
         if let Some(pod) = text.strip_prefix("pod:") {
             let (namespace, account) = pod.split_once('/').ok_or_else(not)?;
             let namespace = Name::new(namespace).map_err(|e| e.to_string())?;
@@ -224,11 +235,11 @@ impl Caller {
             .map_err(|_| not())
     }
 
-    /// The team of a Tenir workload, or `None` for a pod.
+    /// The team of a Tenir workload, or `None` for a pod and a namespace.
     pub fn team(&self) -> Option<&Name> {
         match self {
             Caller::Workload(w) => Some(&w.team),
-            Caller::Pod { .. } => None,
+            Caller::Pod { .. } | Caller::Namespace(_) => None,
         }
     }
 }
@@ -293,14 +304,15 @@ impl fmt::Display for Caller {
         match self {
             Caller::Workload(w) => write!(f, "{w}"),
             Caller::Pod { namespace, account } => write!(f, "pod:{namespace}/{account}"),
+            Caller::Namespace(namespace) => write!(f, "namespace:{namespace}"),
         }
     }
 }
 
 string_type!(
     Caller,
-    "^(pod:[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?|[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?)$",
-    "A caller of an agent: team/name for a Tenir task or agent, or pod:namespace/account for a pod's service account."
+    "^(pod:[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?|namespace:[a-z0-9]([-a-z0-9]*[a-z0-9])?|[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?)$",
+    "A caller: team/name for a Tenir workload. For an agent or a model, also pod:namespace/account for a pod's service account. For a service, also namespace:name for every pod of a namespace."
 );
 
 /// A directory that a session keeps across suspends, new versions and
@@ -369,7 +381,7 @@ string_type!(
     "An absolute directory that a session keeps, such as /data."
 );
 
-/// A path on the agent's HTTP server, such as `/healthz` or
+/// A path on the workload's HTTP server, such as `/healthz` or
 /// `/v1/summaries?limit=5`: it starts with `/` and holds no space or control
 /// character, no backslash, and no `.` or `..` segment, written plainly or
 /// percent-encoded, nor an encoded `/` or `\`. A request to it goes under
@@ -395,7 +407,7 @@ impl UrlPath {
                 .any(|segment| matches!(segment.replace("%2e", ".").as_str(), "." | ".."));
         if ok && leaves {
             return Err(format!(
-                "{text:?} is not a path on the agent's server: a '.' or '..' segment, plain or percent-encoded, a backslash or an encoded '/' would lead out of the agent's route"
+                "{text:?} is not a path on the workload's server: a '.' or '..' segment, plain or percent-encoded, a backslash or an encoded '/' would lead out of the workload's route"
             ));
         }
         if ok {
@@ -404,7 +416,7 @@ impl UrlPath {
             })
         } else {
             Err(format!(
-                "{text:?} is not a path on the agent's server: it starts with a single '/' and holds no space and no '#'"
+                "{text:?} is not a path on the workload's server: it starts with a single '/' and holds no space and no '#'"
             ))
         }
     }
@@ -423,7 +435,7 @@ impl fmt::Display for UrlPath {
 string_type!(
     UrlPath,
     "^/[!-~]*$",
-    "A path on the agent's HTTP server, such as /healthz."
+    "A path on the workload's HTTP server, such as /healthz."
 );
 
 /// How many sessions of an agent exist and how long an idle one is kept,
@@ -768,7 +780,7 @@ mod tests {
         ] {
             let why = UrlPath::parse(bad).unwrap_err();
             assert!(
-                why.contains("lead out of the agent's route"),
+                why.contains("lead out of the workload's route"),
                 "{bad}: {why}"
             );
         }

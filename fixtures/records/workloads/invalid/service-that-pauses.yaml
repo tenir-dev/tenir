@@ -1,0 +1,7 @@
+# expect: whileOpen | a service that serves is not paused: take out whileOpen
+kind: Workload
+version: v1alpha1
+type: service
+team: shop
+image: ghcr.io/acme/shop/checkout:1.4
+whileOpen: pause

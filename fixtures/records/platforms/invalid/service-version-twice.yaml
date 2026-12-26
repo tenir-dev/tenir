@@ -1,0 +1,49 @@
+# expect: services[0].versions[1].id | a49eb7ec is there twice
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.10.0
+services:
+  - workload: shop/checkout
+    callers: [shop/cart, "namespace:web"]
+    atOnce: 6
+    versions:
+      - id: a49eb7ec
+        image: ghcr.io/acme/shop/checkout@sha256:9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e
+        port: 8080
+        ready: /healthz
+        settings: { LOG_LEVEL: info }
+        credentials: [{ name: shop-stripe, env: STRIPE_KEY, key: token }]
+        hosts: [api.stripe.com]
+        cpu: 500m
+        memory: 512Mi
+        promise:
+          answerWithin: 300ms
+          pass: 4 of 5
+          scenarios:
+            browse:
+              request: { method: GET, path: /items }
+              check: { answer: { status: 200 } }
+        atLeast: 2
+        atMost: 6
+        phase: serving
+      - id: a49eb7ec
+        image: ghcr.io/acme/shop/checkout@sha256:9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e
+        port: 8080
+        ready: /healthz
+        settings: { LOG_LEVEL: info }
+        credentials: [{ name: shop-stripe, env: STRIPE_KEY, key: token }]
+        hosts: [api.stripe.com]
+        cpu: 500m
+        memory: 512Mi
+        promise:
+          answerWithin: 300ms
+          pass: 4 of 5
+          scenarios:
+            browse:
+              request: { method: GET, path: /items }
+              check: { answer: { status: 200 } }
+        atLeast: 2
+        atMost: 6
+        phase: proving
+    placedAt: 2026-12-26T14:00:00Z
