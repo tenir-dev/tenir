@@ -1,0 +1,8 @@
+# expect: serve.callers[0] | tenir-services-growth is a namespace of Tenir's own: write the service that calls instead, as team/name
+# expect: serve.callers[1] | tenir-runs-shop is a namespace of Tenir's own
+kind: Workload
+version: v1alpha1
+type: service
+team: shop
+image: ghcr.io/acme/shop/checkout:1.4
+serve: { callers: ["namespace:tenir-services-growth", "pod:tenir-runs-shop/tenir-scenario"] }

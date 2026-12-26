@@ -59,6 +59,13 @@
         "$ref": "#/$defs/RetiredModel"
       }
     },
+    "services": {
+      "description": "The services on the platform, each with the versions that run.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PlacedService"
+      }
+    },
     "version": {
       "$ref": "#/$defs/Version"
     },
@@ -143,6 +150,35 @@
         "memory"
       ]
     },
+    "AnswerCheck": {
+      "description": "What an answer must look like.",
+      "type": "object",
+      "properties": {
+        "body": {
+          "description": "A regular expression that the answer's body must match.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "The HTTP status of the answer.",
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "status"
+      ]
+    },
+    "AnswerTime": {
+      "description": "How long one answer may take, such as 300ms, 2s or 1m30s.",
+      "type": "string",
+      "pattern": "^([0-9]+(ms|[smhd]))+$"
+    },
     "Build": {
       "description": "The first build of an empty cluster, under way: every install step of\nevery component in one change, judged once and checked step by step after\nit merges.",
       "type": "object",
@@ -163,9 +199,85 @@
       ]
     },
     "Caller": {
-      "description": "A caller of an agent: team/name for a Tenir task or agent, or pod:namespace/account for a pod's service account.",
+      "description": "A caller: team/name for a Tenir workload. For an agent or a model, also pod:namespace/account for a pod's service account. For a service, also namespace:name for every pod of a namespace.",
       "type": "string",
-      "pattern": "^(pod:[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?|[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?)$"
+      "pattern": "^(pod:[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?|namespace:[a-z0-9]([-a-z0-9]*[a-z0-9])?|[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?)$"
+    },
+    "Check": {
+      "description": "How a run of the scenario is judged. Exactly one.",
+      "oneOf": [
+        {
+          "description": "The agent's exit code.",
+          "type": "object",
+          "properties": {
+            "exitCode": {
+              "type": "integer",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "exitCode"
+          ]
+        },
+        {
+          "description": "A regular expression that the output of a task's agent, or a model's\nanswer, must match.",
+          "type": "object",
+          "properties": {
+            "output": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "output"
+          ]
+        },
+        {
+          "description": "A command that runs inside the sandbox when the run ends and must\nexit with 0.",
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "command"
+          ]
+        },
+        {
+          "description": "The answer to a request to an agent or a service.",
+          "type": "object",
+          "properties": {
+            "answer": {
+              "$ref": "#/$defs/AnswerCheck"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "answer"
+          ]
+        },
+        {
+          "description": "A task of the model's own team, as `team/name`, that puts its own\nquestions to the model and exits with 0 when the answers are good.",
+          "type": "object",
+          "properties": {
+            "task": {
+              "$ref": "#/$defs/WorkloadRef"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "task"
+          ]
+        }
+      ]
     },
     "Component": {
       "type": "object",
@@ -238,6 +350,16 @@
       "description": "A length of time such as 90s, 10m, 72h or 1h30m.",
       "type": "string",
       "pattern": "^([0-9]+[smhd])+$"
+    },
+    "During": {
+      "description": "The part of a service's life that a scenario is kept to.",
+      "oneOf": [
+        {
+          "description": "The proof of a version, before it takes calls.",
+          "type": "string",
+          "const": "proof"
+        }
+      ]
     },
     "FormerCaller": {
       "description": "A pod that could call a model and may no more: its team took it off the\nmodel's callers, or the model was retired and its name was placed again\nwith others. The door lets its namespace in, to tell it so. Nobody can call\na model by it.",
@@ -388,6 +510,16 @@
       "description": "A short time such as 50ms, 1s or 1.5s.",
       "type": "string",
       "pattern": "^[0-9]+(\\.[0-9]{1,3})?(ms|s)$"
+    },
+    "Method": {
+      "type": "string",
+      "enum": [
+        "GET",
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE"
+      ]
     },
     "ModelGpu": {
       "description": "The GPUs of one copy of a model.",
@@ -562,6 +694,11 @@
           }
         }
       ]
+    },
+    "PassRule": {
+      "description": "How many runs must pass, out of how many, such as \"4 of 5\".",
+      "type": "string",
+      "pattern": "^[0-9]+ of [0-9]+$"
     },
     "Per": {
       "description": "What one actor serves.",
@@ -883,6 +1020,101 @@
         "versions"
       ]
     },
+    "PlacedScenario": {
+      "description": "A scenario of a service on the platform: all of its file that a round is\njudged by. Its goal stays in the file, since nothing on the cluster reads\nit.",
+      "type": "object",
+      "properties": {
+        "check": {
+          "description": "The check on the answer: `answer`.",
+          "$ref": "#/$defs/Check"
+        },
+        "during": {
+          "description": "`proof` when it runs only in the proof of a version.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/During"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "request": {
+          "$ref": "#/$defs/Request"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "request",
+        "check"
+      ]
+    },
+    "PlacedService": {
+      "description": "A service on the platform: who may call it and how many copies it may have,\nas its accepted file says, and the versions that run. These follow the\nfile while the versions stay. What a version is judged by is the version's\nown, so that a second one is judged by its scenarios while the first keeps\nits own.",
+      "type": "object",
+      "properties": {
+        "atOnce": {
+          "description": "The most copies at once, as it was accepted.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "callers": {
+          "description": "Who may call it, as it was accepted.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Caller"
+          }
+        },
+        "checkEvery": {
+          "description": "How often the scenarios run against the version that serves, as it was\naccepted. Left out when the file has none, and then 10 minutes.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "leaving": {
+          "description": "Whether the service was retired and its copies are gone: it has no\nversion, and only its network policies are left, for the copies that\nend their last answers. Left out until then. Tenir writes it.",
+          "type": "boolean"
+        },
+        "placedAt": {
+          "description": "When Tenir placed it.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "scaling": {
+          "description": "`fixed` where nothing on the cluster scales the copies. Left out where\nthe cluster does. Tenir writes it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scaling"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "versions": {
+          "description": "The versions that run, in the order they came: one, or two while a\nsecond is on its way in, or while one is held or leaves.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ServiceVersion"
+          }
+        },
+        "workload": {
+          "$ref": "#/$defs/WorkloadRef"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "workload",
+        "callers",
+        "atOnce",
+        "placedAt"
+      ]
+    },
     "PlatformKind": {
       "type": "string",
       "enum": [
@@ -900,6 +1132,39 @@
           "type": "number",
           "minimum": 0
         }
+      ]
+    },
+    "Request": {
+      "description": "One request to an agent's session or to a service.",
+      "type": "object",
+      "properties": {
+        "body": {
+          "description": "The request's body.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contentType": {
+          "description": "What type the body is, such as `text/csv`. Without it, a body that is\nJSON is sent as `application/json`. Only a service's request has it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "method": {
+          "description": "The HTTP method. Without it, `GET`.",
+          "$ref": "#/$defs/Method",
+          "default": "GET"
+        },
+        "path": {
+          "description": "The path on the server of the agent or the service.",
+          "$ref": "#/$defs/UrlPath"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path"
       ]
     },
     "RetiredModel": {
@@ -951,6 +1216,16 @@
           "description": "The copy that says it holds the start of the prompt.",
           "type": "string",
           "const": "precise"
+        }
+      ]
+    },
+    "Scaling": {
+      "description": "How the number of copies of a service is kept.",
+      "oneOf": [
+        {
+          "description": "It stays as Tenir set it: the cluster does not measure what the copies\nuse.",
+          "type": "string",
+          "const": "fixed"
         }
       ]
     },
@@ -1043,6 +1318,205 @@
       },
       "additionalProperties": false
     },
+    "ServiceCredential": {
+      "description": "A credential that a copy of a service reads from its environment.",
+      "type": "object",
+      "properties": {
+        "env": {
+          "description": "The variable that holds it.",
+          "type": "string"
+        },
+        "key": {
+          "description": "The Secret's key that holds the value.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The credential's name in the charter, which is the name of its Secret.",
+          "$ref": "#/$defs/Name"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "env",
+        "key"
+      ]
+    },
+    "ServicePhase": {
+      "description": "Where a version of a service is in its life. A first version goes from\n`proving` to `serving`. A second one goes from `proving` to `raised` to\n`serving`, and the change that lets it serve makes the other `held`. When\nTenir goes back, the one that is held serves again, and the other is\n`leaving`.",
+      "oneOf": [
+        {
+          "description": "Only the checks may call it, at an address of its own.",
+          "type": "string",
+          "const": "proving"
+        },
+        {
+          "description": "It is proven and lets the callers in, and the service's address does\nnot lead to it yet.",
+          "type": "string",
+          "const": "raised"
+        },
+        {
+          "description": "The service's address leads to it.",
+          "type": "string",
+          "const": "serving"
+        },
+        {
+          "description": "It served before, and keeps its copies so that Tenir can go back to it\nat once. The service's address does not lead to it, and the calls that\nit has already go on.",
+          "type": "string",
+          "const": "held"
+        },
+        {
+          "description": "Tenir went back from it. No address leads to it, and Tenir's next\nchange of the service takes it away.",
+          "type": "string",
+          "const": "leaving"
+        }
+      ]
+    },
+    "ServicePromise": {
+      "description": "What the rounds of a version are judged by, as it was accepted with it.",
+      "type": "object",
+      "properties": {
+        "answerWithin": {
+          "description": "How long one answer may take.",
+          "$ref": "#/$defs/AnswerTime"
+        },
+        "pass": {
+          "description": "How many of the last rounds of each scenario must pass. Left out when\nthe file has none, as a draft's may.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PassRule"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scenarios": {
+          "description": "What each scenario sends and how its answer is judged.",
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$": {
+              "$ref": "#/$defs/PlacedScenario"
+            }
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "answerWithin"
+      ]
+    },
+    "ServiceVersion": {
+      "description": "One way of running a service: everything that a copy runs by, what it is\njudged by, how large it is, and how many there are.",
+      "type": "object",
+      "properties": {
+        "anyway": {
+          "description": "Whether the team said to use the version although it failed its\nscenarios. Left out otherwise.",
+          "type": "boolean"
+        },
+        "architectures": {
+          "description": "The architectures of the nodes that its copies run on, such as\n`amd64`. Left out when the image has one for every node of the\ncluster. Tenir writes it.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "atLeast": {
+          "description": "The fewest copies that run.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "atMost": {
+          "description": "The most copies that run, at most the service's `atOnce`.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "cpu": {
+          "description": "The CPU of one copy.",
+          "$ref": "#/$defs/Quantity"
+        },
+        "credentials": {
+          "description": "The credentials that a copy gets, as the charter gave them when the\nversion came.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ServiceCredential"
+          }
+        },
+        "hosts": {
+          "description": "The hosts it may call, as they were accepted.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Host"
+          }
+        },
+        "id": {
+          "description": "Eight characters computed from what a copy runs by: `image`, `port`,\n`ready`, `settings` and `credentials`. Tenir writes it.",
+          "type": "string"
+        },
+        "image": {
+          "description": "The image, pinned by digest, as it was accepted.",
+          "$ref": "#/$defs/ImageRef"
+        },
+        "memory": {
+          "description": "The memory of one copy.",
+          "$ref": "#/$defs/Quantity"
+        },
+        "phase": {
+          "description": "Where the version is in its life.",
+          "$ref": "#/$defs/ServicePhase"
+        },
+        "port": {
+          "description": "The port the image listens on.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "promise": {
+          "description": "What its rounds are judged by.",
+          "$ref": "#/$defs/ServicePromise"
+        },
+        "ready": {
+          "description": "The path that answers 200 when a copy can take requests.",
+          "$ref": "#/$defs/UrlPath"
+        },
+        "restart": {
+          "description": "How many times Tenir restarted the copies. Left out until it does.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "settings": {
+          "description": "The environment variables that the file sets.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "stopped": {
+          "description": "Whether Tenir took the copies down, so that a version that cannot run\nholds nothing while its team is asked what to do. Left out while the\nversion may run.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "image",
+        "port",
+        "ready",
+        "cpu",
+        "memory",
+        "promise",
+        "atLeast",
+        "atMost",
+        "phase"
+      ]
+    },
     "Sessions": {
       "description": "How many sessions of an agent may exist, and how long an idle one is\nkept.",
       "type": "object",
@@ -1115,17 +1589,17 @@
       "type": "object",
       "properties": {
         "atOnce": {
-          "description": "How many runs may exist at once: for an agent, how many sessions may\nrun at once.",
+          "description": "How many runs may exist at once: for an agent, how many sessions may\nrun at once, and for a service, how many copies.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0
         },
         "cpu": {
-          "description": "CPU for one run.",
+          "description": "CPU for one run, one running session or one copy.",
           "$ref": "#/$defs/Quantity"
         },
         "memory": {
-          "description": "Memory for one run.",
+          "description": "Memory for one run, one running session or one copy.",
           "$ref": "#/$defs/Quantity"
         }
       },

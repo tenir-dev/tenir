@@ -1,0 +1,21 @@
+# expect: mayRun[0].sandbox | a service runs a team's code with no sandbox around it, and in no other way: write { type: service, sandbox: none }
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams: { shop: [alice, bob] }
+mayRun: [{ type: service, sandbox: gvisor }]
+allocations:
+  shop: { cpu: "8", memory: 12Gi, atOnce: 8 }
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask

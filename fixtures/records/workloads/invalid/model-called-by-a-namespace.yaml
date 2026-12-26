@@ -1,0 +1,7 @@
+# expect: serve.callers[0] | only a service is called by a whole namespace: write pod:helpdesk/<account>
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model: { source: hf://Qwen/Qwen3-8B }
+serve: { callers: ["namespace:helpdesk"] }

@@ -69,11 +69,12 @@ pub fn answered(comments: &[Comment], charter: &Charter) -> bool {
 
 /// Whether Tenir drafts a declaration of this type from its image. A model
 /// has none, and [`crate::model::declared`] answers for it. Until models are
-/// ready it adds nothing, and the gate says why on the pull request.
+/// ready it adds nothing, and the gate says why on the pull request, as it
+/// does for a service until services are.
 pub fn drafts(kind: WorkloadType) -> bool {
     match kind {
         WorkloadType::Task | WorkloadType::Agent => true,
-        WorkloadType::Model => false,
+        WorkloadType::Model | WorkloadType::Service => false,
     }
 }
 
@@ -181,7 +182,7 @@ where
                             "Tenir is drafting the agent `{workload}`: it inspects `{image}`, {stage}, tries it once where the trial needs nothing a person must approve, and posts the completed workload file on this pull request with what it read and what the trial found, or why it was not tried.\n\n{DRAFTING}\n{AGENT}"
                         )
                     }
-                    WorkloadType::Task | WorkloadType::Model => {
+                    WorkloadType::Task | WorkloadType::Model | WorkloadType::Service => {
                         format!(
                             "Tenir is drafting `{workload}`: it inspects `{image}`, wraps it, runs it once under the draft allocation, then posts its card here with the drafted files, which `tenir accept` commits in your name.\n\n{DRAFTING}"
                         )

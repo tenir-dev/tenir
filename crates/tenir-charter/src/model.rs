@@ -101,6 +101,9 @@ pub(crate) fn misplaced(charter: &Charter, head: &Snapshot, dir: &WorkloadDir) -
                 WorkloadType::Model => return Some(format!(
                     "scenario {name} has {task} put its questions to the model, and {task} is a model: name a task, which ends with 0 when the answers are good"
                 )),
+                WorkloadType::Service => return Some(format!(
+                    "scenario {name} has {task} put its questions to the model, and {task} is a service: name a task, which ends with 0 when the answers are good"
+                )),
                 WorkloadType::Task
                     if named.workload.completeness(named.scenarios.len())
                         == Completeness::Declared =>
@@ -1083,6 +1086,7 @@ fn entry_faults(
         WorkloadType::Model => None,
         WorkloadType::Task => Some("a task's: a task is placed under workloads"),
         WorkloadType::Agent => Some("an agent's: an agent is placed under agents"),
+        WorkloadType::Service => Some("a service's: a service is placed under services"),
     };
     if let Some(list) = list {
         return vec![format!("places {w} under models, and its file is {list}")];

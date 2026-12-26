@@ -23,6 +23,8 @@ Each directory is one pull request for `tenir verify`. `case.yaml` names:
   command can ask for that: through `tenir verify` each change is judged the
   same, and the pull request fails with one error more, that models are not
   ready. The field goes with that error;
+- `servicesServed`: optional, the same for a case about the rules of a
+  service. A case may have both;
 - `now`: optional, the moment the change is judged at, in RFC 3339. It is
   `2026-11-21T09:00:00Z` when left out, so that no verdict turns with the
   day the tests run.

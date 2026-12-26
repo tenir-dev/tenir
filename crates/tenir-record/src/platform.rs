@@ -43,6 +43,7 @@ use crate::charter::WorkloadType;
 use crate::model::{FormerCaller, PlacedModel, RetiredModel};
 use crate::name::{Id, Name};
 use crate::parse::{Errors, FieldError, Validate};
+use crate::service::PlacedService;
 use crate::values::{Date, Duration, ImageRef, Quantity, Timestamp, WorkloadRef};
 use crate::workload::{
     Keep, Run, Schedule, Serve, WhileOpen, Workload, WorkloadAllocation, WorkloadKind,
@@ -90,6 +91,9 @@ pub struct Platform {
     /// Tenir's next change of a model after that.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub former_callers: Vec<FormerCaller>,
+    /// The services on the platform, each with the versions that run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<PlacedService>,
 }
 
 /// An agent as it was placed: everything of its accepted file that renders.
@@ -440,6 +444,7 @@ impl PlacedAgent {
             team: self.workload.team.clone(),
             image: Some(self.image.clone()),
             model: None,
+            service: None,
             run: Run::default(),
             serve: Some(self.serve.clone()),
             keep: self.keep.clone(),
@@ -992,9 +997,14 @@ impl Validate for Platform {
                 }
             }
             let nothing = self.workloads.is_empty() && self.agents.is_empty();
-            if !nothing || !self.models.is_empty() {
+            let placed = [
+                ("workloads", !nothing),
+                ("models", !self.models.is_empty()),
+                ("services", !self.services.is_empty()),
+            ];
+            if let Some((list, _)) = placed.iter().find(|(_, any)| *any) {
                 errors.push(
-                    if nothing { "models" } else { "workloads" },
+                    *list,
                     "nothing is placed while a build is under way: a placement is a change of its own",
                 );
             }
@@ -1192,6 +1202,19 @@ impl Validate for Platform {
                 );
             }
             m.validate(&mut errors, &field);
+        }
+        for (i, s) in self.services.iter().enumerate() {
+            let field = format!("services[{i}]");
+            if placed.contains(&s.workload)
+                || self.models.iter().any(|m| m.workload() == s.workload)
+                || self.services[..i].iter().any(|o| o.workload == s.workload)
+            {
+                errors.push(
+                    format!("{field}.workload"),
+                    format!("{} is placed more than once", s.workload),
+                );
+            }
+            s.validate(&mut errors, &field);
         }
         for (i, r) in self.retired_models.iter().enumerate() {
             let workload = r.workload();

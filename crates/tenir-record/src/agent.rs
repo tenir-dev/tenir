@@ -189,23 +189,34 @@ impl fmt::Display for Per {
     }
 }
 
-/// Who may call an agent: a Tenir workload, as `team/name`, or a pod, as
-/// `pod:namespace/account`, the namespace and service account it runs as.
+/// Who may call a workload: a Tenir workload, as `team/name`, a pod, as
+/// `pod:namespace/account`, the namespace and service account it runs as, or
+/// every pod of a namespace, as `namespace:name`. An agent and a model know a
+/// pod by its account, and a service knows it by its namespace alone, since
+/// nothing stands in front of it that could read more.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Caller {
-    /// A Tenir task or agent.
+    /// A Tenir workload.
     Workload(WorkloadRef),
     /// A pod's service account.
     Pod { namespace: Name, account: String },
+    /// Every pod of a namespace, whatever service account it runs as. Only a
+    /// service has such callers.
+    Namespace(Name),
 }
 
 impl Caller {
     pub fn parse(text: &str) -> Result<Self, String> {
         let not = || {
             format!(
-                "{text:?} is not a caller: write team/name for a Tenir task or agent, or pod:namespace/account for a pod's service account"
+                "{text:?} is not a caller: write team/name for a Tenir workload, pod:namespace/account for a pod's service account, or namespace:name for every pod of a namespace"
             )
         };
+        if let Some(namespace) = text.strip_prefix("namespace:") {
+            return Name::new(namespace)
+                .map(Caller::Namespace)
+                .map_err(|e| e.to_string());
+        }
         if let Some(pod) = text.strip_prefix("pod:") {
             let (namespace, account) = pod.split_once('/').ok_or_else(not)?;
             let namespace = Name::new(namespace).map_err(|e| e.to_string())?;
@@ -224,11 +235,11 @@ impl Caller {
             .map_err(|_| not())
     }
 
-    /// The team of a Tenir workload, or `None` for a pod.
+    /// The team of a Tenir workload, or `None` for a pod and a namespace.
     pub fn team(&self) -> Option<&Name> {
         match self {
             Caller::Workload(w) => Some(&w.team),
-            Caller::Pod { .. } => None,
+            Caller::Pod { .. } | Caller::Namespace(_) => None,
         }
     }
 }
@@ -293,14 +304,15 @@ impl fmt::Display for Caller {
         match self {
             Caller::Workload(w) => write!(f, "{w}"),
             Caller::Pod { namespace, account } => write!(f, "pod:{namespace}/{account}"),
+            Caller::Namespace(namespace) => write!(f, "namespace:{namespace}"),
         }
     }
 }
 
 string_type!(
     Caller,
-    "^(pod:[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?|[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?)$",
-    "A caller of an agent: team/name for a Tenir task or agent, or pod:namespace/account for a pod's service account."
+    "^(pod:[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?|namespace:[a-z0-9]([-a-z0-9]*[a-z0-9])?|[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?)$",
+    "A caller: team/name for a Tenir workload. For an agent or a model, also pod:namespace/account for a pod's service account. For a service, also namespace:name for every pod of a namespace."
 );
 
 /// A directory that a session keeps across suspends, new versions and

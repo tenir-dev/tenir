@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "check": {
-      "description": "How a run of a task is judged, the answer to an agent's single\nrequest, or a model's answer. An agent's steps carry a check each.",
+      "description": "How a run of a task is judged, the answer to the single request of an\nagent or a service, or a model's answer. An agent's steps carry a\ncheck each.",
       "anyOf": [
         {
           "$ref": "#/$defs/Check"
@@ -14,8 +14,19 @@
         }
       ]
     },
+    "during": {
+      "description": "`proof` keeps the scenario to the proof of a version, before it takes\ncalls. Without it, the scenario also runs every `serve.checkEvery`\nwhile the version serves. Only a service's scenario has it.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/During"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "goal": {
-      "description": "What the agent is asked to achieve. The scenario of a task or an\nagent must have it. For a model it is a note that nobody sends.",
+      "description": "What the agent is asked to achieve. The scenario of a task, an agent\nor a service must have it. For a service and a model it is a note that\nnobody sends.",
       "type": [
         "string",
         "null"
@@ -32,7 +43,7 @@
       }
     },
     "request": {
-      "description": "The request of an agent's scenario that has one request and no\nsteps.",
+      "description": "The request of a service's scenario, or of an agent's that has one\nrequest and no steps.",
       "anyOf": [
         {
           "$ref": "#/$defs/Request"
@@ -43,7 +54,7 @@
       ]
     },
     "runs": {
-      "description": "How many times the scenario runs. Without it, the workload's pass\nrule gives the number.",
+      "description": "How many times the scenario runs. Without it, the workload's pass\nrule gives the number. For a service it is always the pass rule's.",
       "type": [
         "integer",
         "null"
@@ -148,7 +159,7 @@
           ]
         },
         {
-          "description": "The answer to an agent's request.",
+          "description": "The answer to a request to an agent or a service.",
           "type": "object",
           "properties": {
             "answer": {
@@ -172,6 +183,16 @@
           "required": [
             "task"
           ]
+        }
+      ]
+    },
+    "During": {
+      "description": "The part of a service's life that a scenario is kept to.",
+      "oneOf": [
+        {
+          "description": "The proof of a version, before it takes calls.",
+          "type": "string",
+          "const": "proof"
         }
       ]
     },
@@ -204,11 +225,18 @@
       ]
     },
     "Request": {
-      "description": "One request to an agent's session.",
+      "description": "One request to an agent's session or to a service.",
       "type": "object",
       "properties": {
         "body": {
           "description": "The request's body.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contentType": {
+          "description": "What type the body is, such as `text/csv`. Without it, a body that is\nJSON is sent as `application/json`. Only a service's request has it.",
           "type": [
             "string",
             "null"
@@ -220,7 +248,7 @@
           "default": "GET"
         },
         "path": {
-          "description": "The path on the agent's server.",
+          "description": "The path on the server of the agent or the service.",
           "$ref": "#/$defs/UrlPath"
         }
       },

@@ -1,0 +1,8 @@
+# expect: during | only a service's scenario has it
+kind: Scenario
+version: v1alpha1
+goal: Keep a note
+during: proof
+steps:
+  - request: { path: /x }
+    check: { answer: { status: 200 } }

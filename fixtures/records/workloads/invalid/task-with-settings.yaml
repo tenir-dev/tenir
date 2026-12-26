@@ -1,0 +1,7 @@
+# expect: settings | only a service has settings: take them out of this task
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agent:1.0
+settings: { LOG_LEVEL: info }

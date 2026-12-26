@@ -1,0 +1,6 @@
+# expect: during | only a service's scenario has it, which is one request: take during out
+kind: Scenario
+version: v1alpha1
+goal: Say hello
+during: proof
+check: { exitCode: 0 }

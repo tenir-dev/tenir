@@ -71,6 +71,26 @@
 //! pass: 9 of 10
 //! allocation: { gpus: { nvidia-h100-80gb: 6 } }
 //! ```
+//!
+//! A service is a workload of type `service`: an image that serves HTTP, run
+//! as copies of one another that keep nothing between two requests:
+//!
+//! ```yaml
+//! kind: Workload
+//! version: v1alpha1
+//! type: service
+//! team: shop
+//! image: ghcr.io/acme/shop/checkout@sha256:9f2c…
+//! serve:
+//!   ready: /healthz             # answers 200 when a copy can take requests
+//!   callers: [shop/cart, "namespace:web"]
+//!   answerWithin: 300ms
+//!   checkEvery: 10m             # how often its scenarios run while it serves
+//! settings: { LOG_LEVEL: info }
+//! reach: { hosts: [api.stripe.com] }
+//! pass: 4 of 5
+//! allocation: { cpu: 500m, memory: 512Mi, atOnce: 6 }   # one copy; atOnce copies at most
+//! ```
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,21 +112,31 @@ use crate::parse::{Errors, FieldError, Validate};
 use crate::traffic::{NO_CLASS, Traffic};
 use crate::values::{Duration, GitUrl, Host, ImageRef, ModelSource, Quantity, WorkloadRef};
 
-/// A workload as it is read. A task and an agent have an image, and a model
-/// has `model`: a file with both, or with neither, is not read.
+mod service;
+
+use service::ServeFile;
+pub use service::{ServiceServe, ServiceWorkload};
+
+/// A workload as it is read. A task, an agent and a service have an image,
+/// and a model has `model`: a file with both, or with neither, is not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workload {
     pub kind: WorkloadKind,
     pub version: Version,
     pub workload_type: WorkloadType,
     pub team: Name,
-    /// The image of a task or an agent. A model has none.
+    /// The image of a task, an agent or a service. A model has none.
     pub image: Option<ImageRef>,
     /// All that a model's file says of the model. Only a model has it, and
     /// then nothing below but `pass` says anything: its callers and its GPUs
     /// are here, not in `serve` and `allocation`.
     pub model: Option<ModelWorkload>,
+    /// How a service is called, and its settings. Only a service has it, and
+    /// has it always.
+    pub service: Option<ServiceWorkload>,
     pub run: Run,
+    /// How an agent is called. A service's is in `service`, so that nothing
+    /// takes its copies for sessions.
     pub serve: Option<Serve>,
     pub keep: Option<Keep>,
     pub reach: WorkloadReach,
@@ -144,25 +174,31 @@ struct WorkloadFile {
     /// The team that owns the workload. It names the directory:
     /// `workloads/<team>/<name>/`.
     team: Name,
-    /// The image of a task or an agent, which must have one. A declaration
-    /// may name a tag; an accepted workload is pinned by digest. Where the
-    /// charter names a registry, an accepted agent's image is under it: Tenir
-    /// copies a declared image there by its digest, and the gate refuses an
-    /// agent's file that names an image outside it. A model has `model`
-    /// instead.
+    /// The image of a task, an agent or a service, which must have one. A
+    /// declaration may name a tag; an accepted workload is pinned by digest.
+    /// Where the charter names a registry, an accepted agent's image is under
+    /// it: Tenir copies a declared image there by its digest, and the gate
+    /// refuses an agent's file that names an image outside it. A model has
+    /// `model` instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image: Option<ImageRef>,
     /// The model to serve. Only a model has it, and must.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<ModelFile>,
-    /// How a task runs. An agent and a model have `serve` instead.
+    /// How a task runs. An agent, a model and a service have `serve` instead.
     #[serde(default, skip_serializing_if = "Run::is_empty")]
     run: Run,
-    /// How an agent is called, per session or per tenant, or who may call a
-    /// model, which has `callers` here and nothing else. A task has none.
+    /// How an agent is called, per session or per tenant, how a service is
+    /// called, or who may call a model, which has `callers` here and nothing
+    /// else. A task has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<Serve>")]
     serve: Option<ServeFile>,
+    /// The environment variables of every copy of a service, each a text. A
+    /// change of one is a new version of the service. They are read by
+    /// whoever reads this repository, so never write a secret here: ops give
+    /// it as a credential. Tenir sets `PORT` itself. Only a service has them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    settings: BTreeMap<String, String>,
     /// The classes of a model's calls, by their names. The order is their
     /// priority: when there is no room for all, the first class with an `slo`
     /// is served first, and a sheddable one after all of those. A model has at
@@ -173,7 +209,8 @@ struct WorkloadFile {
     /// What each session of an agent keeps. Only an agent has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     keep: Option<Keep>,
-    /// What a task or an agent may reach. A model reaches nothing.
+    /// What a task or an agent may reach, or the `hosts` that a service may.
+    /// A model reaches nothing.
     #[serde(
         default,
         deserialize_with = "said",
@@ -181,22 +218,25 @@ struct WorkloadFile {
     )]
     #[schemars(with = "WorkloadReach")]
     reach: Option<WorkloadReach>,
-    /// How many runs of each scenario must pass, out of how many.
+    /// How many runs of each scenario must pass, out of how many. For a
+    /// service, how many of the last rounds of its checks, out of at most 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pass: Option<PassRule>,
     /// What the workload may use, out of the team's allocation: one run of a
-    /// task, one running session of an agent, or the whole of a model.
+    /// task, one running session of an agent, one copy of a service, or the
+    /// whole of a model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     allocation: Option<AllocationFile>,
     /// What Tenir must ask the owner before changing. Without it, a task
-    /// asks about its image, model, tools, hosts and repositories, and an
-    /// agent about its image, model, tools, hosts, agents and callers. A
-    /// model has none: its team accepts each change of its file.
+    /// asks about its image, model, tools, hosts and repositories, an agent
+    /// about its image, model, tools, hosts, agents and callers, and a
+    /// service about its image, hosts and callers. A model has none: its team
+    /// accepts each change of its file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<AskFirst>")]
     ask_first: Option<Vec<AskFirst>>,
     /// What runs while a decision about the workload is open. A model has
-    /// none: it goes on answering.
+    /// none, and a service is never paused: both go on answering.
     #[serde(
         default,
         deserialize_with = "said",
@@ -230,23 +270,8 @@ struct ModelFile {
     name: Option<Name>,
 }
 
-/// `serve`, as each type of workload writes it. It is read as an agent's,
-/// which holds a model's.
-#[derive(Serialize)]
-#[serde(untagged)]
-enum ServeFile {
-    Agent(Serve),
-    Model { callers: Vec<Caller> },
-}
-
-impl<'de> Deserialize<'de> for ServeFile {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Serve::deserialize(d).map(ServeFile::Agent)
-    }
-}
-
-/// What a workload may use: `cpu`, `memory` and `atOnce` for a task or an
-/// agent, and `gpus` for a model.
+/// What a workload may use: `cpu`, `memory` and `atOnce` for a task, an
+/// agent or a service, and `gpus` for a model.
 #[derive(Serialize, JsonSchema)]
 #[serde(untagged)]
 #[schemars(rename = "WorkloadShare")]
@@ -308,16 +333,29 @@ impl<'de> Deserialize<'de> for Workload {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let file = WorkloadFile::deserialize(d)?;
         // From a file, [`Validate::misplaced`] has said which field it is.
-        let mixed = || D::Error::custom("a task or an agent has an image, and a model has model");
-        let serve = file.serve.map(|serve| match serve {
-            ServeFile::Agent(serve) => serve,
-            ServeFile::Model { callers } => Serve {
-                callers,
-                ..Serve::default()
-            },
-        });
-        let (image, model, serve, allocation) = match file.workload_type {
-            WorkloadType::Task | WorkloadType::Agent => {
+        let mixed = || {
+            D::Error::custom(
+                "a task or an agent has an image, a model has model, and a service has an image and settings",
+            )
+        };
+        let kind = file.workload_type;
+        if kind != WorkloadType::Service && !file.settings.is_empty() {
+            return Err(mixed());
+        }
+        let (serve, service) = match (kind, file.serve) {
+            (WorkloadType::Service, serve) => {
+                let serve = serve.map(|s| s.into_service().ok_or_else(mixed));
+                let serve = serve.transpose()?.unwrap_or_default();
+                let settings = file.settings;
+                (None, Some(ServiceWorkload { serve, settings }))
+            }
+            (WorkloadType::Task | WorkloadType::Agent | WorkloadType::Model, serve) => {
+                let serve = serve.map(|s| s.into_agent().ok_or_else(mixed));
+                (serve.transpose()?, None)
+            }
+        };
+        let (image, model, serve, allocation) = match kind {
+            WorkloadType::Task | WorkloadType::Agent | WorkloadType::Service => {
                 if file.model.is_some() || file.traffic.is_some() {
                     return Err(mixed());
                 }
@@ -373,6 +411,7 @@ impl<'de> Deserialize<'de> for Workload {
             team: file.team,
             image,
             model,
+            service,
             run: file.run,
             serve,
             keep: file.keep,
@@ -386,6 +425,11 @@ impl<'de> Deserialize<'de> for Workload {
 
 impl From<Workload> for WorkloadFile {
     fn from(w: Workload) -> Self {
+        let ServiceWorkload {
+            serve: of_service,
+            settings,
+        } = w.service.unwrap_or_default();
+        let of_service = (of_service != ServiceServe::default()).then_some(of_service);
         let file = WorkloadFile {
             kind: w.kind,
             version: w.version,
@@ -394,7 +438,11 @@ impl From<Workload> for WorkloadFile {
             image: w.image,
             model: None,
             run: w.run,
-            serve: w.serve.map(ServeFile::Agent),
+            serve: w
+                .serve
+                .map(ServeFile::Agent)
+                .or(of_service.map(ServeFile::Service)),
+            settings,
             traffic: None,
             keep: w.keep,
             reach: None,
@@ -781,12 +829,12 @@ pub struct WorkloadReach {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct WorkloadAllocation {
-    /// CPU for one run.
+    /// CPU for one run, one running session or one copy.
     pub cpu: Quantity,
-    /// Memory for one run.
+    /// Memory for one run, one running session or one copy.
     pub memory: Quantity,
     /// How many runs may exist at once: for an agent, how many sessions may
-    /// run at once.
+    /// run at once, and for a service, how many copies.
     pub at_once: u32,
 }
 
@@ -804,7 +852,7 @@ pub enum AskFirst {
     Repositories,
     /// The agents a workload may call.
     Agents,
-    /// The callers of an agent. Only an agent has them.
+    /// The callers of an agent or a service. No other type asks about them.
     Callers,
 }
 
@@ -823,7 +871,8 @@ impl AskFirst {
     /// What a workload of this type asks about when its file does not say:
     /// a task's, and for an agent these: image,
     /// model, tools, hosts, agents and callers. An agent has no
-    /// `repositories`: the first version checks none out for it.
+    /// `repositories`: the first version checks none out for it. A service
+    /// reaches hosts alone, so it asks about its image, hosts and callers.
     pub fn defaults_for(kind: WorkloadType) -> Vec<AskFirst> {
         match kind {
             WorkloadType::Task => Self::defaults(),
@@ -836,6 +885,7 @@ impl AskFirst {
                 AskFirst::Callers,
             ],
             WorkloadType::Model => Vec::new(),
+            WorkloadType::Service => vec![AskFirst::Image, AskFirst::Hosts, AskFirst::Callers],
         }
     }
 }
@@ -1033,10 +1083,11 @@ impl JsonSchema for Schedule {
 pub enum Completeness {
     /// What the owner pointed at. Tenir still has to draft the rest.
     Declared,
-    /// Everything but the scenarios of a task or an agent. Accepted like
-    /// this, it runs as a draft and expires unless its owner adds scenarios.
+    /// Everything but the scenarios, for a type that needs them. Accepted
+    /// like this, it runs as a draft and expires unless its owner adds
+    /// scenarios.
     Draft,
-    /// Everything, with the scenarios of a task or an agent. Accepted like
+    /// Everything, with the scenarios of a type that needs them. Accepted like
     /// this, it can be kept. A model needs no scenario: its classes say what
     /// is kept, and a draft holds no GPU.
     Complete,
@@ -1048,7 +1099,7 @@ impl Workload {
     pub fn missing(&self, scenarios: usize) -> Vec<&'static str> {
         let mut missing = Vec::new();
         match self.workload_type {
-            WorkloadType::Task | WorkloadType::Agent => {
+            WorkloadType::Task | WorkloadType::Agent | WorkloadType::Service => {
                 if self.image.as_ref().is_none_or(|i| i.digest().is_none()) {
                     missing.push("an image pinned by digest");
                 }
@@ -1114,6 +1165,7 @@ impl Workload {
                     }
                 }
             },
+            WorkloadType::Service => missing.extend(self.service_missing()),
         }
         if scenarios > 0 && self.pass.is_none() {
             missing.push("a pass rule for the scenarios");
@@ -1126,10 +1178,13 @@ impl Workload {
             return Completeness::Declared;
         }
         match self.workload_type {
-            WorkloadType::Task | WorkloadType::Agent if scenarios == 0 => Completeness::Draft,
-            WorkloadType::Task | WorkloadType::Agent | WorkloadType::Model => {
-                Completeness::Complete
+            WorkloadType::Task | WorkloadType::Agent | WorkloadType::Service if scenarios == 0 => {
+                Completeness::Draft
             }
+            WorkloadType::Task
+            | WorkloadType::Agent
+            | WorkloadType::Model
+            | WorkloadType::Service => Completeness::Complete,
         }
     }
 
@@ -1191,11 +1246,13 @@ impl Validate for Workload {
         {
             Some(kind @ (WorkloadType::Task | WorkloadType::Agent)) => {
                 not_a_model(&mut errors, document, kind);
+                service::not_a_service(&mut errors, document, kind);
             }
             Some(WorkloadType::Model) => a_model(&mut errors, document),
+            Some(WorkloadType::Service) => service::a_service(&mut errors, document),
             None if document["type"].is_null() => errors.push(
                 "type",
-                "missing field `type`: write `task`, `agent` or `model`",
+                "missing field `type`: write `task`, `agent`, `model` or `service`",
             ),
             None => {}
         }
@@ -1250,6 +1307,7 @@ impl Validate for Workload {
             WorkloadType::Task => self.validate_task(&mut errors),
             WorkloadType::Agent => self.validate_agent(&mut errors),
             WorkloadType::Model => self.validate_model(&mut errors),
+            WorkloadType::Service => self.validate_service(&mut errors),
         }
         errors.into_vec()
     }
@@ -1448,6 +1506,7 @@ pub(crate) fn callers_once(errors: &mut Errors, field: &str, callers: &[Caller])
 /// What is wrong with a list of callers, of an agent or of a model.
 fn validate_callers(errors: &mut Errors, callers: &[Caller]) {
     callers_once(errors, "serve.callers", callers);
+    no_namespaces(errors, "serve.callers", callers);
     // A team's trial account is Tenir's, for a draft version on trial alone:
     // an agent that named it would let a trial's Job reach it.
     for (i, caller) in callers.iter().enumerate() {
@@ -1458,6 +1517,26 @@ fn validate_callers(errors: &mut Errors, callers: &[Caller]) {
             errors.push(
                 format!("serve.callers[{i}]"),
                 "names a team's trial account, which Tenir keeps for a draft version on trial alone",
+            );
+        }
+    }
+}
+
+/// An agent and a model know a pod by the account that its token names, so a
+/// namespace alone would let nobody in.
+fn no_namespaces(errors: &mut Errors, field: &str, callers: &[Caller]) {
+    for (i, caller) in callers.iter().enumerate() {
+        if let Caller::Namespace(namespace) = caller {
+            let instead = if namespace.as_str().starts_with("tenir-") {
+                "write the workload that calls, as team/name".to_owned()
+            } else {
+                format!(
+                    "write pod:{namespace}/<account>, with the service account of the pod that calls"
+                )
+            };
+            errors.push(
+                format!("{field}[{i}]"),
+                format!("only a service is called by a whole namespace: {instead}"),
             );
         }
     }
@@ -1522,6 +1601,7 @@ impl Workload {
             }
             validate_callers(errors, &serve.callers);
             duplicates(errors, "serve.tenantsFrom", &serve.tenants_from);
+            no_namespaces(errors, "serve.tenantsFrom", &serve.tenants_from);
             if serve.per == Per::Session && !serve.tenants_from.is_empty() {
                 errors.push(
                     "serve.tenantsFrom",

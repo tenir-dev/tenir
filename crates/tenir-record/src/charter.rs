@@ -53,6 +53,14 @@
 //! mustReuse: { prometheus: http://prometheus.monitoring.svc:9090 }
 //! authority: { model-climb: alone, model-expose: ask, ... }
 //! ```
+//!
+//! A charter that lets teams run services says so. Where the registry of
+//! their images asks for a sign-in, it names the Secret that ops made for it:
+//!
+//! ```yaml
+//! mayRun: [{ type: service, sandbox: none }]
+//! services: { pullSecret: shop-registry }
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -99,9 +107,9 @@ pub struct Charter {
     /// Each team's share of the cluster, and the `draft` allocation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub allocations: BTreeMap<Name, Allocation>,
-    /// Who may be named as a caller of each team's agents and models, besides
-    /// the team's own tasks and agents. A caller outside it is a change of
-    /// the class `reach`, which goes to ops.
+    /// Who may be named as a caller of each team's agents, models and
+    /// services, besides the team's own workloads. A caller outside it is a
+    /// change of the class `reach`, which goes to ops.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub callers: BTreeMap<Name, Callers>,
     /// What each team's workloads may reach.
@@ -110,6 +118,10 @@ pub struct Charter {
     /// What each credential named under `reach` is, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub credentials: BTreeMap<Name, Credential>,
+    /// What the services of every team share. Without it, the nodes pull
+    /// their images as they are set up to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<Services>,
     /// Where the models' files are kept on the cluster, and what reads them
     /// where they are published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,7 +200,8 @@ pub struct MayRun {
 }
 
 /// The kinds of workload: a task runs to its end, an agent serves HTTP until
-/// it is retired, and a model answers prompts until it is retired.
+/// it is retired, a model answers prompts until it is retired, and a service
+/// answers HTTP requests until it is retired.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -202,6 +215,9 @@ pub enum WorkloadType {
     /// A model that Tenir serves on the team's GPUs. The team brings no
     /// image: it names the model, and Tenir runs it.
     Model,
+    /// An image that serves HTTP, run as copies of one another: any of them
+    /// answers any request, and none keeps anything between two.
+    Service,
 }
 
 impl WorkloadType {
@@ -211,16 +227,19 @@ impl WorkloadType {
             WorkloadType::Task => "task",
             WorkloadType::Agent => "agent",
             WorkloadType::Model => "model",
+            WorkloadType::Service => "service",
         }
     }
 
     /// The one sandbox this type of workload runs in. A task and an agent
-    /// are a team's own code, and run in gVisor. A model server runs none of
-    /// the team's code, and runs outside a sandbox.
+    /// are a team's own code, and run in gVisor. A model server and a service
+    /// run outside a sandbox, for two reasons that are not alike: a model
+    /// server runs none of the team's code, and a service runs the team's
+    /// code with no sandbox around it.
     pub fn sandbox(self) -> Sandbox {
         match self {
             WorkloadType::Task | WorkloadType::Agent => Sandbox::Gvisor,
-            WorkloadType::Model => Sandbox::None,
+            WorkloadType::Model | WorkloadType::Service => Sandbox::None,
         }
     }
 
@@ -229,7 +248,7 @@ impl WorkloadType {
     pub fn has_sessions(self) -> bool {
         match self {
             WorkloadType::Agent => true,
-            WorkloadType::Task | WorkloadType::Model => false,
+            WorkloadType::Task | WorkloadType::Model | WorkloadType::Service => false,
         }
     }
 
@@ -238,7 +257,7 @@ impl WorkloadType {
     pub fn has_runs(self) -> bool {
         match self {
             WorkloadType::Task => true,
-            WorkloadType::Agent | WorkloadType::Model => false,
+            WorkloadType::Agent | WorkloadType::Model | WorkloadType::Service => false,
         }
     }
 }
@@ -250,7 +269,9 @@ impl fmt::Display for WorkloadType {
 }
 
 /// What a workload runs in: `gvisor` for a task and an agent, which are a
-/// team's own code, and `none` for a model, whose server runs none of it.
+/// team's own code, and `none` for a model and a service. For a model, `none`
+/// means that no code of the team's runs there. For a service it means that
+/// the team's code runs there with no sandbox around it.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -258,7 +279,8 @@ impl fmt::Display for WorkloadType {
 pub enum Sandbox {
     /// A gVisor sandbox.
     Gvisor,
-    /// No sandbox: a plain pod.
+    /// No sandbox: a plain pod. A model's runs none of the team's code, and
+    /// a service's runs the team's code.
     None,
 }
 
@@ -334,7 +356,8 @@ fn labels<'de, D: serde::Deserializer<'de>>(from: D) -> Result<BTreeMap<String, 
 pub struct Allocation {
     pub cpu: Quantity,
     pub memory: Quantity,
-    /// How many runs may exist at once.
+    /// How many runs of tasks may exist at once. Nothing else counts here: an
+    /// agent's sessions and a service's copies count by their CPU and memory.
     pub at_once: u32,
     /// How long a draft workload lives. Only the `draft` allocation has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -399,13 +422,29 @@ pub struct Callers {
     pub namespaces: Vec<Name>,
 }
 
+/// What the services of every team share.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Services {
+    /// The Secret that pulls the services' images, of type
+    /// `kubernetes.io/dockerconfigjson`, for a registry that asks for a
+    /// sign-in. Ops make it in `tenir-trials`, in the `tenir-services-<team>`
+    /// of each team, and in `tenir-system`, where the keeper reads the
+    /// images' configurations with it. Without it, the nodes pull as they are
+    /// set up to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_secret: Option<Name>,
+}
+
 impl Callers {
-    /// Whether `caller` is one of the teams' workloads or one of the
-    /// namespaces' pods.
+    /// Whether `caller` is one of the teams' workloads, one of the
+    /// namespaces' pods or one of the namespaces.
     pub fn allow(&self, caller: &Caller) -> bool {
         match caller {
             Caller::Workload(w) => self.teams.contains(&w.team),
-            Caller::Pod { namespace, .. } => self.namespaces.contains(namespace),
+            Caller::Pod { namespace, .. } | Caller::Namespace(namespace) => {
+                self.namespaces.contains(namespace)
+            }
         }
     }
 }
@@ -1216,7 +1255,7 @@ impl Charter {
     }
 
     /// Whether the charter lets `caller` be named as a caller of `team`'s
-    /// agents and models: a Tenir task or agent of the team itself, with no
+    /// agents, models and services: a workload of the team itself, with no
     /// entry in `callers`; otherwise one the team's entry names.
     pub fn lets_call(&self, team: &Name, caller: &Caller) -> bool {
         caller.team() == Some(team) || self.callers.get(team).is_some_and(|c| c.allow(caller))
@@ -1281,6 +1320,8 @@ impl Validate for Charter {
                                 "an agent runs a team's code, and only in a gVisor sandbox",
                             WorkloadType::Model =>
                                 "a model's server runs none of the team's code, and runs outside a sandbox",
+                            WorkloadType::Service =>
+                                "a service runs a team's code with no sandbox around it, and in no other way",
                         },
                         entry.kind,
                         sandbox.as_str()

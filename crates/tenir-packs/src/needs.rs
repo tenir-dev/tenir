@@ -25,11 +25,12 @@ pub const KEDA: &str = "keda";
 
 /// The packs that workloads of one type need besides Argo CD and Tenir,
 /// which every type needs, in the order they install. A model needs none
-/// until this build serves models ([`SERVED`]).
+/// until this build serves models ([`SERVED`]), and a service needs none at
+/// all.
 pub fn of(kind: WorkloadType) -> &'static [&'static str] {
     match kind {
         WorkloadType::Model if !SERVED => &[],
-        WorkloadType::Task | WorkloadType::Agent | WorkloadType::Model => {
+        WorkloadType::Task | WorkloadType::Agent | WorkloadType::Model | WorkloadType::Service => {
             as_if_models_were_served(kind)
         }
     }
@@ -45,6 +46,8 @@ pub fn as_if_models_were_served(kind: WorkloadType) -> &'static [&'static str] {
         WorkloadType::Task => &[AGENT_SUBSTRATE, WORKER_POOL, AX],
         WorkloadType::Agent => &[AGENT_SUBSTRATE, WORKER_POOL, DOOR],
         WorkloadType::Model => &[CERT_MANAGER, KSERVE, MODEL_DOOR, PROMETHEUS, KEDA],
+        // It runs on Kubernetes as it is.
+        WorkloadType::Service => &[],
     }
 }
 
@@ -133,7 +136,12 @@ impl Needs {
 mod tests {
     use super::*;
 
-    const TYPES: [WorkloadType; 3] = [WorkloadType::Task, WorkloadType::Agent, WorkloadType::Model];
+    const TYPES: [WorkloadType; 4] = [
+        WorkloadType::Task,
+        WorkloadType::Agent,
+        WorkloadType::Model,
+        WorkloadType::Service,
+    ];
 
     #[test]
     fn the_union_holds_each_pack_once_with_argo_cd_first_and_tenir_last() {
@@ -199,15 +207,11 @@ mod tests {
 
     #[test]
     fn a_type_that_needs_no_pack_of_its_own_still_needs_argo_cd_and_tenir() {
-        let table = |kind| match kind {
-            WorkloadType::Task => of(kind),
-            WorkloadType::Agent | WorkloadType::Model => &[],
-        };
-        let alone = Needs::by(table, [WorkloadType::Agent]);
+        let alone = Needs::of([WorkloadType::Service]);
         assert_eq!(alone.packs(), [ARGO_CD, TENIR]);
         assert!(!alone.contains(AGENT_SUBSTRATE));
         assert_eq!(
-            Needs::by(table, [WorkloadType::Agent, WorkloadType::Task]),
+            Needs::of([WorkloadType::Service, WorkloadType::Task]),
             Needs::of([WorkloadType::Task])
         );
     }

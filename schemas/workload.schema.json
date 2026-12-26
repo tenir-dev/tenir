@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "allocation": {
-      "description": "What the workload may use, out of the team's allocation: one run of a\ntask, one running session of an agent, or the whole of a model.",
+      "description": "What the workload may use, out of the team's allocation: one run of a\ntask, one running session of an agent, one copy of a service, or the\nwhole of a model.",
       "anyOf": [
         {
           "$ref": "#/$defs/WorkloadShare"
@@ -15,14 +15,14 @@
       ]
     },
     "askFirst": {
-      "description": "What Tenir must ask the owner before changing. Without it, a task\nasks about its image, model, tools, hosts and repositories, and an\nagent about its image, model, tools, hosts, agents and callers. A\nmodel has none: its team accepts each change of its file.",
+      "description": "What Tenir must ask the owner before changing. Without it, a task\nasks about its image, model, tools, hosts and repositories, an agent\nabout its image, model, tools, hosts, agents and callers, and a\nservice about its image, hosts and callers. A model has none: its team\naccepts each change of its file.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/AskFirst"
       }
     },
     "image": {
-      "description": "The image of a task or an agent, which must have one. A declaration\nmay name a tag; an accepted workload is pinned by digest. Where the\ncharter names a registry, an accepted agent's image is under it: Tenir\ncopies a declared image there by its digest, and the gate refuses an\nagent's file that names an image outside it. A model has `model`\ninstead.",
+      "description": "The image of a task, an agent or a service, which must have one. A\ndeclaration may name a tag; an accepted workload is pinned by digest.\nWhere the charter names a registry, an accepted agent's image is under\nit: Tenir copies a declared image there by its digest, and the gate\nrefuses an agent's file that names an image outside it. A model has\n`model` instead.",
       "anyOf": [
         {
           "$ref": "#/$defs/ImageRef"
@@ -58,7 +58,7 @@
       ]
     },
     "pass": {
-      "description": "How many runs of each scenario must pass, out of how many.",
+      "description": "How many runs of each scenario must pass, out of how many. For a\nservice, how many of the last rounds of its checks, out of at most 20.",
       "anyOf": [
         {
           "$ref": "#/$defs/PassRule"
@@ -69,23 +69,30 @@
       ]
     },
     "reach": {
-      "description": "What a task or an agent may reach. A model reaches nothing.",
+      "description": "What a task or an agent may reach, or the `hosts` that a service may.\nA model reaches nothing.",
       "$ref": "#/$defs/WorkloadReach"
     },
     "run": {
-      "description": "How a task runs. An agent and a model have `serve` instead.",
+      "description": "How a task runs. An agent, a model and a service have `serve` instead.",
       "$ref": "#/$defs/Run"
     },
     "serve": {
-      "description": "How an agent is called, per session or per tenant, or who may call a\nmodel, which has `callers` here and nothing else. A task has none.",
+      "description": "How an agent is called, per session or per tenant, how a service is\ncalled, or who may call a model, which has `callers` here and nothing\nelse. A task has none.",
       "anyOf": [
         {
-          "$ref": "#/$defs/Serve"
+          "$ref": "#/$defs/WorkloadServe"
         },
         {
           "type": "null"
         }
       ]
+    },
+    "settings": {
+      "description": "The environment variables of every copy of a service, each a text. A\nchange of one is a new version of the service. They are read by\nwhoever reads this repository, so never write a secret here: ops give\nit as a credential. Tenir sets `PORT` itself. Only a service has them.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
     },
     "team": {
       "description": "The team that owns the workload. It names the directory:\n`workloads/<team>/<name>/`.",
@@ -108,7 +115,7 @@
       "$ref": "#/$defs/Version"
     },
     "whileOpen": {
-      "description": "What runs while a decision about the workload is open. A model has\nnone: it goes on answering.",
+      "description": "What runs while a decision about the workload is open. A model has\nnone, and a service is never paused: both go on answering.",
       "$ref": "#/$defs/WhileOpen"
     }
   },
@@ -137,6 +144,11 @@
     ]
   },
   "$defs": {
+    "AnswerTime": {
+      "description": "How long one answer may take, such as 300ms, 2s or 1m30s.",
+      "type": "string",
+      "pattern": "^([0-9]+(ms|[smhd]))+$"
+    },
     "AskFirst": {
       "oneOf": [
         {
@@ -159,16 +171,16 @@
           "const": "agents"
         },
         {
-          "description": "The callers of an agent. Only an agent has them.",
+          "description": "The callers of an agent or a service. No other type asks about them.",
           "type": "string",
           "const": "callers"
         }
       ]
     },
     "Caller": {
-      "description": "A caller of an agent: team/name for a Tenir task or agent, or pod:namespace/account for a pod's service account.",
+      "description": "A caller: team/name for a Tenir workload. For an agent or a model, also pod:namespace/account for a pod's service account. For a service, also namespace:name for every pod of a namespace.",
       "type": "string",
-      "pattern": "^(pod:[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?|[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?)$"
+      "pattern": "^(pod:[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?|namespace:[a-z0-9]([-a-z0-9]*[a-z0-9])?|[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?)$"
     },
     "Duration": {
       "description": "A length of time such as 90s, 10m, 72h or 1h30m.",
@@ -438,6 +450,62 @@
       },
       "additionalProperties": false
     },
+    "ServiceServe": {
+      "description": "How a service is called. Each request stands alone, and any copy answers\nit. Its callers reach it at `http://<name>.tenir-services-<team>.svc`, on\nport 80.",
+      "type": "object",
+      "properties": {
+        "answerWithin": {
+          "description": "How long one answer may take, such as `300ms` or `2s`, at most 5\nminutes. A scenario whose answer takes longer fails. An accepted\nservice has one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AnswerTime"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "callers": {
+          "description": "Who may call: `team/name` for another service, or `namespace:name` for\nevery pod of a namespace, which is none of Tenir's own.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Caller"
+          }
+        },
+        "checkEvery": {
+          "description": "How often the scenarios run against the version that serves: 1, 2, 3,\n4, 5, 6, 10, 12, 15, 20 or 30 minutes, or 1, 2, 3, 4, 6, 8, 12 or 24\nhours. Without it, 10 minutes.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "port": {
+          "description": "The port that the image listens on, from 1024 to 65535. Without it,\n8080. Tenir sets it as `PORT`, so an image that reads `PORT` needs\nnothing. Callers use port 80 whatever it is.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "ready": {
+          "description": "The path that answers 200 when a copy can take requests. An accepted\nservice has one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UrlPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "Sessions": {
       "description": "How many sessions of an agent may exist, and how long an idle one is\nkept.",
       "type": "object",
@@ -611,17 +679,17 @@
       "type": "object",
       "properties": {
         "atOnce": {
-          "description": "How many runs may exist at once: for an agent, how many sessions may\nrun at once.",
+          "description": "How many runs may exist at once: for an agent, how many sessions may\nrun at once, and for a service, how many copies.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0
         },
         "cpu": {
-          "description": "CPU for one run.",
+          "description": "CPU for one run, one running session or one copy.",
           "$ref": "#/$defs/Quantity"
         },
         "memory": {
-          "description": "Memory for one run.",
+          "description": "Memory for one run, one running session or one copy.",
           "$ref": "#/$defs/Quantity"
         }
       },
@@ -686,8 +754,19 @@
       "type": "string",
       "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
     },
+    "WorkloadServe": {
+      "description": "How a workload is called: as an agent has it, or as a service has it. A\nmodel has `callers` alone.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Serve"
+        },
+        {
+          "$ref": "#/$defs/ServiceServe"
+        }
+      ]
+    },
     "WorkloadShare": {
-      "description": "What a workload may use: `cpu`, `memory` and `atOnce` for a task or an\nagent, and `gpus` for a model.",
+      "description": "What a workload may use: `cpu`, `memory` and `atOnce` for a task, an\nagent or a service, and `gpus` for a model.",
       "anyOf": [
         {
           "$ref": "#/$defs/WorkloadAllocation"
@@ -698,7 +777,7 @@
       ]
     },
     "WorkloadType": {
-      "description": "The kinds of workload: a task runs to its end, an agent serves HTTP until\nit is retired, and a model answers prompts until it is retired.",
+      "description": "The kinds of workload: a task runs to its end, an agent serves HTTP until\nit is retired, a model answers prompts until it is retired, and a service\nanswers HTTP requests until it is retired.",
       "oneOf": [
         {
           "description": "An image that runs to its end, on a schedule or on demand.",
@@ -714,6 +793,11 @@
           "description": "A model that Tenir serves on the team's GPUs. The team brings no\nimage: it names the model, and Tenir runs it.",
           "type": "string",
           "const": "model"
+        },
+        {
+          "description": "An image that serves HTTP, run as copies of one another: any of them\nanswers any request, and none keeps anything between two.",
+          "type": "string",
+          "const": "service"
         }
       ]
     }
