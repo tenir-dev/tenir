@@ -753,10 +753,17 @@ fn a_router_reaches_the_api_server_and_its_own_pods() {
         policy["spec"]["egress"],
         json!([
             {
-                "to": [{
-                    "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } },
-                    "podSelector": { "matchLabels": { "k8s-app": "kube-dns" } },
-                }],
+                "to": [
+                    {
+                        "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } },
+                        "podSelector": { "matchExpressions": [{
+                            "key": "k8s-app",
+                            "operator": "In",
+                            "values": ["kube-dns", "node-local-dns"],
+                        }] },
+                    },
+                    { "ipBlock": { "cidr": "169.254.0.0/16" } },
+                ],
                 "ports": [{ "protocol": "UDP", "port": 53 }, { "protocol": "TCP", "port": 53 }],
             },
             { "ports": [{ "protocol": "TCP", "port": 443 }, { "protocol": "TCP", "port": 6443 }] },

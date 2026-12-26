@@ -829,13 +829,7 @@ fn router(of: &Of<'_>, making: &Making<'_>) -> Result<Vec<Value>, String> {
                 "policyTypes": ["Ingress", "Egress"],
                 "ingress": ingress,
                 "egress": [
-                    {
-                        "to": [{
-                            "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } },
-                            "podSelector": { "matchLabels": { "k8s-app": "kube-dns" } },
-                        }],
-                        "ports": [{ "protocol": "UDP", "port": 53 }, { "protocol": "TCP", "port": 53 }],
-                    },
+                    super::service::network::dns(),
                     // A policy cannot name the API server: it is no pod, and
                     // its address is the cluster's own.
                     { "ports": api_server },

@@ -26,7 +26,7 @@
 
 pub mod checks;
 pub mod guard;
-mod network;
+pub(super) mod network;
 
 use std::collections::{BTreeMap, BTreeSet};
 
