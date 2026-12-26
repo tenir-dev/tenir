@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use tenir_oci::registry::{Access, CredentialSource, Probe};
 use tenir_oci::wrap::Endpoint;
 use tenir_packs::mirror;
+use tenir_packs::needs::Needs;
 use tenir_record::values::{ImageRef, RegistryPath};
 
 use super::job::{self, End};
@@ -42,10 +43,22 @@ pub struct Inputs<'a> {
     pub repository: &'a str,
     /// The mirror the charter names, which every pack image is pulled from.
     pub mirror: Option<&'a str>,
+    /// The packs that the cluster will run, and the record whose charter says
+    /// so, on a cluster for models: tasks' images are not waited for there,
+    /// and models' are copied by that charter.
+    pub models: Option<ForModels<'a>>,
     /// Where the mirror is read when this machine cannot read it.
     pub cluster: Option<Cluster<'a>>,
     /// Says what it reads, as it goes.
     pub say: &'a (dyn Fn(&str) + Sync),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ForModels<'a> {
+    pub needs: &'a Needs,
+    pub cluster: &'a str,
+    /// `owner/name`.
+    pub record: &'a str,
 }
 
 /// The cluster, through the person's context, and what its Job reads the
@@ -178,10 +191,19 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<Ended> {
     };
     let registry = RegistryPath::parse(mirror_path.trim_end_matches('/'))
         .map_err(|e| anyhow::anyhow!("the mirror {mirror_path}: {e}"))?;
-    let mut wanted: Vec<String> = mirror::release_copies(&packs, &registry, false)
-        .into_iter()
-        .map(|copy| copy.to)
-        .collect();
+    let packs = match inputs.models {
+        None => packs,
+        Some(models) => {
+            let names = packs.packs().map(|pack| pack.name.as_str());
+            let others: Vec<&str> = names.filter(|name| !models.needs.contains(name)).collect();
+            packs.without(&others)
+        }
+    };
+    let mut wanted: Vec<String> =
+        mirror::release_copies(&packs, &registry, inputs.models.is_some())
+            .into_iter()
+            .map(|copy| copy.to)
+            .collect();
     let tenir = mirror::tenir_copy(&packs, &registry, inputs.repository)
         .map(|copy| copy.to)
         .unwrap_or_else(|| published.clone());
@@ -214,26 +236,13 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<Ended> {
         _ => None,
     };
     let tenir_image = pinned_in_mirror(&tenir, &tenir_seen, published_seen.as_ref());
+    let copy = copy_command(&registry, inputs.repository, inputs.models);
     let all = wanted.len();
     if !missing.is_empty() || unread.is_empty() {
-        return Ok(ended(
-            &registry,
-            inputs.repository,
-            all,
-            &missing,
-            &[],
-            tenir_image,
-        ));
+        return Ok(ended(&registry, &copy, all, &missing, &[], tenir_image));
     }
     let Some(cluster) = &inputs.cluster else {
-        return Ok(ended(
-            &registry,
-            inputs.repository,
-            all,
-            &[],
-            &unread,
-            tenir_image,
-        ));
+        return Ok(ended(&registry, &copy, all, &[], &unread, tenir_image));
     };
     // The Job runs Tenir's own image, so its pod's pull reads that one.
     let images: Vec<String> = unread
@@ -241,7 +250,15 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<Ended> {
         .map(|unread| unread.image)
         .filter(|image| *image != tenir)
         .collect();
-    on_cluster(inputs, cluster, &registry, all, &images, tenir_image).await
+    on_cluster(
+        inputs,
+        cluster,
+        (&registry, &copy),
+        all,
+        &images,
+        tenir_image,
+    )
+    .await
 }
 
 /// Reads `images` in the mirror on the cluster, with a Job of Tenir's image
@@ -250,7 +267,7 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<Ended> {
 async fn on_cluster(
     inputs: &Inputs<'_>,
     cluster: &Cluster<'_>,
-    registry: &RegistryPath,
+    (registry, copy): (&RegistryPath, &str),
     all: usize,
     images: &[String],
     tenir_image: String,
@@ -293,7 +310,7 @@ async fn on_cluster(
         End::NotPulled(why) => {
             return Ok(Ended::Waits(format!(
                 "The cluster could not pull Tenir's own image {tenir_image} from the mirror {registry} for the Job {name} in {namespace}: {why}. If the mirror lacks it, copy the images this release runs there, with credentials of yours that may push to it, such as with `{}`. If it holds it, set the cluster's nodes up to pull from the mirror, or name the Secret they pull Tenir's image with in --pull-secret. Then run tenir onboard again",
-                copy_command(registry, inputs.repository)
+                copy
             )));
         }
         End::Ran {
@@ -322,27 +339,20 @@ async fn on_cluster(
                 .unwrap_or_default()
         );
     };
-    Ok(checked(
-        registry,
-        inputs.repository,
-        all,
-        reader,
-        &held,
-        tenir_image,
-    ))
+    Ok(checked(registry, copy, all, reader, &held, tenir_image))
 }
 
 /// The step's end, from what the Job found with the Secret `reader`.
 fn checked(
     registry: &RegistryPath,
-    repository: &str,
+    copy: &str,
     all: usize,
     reader: &str,
     held: &Held,
     tenir_image: String,
 ) -> Ended {
     if !held.missing.is_empty() {
-        return ended(registry, repository, all, &held.missing, &[], tenir_image);
+        return ended(registry, copy, all, &held.missing, &[], tenir_image);
     }
     if !held.unread.is_empty() {
         return Ended::Waits(format!(
@@ -360,14 +370,26 @@ fn checked(
     }
 }
 
-/// The command that copies the release's images into `registry`.
-fn copy_command(registry: &RegistryPath, repository: &str) -> String {
+/// The command that copies the release's images into `registry`: for models by
+/// the charter, which is in the record on GitHub.
+fn copy_command(
+    registry: &RegistryPath,
+    repository: &str,
+    models: Option<ForModels<'_>>,
+) -> String {
     let from = if repository == mirror::TENIR_REPOSITORY {
         String::new()
     } else {
         format!(" --image-repository {repository}")
     };
-    format!("tenir copy-images --to {registry}{from}")
+    let copy = format!("tenir copy-images --to {registry}{from}");
+    let Some(ForModels {
+        record, cluster, ..
+    }) = models
+    else {
+        return copy;
+    };
+    crate::cmd::for_models::with_the_charter(record, cluster, &copy)
 }
 
 /// Images that could not be read, each with why.
@@ -382,7 +404,7 @@ fn said(unread: &[Unread]) -> String {
 /// The step's end, from what the mirror holds.
 fn ended(
     registry: &RegistryPath,
-    repository: &str,
+    copy: &str,
     all: usize,
     missing: &[String],
     unread: &[Unread],
@@ -393,7 +415,7 @@ fn ended(
             "{} of {all} images this release runs are not in the mirror {registry}, which the charter has the cluster pull them from: {}. Copy them there, with credentials of yours that may push to it, such as with `{}`, then run tenir onboard again",
             missing.len(),
             missing.join(", "),
-            copy_command(registry, repository)
+            copy
         ));
     }
     let tenir = tenir_said(&tenir_image);
@@ -424,7 +446,7 @@ mod tests {
     fn a_mirror_without_every_image_waits_for_the_person_s_copy() {
         let ended = ended(
             &mirror(),
-            mirror::TENIR_REPOSITORY,
+            &copy_command(&mirror(), mirror::TENIR_REPOSITORY, None),
             3,
             &["registry.example.com/acme/mirror/redis@sha256:1".to_owned()],
             &[],
@@ -440,11 +462,65 @@ mod tests {
         );
     }
 
+    /// A cluster for models waits for what models run on, and for nothing of
+    /// tasks, and the command copies by its charter.
+    #[tokio::test]
+    async fn a_cluster_for_models_waits_for_its_own_images() {
+        let empty = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                    "errors": [{ "code": "MANIFEST_UNKNOWN", "message": "manifest unknown" }],
+                })),
+            )
+            .mount(&empty)
+            .await;
+        let mirror = format!("localhost:{}/mirror", empty.address().port());
+        let needs = Needs::by(
+            tenir_packs::needs::as_if_models_were_served,
+            [tenir_record::charter::WorkloadType::Model],
+        );
+        let mut inputs = Inputs {
+            repository: mirror::TENIR_REPOSITORY,
+            mirror: Some(&mirror),
+            models: Some(ForModels {
+                needs: &needs,
+                cluster: "lab",
+                record: "acme/tenir-record",
+            }),
+            cluster: None,
+            say: &|_| {},
+        };
+        let Ended::Waits(why) = make(&inputs).await.expect("read") else {
+            panic!("the mirror is empty")
+        };
+        assert!(
+            why.contains("/llmisvc-controller:") && !why.contains("/atelet:"),
+            "{why}"
+        );
+        assert!(
+            why.contains(&format!("`gh api repos/acme/tenir-record/contents/charter/lab.yaml -H 'Accept: application/vnd.github.raw' > lab.yaml && tenir copy-images --to {mirror} --charter lab.yaml`")),
+            "{why}"
+        );
+        inputs.models = None;
+        let Ended::Waits(why) = make(&inputs).await.expect("read") else {
+            panic!("the mirror is empty")
+        };
+        assert!(
+            !why.contains("/llmisvc-controller:") && why.contains("/atelet:"),
+            "{why}"
+        );
+        assert!(
+            why.contains(&format!("`tenir copy-images --to {mirror}`")),
+            "{why}"
+        );
+    }
+
     #[test]
     fn images_no_cluster_can_read_are_left_to_the_nodes() {
         let ended = ended(
             &mirror(),
-            "registry.example.com/acme/builds/tenir",
+            &copy_command(&mirror(), "registry.example.com/acme/builds/tenir", None),
             3,
             &[],
             &[Unread {
@@ -474,7 +550,7 @@ mod tests {
         };
         let ended = checked(
             &mirror(),
-            mirror::TENIR_REPOSITORY,
+            &copy_command(&mirror(), mirror::TENIR_REPOSITORY, None),
             3,
             "tenir-registry-read",
             &held,
@@ -502,7 +578,7 @@ mod tests {
         };
         let ended = checked(
             &mirror(),
-            mirror::TENIR_REPOSITORY,
+            &copy_command(&mirror(), mirror::TENIR_REPOSITORY, None),
             3,
             "tenir-registry-read",
             &held,
@@ -529,7 +605,7 @@ mod tests {
         };
         let ended = checked(
             &mirror(),
-            mirror::TENIR_REPOSITORY,
+            &copy_command(&mirror(), mirror::TENIR_REPOSITORY, None),
             3,
             "tenir-registry-read",
             &held,

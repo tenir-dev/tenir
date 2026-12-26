@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use tenir_record::name::Name;
 
 use super::plan::StepId;
+use crate::cmd::for_models::{Given, Models, Purpose};
 use crate::cmd::login::Context;
 
 /// The state's format; a newer one is refused, not overwritten.
@@ -81,6 +82,16 @@ impl Agreed {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Choices {
+    /// What the cluster is for, where the person said it. Without it, tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<Purpose>,
+    /// What the person said of the GPUs of a cluster for models.
+    #[serde(default, skip_serializing_if = "Given::is_empty")]
+    pub gpus: Given,
+    /// What the charter says of that cluster, once the step `preflight` read
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Models>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -318,6 +329,34 @@ impl State {
                 ]
                 .iter()
                 .any(|step| self.is_done(*step)))
+    }
+
+    /// Whether every step is done, which the last one says.
+    pub fn is_finished(&self) -> bool {
+        self.is_done(match self.chosen.purpose.unwrap_or_default() {
+            Purpose::Tasks => StepId::Kept,
+            Purpose::Models => StepId::Context,
+        })
+    }
+
+    /// What the charter says of a cluster for models.
+    pub fn models(&self) -> Option<&Models> {
+        let models = self.chosen.models.as_ref();
+        models.filter(|_| self.chosen.purpose == Some(Purpose::Models))
+    }
+
+    /// The same, once the record's charter says it.
+    pub fn written(&self) -> Option<&Models> {
+        self.models().filter(|_| self.is_done(StepId::Record))
+    }
+
+    /// The command that declares a first model on a cluster for models.
+    pub fn declare_a_model(&self) -> Option<String> {
+        let team = self.chosen.team.as_deref();
+        Some(self.models()?.declare(
+            team.unwrap_or(super::plan::DEFAULT_TEAM),
+            &crate::cmd::known::flag_for(Some(&self.cluster)),
+        ))
     }
 
     pub fn undo(&mut self, step: StepId) {
