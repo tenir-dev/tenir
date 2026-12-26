@@ -6,6 +6,12 @@
 # to the kind registry. Jobs in the suite's cluster run it, such as AX's
 # password Job, which needs this checkout's `tenir ensure-secret`. Prints the
 # image's reference, pinned by digest.
+#
+# With TENIR_SUITE_QUICK_IMAGE set, the build leaves out what the release
+# profile does to make the binary small and fast at the price of a longer
+# build: optimising across crates, and each crate in one piece. On a hosted
+# runner the build takes half an hour with them. What the binary does is the
+# same.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,7 +25,11 @@ mkdir -p "${work}"
 # Named volumes keep the toolchain, the crates and the build between runs;
 # only the binary comes out.
 mkdir -p "${work}/bin"
-docker run --rm \
+quick=()
+if [[ -n "${TENIR_SUITE_QUICK_IMAGE:-}" ]]; then
+  quick=(-e CARGO_PROFILE_RELEASE_LTO=off -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16)
+fi
+docker run --rm ${quick[@]+"${quick[@]}"} \
   -v "${root}:/src" -w /src \
   -v tenir-suite-rustup:/usr/local/rustup \
   -v tenir-suite-cargo:/usr/local/cargo/registry \
