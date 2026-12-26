@@ -156,7 +156,7 @@ fn what_is_proposed_keeps_the_form() {
     assert_eq!(of(range, even), "prompt: 5000-13000, output: 300");
     // Most are short and some are long, which no range says: its middle holds.
     let long = sent(200, 500.0, 4_000.0, 30_000.0);
-    assert_eq!(of(range, long), "prompt: 500-7500, output: 300");
+    assert_eq!(of(range, long), "prompt: 430-7600, output: 300");
     // They are all alike.
     assert_eq!(
         of(range, all(200, 5_000.0)),
@@ -216,7 +216,7 @@ fn no_call_is_proposed_that_the_version_does_not_take() {
         "prompt: 2000-3000, output: 300",
         sent(200, 20_000.0, 26_000.0, 32_700.0),
     );
-    assert_eq!(long.prompt, Tokens::Between(19_000, 32_000));
+    assert_eq!(long.prompt, Tokens::Between(20_000, 32_000));
     assert!(long.longest_call() <= u128::from(MOST));
 }
 

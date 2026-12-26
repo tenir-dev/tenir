@@ -183,7 +183,7 @@ async fn a_shape_that_callers_do_not_send_is_proposed_once() {
     let line = view.card.iter().find(|l| l.label == "what callers send");
     let line = &line.expect("a line about it").value;
     assert!(
-        line.starts_with("half of the prompts of chat have up to about "),
+        line.starts_with("chat: half of the prompts have up to about "),
         "{line}"
     );
     assert!(!line.contains("batch"), "{line}");

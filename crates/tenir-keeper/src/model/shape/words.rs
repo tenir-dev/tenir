@@ -47,7 +47,7 @@ pub fn card(off: &[Off<'_>], last: &Day) -> CardLine {
     let classes = off.iter().map(|of| {
         let says = Says::of(of.now);
         format!(
-            "half of the prompts of {} have up to {} tokens, and 99 in 100 up to {}, over {} calls; its file says {} and {}",
+            "{}: half of the prompts have up to {} tokens and 99 in 100 up to {}, over {} calls, where its file says {} and {}",
             of.class,
             about(middle(of.sent.half)),
             about(middle(of.sent.longest)),
@@ -60,7 +60,7 @@ pub fn card(off: &[Off<'_>], last: &Day) -> CardLine {
     let estimate = if last.estimated { ", an estimate" } else { "" };
     CardLine {
         label: "what callers send".to_owned(),
-        value: format!("{} ({}{estimate})", classes.join(". "), day(&last.from)),
+        value: format!("{} ({}{estimate})", classes.join("; "), day(&last.from)),
     }
 }
 
@@ -127,7 +127,7 @@ fn changes(now: &Shape, next: &Shape) -> String {
 /// What is an estimate, and what the numbers do not tell.
 fn limits(next: &[(&Name, &Shape, &Shape)], off: &[Off<'_>], last: &Day) -> Vec<String> {
     let mut says = vec![
-        "Prometheus counts lengths in steps, so each one is known between two bounds. The middle is given here, and it is proposed only where all that lies between them is off."
+        "Prometheus counts lengths in steps, so each one is known between two bounds. The middle of the two is given here, and Tenir proposes a change only when both are off."
             .to_owned(),
     ];
     if last.estimated {
@@ -166,16 +166,16 @@ fn limits(next: &[(&Name, &Shape, &Shape)], off: &[Off<'_>], last: &Day) -> Vec<
         if longest.is_some_and(|l| (l - is_said).abs() * 100.0 >= is_said * f64::from(OFF_BY)) {
             of_it.push(Some(match next.prompt {
                 Tokens::Exactly(_) => {
-                    "a number says one length, so it says that of the half and not that of the longest: a range says more"
+                    "`prompt` is one number, so it matches the half and cannot match the longest ones too: a range would come closer"
                 }
                 Tokens::Between(..) => {
-                    "in a range every length is as frequent as any other, so it cannot say the half and the longest of these at once, and says the half"
+                    "a proof sends each length of a range equally often, so no range matches both the half and the longest of these, and this one matches the half"
                 }
             }));
         }
         let of_it: Vec<&str> = of_it.into_iter().flatten().collect();
         if !of_it.is_empty() {
-            says.push(format!("Of `{class}`, {}.", of_it.join("; ")));
+            says.push(format!("For `{class}`, {}.", of_it.join("; ")));
         }
     }
     says
@@ -212,7 +212,7 @@ pub fn body(
     let limits = limits(next, off, last);
     let limits = limits.iter().map(|says| format!("- {says}\n"));
     format!(
-        "What callers send `{workload}` is not what its file says, and a proof is only as good as the calls that it sends. The prompts were off by {OFF_BY}% or more on two full days in a row.\n\n{}\nThe calls counted (UTC): {}. Under {ENOUGH} on a day, Tenir proposes nothing.\n\nThis changes `{path}` and nothing else:\n\n{}\nWhat the numbers cannot tell:\n\n{}\n**What accepting does.** It changes the file alone. The model serves on as it is: no new version, no restart and no proof come of it. The next proof of the model sends calls of this shape.\n\nSomeone of {} approves this pull request, and Tenir merges it. If the team closes it, Tenir proposes no shape for {QUIET_DAYS} days, unless what callers send moves by {OFF_BY}% again. What the team writes into the file itself stays.",
+        "What callers send `{workload}` is not what its file says, and a proof is only as good as the calls that it sends. The prompts were off by {OFF_BY}% or more on two full days in a row.\n\n{}\nThe calls counted (UTC): {}. Under {ENOUGH} on a day, Tenir proposes nothing.\n\nThis changes `{path}` and nothing else:\n\n{}\nWhat the numbers cannot tell:\n\n{}\n**What accepting does.** It changes the file alone. The model serves on as it is: no new version, no restart and no proof come of it. The next proof of the model sends calls of this shape.\n\nSomebody in {} approves this pull request, and Tenir merges it. If the team closes it, Tenir proposes no shape for {QUIET_DAYS} days, unless what callers send moves by {OFF_BY}% again. What the team writes into the file itself stays.",
         tables.join("\n"),
         calls.join("; "),
         changes.collect::<String>(),

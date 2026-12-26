@@ -1,0 +1,35 @@
+---
+source: crates/tenir-keeper/src/model/shape/tests.rs
+expression: "text(&main, &days)"
+---
+Set the shape of growth/answers to what its callers send
+
+What callers send `growth/answers` is not what its file says, and a proof is only as good as the calls that it sends. The prompts were off by 30% or more on two full days in a row.
+
+| Class `chat` | By the file | Sent on 2026-12-25 |
+| --- | --- | --- |
+| Half of the prompts have up to | 2,000 tokens | about 8,900 tokens |
+| 99 in 100 prompts have up to | 2,000 tokens | about 21,000 tokens |
+| Half of the answers have up to | 200 tokens | about 310 tokens |
+| The start that prompts share, by what the cache had of one | 1,500 tokens | about 1,500 tokens |
+
+The calls counted (UTC): 2026-12-25: 4,812 of `chat`; 2026-12-24: 5,003 of `chat`. Under 100 on a day, Tenir proposes nothing.
+
+This changes `workloads/growth/answers/workload.yaml` and nothing else:
+
+- `traffic.chat.shape`: `prompt: 2000` becomes `prompt: 8900`, `output: 200` becomes `output: 310`
+
+What the numbers cannot tell:
+
+- Prometheus counts lengths in steps, so each one is known between two bounds. The middle of the two is given here, and Tenir proposes a change only when both are off.
+- For `chat`, `prompt` is one number, so it matches the half and cannot match the longest ones too: a range would come closer.
+
+**What accepting does.** It changes the file alone. The model serves on as it is: no new version, no restart and no proof come of it. The next proof of the model sends calls of this shape.
+
+Somebody in growth approves this pull request, and Tenir merges it. If the team closes it, Tenir proposes no shape for 30 days, unless what callers send moves by 30% again. What the team writes into the file itself stays.
+
+# When it is over
+Tenir closes this pull request without a merge: what callers sent on 2026-12-24 and 2026-12-25 asks for no other shape than the file has.
+
+# The card
+what callers send: chat: half of the prompts have up to about 8,900 tokens and 99 in 100 up to about 21,000, over 4,812 calls, where its file says 2,000 and 2,000 (2026-12-25)

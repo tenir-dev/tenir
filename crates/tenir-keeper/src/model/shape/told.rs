@@ -199,7 +199,8 @@ pub fn proposed(shape: &Shape, sent: &Lengths, beside: Beside, most: u32) -> Opt
             let shortest = half - width / 2.0;
             // Lengths that lie closer to the short end than to the long one are
             // in no such range: then its middle is right.
-            let shortest = shortest.max(middle(sent.shortest).min(half));
+            let by_short = half - (half - middle(sent.shortest)).max(0.0) / 0.98;
+            let shortest = shortest.max(by_short);
             // One length is no range.
             let shortest = shortest.min(half * 0.9);
             let longest = round_within(2.0 * half - shortest, room);
