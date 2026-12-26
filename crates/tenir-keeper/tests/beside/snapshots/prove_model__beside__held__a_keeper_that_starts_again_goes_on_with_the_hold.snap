@@ -5,11 +5,11 @@ expression: "format!(\"{}\\n\\n{said}\", timeless(&first))"
 serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its version <newer> answers every new call. Version <older> stays up beside it without callers, so that they can go back, and still holds 1 `nvidia-h100-80gb`. Tenir takes the older one away at <time> UTC, and sends the calls back to it before that if version <newer> does worse
 
 Move the callers of growth/answers from version <older> to version <newer>
-The file of growth/answers asked for version <newer>, and it answers every call by now. Version <older> stayed up without callers for 2 hours and 6 minutes, on 1 `nvidia-h100-80gb`. Version <newer> kept its promises where they could be judged
+The file of growth/answers asked for version <newer>, and it answers every call by now. Version <older> stayed up without callers for <long>, on 1 `nvidia-h100-80gb`. Version <newer> kept its promises where they could be judged
 Done
 - Passed proof: growth/answers@<newer> keeps what growth/answers promises to the class chat, alone at its lowest load, as the entry prove-growth-answers-<newer>-1 has it
 - Passed calls-100: 100 of 100 calls go to version <newer>, which has 1 copy
-- Passed hold: Version <older> stayed up without callers for 2 hours and 6 minutes, on 1 `nvidia-h100-80gb`. Version <newer> kept its promises where they could be judged
+- Passed hold: Version <older> stayed up without callers for <long>, on 1 `nvidia-h100-80gb`. Version <newer> kept its promises where they could be judged
   - Passed promises: From <time> to <time> UTC. chat: 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each
   - Passed promises: From <time> to <time> UTC. chat: 100% of its 57600 calls got the first token within 1s, and 100% got the next ones within 50ms each
 - Passed away: Version <older> goes, and 1 `nvidia-h100-80gb` are free again

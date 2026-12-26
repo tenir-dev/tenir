@@ -790,10 +790,16 @@ async fn a_version_that_is_held_to_other_promises_is_tried_anew() {
     .await;
     let first = way.tried().await.unwrap();
     assert_eq!(first.classes, None);
+    way.ticks(2).await;
+    assert!(way.world.on.runs().is_some(), "its proof runs");
     way.said.clear();
     way.opened.clear();
     way.commit(file(NEXT, 2).replace("ttft: 1s", "ttft: 2s"));
     way.until(100, |m| m.tried().is_none()).await;
+    let proofs = way.world.proofs().await;
+    let given_up = "is given up without a verdict: its file holds the new version to other classes or promises by now";
+    let why = |(_, said): &(String, String)| said.contains(given_up);
+    assert!(proofs.iter().any(why), "{proofs:#?}");
     way.until(100, |m| m.tried().is_some()).await;
     let again = way.tried().await.unwrap();
     assert_eq!(again.id, first.id);

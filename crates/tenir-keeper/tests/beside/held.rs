@@ -169,7 +169,7 @@ async fn a_class_that_does_worse_sends_the_callers_back() {
     ];
     assert_eq!(of(&placed), back);
     let asked = held.way.asked("proof").await;
-    let [(id, question)] = &asked[..] else {
+    let [(_, question)] = &asked[..] else {
         panic!("one question: {asked:#?}");
     };
     assert_eq!(question.owner.to_string(), "team growth");
@@ -196,10 +196,6 @@ async fn a_class_that_does_worse_sends_the_callers_back() {
     let said = format!("{}\n\n{}", told.join("\n\n"), held.way.told(&newer));
     let said = said.replace(&older, "<older>").replace(&newer, "<newer>");
     insta::assert_snapshot!(timeless(&said));
-
-    held.way.world.answers(id, "retry").await;
-    held.until(|m| m.tried().is_some()).await;
-    assert_eq!(held.way.tried().await.unwrap().id, newer);
 }
 
 /// The version before missed as well: that is no regression, and the entry says
@@ -299,12 +295,20 @@ async fn a_new_version_that_never_comes_back_is_not_waited_for() {
             [(way.older.0.clone(), ModelPhase::Serving, 100)]
         );
         assert_eq!(after.versions[0].replicas, copies);
+        let asked = way.asked("proof").await;
+        assert_eq!(asked.len(), 1);
         assert_eq!(way.world.decisions().await.len(), 1);
         let entries = switches(&way.world).await;
         assert_eq!(entries.len(), 1);
         let entry = read(&entries[0], &way.older.0, &newer);
         let name = format!("never_comes_back_{copies}");
         insta::assert_snapshot!(name, format!("{}\n\n{entry}", way.told(&newer)));
+
+        // Its team says so, and it is tried again.
+        way.world.on.has().fails.clear();
+        way.world.answers(&asked[0].0, "retry").await;
+        way.until(100, |m| m.tried().is_some()).await;
+        assert_eq!(way.tried().await.unwrap().id, newer);
     }
 }
 
@@ -373,9 +377,11 @@ async fn the_callers_go_back_beside_a_change_that_waits_for_approval() {
 
     way.commit(file(SHOP, 2));
     way.said.clear();
-    way.ticks(2).await;
+    // One tick opens the way back, and the next one merges it.
+    way.ticks(4).await;
     let back = way.placed().await;
-    assert_eq!(back.versions[0].phase, ModelPhase::Serving);
+    let serves = back.versions[0].phase;
+    assert_eq!(serves, ModelPhase::Serving, "{:#?}", way.said);
     assert_eq!(back.versions[0].weight, 100);
     assert_eq!(back.versions[1].phase, ModelPhase::Leaving);
     // Nothing else of the model passes that change.

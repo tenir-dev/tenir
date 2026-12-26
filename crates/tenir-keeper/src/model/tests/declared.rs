@@ -829,13 +829,40 @@ async fn a_change_of_an_accepted_model_has_a_card() {
         weight: 0
         phase: proving
 ";
+    // Its callers move to that one, and then all of them are there.
+    let serves = tried.replace("phase: proving", "phase: serving");
+    let moving = serves
+        .replace(
+            "replicas: 1\n        weight: 100",
+            "replicas: 2\n        weight: 50",
+        )
+        .replace("weight: 0", "weight: 50");
+    let held = serves
+        .replace(
+            "weight: 100\n        phase: serving",
+            "weight: 0\n        phase: leaving",
+        )
+        .replace(
+            "weight: 0\n        phase: serving",
+            "weight: 100\n        phase: serving",
+        );
+    let third = SERVES.replace(one, "nvidia-h100-80gb: 2").replace(
+        "hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5",
+        QWEN,
+    );
+    let on_its_way = [
+        ("another one, while the callers move", moving, third.clone()),
+        ("another one, while the last is held", held.clone(), third),
+        ("what served before, while it is held", held, two.clone()),
+    ];
     let alone = cases.map(|(case, file)| (case, PLATFORM.to_owned(), file));
     let more = SERVES.replace(one, "nvidia-h100-80gb: 3");
     let nothing_new = [
         ("more GPUs, and nothing else", PLATFORM.to_owned(), more),
         ("what serves again, while another is tried", tried, two),
     ];
-    for (case, platform, file) in alone.into_iter().chain(nothing_new) {
+    let cases = alone.into_iter().chain(nothing_new).chain(on_its_way);
+    for (case, platform, file) in cases {
         let mut record = files(CHARTER);
         let at = "platform/lab/platform.yaml".to_owned();
         record.insert(at, Some(platform.into_bytes()));

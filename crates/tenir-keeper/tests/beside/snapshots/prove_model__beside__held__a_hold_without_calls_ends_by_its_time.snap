@@ -3,11 +3,11 @@ source: crates/tenir-keeper/tests/beside/held.rs
 expression: "read(&entries[0], &older, &newer)"
 ---
 Move the callers of growth/answers from version <older> to version <newer>
-The file of growth/answers asked for version <newer>, and it answers every call by now. Version <older> stayed up without callers for 2 hours and 3 minutes, on 1 `nvidia-h100-80gb`. Whether version <newer> keeps its promises could not be judged, so the hold ended by its time
+The file of growth/answers asked for version <newer>, and it answers every call by now. Version <older> stayed up without callers for <long>, on 1 `nvidia-h100-80gb`. Whether version <newer> keeps its promises could not be judged, so the hold ended by its time
 Done
 - Passed proof: growth/answers@<newer> keeps what growth/answers promises to the class chat, alone at its lowest load, as the entry prove-growth-answers-<newer>-1 has it
 - Passed calls-100: 100 of 100 calls go to version <newer>, which has 1 copy
-- Passed hold: Version <older> stayed up without callers for 2 hours and 3 minutes, on 1 `nvidia-h100-80gb`. Whether version <newer> keeps its promises could not be judged, so the hold ended by its time
+- Passed hold: Version <older> stayed up without callers for <long>, on 1 `nvidia-h100-80gb`. Whether version <newer> keeps its promises could not be judged, so the hold ended by its time
   - Unknown promises: From <time> to <time> UTC. chat could not be judged: it had 28 calls, and it takes 100 to tell
   - Unknown promises: From <time> to <time> UTC. chat could not be judged: it had 28 calls, and it takes 100 to tell
 - Passed away: Version <older> goes, and 1 `nvidia-h100-80gb` are free again

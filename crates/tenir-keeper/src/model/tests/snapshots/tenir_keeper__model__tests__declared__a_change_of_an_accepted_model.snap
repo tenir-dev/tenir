@@ -356,3 +356,185 @@ allocation: { gpus: { nvidia-h100-80gb: 2 } }
 ```
 
 </details>
+
+
+
+## another one, while the callers move
+
+```text
+search · proposed
+Serves:          Qwen/Qwen3.6-27B-FP8 from Hugging Face, at commit a56219b8202864dc6d3e565be5ff1eea01f54cb4
+Called by:       pods of support-apps/search · nobody else
+Called at:       https://door.tenir-models.svc/support/search/v1
+                 with the model name search and the header Tenir-Class: chat
+Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+Longest call:    3,072 tokens for chat: 2,000 of prompt and 300 of answer, rounded up; a longer one is refused
+May use:         up to 2 nvidia-h100-80gb of support's 6: 1 to serve, 1 to try a new version beside it
+Read:            28.8 GiB of weights, as the model's files say
+Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
+Still to prove:  every promise above, on 1 GPU, before a caller is let in
+                 within support's 12 GPU-hours a week for proofs
+Meanwhile:       what serves now serves on: its files, its server and its answers
+                 its callers are moving to version 393dd8ea, and this change does not stop that
+                 the new version is tried beside it, on 2 nvidia-h100-80gb more until it has taken over
+                 the callers move to it once it kept every promise above; if it misses one, it goes, and what serves stays
+                 this file lets it hold 2 nvidia-h100-80gb, and both need 4: raise allocation.gpus, or it waits
+Ops later:       approve the install of what serves models, which the platform does not have yet
+Asks you first:  before it changes the model, its revision, a promise or who may call it
+Not covered:     whether its answers are good: add scenarios to have that checked
+                 calls without the header: they are answered, and promised nothing
+Runs on:         KServe · llm-d router · vLLM · Tenir's door · no sandbox
+```
+
+Tenir filled in the commit. The rest is as you wrote it.
+
+Accept it with `tenir accept support/search`: it commits the drafted file to this pull request in your name, then approves and merges it once the gate has passed. Or change the file in this pull request, and Tenir posts a new card.
+
+<!-- tenir:card-main <main> -->
+<!-- tenir:declaration drafted -->
+
+<details>
+<summary>The drafted files, which <code>tenir accept</code> commits to this pull request in your name</summary>
+
+<!-- tenir:drafted-on <head> -->
+
+`workloads/support/search/workload.yaml`:
+
+<!-- tenir:drafted-file workloads/support/search/workload.yaml -->
+```yaml
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model:
+  source: hf://Qwen/Qwen3.6-27B-FP8:a56219b8202864dc6d3e565be5ff1eea01f54cb4
+  name: search
+serve:
+  callers: ["pod:support-apps/search"]
+traffic:
+  chat:
+    shape: { prompt: 2000, output: 300 }
+    slo: { ttft: 1s, tpot: 50ms, goodput: 99% }
+allocation: { gpus: { nvidia-h100-80gb: 2 } }
+```
+
+</details>
+
+
+
+## another one, while the last is held
+
+```text
+search · proposed
+Serves:          Qwen/Qwen3.6-27B-FP8 from Hugging Face, at commit a56219b8202864dc6d3e565be5ff1eea01f54cb4
+Called by:       pods of support-apps/search · nobody else
+Called at:       https://door.tenir-models.svc/support/search/v1
+                 with the model name search and the header Tenir-Class: chat
+Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+Longest call:    3,072 tokens for chat: 2,000 of prompt and 300 of answer, rounded up; a longer one is refused
+May use:         up to 2 nvidia-h100-80gb of support's 6: 1 to serve, 1 to try a new version beside it
+Read:            28.8 GiB of weights, as the model's files say
+Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
+Still to prove:  every promise above, on 1 GPU, before a caller is let in
+                 within support's 12 GPU-hours a week for proofs
+Meanwhile:       what serves now serves on: its files, its server and its answers
+                 version 5e4673b0 is still up without callers, so that they can go back from version 393dd8ea, and a new version waits until it is gone
+                 the new version is tried beside it, on 1 nvidia-h100-80gb more until it has taken over
+                 the callers move to it once it kept every promise above; if it misses one, it goes, and what serves stays
+Ops later:       approve the install of what serves models, which the platform does not have yet
+Asks you first:  before it changes the model, its revision, a promise or who may call it
+Not covered:     whether its answers are good: add scenarios to have that checked
+                 calls without the header: they are answered, and promised nothing
+Runs on:         KServe · llm-d router · vLLM · Tenir's door · no sandbox
+```
+
+Tenir filled in the commit. The rest is as you wrote it.
+
+Accept it with `tenir accept support/search`: it commits the drafted file to this pull request in your name, then approves and merges it once the gate has passed. Or change the file in this pull request, and Tenir posts a new card.
+
+<!-- tenir:card-main <main> -->
+<!-- tenir:declaration drafted -->
+
+<details>
+<summary>The drafted files, which <code>tenir accept</code> commits to this pull request in your name</summary>
+
+<!-- tenir:drafted-on <head> -->
+
+`workloads/support/search/workload.yaml`:
+
+<!-- tenir:drafted-file workloads/support/search/workload.yaml -->
+```yaml
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model:
+  source: hf://Qwen/Qwen3.6-27B-FP8:a56219b8202864dc6d3e565be5ff1eea01f54cb4
+  name: search
+serve:
+  callers: ["pod:support-apps/search"]
+traffic:
+  chat:
+    shape: { prompt: 2000, output: 300 }
+    slo: { ttft: 1s, tpot: 50ms, goodput: 99% }
+allocation: { gpus: { nvidia-h100-80gb: 2 } }
+```
+
+</details>
+
+
+
+## what served before, while it is held
+
+```text
+search · proposed
+Serves:          Qwen/Qwen3-8B from Hugging Face, at commit 9c925d64d72725edaf899c6cb9c377fd0709d9c5
+Called by:       pods of support-apps/search · nobody else
+Called at:       https://door.tenir-models.svc/support/search/v1
+                 with the model name search and the header Tenir-Class: chat
+Keeps true:      chat: the first token within 1 s, then one every 50 ms, for 99% of calls
+Longest call:    3,072 tokens for chat: 2,000 of prompt and 300 of answer, rounded up; a longer one is refused
+May use:         up to 2 nvidia-h100-80gb of support's 6: 1 to serve, 1 to try a new version beside it
+Read:            28.8 GiB of weights, as the model's files say
+Estimated:       about 40 GiB of GPU memory left for the calls it answers, until its first run measures it
+Meanwhile:       this file asks for version 5e4673b0 again, which is still up: every call goes back to it, version 393dd8ea goes, and nothing has to be proven
+Ops later:       approve the install of what serves models, which the platform does not have yet
+Asks you first:  before it changes the model, its revision, a promise or who may call it
+Not covered:     whether its answers are good: add scenarios to have that checked
+                 calls without the header: they are answered, and promised nothing
+Runs on:         KServe · llm-d router · vLLM · Tenir's door · no sandbox
+```
+
+Nothing was missing: the file stays as you wrote it.
+
+Accept it with `tenir accept support/search`: it approves and merges this pull request in your name once the gate has passed. Or change the file in this pull request, and Tenir posts a new card.
+
+<!-- tenir:card-main <main> -->
+<!-- tenir:declaration drafted -->
+
+<details>
+<summary>The drafted files, which <code>tenir accept</code> commits to this pull request in your name</summary>
+
+<!-- tenir:drafted-on <head> -->
+
+`workloads/support/search/workload.yaml`:
+
+<!-- tenir:drafted-file workloads/support/search/workload.yaml -->
+```yaml
+kind: Workload
+version: v1alpha1
+type: model
+team: support
+model:
+  source: hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5
+  name: search
+serve:
+  callers: ["pod:support-apps/search"]
+traffic:
+  chat:
+    shape: { prompt: 2000, output: 300 }
+    slo: { ttft: 1s, tpot: 50ms, goodput: 99% }
+allocation: { gpus: { nvidia-h100-80gb: 2 } }
+```
+
+</details>

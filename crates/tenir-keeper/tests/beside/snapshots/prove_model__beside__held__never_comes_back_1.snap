@@ -1,6 +1,6 @@
 ---
 source: crates/tenir-keeper/tests/beside/held.rs
-expression: "timeless(&format!(\"{}\\n\\n{entry}\", way.told(&newer)))"
+expression: "format!(\"{}\\n\\n{entry}\", way.told(&newer))"
 ---
 it is open to its callers on lab, at `https://door.tenir-models.svc/growth/answers/v1`, and nobody gets an answer now: its files are there, and its server is starting. Version <older> is still up beside version <newer>, and Tenir sends every call back to it if that lasts 5 minutes more
 
@@ -17,6 +17,6 @@ Its new version <newer> has answered nobody for 0 minutes: its files are there, 
 Undone
 - Passed proof: growth/answers@<newer> keeps what growth/answers promises to the class chat, alone at its lowest load, as the entry prove-growth-answers-<newer>-1 has it
 - Passed calls-100: 100 of 100 calls go to version <newer>, which has 1 copy
-- Undone hold: Version <older> stayed up without callers for 1 minute, on 1 `nvidia-h100-80gb`
+- Undone hold: Version <older> stayed up without callers for <long>, on 1 `nvidia-h100-80gb`
   - Failed answers: Version <newer> has answered nobody for 0 minutes: its files are there, and its server is starting
 - Passed back: Every call goes back to version <older>, and version <newer> goes once it has ended the answers that it began

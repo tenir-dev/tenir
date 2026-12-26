@@ -185,7 +185,7 @@ fn compared(hold: &Hold, part: &Part, worse: &Worse) -> String {
         Some(format!("With version {older}, {got}, from {when}"))
     });
     format!(
-        "{class} is promised {promised}. With version {newer}, {}, from {}. {}",
+        "{class} is promised its times for {promised} of its calls. With version {newer}, {}, from {}. {}",
         seen.unwrap_or_default(),
         span(&part.from, &part.to),
         before.unwrap_or_else(|| format!(
