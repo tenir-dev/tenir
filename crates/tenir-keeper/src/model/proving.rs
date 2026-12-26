@@ -81,7 +81,7 @@ use crate::checks::waits::quote;
 use crate::execute::{Checker, platform_files};
 use crate::{Keeper, RecordSource};
 pub(super) use asked::{
-    About, Ends, Left, id_of, left, option, proof_of, proven_at, recorded, was_taken_back,
+    About, Ends, Left, id_of, left, option, proof_of, recorded, was_taken_back,
     withdrawn_of, withdrawn_of_promises, withdrawn_of_proofs,
 };
 use asked::{Hours, about_hours, misses, spends, withdrawn};

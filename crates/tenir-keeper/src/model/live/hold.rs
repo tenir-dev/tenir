@@ -52,8 +52,9 @@ pub struct Hold {
     pub newer: PlacedModel,
     /// The same with the one before it.
     pub older: PlacedModel,
-    /// When that one's proof was over.
-    pub proven: Option<Timestamp>,
+    /// From when on the numbers of that one are of its callers, and no more of its
+    /// proof, which tries what it does not bear.
+    pub open: Option<Timestamp>,
     /// The most calls of each class that the newer version was proven to carry
     /// with the copies that it has, in hundredths of a call a minute. A class is
     /// left out where its proof does not say.
@@ -260,13 +261,13 @@ impl Hold {
         beyond: &[(Name, u64, u64)],
         hours: &mut Vec<Judged>,
     ) -> Result<Option<(bool, Seen)>, Why> {
-        let Some(asked) = Asked::of(&serving(older), |_| self.proven) else {
+        let Some(asked) = Asked::of(&serving(older), |_| self.open) else {
             return Ok(None);
         };
         let hour = i64::try_from(WINDOW.as_millis()).unwrap_or(i64::MAX);
         for n in 0..BACK {
             let to = at(&self.opened) - n * hour;
-            if self.proven.is_some_and(|proven| at(&proven) >= to) {
+            if self.open.is_some_and(|open| at(&open) >= to) {
                 break;
             }
             let nth = usize::try_from(n).unwrap_or(usize::MAX);
@@ -395,7 +396,7 @@ mod tests {
         Hold {
             newer: model.clone(),
             older: model,
-            proven: None,
+            open: None,
             carries: BTreeMap::new(),
             opened: since,
             since,

@@ -263,7 +263,7 @@ fn compared(hold: &Hold, part: &Part, miss: &Miss, before: Option<&Hour>) -> Str
         numbers(&miss.by, class, &miss.seen).unwrap_or_default(),
         span(&part.from, &part.to),
         before.unwrap_or_else(|| format!(
-            "Version {older} passed its proof with its promise, and no hour before the switch tells more"
+            "Version {older} kept the promise in its proof. The calls that it had before the switch could not be judged, so there are no numbers of them to compare"
         ))
     )
 }
@@ -846,7 +846,7 @@ where
         let hold = Hold {
             carries: carries.collect(),
             newer: after,
-            proven: super::proving::proven_at(from.record, &self.cluster, &before, older),
+            open: super::proving::open_since(from.record, &self.cluster, &before, older),
             older: before,
             opened: merged.first().map_or(since, |m| m.at),
             since,

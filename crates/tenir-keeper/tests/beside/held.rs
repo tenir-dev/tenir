@@ -601,6 +601,41 @@ async fn as_many_calls_as_the_version_before_bore_send_the_callers_back() {
     assert_eq!(entries[0].outcome, Some(Outcome::Undone));
 }
 
+/// The proof of the older version ends with more calls than it bears, and
+/// Prometheus reads the last of them a moment later. They are not its callers',
+/// who got what it promises: the new one does worse.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_proof_of_the_version_before_is_not_held_against_it() {
+    let mut held = Held::since(minutes(65), CHAT).await;
+    // It was over five minutes before the first caller left for the new one.
+    let over = jiff::Timestamp::now() - minutes(70);
+    let older = held.way.older.0.clone();
+    let path = format!("changelog/lab/prove-growth-answers-{older}-1.yaml");
+    let entry = held.way.world.main().await.files[&path].clone();
+    let entry = String::from_utf8(entry).unwrap();
+    let ends = entry
+        .lines()
+        .map(|line| match line.split_once("finishedAt: ") {
+            Some((before, _)) => format!("{before}finishedAt: \"{over:.0}\"\n"),
+            None => format!("{line}\n"),
+        });
+    let files = text(&path, ends.collect::<String>());
+    held.way.world.commit(&files, "It was proven later");
+    {
+        let mut says = held.numbers.says();
+        says.slow = vec![(hour(-30), hour(30))];
+        says.proof_before = vec![(over - minutes(30), over + minutes(1))];
+    }
+    held.until(|m| m.versions[0].phase == ModelPhase::Serving)
+        .await;
+    let entries = switches(&held.way.world).await;
+    let said = read(&entries[0], &older, &held.newer);
+    assert!(
+        said.contains("With version <older>, 100% of its "),
+        "{said}"
+    );
+}
+
 /// The new version was proven on one copy and has two by now, which carry twice
 /// as much: more than comes, so its miss counts.
 #[tokio::test(flavor = "multi_thread")]
@@ -955,33 +990,27 @@ async fn a_version_that_comes_and_goes_is_not_kept() {
     let newer = way.placed().await.versions[1].id.clone();
     way.starts_again_with_a_hold();
     way.opened.clear();
-    // A tick is a small part of the time that the version has.
-    let tick = std::time::Instant::now();
-    way.ticks(2).await;
-    let may = Duration::from_secs(3).max(tick.elapsed() * 6);
-    let most = may * 20;
-    way.world.keeper.comes_back_within = may;
-    let began = std::time::Instant::now();
-    let mut longest = Duration::ZERO;
-    while way.opened.is_empty() {
-        assert!(began.elapsed() < most, "{:#?}", way.said);
-        // It is never down for as long as it may be.
-        let down = std::time::Instant::now();
+    way.world.keeper.comes_back_within = Duration::from_secs(3_600);
+    // It is down for a few ticks, again and again, until all of that together is
+    // longer than any one time was, however long the ticks take here.
+    let (mut all, mut longest) = (Duration::ZERO, Duration::ZERO);
+    while all <= longest {
         way.has_only(&newer, &[]);
-        while way.opened.is_empty() && down.elapsed() < may / 4 {
-            way.tick().await;
-        }
+        let down = std::time::Instant::now();
+        way.tick().await;
+        let first = std::time::Instant::now();
+        way.ticks(2).await;
+        all += first.elapsed();
+        way.tick().await;
         longest = longest.max(down.elapsed());
         way.world.on.has().fails.clear();
-        if way.opened.is_empty() {
-            way.tick().await;
-        }
+        way.tick().await;
     }
-    assert!(
-        longest < may,
-        "the ticks were too slow to tell: {longest:?}"
-    );
-    assert!(began.elapsed() >= may);
+    assert!(way.opened.is_empty(), "{:#?}", way.opened);
+    way.world.keeper.comes_back_within = all;
+    way.tick().await;
+    assert_eq!(way.opened.len(), 1, "{}", way.last());
+    assert!(way.last().contains("comes and goes"), "{}", way.last());
 }
 
 /// The next copy of the new version never comes up while the callers move. It

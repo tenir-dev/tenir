@@ -44,6 +44,8 @@ pub struct Says {
     pub before_too: bool,
     /// Half as many came to it.
     pub fewer_before: bool,
+    /// When its calls were those of its proof, which came late too.
+    pub proof_before: Time,
     /// The server has so many copies beside its first, which share its calls.
     pub more_copies: u8,
     /// The class that is left out is there too, and its calls are answered.
@@ -120,7 +122,12 @@ impl Says {
             _ => calls / 240.0,
         };
         let in_time = of("le").parse::<f64>().is_ok_and(|le| le <= 1.0);
-        if name.contains("ttft") && chat && in_time && !before && during(&self.slow, at) {
+        let late = if before {
+            &self.proof_before
+        } else {
+            &self.slow
+        };
+        if name.contains("ttft") && chat && in_time && during(late, at) {
             grew *= 0.9;
         }
         if name == "llm_d_epp_request_total" && chat && during(&self.left, at) {
