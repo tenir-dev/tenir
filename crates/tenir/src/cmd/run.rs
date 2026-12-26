@@ -17,26 +17,22 @@ use serde_json::{Value, json};
 use tenir_keeper::runs::{Proof, RunSummary};
 use tenir_record::values::WorkloadRef;
 
+use super::reach::{Asked, At};
+
 #[derive(Debug, clap::Args)]
 pub struct Run {
     /// The workload, as <team>/<name>.
     pub workload: String,
-    /// The keeper's address, through a port-forward. Without it, the keeper
-    /// that `tenir onboard` keeps beside the sign-in, reached through a
-    /// port-forward of its own, else http://127.0.0.1:8080.
-    #[arg(long, env = "TENIR_KEEPER")]
-    pub keeper: Option<String>,
+    #[command(flatten)]
+    pub at: At,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct Runs {
     /// The workload, as <team>/<name>.
     pub workload: String,
-    /// The keeper's address, through a port-forward. Without it, the keeper
-    /// that `tenir onboard` keeps beside the sign-in, reached through a
-    /// port-forward of its own, else http://127.0.0.1:8080.
-    #[arg(long, env = "TENIR_KEEPER")]
-    pub keeper: Option<String>,
+    #[command(flatten)]
+    pub at: At,
     /// Print the runs as JSON: `{"workload", "runs", "proof"}`, where
     /// `runs` are the workload's own runs and `proof` its latest proof with
     /// the runs of its scenarios, or null.
@@ -56,32 +52,19 @@ fn at(workload: &str) -> anyhow::Result<String> {
 }
 
 /// The workload's own runs, and its latest proof when the keeper gives
-/// it, through one port-forward. A keeper before this release, or one that
-/// has not seen the workload in a tick yet, gives no proof.
+/// it. A keeper before this release, or one that has not seen the workload
+/// in a tick yet, gives no proof.
 async fn runs_and_proof(
-    keeper: &super::login::Keeper,
+    asked: &Asked,
     workload: &str,
 ) -> anyhow::Result<(reqwest::StatusCode, Value, Option<Value>)> {
     let named = WorkloadRef::parse(workload).map_err(|e| anyhow!("{e}"))?;
-    let reached = super::login::reach(keeper).await?;
-    let address = reached.address().trim_end_matches('/').to_owned();
-    let client = reqwest::Client::new();
-    let get = |at: String| {
-        let request = client.get(format!("{address}{at}"));
-        async move { request.send().await }
-    };
-    let answer = get(format!("/runs/{}/{}", named.team, named.name))
-        .await
-        .with_context(|| super::login::unreached(keeper, &reached))?;
-    let status = answer.status();
-    let runs = answer.json().await.unwrap_or(Value::Null);
-    let proof = match get(format!("/workloads/{}/{}", named.team, named.name)).await {
-        Ok(answer) if answer.status().is_success() => answer
-            .json::<Value>()
-            .await
-            .ok()
-            .map(|body| body["proof"].clone())
-            .filter(|proof| !proof.is_null()),
+    let (status, runs) = asked.ask(reqwest::Method::GET, &at(workload)?).await?;
+    let of = format!("/workloads/{}/{}", named.team, named.name);
+    let proof = match asked.ask(reqwest::Method::GET, &of).await {
+        Ok((status, body)) if status.is_success() => {
+            Some(body["proof"].clone()).filter(|proof| !proof.is_null())
+        }
         _ => None,
     };
     Ok((status, runs, proof))
@@ -132,6 +115,7 @@ fn listed(workload: &str, runs: &[RunSummary], proof: Option<&Proof>) -> String 
             );
         }
         (false, _) => {
+            let _ = writeln!(out, "{workload}'s runs:\n");
             let _ = writeln!(
                 out,
                 "{:<36} {:<26} {:<10} {:>4}  RAN FOR",
@@ -182,9 +166,9 @@ fn listed(workload: &str, runs: &[RunSummary], proof: Option<&Proof>) -> String 
 }
 
 /// The end of a run's log, as `tenir runs --log` prints it.
-fn log_of(workload: &str, runs: &[RunSummary], run: &str) -> anyhow::Result<String> {
+fn log_of(workload: &str, runs: &[RunSummary], run: &str, flag: &str) -> anyhow::Result<String> {
     let found = runs.iter().find(|r| r.job == run).ok_or_else(|| {
-        anyhow!("{workload} has no run {run} of its own on the cluster; tenir runs {workload} lists those it has, and a proof's runs keep no log")
+        anyhow!("{workload} has no run {run} of its own; tenir runs {workload}{flag} lists those it has, and a proof's runs keep no log")
     })?;
     match &found.result {
         Some(result) => Ok(result.log_tail.clone()),
@@ -218,23 +202,6 @@ fn as_json(workload: &str, runs: Value, proof: Option<Value>) -> Value {
     json!({ "workload": workload, "runs": runs, "proof": proof })
 }
 
-/// Asks the keeper, reached for as long as the answer is read.
-async fn ask(
-    keeper: &super::login::Keeper,
-    at: &str,
-    method: reqwest::Method,
-) -> anyhow::Result<(reqwest::StatusCode, Value)> {
-    let reached = super::login::reach(keeper).await?;
-    let url = format!("{}{at}", reached.address().trim_end_matches('/'));
-    let answer = reqwest::Client::new()
-        .request(method, &url)
-        .send()
-        .await
-        .with_context(|| super::login::unreached(keeper, &reached))?;
-    let status = answer.status();
-    Ok((status, answer.json().await.unwrap_or(Value::Null)))
-}
-
 fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -243,32 +210,42 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 }
 
 /// The keeper's error, from its answer.
-fn refused(status: reqwest::StatusCode, body: &Value) -> anyhow::Error {
+pub(super) fn refused(on: &str, status: reqwest::StatusCode, body: &Value) -> anyhow::Error {
     let why = body["error"].as_str().unwrap_or("no reason given");
-    anyhow!("the keeper refused it ({status}): {why}")
+    anyhow!("the keeper of {on} refused it ({status}): {why}")
 }
 
 pub fn run(args: &Run) -> anyhow::Result<ExitCode> {
-    let keeper = super::login::keeper(args.keeper.as_deref())?;
+    let meant = args.at.meant()?;
     let at = at(&args.workload)?;
-    let (status, body) = runtime()?.block_on(ask(&keeper, &at, reqwest::Method::POST))?;
+    let (asked, status, body) = runtime()?.block_on(async {
+        let asked = meant.reach().await?;
+        eprintln!("On {}.", asked.on());
+        let (status, body) = asked.ask(reqwest::Method::POST, &at).await?;
+        anyhow::Ok((asked, status, body))
+    })?;
     if !status.is_success() {
-        return Err(refused(status, &body));
+        return Err(refused(&asked.on(), status, &body));
     }
     println!(
-        "{} runs as {}; see it with tenir runs {}",
+        "{} runs as {}; see it with tenir runs {}{}",
         args.workload,
         body["job"].as_str().unwrap_or("a new Job"),
-        args.workload
+        args.workload,
+        super::known::flag_for(asked.cluster.as_deref())
     );
     Ok(ExitCode::SUCCESS)
 }
 
 pub fn runs(args: &Runs) -> anyhow::Result<ExitCode> {
-    let keeper = super::login::keeper(args.keeper.as_deref())?;
-    let (status, body, proof) = runtime()?.block_on(runs_and_proof(&keeper, &args.workload))?;
+    let meant = args.at.meant()?;
+    let (asked, status, body, proof) = runtime()?.block_on(async {
+        let asked = meant.reach().await?;
+        let (status, body, proof) = runs_and_proof(&asked, &args.workload).await?;
+        anyhow::Ok((asked, status, body, proof))
+    })?;
     if !status.is_success() {
-        return Err(refused(status, &body));
+        return Err(refused(&asked.on(), status, &body));
     }
     if args.json {
         println!(
@@ -279,7 +256,9 @@ pub fn runs(args: &Runs) -> anyhow::Result<ExitCode> {
     }
     let runs: Vec<RunSummary> = serde_json::from_value(body).context("the keeper's answer")?;
     if let Some(run) = &args.log {
-        let log = log_of(&args.workload, &runs, run)?;
+        let flag = super::known::flag_for(asked.cluster.as_deref());
+        let log = log_of(&args.workload, &runs, run, &flag)?;
+        eprintln!("On {}.", asked.on());
         if std::io::stdout().is_terminal() {
             println!("{}", for_terminal(&log));
         } else {
@@ -291,7 +270,11 @@ pub fn runs(args: &Runs) -> anyhow::Result<ExitCode> {
         .map(serde_json::from_value)
         .transpose()
         .context("the keeper's proof")?;
-    print!("{}", listed(&args.workload, &runs, proof.as_ref()));
+    print!(
+        "On {}, {}",
+        asked.on(),
+        listed(&args.workload, &runs, proof.as_ref())
+    );
     Ok(ExitCode::SUCCESS)
 }
 
@@ -366,11 +349,12 @@ mod tests {
         .unwrap();
         let out = listed("growth/echo", &[run], Some(&proof(true)));
         let lines: Vec<&str> = out.lines().collect();
-        assert!(lines[0].starts_with("RUN"), "{out}");
-        assert!(lines[1].starts_with("echo-29420580"), "{out}");
-        assert_eq!(lines[2], "", "{out}");
-        assert!(lines[3].starts_with("Its proof passed on"), "{out}");
-        assert!(lines[4].starts_with("PROOF'S RUN"), "{out}");
+        assert_eq!(lines[..2], ["growth/echo's runs:", ""], "{out}");
+        assert!(lines[2].starts_with("RUN"), "{out}");
+        assert!(lines[3].starts_with("echo-29420580"), "{out}");
+        assert_eq!(lines[4], "", "{out}");
+        assert!(lines[5].starts_with("Its proof passed on"), "{out}");
+        assert!(lines[6].starts_with("PROOF'S RUN"), "{out}");
     }
 
     /// `--log` prints the lines as the task printed them, and says why when
@@ -385,10 +369,14 @@ mod tests {
             { "job": "echo-2", "started": null, "state": "running", "result": null },
         ]))
         .unwrap();
-        let printed = log_of("growth/echo", &runs, "echo-1").unwrap();
+        let printed = log_of("growth/echo", &runs, "echo-1", "").unwrap();
         assert_eq!(printed, log);
         assert_eq!(for_terminal(&printed), log.replace('\u{1b}', "^["));
-        let why = |run| log_of("growth/echo", &runs, run).unwrap_err().to_string();
+        let why = |run| {
+            log_of("growth/echo", &runs, run, "")
+                .unwrap_err()
+                .to_string()
+        };
         assert_eq!(
             why("echo-2"),
             "echo-2 is running, and its log comes once it has ended"

@@ -97,7 +97,7 @@ You copy nothing. Each app's ID, key and secrets come back from GitHub to `tenir
 
 ## What you have at the end
 
-- A private record repository on GitHub, `<owner>/tenir-record` unless you named another with `--repository`. It holds the charter, the platform and every step's evidence, behind the gate: the two apps, the environment `tenir-verify`, and the ruleset `tenir-gate` where the plan allows one.
+- A private record repository on GitHub, `<owner>/tenir-record` unless you named another with `--record`. It holds the charter, the platform and every step's evidence, behind the gate: the two apps, the environment `tenir-verify`, and the ruleset `tenir-gate` where the plan allows one.
 - Your cluster, `tenir` in the record unless you named it otherwise with `--cluster`. On it are Argo CD and the keeper, which `tenir onboard` installed, and Agent Substrate, Tenir as a component of the platform, the worker pool and AX, which the keeper built in a pull request that the gate judged and you approved.
 - The sample task `echo`, declared for the team `growth`, placed and kept: its scenario proven, with the evidence in the record's changelog.
 - `tenir` working from any new shell, with nothing to export: onboarding keeps the record's name, the apps' IDs and the keeper's address beside your sign-in.
@@ -111,6 +111,18 @@ tenir runs growth/echo
 `tenir status growth/echo` shows the workload's card: what Tenir keeps true and what the workload may use. `tenir run` starts a run now, and `tenir runs` lists the recent ones with their exit codes.
 
 `tenir onboard down` takes Tenir off your cluster. The platform it built stays, with the registry and the record, and `tenir onboard` puts Tenir back. [Uninstalling](guides/uninstalling.md) says how to remove everything.
+
+### A second cluster
+
+Onboard it under a name of its own, through its own context:
+
+```bash
+tenir onboard --cluster prod --owner <another-owner> --context <its-context> --registry <your-registry>
+```
+
+Its record and its two apps need an owner on GitHub that has none of them yet, such as a second organisation: the apps are named after their owner, and the first cluster needs the ones it has.
+
+Your commands go on meaning the first cluster, and the end of the second onboarding says so. `tenir status --cluster prod` names the second for one command, `tenir use prod` makes it the one that a command goes to when it names none, and `tenir whoami` lists what this machine knows. [Which cluster a command goes to](reference/cli.md#which-cluster-a-command-goes-to) has the rule.
 
 ## Next
 

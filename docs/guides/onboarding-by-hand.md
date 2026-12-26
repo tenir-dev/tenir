@@ -208,7 +208,7 @@ On a free plan, whoever can change the record's workflow can read that secret, s
 `--charter` reads the charter you wrote in step 4: the keeper reads the registry with the Secret its `registry` names, and its Jobs push with the push Secret. With a mirror, `--image "$TENIR_IMAGE"` gives the keeper its own image from there; without one, it runs the release's. Where pods reach the registry at another address than this machine does, `--registry-endpoint <registry>=<url>` names it. The registry's Secrets and the bucket's are the ones you made in step 2: Tenir writes none.
 
 ```bash
-tenir install --cluster lab --repository https://github.com/acme/record.git \
+tenir install --cluster lab --record acme/record \
   --charter record/charter/lab.yaml --apply --context lab-context
 ```
 
@@ -258,7 +258,7 @@ tenir login
 tenir whoami
 ```
 
-`tenir login` prints a page and a code; open the page, enter the code and approve. The sign-in stays in `~/.config/tenir/login.json`, readable by you alone.
+`tenir login` prints a page and a code; open the page, enter the code and approve. The sign-in stays in `~/.config/tenir`, readable by you alone. Set both variables in each shell that goes to this record: when `tenir onboard` sets up another cluster on this machine later, they tell its record and its sign-in from this one.
 
 ## 9. Declare a task
 

@@ -46,6 +46,11 @@ fn record_at(name: &str) -> Files {
 fn tenir(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_tenir"))
         .args(args)
+        // Never the context of whoever runs the tests.
+        .env(
+            "TENIR_HOME",
+            std::env::temp_dir().join("tenir-knows-nothing"),
+        )
         .output()
         .unwrap()
 }
@@ -114,7 +119,7 @@ async fn a_declaration_on_the_local_host_is_alice_s_and_waits_for_its_draft() {
         String::from_utf8_lossy(&out.stderr).contains("no pull request from declare/growth/none")
     );
     let out = tenir(&["declare", "x:1", "--team", "growth", "--as", "alice"]);
-    assert!(!out.status.success(), "--as needs --local");
+    assert!(!out.status.success(), "--as needs --dir");
 }
 
 fn lab_record() -> Files {
@@ -254,12 +259,12 @@ async fn ops_hold_pin_and_release_a_charter_in_their_name() {
         String::from_utf8_lossy(&out.stdout),
         "Tenir is held on lab. #1 is merged.\nIt changes nothing from its next pass on. Scheduled runs go on.\n"
     );
-    // Held already: the record says so, and the second one changes nothing.
+    // Held already: main says so, and nothing is opened.
     let out = tenir(&[&["hold"][..], &at("avery")[..]].concat());
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "Tenir is held on lab already. #2 changed nothing.\n"
+        "Tenir is held on lab already.\n"
     );
 
     let out = tenir(
@@ -284,7 +289,7 @@ async fn ops_hold_pin_and_release_a_charter_in_their_name() {
     );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "ax is pinned at 68877621f9e2 until 2027-01-31. #3 is merged.\nTenir is held on lab, and goes by the pin once ops release it.\n"
+        "ax is pinned at 68877621f9e2 until 2027-01-31. #2 is merged.\nTenir is held on lab, and goes by the pin once ops release it.\n"
     );
     let pins = charter_of(&host).await.pins;
     assert_eq!(pins.len(), 1);
@@ -295,8 +300,12 @@ async fn ops_hold_pin_and_release_a_charter_in_their_name() {
         Some("2027-01-31")
     );
     let again = tenir(&[&["pin", "ax", "1"][..], &at("avery")[..]].concat());
-    assert!(!again.status.success());
-    assert!(String::from_utf8_lossy(&again.stderr).contains("ax is pinned already"));
+    assert_eq!(again.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&again.stderr);
+    assert!(
+        error.contains("ax is pinned at 68877621f9e2 until 2027-01-31, not at 1"),
+        "{error}"
+    );
 
     let out = tenir(&[&["release"][..], &at("avery")[..]].concat());
     assert!(
@@ -306,10 +315,16 @@ async fn ops_hold_pin_and_release_a_charter_in_their_name() {
     );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "Tenir is released on lab. #4 is merged.\nIt goes on from its next pass. Its open pull requests are built again, and need their approvals again.\n"
+        "Tenir is released on lab. #3 is merged.\nIt goes on from its next pass. Its open pull requests are built again, and need their approvals again.\n"
     );
     let released = charter_of(&host).await;
     assert!(!released.is_held());
+    let out = tenir(&[&["release"][..], &at("avery")[..]].concat());
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Tenir is not held on lab, so there is nothing to release.\n"
+    );
     assert_eq!(released.pins.len(), 1, "the pin stays");
     // What ops wrote stays as they wrote it.
     let head = host.head().await.unwrap();
@@ -389,18 +404,30 @@ async fn a_workload_is_retired_by_its_team() {
 /// open here: this build's gate refuses every record with a model.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_is_retired_with_a_card() {
-    let keeper = MockServer::start().await;
-    Mock::given(path("/workloads/growth/answers/leaving"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({ "card": ["What goes: it."] })),
-        )
-        .mount(&keeper)
-        .await;
+    let keeps = async |cluster: &str| {
+        let keeper = MockServer::start().await;
+        for (at, answer) in [
+            ("/status", serde_json::json!({ "cluster": cluster })),
+            (
+                "/workloads/growth/answers/leaving",
+                serde_json::json!({ "card": ["What goes: it."] }),
+            ),
+        ] {
+            Mock::given(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .mount(&keeper)
+                .await;
+        }
+        keeper
+    };
+    let (keeper, other) = (keeps("lab").await, keeps("prod").await);
     let nobody = "Who still calls it: nobody can tell: Tenir's keeper, which reads the numbers, did not answer.";
-    for (at, says) in [
-        (keeper.uri(), "What goes: it.\n\n"),
-        ("http://127.0.0.1:1".to_owned(), nobody),
+    let none = "http://127.0.0.1:1".to_owned();
+    for (at, says, why) in [
+        (keeper.uri(), "What goes: it.\n\n", ""),
+        (none, nobody, "http://127.0.0.1:1"),
+        // Its numbers are of another model of that name.
+        (other.uri(), nobody, "keeps prod, not lab"),
     ] {
         let dir = tempfile::TempDir::new().unwrap();
         let identity = Identity {
@@ -421,6 +448,9 @@ async fn a_model_is_retired_with_a_card() {
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(said.starts_with("What goes: "), "{said}");
         assert!(said.contains(says), "{said}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(err.contains("is not known: "), !why.is_empty(), "{err}");
+        assert!(err.contains(why), "{err}");
         let pull = std::fs::read_to_string(dir.path().join("pulls/1.json")).unwrap();
         assert!(pull.contains("What goes: "), "{pull}");
     }
@@ -654,12 +684,13 @@ async fn accept_leaves_a_model_that_tenir_cannot_serve() {
     host.comment(&change, &card).await.unwrap();
     let out = tenir(&accept);
     let said = String::from_utf8_lossy(&out.stderr);
-    assert!(said.contains("waits on the gate"), "{said}");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(said.contains("is approved, and the gate failed"), "{said}");
 }
 
 /// With the gate failing the declaration, `tenir accept` ends with the
 /// gate's report and status 1, and the pull request stays open. Here it has
-/// no draft yet, so the gate refuses it. `--no-wait` says it as before.
+/// no draft yet, so the gate refuses it. `--no-wait` says that it failed too: nothing waits.
 #[tokio::test]
 async fn accept_ends_with_the_gate_s_report_when_the_gate_fails() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -735,11 +766,11 @@ async fn accept_ends_with_the_gate_s_report_when_the_gate_fails() {
         "--as",
         "alice",
     ]);
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(1));
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(
         error.contains(&format!(
-            "pull request #{number} is approved, and waits on the gate"
+            "pull request #{number} is approved, and the gate failed"
         )),
         "{error}"
     );

@@ -75,8 +75,13 @@ pub struct Run {
     #[arg(long, env = "TENIR_GITHUB_CLIENT_ID")]
     pub github_client_id: Option<String>,
     /// The record repository, such as `https://github.com/acme/record`.
-    #[arg(long, env = "TENIR_REPOSITORY")]
-    pub repository: Option<String>,
+    #[arg(
+        long,
+        value_name = "URL",
+        alias = "repository",
+        env = "TENIR_REPOSITORY"
+    )]
+    pub record: Option<String>,
     /// GitHub, where people sign in.
     #[arg(long, default_value = "https://github.com")]
     pub github: String,
@@ -189,7 +194,7 @@ fn serve(args: &Run) -> anyhow::Result<ExitCode> {
         if let Some(dir) = args.ledger.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
         }
-        let people = match (&args.github_client_id, &args.repository) {
+        let people = match (&args.github_client_id, &args.record) {
             (Some(client_id), Some(repository)) => {
                 let (owner, repo) = owner_and_name(repository)?;
                 Some(tenir_slack::people::People::new(

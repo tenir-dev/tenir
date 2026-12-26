@@ -13,11 +13,12 @@ use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail};
+use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 use tenir_record::name::Name;
 
 use super::plan::StepId;
+use crate::cmd::login::Context;
 
 /// The state's format; a newer one is refused, not overwritten.
 pub const VERSION: u32 = 1;
@@ -52,6 +53,9 @@ pub struct State {
     /// When the person agreed to the changes onboarding asks about first.
     #[serde(default, skip_serializing_if = "Agreed::is_empty")]
     pub agreed: Agreed,
+    /// When `down` took Tenir off the cluster, until it is installed again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_off: Option<jiff::Timestamp>,
 }
 
 /// The person's word before the first change on each side, given once:
@@ -254,7 +258,29 @@ impl State {
             images: None,
             keeper: None,
             agreed: Agreed::default(),
+            taken_off: None,
         }
+    }
+
+    /// What the other commands need to know of the cluster, once the record
+    /// and both apps are made.
+    pub fn context(&self) -> Option<Context> {
+        let (record, verify, tenir) = (
+            self.record.as_ref()?,
+            self.apps.verify.as_ref()?,
+            self.apps.tenir.as_ref()?,
+        );
+        Some(Context {
+            cluster: Some(self.cluster.clone()),
+            record: Some(record.repository.clone()),
+            client_id: Some(tenir.client_id.clone()),
+            client_secret_file: tenir.client_secret_file.clone(),
+            verify_app: Some(verify.id),
+            keeper: self
+                .keeper
+                .clone()
+                .map(|keeper| keeper.through(self.chosen.kubeconfig.as_deref())),
+        })
     }
 
     pub fn is_done(&self, step: StepId) -> bool {
@@ -271,6 +297,27 @@ impl State {
                 note: note.as_deref().map(super::shown::shown),
             },
         );
+    }
+
+    /// Whether Tenir was taken off the cluster, and not put back. Up to
+    /// 0.9.0, `down` left no word of it: then the gate, or a step after it,
+    /// is done, and nothing is left of the images' step, which comes before
+    /// the gate, nor of the install.
+    pub fn is_taken_off(&self) -> bool {
+        let undone = self.keeper.is_none()
+            && self.agreed.cluster.is_none()
+            && !self.is_done(StepId::Images)
+            && !self.is_done(StepId::Install);
+        self.taken_off.is_some()
+            || (undone
+                && [
+                    StepId::Gate,
+                    StepId::Sample,
+                    StepId::Build,
+                    StepId::Placement,
+                ]
+                .iter()
+                .any(|step| self.is_done(*step)))
     }
 
     pub fn undo(&mut self, step: StepId) {
@@ -398,6 +445,52 @@ impl Store {
     fn private_dir(&self) -> anyhow::Result<()> {
         private_dir(&self.dir)
     }
+}
+
+/// A cluster that an onboarding on this machine knows.
+#[derive(Debug, Clone)]
+pub struct KnownState {
+    pub cluster: String,
+    pub context: Context,
+    pub taken_off: Option<jiff::Timestamp>,
+}
+
+/// The onboardings that could not be read, by their clusters, with why.
+pub type Unread = Vec<(String, String)>;
+
+/// The clusters that the onboardings on this machine know, and the
+/// onboardings that could not be read.
+pub fn known_states() -> anyhow::Result<(Vec<KnownState>, Unread)> {
+    let store = Store::beside_login()?;
+    let (mut known, mut unread) = (Vec::new(), Vec::new());
+    for cluster in store.clusters()? {
+        match store.load(&cluster) {
+            Ok(Some(state)) => known.extend(state.context().map(|context| KnownState {
+                cluster,
+                context,
+                taken_off: state.taken_off,
+            })),
+            Ok(None) => {}
+            Err(e) => unread.push((cluster, format!("{e:#}"))),
+        }
+    }
+    Ok((known, unread))
+}
+
+/// The apps that the onboardings of other clusters than `cluster` made, with
+/// the cluster of each.
+pub fn others_apps(store: &Store, cluster: &str) -> Vec<(String, String)> {
+    let mut apps = Vec::new();
+    for other in store.clusters().unwrap_or_default() {
+        if other == cluster {
+            continue;
+        }
+        if let Ok(Some(state)) = store.load(&other) {
+            let made = [state.apps.verify, state.apps.tenir].into_iter().flatten();
+            apps.extend(made.map(|app| (app.slug, other.clone())));
+        }
+    }
+    apps
 }
 
 /// A folder made, or found, and left readable by the person alone: a
