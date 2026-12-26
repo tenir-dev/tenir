@@ -229,6 +229,42 @@ fn the_door_s_rule_is_there_only_when_the_workload_reaches_agents() {
     assert!(rules(&workload, &snapshot).contains(&door_rule));
 }
 
+/// An agent that names a model has the rule for the models' door, with a token
+/// for that door alone, and one rule for each of its names.
+#[test]
+fn the_models_door_s_rule_is_there_only_when_the_workload_reaches_models() {
+    use tenir_packs::render::{door, model_door};
+    let snapshot = tree();
+    let (_, mut workload) = release_helper(&snapshot);
+    let agents: EgressRule = serde_json::from_value(door::egress_rule()).unwrap();
+    let models: EgressRule = serde_json::from_value(model_door::egress_rule()).unwrap();
+    workload
+        .reach
+        .hosts
+        .push(model_door::WORKLOADS_HOST.parse().unwrap());
+    let before = rules(&workload, &snapshot);
+    assert!(!before.contains(&models));
+    workload.reach.models = vec![WorkloadRef {
+        team: name("support"),
+        name: name("support-assistant"),
+    }];
+    let after = rules(&workload, &snapshot);
+    assert!(after.contains(&models) && !after.contains(&agents));
+    let named = |rule: &&EgressRule| {
+        let hosts = &rule.kind_and_hosts().1.hostnames;
+        hosts.iter().any(|h| h == model_door::WORKLOADS_HOST)
+    };
+    assert_eq!(after.iter().filter(named).count(), 1);
+
+    let text = serde_json::to_value(&models).unwrap();
+    let header = &text["https"]["effects"]["replaceHeaders"][0];
+    assert_eq!(
+        header["actorJwt"]["audiences"],
+        serde_json::json!([model_door::AUDIENCE])
+    );
+    assert_ne!(model_door::AUDIENCE, door::AUDIENCE);
+}
+
 /// An agent that names the door's host among its hosts and reaches an agent
 /// has one rule for each of the door's names: the door's, since Agent
 /// Substrate refuses a policy with two rules for one name on one port.
@@ -833,6 +869,12 @@ fn an_agent_is_placed_again_only_when_its_templates_stay_the_same() {
             t.replace(
                 "  hosts: [api.github.com]\n",
                 "  hosts: [api.github.com]\n  agents: [claims/intake]\n",
+            )
+        }),
+        ("reach.models", same, |t| {
+            t.replace(
+                "  hosts: [api.github.com]\n",
+                "  hosts: [api.github.com]\n  models: [support/support-assistant]\n",
             )
         }),
         ("allocation.atOnce", same, |t| {

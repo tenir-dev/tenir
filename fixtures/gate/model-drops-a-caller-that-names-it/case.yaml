@@ -1,0 +1,8 @@
+# growth/answers stops listing answers-eval, whose file still names it. The model's team may drop a caller on its own, and the door refuses it from then on.
+base: models-called
+modelsServed: true
+author: alice
+approvals: [bob]
+passes: true
+expect:
+  - { change: "workload growth/answers changed: serve", outcome: allowed }

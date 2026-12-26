@@ -1,0 +1,8 @@
+# The caller takes the retired model out of its reach.models.
+base: models-called-retired
+modelsServed: true
+author: alice
+approvals: [bob]
+passes: true
+expect:
+  - { change: "workload growth/answers-eval changed: reach.models", outcome: allowed }

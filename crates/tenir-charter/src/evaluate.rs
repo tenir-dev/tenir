@@ -500,6 +500,14 @@ impl Judge<'_> {
                 team = w.team
             ));
         }
+        if let Some(holds) =
+            tenir_atespace(w.team.as_str()).filter(|_| !workload.reach.models.is_empty())
+        {
+            return refused(format!(
+                "team {team} may not reach models: its runs and sessions are actors of the atespace {team}, which Tenir names itself, {holds}. Ops can give the team another name in the charter",
+                team = w.team
+            ));
+        }
         let reserved = callers_of(workload).iter().find_map(|c| match c {
             Caller::Workload(r) => tenir_atespace(r.team.as_str()).map(|holds| (r, holds)),
             Caller::Pod { .. } => None,
@@ -719,9 +727,21 @@ impl Judge<'_> {
                     w.name.as_str().len()
                 ));
             }
+            WorkloadType::Task
+                if !workload.reach.models.is_empty()
+                    && w.name.as_str().len() > WORKLOAD_NAME_MAX_FOR_RUNS =>
+            {
+                return Some(format!(
+                    "it may reach models, and its name has {} characters where its runs carry at most {WORKLOAD_NAME_MAX_FOR_RUNS} whole: the actor of a scenario run is named <task>--<suffix> in at most 63, the door in front of models tells the task by the name before the last \"--\", and a name is never cut. Shorten the name, or remove reach.models",
+                    w.name.as_str().len()
+                ));
+            }
             WorkloadType::Agent | WorkloadType::Task | WorkloadType::Model => {}
         }
         if let Some(why) = self.agent_reach(w, workload, resize) {
+            return Some(why);
+        }
+        if let Some(why) = self.model_reach(w, workload, resize) {
             return Some(why);
         }
         let serve = workload.serve.as_ref()?;
@@ -809,6 +829,46 @@ impl Judge<'_> {
             if !lists {
                 return Some(format!(
                     "it may reach agent {named}, which does not list {w} among its callers: remove it from reach.agents, or ask its team to list {w} again"
+                ));
+            }
+        }
+        None
+    }
+
+    /// The models of the platform that the workload reaches, held to the same
+    /// as the agents ([`Self::agent_reach`]): each is a model in the record
+    /// that lists this workload among its callers, and a `resize` passes.
+    fn model_reach(&self, w: &WorkloadRef, workload: &Workload, resize: bool) -> Option<String> {
+        if resize {
+            return None;
+        }
+        let me = Caller::Workload(w.clone());
+        for named in &workload.reach.models {
+            let Some(model) = self.head.workloads.get(named) else {
+                let mut platforms = self.head.platforms.values();
+                let retired = platforms
+                    .find_map(|p| p.retired_models.iter().find(|r| r.workload() == *named));
+                let gone = retired.map_or_else(
+                    || "which the record does not hold".to_owned(),
+                    |r| format!("which was retired on {}", r.retired.as_str()),
+                );
+                return Some(format!(
+                    "it may reach model {named}, {gone}: remove it from reach.models"
+                ));
+            };
+            let Some(serves) = &model.workload.model else {
+                return Some(format!(
+                    "it may reach {named}, which is not a model: remove it from reach.models"
+                ));
+            };
+            if model.workload.completeness(model.scenarios.len()) == Completeness::Declared {
+                return Some(format!(
+                    "it may reach model {named}, which is only declared: it is not accepted yet, and its callers are not settled; remove it from reach.models until it is"
+                ));
+            }
+            if !serves.callers.contains(&me) {
+                return Some(format!(
+                    "it may reach model {named}, which does not list {w} among its callers: workloads/{named}/workload.yaml needs {w} under serve.callers, which its team adds, or remove {named} from reach.models"
                 ));
             }
         }
@@ -1186,6 +1246,22 @@ fn beyond_charter(
             ChangeClass::Reach,
             format!(
                 "reaches agents that the charter does not let it call: {}",
+                uncalled.join(", ")
+            ),
+        ));
+    }
+    let uncalled: Vec<String> = workload
+        .reach
+        .models
+        .iter()
+        .filter(|model| !charter.lets_call(&model.team, &caller))
+        .map(ToString::to_string)
+        .collect();
+    if !uncalled.is_empty() {
+        out.push((
+            ChangeClass::Reach,
+            format!(
+                "reaches models that the charter does not let it call: {}",
                 uncalled.join(", ")
             ),
         ));

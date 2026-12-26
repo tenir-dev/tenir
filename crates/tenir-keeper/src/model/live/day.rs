@@ -361,7 +361,10 @@ mod tests {
         let mut record = Snapshot::from_dir(&tree).unwrap().0;
         let answers = WorkloadRef::parse("growth/answers").unwrap();
         let shared = Shared::new("lab");
-        let who = |card: Vec<String>| card[2].clone();
+        let who = |card: Vec<String>| {
+            let mut lines = card.into_iter();
+            lines.find(|l| l.starts_with("Who still")).unwrap()
+        };
         let nobody = "Who still calls it: nobody can tell: ";
         let said = who(card(&shared, &record, &answers).await);
         let without = "the cluster has no Prometheus that Tenir reads. These may call it: ";

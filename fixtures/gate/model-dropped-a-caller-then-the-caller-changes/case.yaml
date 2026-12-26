@@ -1,0 +1,9 @@
+# Any change of the caller but a resize waits until the name goes from its reach.models.
+base: models-called
+modelsServed: true
+author: alice
+approvals: [bob]
+passes: false
+expect:
+  - { change: "workload growth/answers changed: serve", outcome: allowed }
+  - { change: "workload growth/answers-eval changed: image", outcome: refused, why: "which does not list growth/answers-eval among its callers" }

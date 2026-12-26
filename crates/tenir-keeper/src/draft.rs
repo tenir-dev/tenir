@@ -853,6 +853,46 @@ pub fn agent_file_from(workload: &Workload, trialled: bool) -> String {
     )
 }
 
+/// The models of the platform that `w` may call, each with the address that a
+/// task and an agent call it by.
+fn models_reached(w: &Workload) -> impl Iterator<Item = String> {
+    let address = tenir_packs::render::model_door::address_for_workloads;
+    let models = w.reach.models.iter();
+    models.map(move |m| format!("the model {m} at {}", address(m)))
+}
+
+/// What a call of each of those models has to say, as `record` has the model.
+/// Nothing tells it to an image that Tenir wraps.
+pub fn models_called(record: &tenir_record::Snapshot, w: &Workload) -> Vec<String> {
+    let models = w.reach.models.iter();
+    models
+        .filter_map(|named| {
+            let mut placed = record.platforms.values().flat_map(|p| &p.models);
+            let file = record.workloads.get(named)?.workload.model.as_ref()?;
+            let (served, classes): (_, Vec<&str>) = match placed.find(|m| m.workload() == *named) {
+                Some(m) => (
+                    &m.served_name,
+                    m.classes.iter().map(|c| c.name.as_str()).collect(),
+                ),
+                None => (
+                    file.name.as_ref().unwrap_or(&named.name),
+                    file.traffic.names().map(Name::as_str).collect(),
+                ),
+            };
+            let sends = crate::model::card::sends(served, &classes);
+            Some(format!("{named} with {sends}, and any API key"))
+        })
+        .collect()
+}
+
+/// The row of a card with [`models_called`].
+fn calls_rows(out: &mut String, calls: &[String]) {
+    for (n, call) in calls.iter().enumerate() {
+        let label = if n == 0 { "Calls:" } else { "" };
+        let _ = writeln!(out, "{label:<17}{call}");
+    }
+}
+
 fn caller_words(caller: &tenir_record::agent::Caller) -> String {
     match caller {
         tenir_record::agent::Caller::Workload(w) => w.to_string(),
@@ -985,8 +1025,10 @@ pub fn agent_card(card: &Card<'_>, agent: &AgentDraft, declared: &Workload) -> S
     }
     reach.extend(w.reach.hosts.iter().map(|h| h.as_str().to_owned()));
     reach.extend(w.reach.agents.iter().map(|a| format!("the agent {a}")));
+    reach.extend(models_reached(w));
     reach.push("nothing else".to_owned());
     let _ = writeln!(out, "May reach:       {}", reach.join(" · "));
+    calls_rows(&mut out, card.calls);
     if let Some(a) = &w.allocation {
         let _ = writeln!(
             out,
@@ -1093,6 +1135,8 @@ pub struct Card<'a> {
     pub charter: &'a Charter,
     /// From [`dry_run`].
     pub needs_ops: &'a [String],
+    /// From [`models_called`].
+    pub calls: &'a [String],
     /// The scenarios the workload has once the draft is accepted.
     pub scenarios: &'a [Name],
     /// The engine's wording of the draft, from [`words`].
@@ -1178,8 +1222,11 @@ pub fn card(card: &Card<'_>) -> String {
     }
     reach.extend(w.reach.hosts.iter().map(|h| h.as_str().to_owned()));
     reach.extend(w.reach.repositories.iter().map(|r| r.as_str().to_owned()));
+    reach.extend(w.reach.agents.iter().map(|a| format!("the agent {a}")));
+    reach.extend(models_reached(w));
     reach.push("nothing else".to_owned());
     let _ = writeln!(out, "May reach:       {}", reach.join(" · "));
+    calls_rows(&mut out, card.calls);
     if let Some(a) = &w.allocation {
         let _ = writeln!(
             out,
@@ -1438,6 +1485,7 @@ mod tests {
             charter: &charter,
             scenarios: &[],
             needs_ops: &needs,
+            calls: &[],
             words: None,
             drafted: &drafted,
         });
@@ -1510,6 +1558,7 @@ mod tests {
                 charter: &charter,
                 scenarios: &[],
                 needs_ops: &[],
+                calls: &[],
                 words: None,
                 drafted: &tenir_githost::drafted::Draft::default(),
             });
@@ -1559,6 +1608,7 @@ mod tests {
             charter: &charter,
             scenarios: &[],
             needs_ops: &[],
+            calls: &[],
             words: Some(&words),
             drafted: &drafted,
         });
@@ -1567,6 +1617,41 @@ mod tests {
             Some(drafted),
             "{text}"
         );
+    }
+
+    /// Nothing tells a wrapped image what its calls have to say, so the card
+    /// does: the name that the platform's entry has goes before the file's.
+    #[test]
+    fn a_card_says_what_a_call_of_a_model_names() {
+        let trees =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/records/trees");
+        let read = |name: &str| {
+            let (record, errors) = tenir_record::Snapshot::from_dir(&trees.join(name)).unwrap();
+            assert!(errors.is_empty(), "{errors:#?}");
+            record
+        };
+        let mut record = read("models-called");
+        let task = WorkloadRef::parse("growth/answers-eval").unwrap();
+        let task = record.workloads[&task].workload.clone();
+        let says = |record: &tenir_record::Snapshot| {
+            let mut out = String::new();
+            calls_rows(&mut out, &models_called(record, &task));
+            out
+        };
+        assert_eq!(
+            says(&record),
+            "Calls:           growth/answers with the model name answers and the header Tenir-Class: chat or batch, and any API key\n"
+        );
+        let mut placed =
+            read("models-serving").platforms[&Name::new("lab").unwrap()].models[0].clone();
+        placed.served_name = Name::new("replies").unwrap();
+        for platform in record.platforms.values_mut() {
+            platform.models = vec![placed.clone()];
+        }
+        assert!(says(&record).contains("the model name replies and"));
+        let model = WorkloadRef::parse("growth/answers").unwrap();
+        record.workloads.remove(&model);
+        assert_eq!(says(&record), "");
     }
 
     #[test]

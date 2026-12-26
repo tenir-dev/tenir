@@ -25,6 +25,12 @@
 //!    before this step.
 //! 6. The pod is called. A connection that fails is tried on another pod.
 //!
+//! While a task or an agent on the platform names a model in its
+//! `reach.models`, the door also takes the tokens that Agent Substrate signs
+//! for their runs and sessions, and has a second name for them,
+//! [`WORKLOADS_HOST`]. Without one, nothing of this is there: a cluster that
+//! only serves models has no Agent Substrate.
+//!
 //! What moves with the record is two files of one ConfigMap,
 //! [`ROUTES_CONFIG_MAP`], rendered from `models`, `retiredModels` and
 //! `formerCallers` in `platform.yaml` alone: the routes and the clusters. Envoy
@@ -40,6 +46,7 @@ use serde_json::{Map, Value, json};
 use tenir_record::agent::Caller;
 use tenir_record::model::{FormerCaller, ModelPhase, ModelVersion, PlacedModel, RetiredModel};
 use tenir_record::traffic::PlacedClass;
+use tenir_record::values::WorkloadRef;
 use tenir_record::{Name, Platform, RecordPath, RelPath, Tree};
 
 use super::door::{self, TYPE_URL};
@@ -55,6 +62,26 @@ pub const SERVICE: &str = "door";
 pub const HOST: &str = "door.tenir-models.svc";
 /// The audience that a caller's token is made for.
 pub const AUDIENCE: &str = "https://door.tenir-models.svc";
+/// The door's second name, by which the egress gateway of Agent Substrate
+/// calls it for a task or an agent.
+///
+/// The gateway calls a host only when the host's certificate is one of the
+/// public web's or of the signer that gives every Service of the cluster its
+/// certificate. The certificate for [`HOST`] is neither: it comes from the
+/// door's own authority, which pods trust and which needs no Agent Substrate.
+/// Envoy shows one certificate for one name, so [`HOST`] cannot have both.
+/// The other way, the gateway trusting the door's authority too, would have it
+/// trust that authority for every host that any task or agent calls, and needs
+/// a restart of the gateway on every cluster.
+///
+/// It is one door all the same: the same pods and port, the same checks, the
+/// same routes with the same callers, and tokens for the same [`AUDIENCE`]. A
+/// pod that calls this name is answered as it is at the other.
+pub const WORKLOADS_HOST: &str = "workloads.tenir-models.svc";
+/// The Service behind it.
+pub const WORKLOADS_SERVICE: &str = "workloads";
+/// The pods of the egress gateway, by their label `app`.
+const GATEWAY: &str = "atenet-egress";
 pub const ACCOUNT: &str = "door";
 pub const DEPLOYMENT: &str = "door";
 /// The callers' listener, and what Envoy's counters of it are named by.
@@ -218,6 +245,26 @@ const OBJECTIVE_FILTER: &str = "set_objective";
 const ROUTER_FILTER: &str = "ask_router";
 /// Where the token filter leaves the claims of the caller's token.
 const CLAIMS: &str = "caller";
+/// Where it leaves those of a run's or a session's: apart, so that a subject
+/// of one issuer is never read as one of the other.
+const WORKLOAD_CLAIMS: &str = "workload";
+/// How long a run's or a session's token may still live, in seconds: what its
+/// egress rule asks for, and the minute by which Envoy lets clocks differ.
+const WORKLOAD_TOKEN_SECONDS: u32 = tenir_record::actor::ACTOR_TOKEN_SECONDS + 60;
+/// The filter that writes down which task or agent calls, `<team>/<name>` as a
+/// team writes it, for the refusals and the access log. Who may call is not
+/// decided by it, but by the claims themselves ([`principal`]).
+const NAME_FILTER: &str = "name_the_workload";
+/// The header that carries the token's subject to that filter, which removes
+/// it. A caller's own is dropped before, as every header of the prefix.
+const SUBJECT_HEADER: &str = "tenir-door-workload";
+/// Where that filter leaves the name, in Envoy's dynamic metadata.
+const NAME_NAMESPACE: &str = "tenir.door.workload";
+const NAME_KEY: &str = "name";
+/// The certificate for [`WORKLOADS_HOST`]: its file in the pack's ConfigMap,
+/// and where the pod mounts what it names.
+const WORKLOADS_FILE: &str = "workloads.yaml";
+pub const WORKLOADS_DIR: &str = "/run/door/workloads";
 /// A route's own metadata, for the access log and the replies.
 const ROUTE_METADATA: &str = door::ROUTE_METADATA;
 const ROUTE_CONFIG: &str = "models";
@@ -243,6 +290,12 @@ pub struct Config {
     pub relay_image: String,
     /// The keeper's namespace, which alone reaches the status listener.
     pub keeper: String,
+    /// Whether a task or an agent on the platform names a model, and so
+    /// whether the door has its second name.
+    pub workloads: bool,
+    /// The namespace of Agent Substrate, whose egress gateway may reach the
+    /// door, while a task or an agent is or was a caller of some model.
+    pub gateway: Option<String>,
 }
 
 /// The door's files for the platform's models. Without a `model-door`
@@ -254,11 +307,14 @@ pub(super) fn config_of(platform: &Platform, packs: &Index) -> Config {
     let parameter = |pack: &str, name: &str| door::parameter(platform, packs, pack, name);
     let issuer =
         parameter(PACK, door::ISSUER_PARAMETER).unwrap_or_else(|| door::DEFAULT_ISSUER.into());
-    let mut config = config(
+    let substrate = workloads_call(platform)
+        .then(|| parameter("agent-substrate", "namespace").unwrap_or_else(|| "ate-system".into()));
+    let mut config = config_with(
         &platform.models,
         &platform.retired_models,
         &platform.former_callers,
         &issuer,
+        substrate.as_deref(),
     );
     if let Some(keeper) = parameter("tenir", "namespace") {
         config.keeper = keeper;
@@ -273,6 +329,61 @@ fn on(platform: &Platform, packs: &Index) -> bool {
     platform.components.iter().any(|c| {
         c.pack.as_str() == PACK && !packs.get(PACK).is_some_and(|pack| pack.leaves_first(c))
     })
+}
+
+/// Whether a task or an agent on the platform names a model, in the version
+/// that runs or in the one being proven beside it.
+fn workloads_call(platform: &Platform) -> bool {
+    let tasks = platform.workloads.iter().flat_map(|w| {
+        let next = w.next.as_deref().map(|n| &n.reach);
+        std::iter::once(&w.reach).chain(next)
+    });
+    let agents = platform.agents.iter().flat_map(|a| {
+        let next = a.next.as_deref().map(|n| &n.reach);
+        std::iter::once(&a.reach).chain(next)
+    });
+    tasks.chain(agents).any(|reach| !reach.models.is_empty())
+}
+
+/// Where a pod calls `model`: the address that an OpenAI client takes as its
+/// base.
+pub fn address(model: &WorkloadRef) -> String {
+    format!("https://{HOST}/{model}/v1")
+}
+
+/// Whose address [`workloads_address`] is, after it. The door has that name only
+/// while a task or an agent on the platform names a model.
+pub const WHOSE_WORKLOADS: &str = "from a task or an agent that names it under reach.models";
+
+/// Where a task or an agent calls `model`, if one is among its `callers`.
+/// Whoever is told [`address`] is told this too, so that nobody has to find out
+/// which of the two is theirs.
+pub fn workloads_address(callers: &[Caller], model: &WorkloadRef) -> Option<String> {
+    callers
+        .iter()
+        .any(|caller| matches!(caller, Caller::Workload(_)))
+        .then(|| address_for_workloads(model))
+}
+
+/// That address, for a task or an agent that names the model.
+pub fn address_for_workloads(model: &WorkloadRef) -> String {
+    format!("https://{WORKLOADS_HOST}/{model}/v1")
+}
+
+/// The rule that the egress policy of a task or an agent holds for the models
+/// it names: the egress gateway puts a token for the calling run or session,
+/// made for this door alone, in place of what `Authorization` holds. It is
+/// [`door::egress_rule`] for another door.
+pub fn egress_rule() -> Value {
+    door::egress_rule_to(WORKLOADS_HOST, AUDIENCE)
+}
+
+/// Whether `host` is one of the names that rule lists, which the rule for the
+/// other hosts of the same workload then leaves out ([`door::is_door_name`]).
+pub fn is_workloads_name(host: &str) -> bool {
+    tenir_record::agent::egress::lookup_names(WORKLOADS_HOST)
+        .iter()
+        .any(|name| name == host)
 }
 
 /// The version of the routes that `platform` renders, which every pod of the
@@ -290,6 +401,18 @@ pub fn config(
     former: &[FormerCaller],
     issuer: &str,
 ) -> Config {
+    config_with(models, retired, former, issuer, None)
+}
+
+/// Those files, and with `substrate`, the namespace of Agent Substrate, what
+/// tasks and agents call the door by.
+pub fn config_with(
+    models: &[PlacedModel],
+    retired: &[RetiredModel],
+    former: &[FormerCaller],
+    issuer: &str,
+    substrate: Option<&str>,
+) -> Config {
     let mut models: Vec<&PlacedModel> = models.iter().collect();
     models.sort_by(|a, b| (&a.team, &a.name).cmp(&(&b.team, &b.name)));
     let mut retired: Vec<&RetiredModel> = retired.iter().collect();
@@ -299,7 +422,13 @@ pub fn config(
             (CLUSTERS_FILE, door::yaml(&clusters(&models, version))),
             (
                 ROUTES_FILE,
-                door::yaml(&routes(&models, &retired, former, version)),
+                door::yaml(&routes(
+                    &models,
+                    &retired,
+                    former,
+                    version,
+                    substrate.is_some(),
+                )),
             ),
         ]
     };
@@ -313,19 +442,29 @@ pub fn config(
         door::ROUTES_VERSION_KEY.to_owned(),
         format!("{routes_version}\n"),
     );
-    let files = [
-        ("bootstrap.yaml", door::yaml(&bootstrap(issuer))),
+    let mut files = vec![
+        ("bootstrap.yaml", door::yaml(&bootstrap(issuer, substrate))),
         ("serving.yaml", door::yaml(&serving_certificate())),
     ];
+    if substrate.is_some() {
+        files.push((
+            WORKLOADS_FILE,
+            door::yaml(&door::secret("workloads", WORKLOADS_DIR)),
+        ));
+    }
     let digest = door::digest(&files);
     let mut callers: BTreeSet<String> = BTreeSet::new();
+    let mut gateway = None;
     // Whoever could call a model that was retired, or that dropped them, still
     // reaches the door, which tells them so, and has no way to a model for them.
     let named = models.iter().map(|m| &m.callers);
     let named = named.chain(retired.iter().map(|r| &r.callers)).flatten();
     for caller in named.chain(former.iter().map(|f| &f.caller)) {
-        if let Caller::Pod { namespace, .. } = caller {
-            callers.insert(namespace.to_string());
+        match caller {
+            Caller::Pod { namespace, .. } => {
+                callers.insert(namespace.to_string());
+            }
+            Caller::Workload(_) => gateway = substrate.map(str::to_owned),
         }
     }
     for model in &models {
@@ -345,6 +484,8 @@ pub fn config(
         relay: door::key_relay_args(issuer),
         relay_image: String::new(),
         keeper: "tenir-system".to_owned(),
+        workloads: substrate.is_some(),
+        gateway,
     }
 }
 
@@ -364,13 +505,25 @@ pub(super) fn render(
         json!({ "app.kubernetes.io/name": SERVICE, "app.kubernetes.io/managed-by": "tenir" });
     let metadata =
         |name: &str| json!({ "name": name, "namespace": NAMESPACE, "labels": labels.clone() });
-    let from: Vec<Value> = config
+    let mut from: Vec<Value> = config
         .callers
         .iter()
         .map(|namespace| {
             json!({ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": namespace } } })
         })
         .collect();
+    // Agent Substrate's other pods have no business here.
+    if let Some(substrate) = &config.gateway {
+        from.push(json!({
+            "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": substrate } },
+            "podSelector": { "matchLabels": { "app": GATEWAY } },
+        }));
+    }
+    let callers_header = if config.gateway.is_some() {
+        format!("{CALLERS_HEADER}{GATEWAY_HEADER}")
+    } else {
+        CALLERS_HEADER.to_owned()
+    };
     // A rule without a `from` admits everybody, so nobody is no rule.
     let ingress = if from.is_empty() {
         json!([])
@@ -380,7 +533,7 @@ pub(super) fn render(
     let files = [
         (
             "door/door-routes.yaml",
-            ROUTES_HEADER,
+            ROUTES_HEADER.to_owned(),
             json!({
                 "apiVersion": "v1",
                 "kind": "ConfigMap",
@@ -390,7 +543,7 @@ pub(super) fn render(
         ),
         (
             "door/network-policy.yaml",
-            CALLERS_HEADER,
+            callers_header,
             json!({
                 "apiVersion": "networking.k8s.io/v1",
                 "kind": "NetworkPolicy",
@@ -409,7 +562,7 @@ pub(super) fn render(
         };
         marks.mark(&mut object, 0);
         let at = |e: String| vec![RenderError::new(format!("models/{path}"), e)];
-        let bytes = yaml::emit(header, &[object]).map_err(at)?;
+        let bytes = yaml::emit(&header, &[object]).map_err(at)?;
         generated.files.insert(
             RecordPath::Generated {
                 cluster: cluster.clone(),
@@ -433,6 +586,9 @@ const CALLERS_HEADER: &str =
 # of the callers that a model dropped, who read there that they may not call it, and,
 # while a version is being proven, of its proof. The door says which of them may
 # call which model.
+";
+const GATEWAY_HEADER: &str =
+    "# A task or an agent calls through the egress gateway of Agent Substrate.
 ";
 
 /// The namespace of a team's models.
@@ -513,7 +669,15 @@ fn untyped(mut resource: Value) -> Value {
     resource
 }
 
-fn bootstrap(issuer: &str) -> Value {
+fn bootstrap(issuer: &str, substrate: Option<&str>) -> Value {
+    let mut clusters = vec![
+        untyped(door::key_relay_cluster()),
+        untyped(door::admin_cluster()),
+    ];
+    if let Some(substrate) = substrate {
+        let idp = format!("idp.{substrate}.svc");
+        clusters.push(untyped(door::tls_cluster("idp", &idp, 443, false, false)));
+    }
     json!({
         "node": { "id": ACCOUNT, "cluster": NAMESPACE },
         "admin": door::admin(),
@@ -521,15 +685,12 @@ fn bootstrap(issuer: &str) -> Value {
         "dynamic_resources": { "cds_config": door::file_in(ROUTES_DIR, CLUSTERS_FILE) },
         "static_resources": {
             "listeners": [
-                listener(issuer),
+                listener(issuer, substrate),
                 untyped(door::ready_listener()),
                 status_listener(),
                 untyped(door::stop_listener()),
             ],
-            "clusters": [
-                untyped(door::key_relay_cluster()),
-                untyped(door::admin_cluster()),
-            ],
+            "clusters": clusters,
         },
         "overload_manager": door::overload_manager(),
     })
@@ -615,14 +776,79 @@ fn once_a_request_came_through(name: &str, filter: Value) -> Value {
     })
 }
 
+/// The filter that writes down which task or agent calls ([`NAME_FILTER`]). A
+/// subject that is of neither stays as it is, and is nobody's name.
+fn name_filter() -> Value {
+    let suffixes = tenir_record::actor::CALLS_MODELS;
+    json!({
+        "name": NAME_FILTER,
+        "typed_config": {
+            "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.header_to_metadata.v3.Config"),
+            "request_rules": [{
+                "header": SUBJECT_HEADER,
+                "on_header_present": {
+                    "metadata_namespace": NAME_NAMESPACE,
+                    "key": NAME_KEY,
+                    "type": "STRING",
+                    "regex_value_rewrite": {
+                        "pattern": { "regex": format!("^actor/([a-z0-9-]+)/([a-z0-9-]+)--{suffixes}$") },
+                        "substitution": "\\1/\\2",
+                    },
+                },
+                "remove": true,
+            }],
+        },
+    })
+}
+
+/// The token filter's reading of a run's or a session's token.
+fn workload_provider(substrate: &str) -> Value {
+    let mut provider = door::actor_provider(substrate, AUDIENCE, WORKLOAD_CLAIMS);
+    provider["max_lifetime"] = json!(format!("{WORKLOAD_TOKEN_SECONDS}s"));
+    provider["claim_to_headers"] = json!([{ "header_name": SUBJECT_HEADER, "claim_name": "sub" }]);
+    provider
+}
+
 /// The door's own listener.
-fn listener(issuer: &str) -> Value {
+fn listener(issuer: &str, substrate: Option<&str>) -> Value {
     // What a caller sent that steers the router, says where it calls from, or
     // carries a credential the door does not read.
     let mut edge = removals(STEERING_PREFIXES, STEERING_HEADERS);
     edge.extend(removals(&[], door::CALLER_ADDRESS));
     edge.extend(removals(&[], &["x-request-id", door::COOKIE]));
-    let filters = vec![
+    let mut providers = json!({ "kubernetes": {
+        "issuer": issuer,
+        "audiences": [AUDIENCE],
+        "from_headers": door::bearer(),
+        "forward": false,
+        "payload_in_metadata": CLAIMS,
+        "remote_jwks": {
+            "http_uri": {
+                "uri": format!("http://127.0.0.1:{}{}", door::KEY_RELAY_PORT, door::KEY_RELAY_PATH),
+                "cluster": "key_relay",
+                "timeout": "5s",
+            },
+            "cache_duration": "300s",
+        },
+    } });
+    let mut requires = json!({ "provider_name": "kubernetes" });
+    let mut certificates = vec![
+        json!({ "name": "serving", "sds_config": door::file_in(door::CONFIG_DIR, "serving.yaml") }),
+    ];
+    if let Some(substrate) = substrate {
+        providers["workload"] = workload_provider(substrate);
+        requires = json!({ "requires_any": { "requirements": [
+            { "provider_name": "kubernetes" },
+            { "provider_name": "workload" },
+        ] } });
+        // The second one names every Service in front of the pods, HOST among
+        // them. For a name that two have, Envoy shows the first.
+        certificates.push(json!({
+            "name": "workloads",
+            "sds_config": door::file_in(door::CONFIG_DIR, WORKLOADS_FILE),
+        }));
+    }
+    let mut filters = vec![
         // The first filter is the last to see an answer. The connection
         // manager adds headers of its own after the early mutation above, and
         // the router's answer names pods and how it chose.
@@ -644,22 +870,8 @@ fn listener(issuer: &str) -> Value {
             "name": JWT_FILTER,
             "typed_config": {
                 "@type": format!("{TYPE_URL}/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication"),
-                "providers": { "kubernetes": {
-                    "issuer": issuer,
-                    "audiences": [AUDIENCE],
-                    "from_headers": door::bearer(),
-                    "forward": false,
-                    "payload_in_metadata": CLAIMS,
-                    "remote_jwks": {
-                        "http_uri": {
-                            "uri": format!("http://127.0.0.1:{}{}", door::KEY_RELAY_PORT, door::KEY_RELAY_PATH),
-                            "cluster": "key_relay",
-                            "timeout": "5s",
-                        },
-                        "cache_duration": "300s",
-                    },
-                } },
-                "rules": [{ "match": { "prefix": "/" }, "requires": { "provider_name": "kubernetes" } }],
+                "providers": providers,
+                "rules": [{ "match": { "prefix": "/" }, "requires": requires }],
             },
         }),
         // With no policy the filter refuses every request, so a route that
@@ -686,6 +898,10 @@ fn listener(issuer: &str) -> Value {
         }),
         door::router_filter(),
     ];
+    if substrate.is_some() {
+        // After the token filter, which is the second.
+        filters.insert(2, name_filter());
+    }
     json!({
         "name": LISTENER,
         "address": { "socket_address": { "address": "0.0.0.0", "port_value": 8443 } },
@@ -699,9 +915,7 @@ fn listener(issuer: &str) -> Value {
                     "@type": format!("{TYPE_URL}/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext"),
                     "common_tls_context": {
                         "alpn_protocols": ["h2", "http/1.1"],
-                        "tls_certificate_sds_secret_configs": [
-                            { "name": "serving", "sds_config": door::file_in(door::CONFIG_DIR, "serving.yaml") },
-                        ],
+                        "tls_certificate_sds_secret_configs": certificates,
                     },
                 },
             },
@@ -734,8 +948,8 @@ fn listener(issuer: &str) -> Value {
                     "merge_slashes": true,
                     "path_with_escaped_slashes_action": "REJECT_REQUEST",
                     "rds": routes_source(),
-                    "local_reply_config": replies(),
-                    "access_log": access_log(),
+                    "local_reply_config": replies(substrate.is_some()),
+                    "access_log": access_log(substrate.is_some()),
                     "http_filters": filters,
                 },
             }],
@@ -745,8 +959,8 @@ fn listener(issuer: &str) -> Value {
 
 /// One line for each request, with what says how it went and nothing of what
 /// it asked: no path, no header a caller wrote as it likes, no body.
-fn access_log() -> Value {
-    json!([{
+fn access_log(workloads: bool) -> Value {
+    let mut log = json!([{
         "name": "envoy.access_loggers.file",
         "typed_config": {
             "@type": format!("{TYPE_URL}/envoy.extensions.access_loggers.file.v3.FileAccessLog"),
@@ -771,7 +985,19 @@ fn access_log() -> Value {
                 "bytesOut": "%BYTES_SENT%",
             } },
         },
-    }])
+    }]);
+    if workloads {
+        // A task or an agent, and its run or session.
+        let line = &mut log[0]["typed_config"]["log_format"]["json_format"];
+        line["workload"] = workload_name().into();
+        line["actor"] = format!("%DYNAMIC_METADATA({JWT_FILTER}:{WORKLOAD_CLAIMS}:sub)%").into();
+    }
+    log
+}
+
+/// The task or the agent that calls, as a team writes it, `<team>/<name>`.
+fn workload_name() -> String {
+    format!("%DYNAMIC_METADATA({NAME_NAMESPACE}:{NAME_KEY})%")
 }
 
 /// The caller as its token names it, `system:serviceaccount:<ns>:<account>`.
@@ -793,7 +1019,7 @@ fn openai(message: &str, kind: &str, code: &str) -> Value {
 /// takes the first mapper that matches. An answer that a pod gave is no reply
 /// of the door's, whatever its status, and passes as it is; so does a
 /// streamed answer that breaks, whose status the caller has already.
-fn replies() -> Value {
+fn replies(workloads: bool) -> Value {
     let when = |expression: &str| {
         json!({ "extension_filter": {
             "name": "envoy.access_loggers.extension_filters.cel",
@@ -804,7 +1030,25 @@ fn replies() -> Value {
         } })
     };
     let retry_after = |seconds: u32| json!([{ "header": { "key": "retry-after", "value": seconds.to_string() } }]);
-    json!({
+    let refused = |caller: &str| {
+        openai(
+            &format!(
+                "The door sees you as {caller}, which may not call this path. %METADATA(ROUTE:{ROUTE_METADATA}:refused)%"
+            ),
+            "permission_error",
+            "caller_not_allowed",
+        )
+    };
+    let refusal = "response.code_details.startsWith('rbac_access_denied')";
+    let mut no_token = format!(
+        "The request has no valid token. Send the header Authorization: Bearer <token>, with a token of your pod's service account made for the audience {AUDIENCE}."
+    );
+    if workloads {
+        no_token.push_str(&format!(
+            " A task or an agent calls https://{WORKLOADS_HOST} instead, and sends that header with any value after Bearer."
+        ));
+    }
+    let mut replies = json!({
         "mappers": [
             {
                 "filter": when("response.code_details.startsWith('jwt_authn_access_denied') && response.code_details.contains('Jwks_remote_fetch')"),
@@ -820,19 +1064,15 @@ fn replies() -> Value {
                 "filter": when("response.code_details.startsWith('jwt_authn_access_denied')"),
                 "status_code": 401,
                 "body_format_override": openai(
-                    &format!("The request has no valid token. Send the header Authorization: Bearer <token>, with a token of your pod's service account made for the audience {AUDIENCE}."),
+                    &no_token,
                     "authentication_error",
                     "invalid_token",
                 ),
             },
             {
-                "filter": when("response.code_details.startsWith('rbac_access_denied')"),
+                "filter": when(refusal),
                 "status_code": 403,
-                "body_format_override": openai(
-                    &format!("The door sees you as {}, which may not call this path. %METADATA(ROUTE:{ROUTE_METADATA}:refused)%", caller()),
-                    "permission_error",
-                    "caller_not_allowed",
-                ),
+                "body_format_override": refused(&caller()),
             },
             {
                 "filter": when("response.code == 429"),
@@ -890,7 +1130,27 @@ fn replies() -> Value {
             },
         ],
         "body_format": openai("%LOCAL_REPLY_BODY%", "invalid_request_error", "request_refused"),
-    })
+    });
+    if workloads && let Some(mappers) = replies["mappers"].as_array_mut() {
+        // Before the refusal of a pod, which has no name here.
+        let named = json!({ "metadata_filter": {
+            "matcher": {
+                "filter": NAME_NAMESPACE,
+                "path": [{ "key": NAME_KEY }],
+                "value": { "present_match": true },
+            },
+            "match_if_key_not_found": false,
+        } });
+        mappers.insert(
+            0,
+            json!({
+                "filter": { "and_filter": { "filters": [when(refusal), named] } },
+                "status_code": 403,
+                "body_format_override": refused(&workload_name()),
+            }),
+        );
+    }
+    replies
 }
 
 /// The status listener, for the keeper alone: the routes file's status
@@ -971,20 +1231,28 @@ fn routes(
     retired: &[&RetiredModel],
     former: &[FormerCaller],
     version: &str,
+    workloads: bool,
 ) -> Value {
     let mut all = status_routes(version);
     for model in models {
         let dropped = former.iter().filter(|f| f.workload() == model.workload());
-        let dropped: Vec<Value> = dropped.filter_map(|f| principal(&f.caller)).collect();
-        let routes = model_routes(model).into_iter();
-        all.extend(routes.map(|route| without(route, model, &dropped)));
+        let dropped: Vec<Value> = dropped
+            .filter_map(|f| principal(&f.caller, workloads))
+            .collect();
+        let routes = model_routes(model, workloads).into_iter();
+        all.extend(routes.map(|route| without(route, model, &dropped, workloads)));
     }
     all.extend(retired.iter().map(|model| retired_route(model)));
+    let theirs = if workloads {
+        format!(", and for a task or an agent https://{WORKLOADS_HOST}/<team>/<model>/v1")
+    } else {
+        String::new()
+    };
     all.push(no_answer(
         json!({ "prefix": "/" }),
         "none",
         "model_not_found",
-        "The door knows no model at this address: the name is wrong, or the model was retired. A model's address is https://door.tenir-models.svc/<team>/<model>/v1.",
+        &format!("The door knows no model at this address: the name is wrong, or the model was retired. A model's address is https://{HOST}/<team>/<model>/v1{theirs}."),
     ));
     json!({
         "version_info": version,
@@ -1044,21 +1312,43 @@ fn account(namespace: &str, account: &str) -> Value {
     } })
 }
 
-/// The token of a caller. The API server signs none for a task or an agent.
-fn principal(caller: &Caller) -> Option<Value> {
+/// The token of a caller. The API server signs none for a task or an agent:
+/// Agent Substrate does, and where the door does not take its tokens
+/// (`workloads` is false) such a caller has none. The subject of such a token
+/// is the run or the session, `actor/<team>/<name>--<suffix>`, and only the
+/// suffixes that Tenir gives those that call a model count
+/// ([`tenir_record::actor::CALLS_MODELS`]).
+fn principal(caller: &Caller, workloads: bool) -> Option<Value> {
     match caller {
         Caller::Pod {
             namespace,
             account: name,
         } => Some(account(namespace.as_str(), name)),
-        Caller::Workload(_) => None,
+        Caller::Workload(workload) => workloads.then(|| {
+            let subject = format!(
+                "actor/{}/{}--{}",
+                door::literal(workload.team.as_str()),
+                door::literal(workload.name.as_str()),
+                tenir_record::actor::CALLS_MODELS
+            );
+            json!({ "metadata": {
+                "filter": JWT_FILTER,
+                "path": [{ "key": WORKLOAD_CLAIMS }, { "key": "sub" }],
+                "value": { "string_match": { "safe_regex": { "regex": subject } } },
+            } })
+        }),
     }
 }
 
 /// What a caller of the model has to do that is none of its callers.
-fn ask_the_team(model: &PlacedModel) -> String {
+fn ask_the_team(model: &PlacedModel, workloads: bool) -> String {
+    let theirs = if workloads {
+        ", or as <team>/<name> for a task or an agent"
+    } else {
+        ""
+    };
     format!(
-        "Ask the team {} to add you to the callers of {}, as pod:<namespace>/<service account>.",
+        "Ask the team {} to add you to the callers of {}, as pod:<namespace>/<service account>{theirs}.",
         model.team, model.name
     )
 }
@@ -1066,19 +1356,19 @@ fn ask_the_team(model: &PlacedModel) -> String {
 /// A route of the model that the callers it `dropped` read nothing from but
 /// that they are none of its callers. A route to its pods refuses them by its
 /// own list; one that the door answers itself admits everybody else.
-fn without(mut route: Value, model: &PlacedModel, dropped: &[Value]) -> Value {
+fn without(mut route: Value, model: &PlacedModel, dropped: &[Value], workloads: bool) -> Value {
     if !dropped.is_empty() && route.get("direct_response").is_some() {
         route["typed_per_filter_config"][CALLERS_FILTER] =
             allow(vec![json!({ "not_id": { "or_ids": { "ids": dropped } } })]);
         route["metadata"]["filter_metadata"][ROUTE_METADATA]["refused"] =
-            ask_the_team(model).into();
+            ask_the_team(model, workloads).into();
     }
     route
 }
 
 /// The routes of one model: those of each version that is being proven, for
 /// its proof alone, then the callers'.
-fn model_routes(model: &PlacedModel) -> Vec<Value> {
+fn model_routes(model: &PlacedModel, workloads: bool) -> Vec<Value> {
     let (team, name) = (&model.team, &model.name);
     let mut routes = Vec::new();
     for version in model.versions.iter().filter(|v| proving(model, v)) {
@@ -1144,8 +1434,12 @@ fn model_routes(model: &PlacedModel) -> Vec<Value> {
     }
     routes.extend(answers(&Answers {
         model,
-        principals: model.callers.iter().filter_map(principal).collect(),
-        refused: ask_the_team(model),
+        principals: model
+            .callers
+            .iter()
+            .filter_map(|caller| principal(caller, workloads))
+            .collect(),
+        refused: ask_the_team(model, workloads),
         at,
         classes: &model.classes,
         versions: serving,
@@ -1712,6 +2006,288 @@ mod tests {
             json!({ "action": "ALLOW", "policies": {} })
         );
         assert!(tasks.callers.is_empty());
+    }
+
+    /// The door's files where a task or an agent names a model.
+    fn called_by_workloads(models: &[PlacedModel], former: &[FormerCaller]) -> Config {
+        config_with(models, &[], former, ISSUER, Some("ate-system"))
+    }
+
+    fn regexes(route: &Value) -> Vec<String> {
+        let rules = &route["typed_per_filter_config"][CALLERS_FILTER]["rbac"]["rules"];
+        let principals = &rules["policies"]["callers"]["principals"];
+        let of = |p: &Value| {
+            p.pointer("/metadata/value/string_match/safe_regex/regex")
+                .cloned()
+        };
+        let found = principals.as_array().into_iter().flatten().filter_map(of);
+        found.map(|r| r.as_str().unwrap().to_owned()).collect()
+    }
+
+    /// The whole of `text`, as Envoy's matcher takes an expression.
+    fn whole(regex: &str, text: &str) -> bool {
+        regex::Regex::new(&format!("^(?:{regex})$"))
+            .unwrap()
+            .is_match(text)
+    }
+
+    #[test]
+    fn the_task_a_model_names_calls_it_and_no_other_actor_does() {
+        let config = called_by_workloads(&models(&serving()), &[]);
+        let route = route(&config, "support/assistant named");
+        let [triage] = regexes(&route).try_into().unwrap();
+        // The rule reads the claims of Agent Substrate's tokens alone.
+        let rules = &route["typed_per_filter_config"][CALLERS_FILTER]["rbac"]["rules"];
+        let principals = &rules["policies"]["callers"]["principals"];
+        assert_eq!(principals.as_array().unwrap().len(), 2);
+        let paths = |i: usize| principals[i]["metadata"]["path"].clone();
+        assert_eq!(paths(0), json!([{ "key": CLAIMS }, { "key": "sub" }]));
+        assert_eq!(
+            paths(1),
+            json!([{ "key": WORKLOAD_CLAIMS }, { "key": "sub" }])
+        );
+
+        const RUN: &str = "20261120t070003-7f3a";
+        const HASH: &str = "4be1a3c5d7e90f1a2b3c";
+        for suffix in [
+            RUN.to_owned(),
+            format!("s1f2e3d-{RUN}"),
+            HASH.to_owned(),
+            format!("p{HASH}"),
+        ] {
+            let subject = format!("actor/growth/triage--{suffix}");
+            assert!(whole(&triage, &subject), "{subject}");
+        }
+        for subject in [
+            format!("actor/growth/triage--t214-{RUN}"),
+            format!("actor/growth/triage-two--{RUN}"),
+            format!("actor/growth/triage--x--{RUN}"),
+            format!("actor/growth/my-triage--{RUN}"),
+            format!("actor/support/triage--{RUN}"),
+            format!("actor/tenir-trial/triage--{RUN}"),
+            format!("actor/growth/triage--{RUN}/x"),
+            format!("actor/growth/triage-{RUN}"),
+            "actor/growth/triage".to_owned(),
+            "actor/growth/triage--".to_owned(),
+            "system:serviceaccount:growth:triage".to_owned(),
+        ] {
+            assert!(!whole(&triage, &subject), "{subject}");
+        }
+    }
+
+    /// Through a whole move to a newer version, a task takes the routes of the
+    /// pods, with their weights. The version that is tried is reached by its
+    /// proof alone, and a task that was dropped meanwhile reads the same in
+    /// each state.
+    #[test]
+    fn a_task_moves_to_a_newer_version_as_the_pods_do() {
+        let former: Vec<FormerCaller> = serde_saphyr::from_str(
+            "- { team: support, name: assistant, caller: growth/nightly, dropped: 2026-12-20 }",
+        )
+        .unwrap();
+        let state = |older: (u32, &str), newer: (u32, &str)| {
+            let versions = [
+                version("11111111", older.0, older.1),
+                version("22222222", newer.0, newer.1),
+            ];
+            let callers = "\"pod:apps/web\", growth/triage";
+            let text = model("assistant", callers, CHAT, &versions);
+            called_by_workloads(&models(&text), &former)
+        };
+        let nightly = principal(
+            &Caller::Workload(WorkloadRef::parse("growth/nightly").unwrap()),
+            true,
+        );
+        for (older, newer) in [
+            ((100, "serving"), (0, "proving")),
+            ((80, "serving"), (20, "serving")),
+            ((0, "leaving"), (100, "serving")),
+        ] {
+            let config = state(older, newer);
+            let sent: Vec<_> = [("11111111", older.0), ("22222222", newer.0)]
+                .into_iter()
+                .filter(|(_, weight)| *weight > 0)
+                .map(|(id, weight)| (format!("support/assistant-{id}/pods"), json!(weight)))
+                .collect();
+            for class in ["named", "none", "unknown"] {
+                let route = route(&config, &format!("support/assistant {class}"));
+                // One route for both kinds of caller, so one set of weights.
+                assert_eq!(principals(&route).len(), 2, "{newer:?}");
+                assert_eq!(regexes(&route).len(), 1, "{newer:?}");
+                let clusters = route["route"]["weighted_clusters"]["clusters"].as_array();
+                let clusters: Vec<_> = clusters
+                    .unwrap()
+                    .iter()
+                    .map(|c| (c["name"].as_str().unwrap().to_owned(), c["weight"].clone()))
+                    .collect();
+                assert_eq!(clusters, sent, "{newer:?}");
+            }
+            let mut tried = 0;
+            for route in routes_of(&config) {
+                let about = &route["metadata"]["filter_metadata"][ROUTE_METADATA];
+                let of = about["model"].as_str().unwrap_or_default();
+                if !of.starts_with("support/assistant") {
+                    continue;
+                }
+                let callers = &route["typed_per_filter_config"][CALLERS_FILTER];
+                let callers = &callers["rbac"]["rules"]["policies"]["callers"]["principals"];
+                let refused = about["refused"].as_str().unwrap();
+                if route.get("direct_response").is_some() {
+                    assert_eq!(
+                        *callers,
+                        json!([{ "not_id": { "or_ids": { "ids": [nightly] } } }])
+                    );
+                    assert!(refused.starts_with("Ask the team support to add you"));
+                } else if of.contains('@') {
+                    tried += 1;
+                    let proof = account(
+                        &models_namespace(&Name::new("support").unwrap()),
+                        PROOF_ACCOUNT,
+                    );
+                    assert_eq!(*callers, json!([proof]));
+                } else {
+                    assert!(!callers.to_string().contains("nightly"), "{callers:#}");
+                    assert!(refused.starts_with("Ask the team support to add you"));
+                }
+            }
+            assert_eq!(tried > 0, newer.1 == "proving", "{newer:?}");
+        }
+    }
+
+    /// The expression and the reading of the names that Tenir gives cannot
+    /// part.
+    #[test]
+    fn the_suffixes_that_call_a_model_are_those_tenir_gives() {
+        use tenir_record::actor::{CALLS_MODELS, Made, made};
+        const RUN: &str = "20261120t070003-7f3a";
+        const HASH: &str = "4be1a3c5d7e90f1a2b3c";
+        for suffix in [
+            RUN.to_owned(),
+            format!("s1f2e3d-{RUN}"),
+            format!("t214-{RUN}"),
+            HASH.to_owned(),
+            format!("p{HASH}"),
+            format!("s1f2e3-{RUN}"),
+            format!("{HASH}a"),
+            "x".to_owned(),
+        ] {
+            let calls = !matches!(made(&suffix), None | Some(Made::TrialRun));
+            assert_eq!(whole(CALLS_MODELS, &suffix), calls, "{suffix}");
+        }
+    }
+
+    /// A subject is told as a team writes the caller, and one that is of no
+    /// task or agent stays as it is.
+    #[test]
+    fn a_refusal_names_the_task_as_a_team_writes_it() {
+        let filter = name_filter();
+        let rule = &filter["typed_config"]["request_rules"][0];
+        assert_eq!(rule["remove"], true);
+        let rewrite = &rule["on_header_present"]["regex_value_rewrite"];
+        let regex = regex::Regex::new(rewrite["pattern"]["regex"].as_str().unwrap()).unwrap();
+        assert_eq!(rewrite["substitution"], "\\1/\\2");
+        let named = |subject: &str| regex.replace(subject, "$1/$2").into_owned();
+        assert_eq!(
+            named("actor/growth/triage--20261120t070003-7f3a"),
+            "growth/triage"
+        );
+        assert_eq!(
+            named("actor/growth/a--b--4be1a3c5d7e90f1a2b3c"),
+            "growth/a--b"
+        );
+        for other in [
+            "actor/growth/triage",
+            "actor/growth/triage--x",
+            "system:serviceaccount:a:b",
+        ] {
+            assert_eq!(named(other), other);
+        }
+        assert!(
+            STEERING_PREFIXES
+                .iter()
+                .any(|p| SUBJECT_HEADER.starts_with(p))
+        );
+    }
+
+    /// Nothing of Agent Substrate is in the door of a cluster where no task
+    /// or agent names a model, whomever its models list.
+    #[test]
+    fn without_a_task_that_names_a_model_nothing_of_agent_substrate_is_there() {
+        let models = models(&serving());
+        let off = config(&models, ISSUER);
+        assert!(!off.workloads);
+        assert_eq!(off.gateway, None);
+        for text in off.files.values().chain(off.routes.values()) {
+            for word in ["idp.", "workloads", "actor", "agent"] {
+                assert!(!text.contains(word), "{word}");
+            }
+        }
+        let on = called_by_workloads(&models, &[]);
+        assert!(on.workloads);
+        assert_eq!(on.gateway.as_deref(), Some("ate-system"));
+        assert_ne!(on.digest, off.digest);
+        assert_eq!(on.callers, off.callers);
+
+        // Nor may the gateway come in while no model has or had such a caller.
+        let pods = self::models(&model(
+            "notes",
+            "\"pod:apps/web\"",
+            CHAT,
+            &[version("22222222", 100, "serving")],
+        ));
+        assert_eq!(called_by_workloads(&pods, &[]).gateway, None);
+        let former: Vec<FormerCaller> = serde_saphyr::from_str(
+            "- { team: support, name: notes, caller: growth/triage, dropped: 2026-12-18 }",
+        )
+        .unwrap();
+        let dropped = called_by_workloads(&pods, &former);
+        assert_eq!(dropped.gateway.as_deref(), Some("ate-system"));
+        let route = route(&dropped, "support/notes named");
+        assert!(regexes(&route).is_empty());
+    }
+
+    #[test]
+    fn a_platform_s_tasks_and_agents_say_whether_one_names_a_model() {
+        let platform = |entries: &str| -> Platform {
+            serde_saphyr::from_str(&format!(
+                "kind: Platform\nversion: v1alpha1\ncluster: lab\nrelease: 0.9.0\n{entries}"
+            ))
+            .unwrap()
+        };
+        const IMAGE: &str = "ghcr.io/acme/a@sha256:4444444444444444444444444444444444444444444444444444444444444444";
+        let task = |reach: &str, next: &str| {
+            format!(
+                "workloads:\n  - {{ workload: growth/triage, image: \"{IMAGE}\", original: \"{IMAGE}\", command: [/a], finishWithin: 5m, allocation: {{ cpu: 1, memory: 1Gi, atOnce: 1 }}, reach: {{ {reach} }}{next} }}\n"
+            )
+        };
+        assert!(!workloads_call(&platform("")));
+        assert!(!workloads_call(&platform(&task(
+            "agents: [growth/notes]",
+            ""
+        ))));
+        assert!(workloads_call(&platform(&task(
+            "models: [support/assistant]",
+            ""
+        ))));
+        let next = format!(
+            ", next: {{ workload: growth/triage, image: \"{IMAGE}\", original: \"{IMAGE}\", command: [/a], finishWithin: 5m, allocation: {{ cpu: 1, memory: 1Gi, atOnce: 1 }}, reach: {{ models: [support/assistant] }} }}"
+        );
+        assert!(workloads_call(&platform(&task("", &next))));
+        let agent = |reach: &str| {
+            format!(
+                "agents:\n  - {{ workload: growth/notes, image: \"{IMAGE}\", serve: {{ callers: [\"pod:apps/web\"] }}, allocation: {{ cpu: 1, memory: 1Gi, atOnce: 1 }}, reach: {{ {reach} }} }}\n"
+            )
+        };
+        assert!(!workloads_call(&platform(&agent(
+            "hosts: [api.github.com]"
+        ))));
+        assert!(workloads_call(&platform(&agent(
+            "models: [support/assistant]"
+        ))));
+        let mut later = platform(&agent("hosts: [api.github.com]"));
+        let named = platform(&agent("models: [support/assistant]"));
+        later.agents[0].next = Some(Box::new(named.agents[0].clone()));
+        assert!(workloads_call(&later));
     }
 
     #[test]

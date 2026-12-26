@@ -1,0 +1,9 @@
+# A task of a team named tenir-trial that names a model: its runs are actors of the trial atespace.
+base: models-accepted
+modelsServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: allocations, people", outcome: needs, from: [ops], why: "only ops change the charter" }
+  - { change: workload tenir-trial/digest-bot declared, outcome: refused, why: "team tenir-trial may not reach models: its runs and sessions are actors of the atespace tenir-trial, which Tenir names itself, where every team's trial runs live. Ops can give the team another name in the charter" }

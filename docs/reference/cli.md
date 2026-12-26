@@ -871,6 +871,7 @@ Until then it stays as it is. Merge #45 yourself once the gate has passed.
 $ tenir retire growth/answers
 On lab, in the record acme/record, as avery.
 What goes: version 5e4673b0, which serves on 1 copy; its address https://door.tenir-models.svc/growth/answers/v1; and the volume of 160Gi with its files.
+What goes for a task or an agent: the address by which they call it, https://workloads.tenir-models.svc/growth/answers/v1.
 What comes back: 1 × nvidia-h100-80gb, to growth's share.
 Who still calls it: 12,480 calls were answered, 240 with a server error, in the 24 hours up to 14:20 UTC on 2026-12-25, the last one at 14:05 UTC on 2026-12-25. The numbers do not say whose they were. The door answered or refused 2,310 more calls, and no number says for which model. These may call it: support/triage, pod:helpdesk/web.
 What they read then: for 30 days, that it was retired, and to ask growth which model takes its place.

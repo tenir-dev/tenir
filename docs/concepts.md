@@ -174,7 +174,8 @@ allocation: { cpu: 250m, memory: 256Mi, atOnce: 1 }
 | `image` | The container image. A declaration may name a tag; an accepted workload names a digest. |
 | `run.schedule` | A cron schedule, in UTC. Without one, the workload runs on demand only. |
 | `run.finishWithin` | The deadline of one run. |
-| `reach.model` | The model credential, by name, out of those the charter gives the team. |
+| `reach.model` | The model credential, by name, out of those the charter gives the team: for a model outside. |
+| `reach.models` | The models of this platform that the workload may call, as `team/name`. Each lists it under `serve.callers`. |
 | `reach.hosts`, `reach.repositories` | The hosts it may call, and the Git repositories cloned into its workspace before it starts, over HTTPS. A workload with repositories needs `git` in its image. |
 | `allocation` | What one run may use, and how many runs may exist at once, out of the team's allocation. |
 | `pass` | How many runs of each scenario must pass, out of how many, such as `4 of 5`. |
