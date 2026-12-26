@@ -56,6 +56,8 @@ const APP_SECRET: &str = "tenir-github-app";
 const RUNS: &str = "tenir-runs-";
 /// How the namespaces of the teams' models begin.
 const MODELS: &str = "tenir-models-";
+/// How the namespaces of the teams' services begin.
+const SERVICES: &str = "tenir-services-";
 /// How many of the workloads not ready are named.
 const NAMED: usize = 4;
 
@@ -479,7 +481,7 @@ const ARGO_CD: &str = "Argo CD";
 const KSERVE: &str = "KServe";
 const CERT_MANAGER: &str = "cert-manager";
 /// The parts of the platform, in the order they are named.
-const PARTS: [&str; 11] = [
+const PARTS: [&str; 12] = [
     "Agent Substrate",
     "AX",
     "the workers",
@@ -490,6 +492,7 @@ const PARTS: [&str; 11] = [
     "the models' door",
     "Prometheus",
     CERT_MANAGER,
+    "the services",
     ARGO_CD,
 ];
 
@@ -508,6 +511,7 @@ fn part(namespace: &str) -> Option<&'static str> {
         "argocd" => ARGO_CD,
         _ if namespace.starts_with(RUNS) => PARTS[4],
         _ if namespace.starts_with(MODELS) => PARTS[6],
+        _ if namespace.starts_with(SERVICES) => PARTS[10],
         _ => return None,
     })
 }

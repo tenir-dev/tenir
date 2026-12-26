@@ -27,6 +27,7 @@ spec:
         tenir.dev/team: shop
         tenir.dev/version: 52fae77b
     spec:
+      activeDeadlineSeconds: 317
       automountServiceAccountToken: false
       containers:
       - args:

@@ -7608,6 +7608,25 @@ async fn down_names_what_serves_models() {
     }
 }
 
+#[tokio::test]
+async fn down_names_the_services_that_stay() {
+    let sample = Sample::new(KeepWrong::default()).await;
+    sample.kept();
+    Stood::built().on(&sample).await.change(|s| {
+        s.deployments
+            .push(("tenir-services-growth", "shop-3fa9c1d2", 2, 1));
+    });
+    let said = sample.taken_down();
+    assert!(
+        told(&said).contains("Stays: Agent Substrate, AX, the workers, the services and Argo CD. "),
+        "{said}"
+    );
+    assert!(
+        said.contains("Deployment shop-3fa9c1d2 in tenir-services-growth, 1 of 2 pods ready"),
+        "{said}"
+    );
+}
+
 /// Kubernetes takes its time to delete a namespace: `down` waits for it, a
 /// second `down` says that it is still going, and the step `install` waits
 /// for it too, since nothing new can be made in it.
