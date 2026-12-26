@@ -5,5 +5,3 @@ expression: "screens(&on(nodes), &Given::default())"
 == discover
 missing No GPU node takes a model now.
 next or fix: no node can take a model's pod, which tolerates the taint nvidia.com/gpu alone: gpu-1 has the taint dedicated=ml:NoSchedule. Free one node
-== the run waits
-no node can take a model's pod, which tolerates the taint nvidia.com/gpu alone: gpu-1 has the taint dedicated=ml:NoSchedule. Free one node

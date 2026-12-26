@@ -1,0 +1,6 @@
+---
+source: crates/tenir/src/cmd/for_models/tests.rs
+expression: "models.types().join(\"\\n\")"
+---
+nvidia-l4: 1 node with 1 GPU. A GPU has 23034Mi, and 7 CPU and 28Gi of memory go with it.
+No node has room for Tenir's own pods, and the one that proves a model waits while the model holds its GPU: add a node without a GPU that has 2210m CPU and 10.9 GiB free.

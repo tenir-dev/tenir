@@ -15,7 +15,7 @@ GitHub
            next: the steps verify-app and tenir-app make them, with a click each on GitHub
 Cluster
   found    The cluster is the context k3s-lab of your kubeconfig.
-  found    nvidia-l4: 1 node with 1 GPU. A GPU has 23034Mi, and 7 CPU and 30Gi of memory go with it. No node has room for Tenir's own pods, and the one that proves a model waits while the model holds its GPU: add a node without a GPU that has 2210m CPU and 10.9 GiB free.
+  found    nvidia-l4: 1 node with 1 GPU. A GPU has 23034Mi, and 7 CPU and 30Gi of memory go with it.
   unknown  tenir preflight on k3s-lab: 10 met, 0 not met, 2 that Tenir could not check.
            next: a volume of 10Gi will be asked for, from standard (provisioner rancher.io/local-path), the default StorageClass, and Tenir cannot know whether the quota on the cluster's disks allows it. If it does not, the volume is refused and the platform is not built: have the quota raised
                  no network plugin that Tenir knows to enforce NetworkPolicies runs here: check yours, among what kubectl --context k3s-lab get daemonsets --all-namespaces lists. Where none does, nothing keeps other pods from a model's server
@@ -51,7 +51,6 @@ tenir onboard: the cluster tenir, the record alice/tenir-record; 0 of 14 steps d
    4. done   The first team: growth, with you in it.
        Reading the cluster tenir through the context k3s-lab with tenir preflight.
        nvidia-l4: 1 node with 1 GPU. A GPU has 23034Mi, and 7 CPU and 30Gi of memory go with it.
-       No node has room for Tenir's own pods, and the one that proves a model waits while the model holds its GPU: add a node without a GPU that has 2210m CPU and 10.9 GiB free.
        Team growth's models may hold 1 GPU of nvidia-l4. To change that later: allocations.growth.gpus in the charter.
        Tenir knows no StorageClass here whose volumes many nodes can mount, so a model's server downloads the model itself, while it holds its GPU. To name one later: checkpoints.storageClass in the charter.
    5. done   Read the cluster tenir through its context, and judge what it offers against what this release's packs need.
