@@ -6,11 +6,13 @@
 //! forged by anyone who holds the gate's key. So the keeper judges each
 //! commit on main itself, with the gate's own judgement, before the GitOps
 //! engine may apply it: it pins the engine's applications to the last
-//! commit that passed, judged from the commit the cluster runs, as the
-//! pull request that brought it. A commit that did not pass is refused
+//! commit that passed, judged from the commit the cluster runs, each change
+//! as the pull request that brought it. A commit that did not pass is refused
 //! with one decision for ops, and Tenir changes nothing until main passes
 //! again: a later commit that passes, judged from what the cluster runs,
-//! moves the cluster on, as a revert of main does.
+//! moves the cluster on, as a revert of main does. A later commit of Tenir's
+//! own, such as that decision, does not take over what was refused: it
+//! passes once that is undone or brought by someone who may bring it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -21,7 +23,7 @@ use std::time::{Duration, Instant};
 use tenir_cluster::gitops::{GitOpsEngine, is_commit};
 use tenir_githost::{Brought, Files, Gate, GitHost, NewChange, Revision};
 use tenir_packs::Index;
-use tenir_packs::gate::{self, Asked};
+use tenir_packs::gate::{self, Asked, Earlier};
 use tenir_packs::model::PackTree;
 use tenir_record::decision::{Crew, Decision, DecisionKind, DecisionOption};
 use tenir_record::values::Timestamp;
@@ -54,30 +56,54 @@ impl Judge {
     }
 
     /// The gate's verdict on the change from `base` to `head` of the record
-    /// in `repo`, brought by `brought`: passed, or why not. Nobody vouches
-    /// for a commit the host cannot say who brought: being its author meets
-    /// no crew's need, and nobody approved it.
+    /// in `repo`, brought by `brought` after the commits `earlier`, which did
+    /// not pass: passed, or why not. Nobody vouches for a commit the host
+    /// cannot say who brought: being its author meets no crew's need, and
+    /// nobody approved it.
     pub fn judge(
         &self,
         repo: &Path,
         base: &str,
+        earlier: &[Came],
         head: &str,
         brought: Option<&Brought>,
         packs: &Index,
     ) -> Result<(), String> {
-        let asked = Asked {
-            actor: brought.map_or("", |b| b.actor.as_str()),
-            pushers: brought.and_then(|b| b.pushers.as_deref()),
-            approvals: brought.map_or(&[][..], |b| b.approvals.as_slice()),
-            now: brought.and_then(|b| b.at).unwrap_or_else(now),
-        };
-        let report = gate::judge(repo, base, head, asked, packs, self.more.as_ref())?;
+        let earlier: Vec<Earlier<'_>> = earlier
+            .iter()
+            .map(|came| Earlier {
+                commit: &came.commit,
+                asked: asked(came.brought.as_ref()),
+            })
+            .collect();
+        let asked = asked(brought);
+        let more = self.more.as_ref();
+        let report = gate::judge_after(repo, base, &earlier, head, asked, packs, more)?;
         if report.passed {
             Ok(())
         } else {
             Err(report.to_text())
         }
     }
+}
+
+/// What the gate judges a commit by.
+fn asked(brought: Option<&Brought>) -> Asked<'_> {
+    let brought = brought.filter(|b| b.names_someone());
+    Asked {
+        actor: brought.map_or("", |b| b.actor.as_str()),
+        pushers: brought.and_then(|b| b.pushers.as_deref()),
+        approvals: brought.map_or(&[][..], |b| b.approvals.as_slice()),
+        now: brought.and_then(|b| b.at).unwrap_or_else(now),
+    }
+}
+
+/// A commit that main holds since the last that passed, and who brought it,
+/// where that is known.
+#[derive(Debug, Clone)]
+pub struct Came {
+    pub commit: String,
+    pub brought: Option<Brought>,
 }
 
 /// How long the keeper asks the Git host again, by default, who brought a
@@ -107,6 +133,15 @@ struct Held {
     /// Who the Git host said brought it.
     brought: Option<Brought>,
     at: Instant,
+}
+
+/// The verdict on a commit, and what it rests on.
+struct Judged {
+    verdict: Verdict,
+    brought: Option<Brought>,
+    /// The Git host says something else than before of who brought it, on
+    /// which the verdicts on the commits after it rest too.
+    news: bool,
 }
 
 /// What the keeper knows of main's commits that are not accepted: a cache,
@@ -140,9 +175,12 @@ impl Memory {
     }
 }
 
+/// How the cause of a decision about a commit that did not pass begins.
+const REFUSED: &str = "refused/";
+
 /// The cause of the decision about a commit that did not pass.
 pub fn cause(commit: &str) -> String {
-    format!("refused/{commit}")
+    format!("{REFUSED}{commit}")
 }
 
 fn short(commit: &str) -> &str {
@@ -228,25 +266,56 @@ fn git(repo: &Path, args: &[&str]) -> Option<Vec<u8>> {
 /// The commits of main from `from`, which it holds, to `to`, oldest first
 /// along the first parents: each merge is one commit, as its pull request
 /// brought it. When main no longer holds `from`, as after a force push,
-/// `to` alone.
-pub fn commits_since(repo: &Path, from: &str, to: &str) -> Vec<String> {
-    if git(repo, &["merge-base", "--is-ancestor", from, to]).is_some()
-        && let Some(out) = git(
-            repo,
-            &[
-                "rev-list",
-                "--first-parent",
-                "--reverse",
-                &format!("{from}..{to}"),
-            ],
-        )
-    {
-        return String::from_utf8_lossy(&out)
-            .lines()
-            .map(str::to_owned)
-            .collect();
+/// those from the first that `decided` names, a commit that the keeper
+/// refused and has a decision about, so that it stays the one that is
+/// refused; and `to` alone when there is none.
+pub fn commits_since(repo: &Path, from: &str, to: &str, decided: &BTreeSet<String>) -> Vec<String> {
+    let range = format!("{from}..{to}");
+    let mut commits: Vec<String> = git(repo, &["rev-list", "--first-parent", "--reverse", &range])
+        .map(|out| {
+            String::from_utf8_lossy(&out)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if holds(repo, from, to) && !commits.is_empty() {
+        return commits;
     }
-    vec![to.to_owned()]
+    // Main may have been moved back to a commit that `from` came after.
+    let back_to = commits.first().and_then(|first| parent(repo, first));
+    commits.splice(0..0, back_to);
+    match commits.iter().position(|commit| decided.contains(commit)) {
+        Some(first) => commits.split_off(first),
+        None => vec![to.to_owned()],
+    }
+}
+
+/// Whether `to`'s history holds `from`.
+fn holds(repo: &Path, from: &str, to: &str) -> bool {
+    git(repo, &["merge-base", "--is-ancestor", from, to]).is_some()
+}
+
+/// The first parent of `commit`.
+fn parent(repo: &Path, commit: &str) -> Option<String> {
+    let first = format!("{commit}^1");
+    git(repo, &["rev-parse", "--verify", "--quiet", &first])
+        .map(|out| String::from_utf8_lossy(&out).trim().to_owned())
+}
+
+/// What main went through between `accepted` and `first`, the first of
+/// [`commits_since`]: nothing, unless main's history was replaced. Then what
+/// differs from `accepted` below `first`, or in it when it begins a history,
+/// is brought by nobody that the keeper knows of.
+fn replaced(repo: &Path, accepted: &str, first: &str) -> Option<Came> {
+    let parent = parent(repo, first);
+    if parent.as_deref() == Some(accepted) {
+        return None;
+    }
+    Some(Came {
+        commit: parent.unwrap_or_else(|| first.to_owned()),
+        brought: None,
+    })
 }
 
 /// The files that make `to`'s tree into `from`'s: each that differs, as
@@ -266,6 +335,49 @@ fn files_back(repo: &Path, from: &str, to: &str) -> Result<Files, Error> {
         files.insert(name.to_owned(), bytes);
     }
     Ok(files)
+}
+
+/// Where a commit is judged from.
+#[derive(Clone, Copy)]
+struct Since<'a> {
+    /// The last commit that passed.
+    accepted: &'a str,
+    /// Those between it and the commit, oldest first.
+    earlier: &'a [Came],
+    /// Whether the Git host says something new of one of them.
+    news: bool,
+    /// Whether main's history holds `accepted`. Where it does not, main was
+    /// forced to another one.
+    kept: bool,
+}
+
+/// How many of `earlier`, the commits since `accepted`, were on main before
+/// what `brought` brought: all of them, unless the Git host says that main
+/// was at one of those, or at `accepted`, until then. The commits after that
+/// one came with it. `accepted` may be one of those itself, when it passed by
+/// itself and the last of them did not.
+fn before(repo: &Path, since: Since<'_>, brought: Option<&Brought>) -> usize {
+    let all = since.earlier.len();
+    let Some(from) = brought.and_then(|b| b.from.as_deref()) else {
+        return all;
+    };
+    match since.earlier.iter().position(|came| came.commit == from) {
+        Some(at) => at + 1,
+        None if since.kept && holds(repo, from, since.accepted) => 0,
+        None => all,
+    }
+}
+
+/// Whether what the Git host says of `commit` tells who brought it onto the
+/// main that is now. It does not for a commit from before `since.accepted`,
+/// which someone forced main back to, nor for a merge of a pull request made
+/// on a commit that main no longer held: it brings that back as well.
+fn tells(repo: &Path, since: Since<'_>, commit: &str, brought: &Brought) -> bool {
+    let went_back = !since.kept && holds(repo, commit, since.accepted);
+    let brings_back = brought.made_on.as_deref().is_some_and(|made_on| {
+        !parent(repo, commit).is_some_and(|before| holds(repo, made_on, &before))
+    });
+    !went_back && !brings_back
 }
 
 impl<H, S, G, C> Keeper<H, S, G, C> {
@@ -359,18 +471,51 @@ where
         let mut commits = Vec::new();
         if accepted != head.0 {
             let repo = self.source.repository().await?;
-            commits = commits_since(&repo, &accepted, &head.0);
+            let mut decided = BTreeSet::new();
+            let mut kept = holds(&repo, &accepted, &head.0);
+            if !kept {
+                let (record, _) = self.source.record(head).await?;
+                decided = record
+                    .decisions
+                    .values()
+                    .filter(|d| d.cluster == self.cluster && d.withdrawn.is_none())
+                    .filter_map(|d| d.cause.strip_prefix(REFUSED).map(str::to_owned))
+                    .collect();
+            }
+            commits = commits_since(&repo, &accepted, &head.0, &decided);
+            // Those between `accepted` and the commit that is judged.
+            let mut earlier: Vec<Came> = commits
+                .first()
+                .and_then(|first| replaced(&repo, &accepted, first))
+                .into_iter()
+                .collect();
+            let mut news = false;
             for commit in &commits {
                 // The first that stops main, and main's head, are asked
                 // about on every tick; what is between them now and then.
                 let asked_each_tick = stopped.is_none() || commit == &head.0;
-                match self
-                    .verdict(judge, &repo, &accepted, commit, asked_each_tick)
-                    .await?
-                {
+                let since = Since {
+                    accepted: &accepted,
+                    earlier: &earlier,
+                    news,
+                    kept,
+                };
+                let judged = self
+                    .verdict(judge, &repo, since, commit, asked_each_tick)
+                    .await?;
+                news |= judged.news;
+                let on_main = before(&repo, since, judged.brought.as_ref());
+                earlier.truncate(on_main);
+                earlier.push(Came {
+                    commit: commit.clone(),
+                    brought: judged.brought,
+                });
+                match judged.verdict {
                     Verdict::Passed => {
                         accepted = commit.clone();
                         stopped = None;
+                        earlier.clear();
+                        kept = true;
                     }
                     Verdict::Unnamed => {
                         stopped.get_or_insert((commit.clone(), None));
@@ -537,37 +682,52 @@ where
         }
     }
 
-    /// The verdict on `commit`, judged from `accepted`. A refusal stands
-    /// only while the Git host says the same of who brought the commit, and
-    /// is judged anew after `judge_again_after` even then, since the registry may
-    /// answer otherwise. A refusal that rests on what the host has not said
+    /// The verdict on `commit`, judged from `since`. A refusal stands only
+    /// while the Git host says the same of who brought the commit and those
+    /// before it, and is judged anew after `judge_again_after` even then,
+    /// since the registry may answer otherwise. A refusal that rests on what the host has not said
     /// yet is no verdict until the keeper has asked for `ask_again_for`.
     async fn verdict(
         &self,
         judge: &Judge,
         repo: &Path,
-        accepted: &str,
+        since: Since<'_>,
         commit: &str,
         asked_each_tick: bool,
-    ) -> Result<Verdict, Error> {
-        let key = (accepted.to_owned(), commit.to_owned());
-        let held = self
+    ) -> Result<Judged, Error> {
+        let key = (since.accepted.to_owned(), commit.to_owned());
+        let known = self
             .refused
             .lock()
             .ok()
-            .and_then(|m| m.held.get(&key).cloned())
-            .filter(|h| h.at.elapsed() < self.judge_again_after);
+            .and_then(|m| m.held.get(&key).cloned());
+        let held = known
+            .clone()
+            .filter(|h| h.at.elapsed() < self.judge_again_after && !since.news);
         if let Some(held) = &held
             && !asked_each_tick
         {
-            return Ok(held.verdict.clone());
+            return Ok(Judged {
+                verdict: held.verdict.clone(),
+                brought: held.brought.clone(),
+                news: false,
+            });
         }
-        let brought = self.host.brought(&Revision(commit.to_owned())).await?;
+        let brought = self
+            .host
+            .brought(&Revision(commit.to_owned()))
+            .await?
+            .filter(|brought| tells(repo, since, commit, brought));
+        let news = known.is_some_and(|known| known.brought != brought);
         if let Some(held) = held
-            && held.brought == brought
+            && !news
             && brought.as_ref().is_some_and(Brought::is_complete)
         {
-            return Ok(held.verdict);
+            return Ok(Judged {
+                verdict: held.verdict,
+                brought,
+                news,
+            });
         }
         let (named, complete) = brought
             .as_ref()
@@ -587,6 +747,7 @@ where
         let verdict = if waits && !named {
             Verdict::Unnamed
         } else {
+            let earlier = &since.earlier[..before(repo, since, brought.as_ref())];
             // The gate blocks on Git and, for the wraps, on the registry, in
             // a thread of its own.
             let judged = std::thread::scope(|scope| {
@@ -594,9 +755,10 @@ where
                     .spawn(|| {
                         judge.judge(
                             repo,
-                            accepted,
+                            since.accepted,
+                            earlier,
                             commit,
-                            brought.as_ref().filter(|b| b.names_someone()),
+                            brought.as_ref(),
                             &self.packs,
                         )
                     })
@@ -604,7 +766,13 @@ where
             })
             .unwrap_or_else(|_| Err("the gate stopped before its verdict".into()));
             match judged {
-                Ok(()) => return Ok(Verdict::Passed),
+                Ok(()) => {
+                    return Ok(Judged {
+                        verdict: Verdict::Passed,
+                        brought,
+                        news,
+                    });
+                }
                 Err(_) if waits => Verdict::Unnamed,
                 Err(why) if named => Verdict::Refused(why),
                 Err(why) => Verdict::Refused(format!(
@@ -616,12 +784,16 @@ where
         if let Ok(mut memory) = self.refused.lock() {
             let held = Held {
                 verdict: verdict.clone(),
-                brought,
+                brought: brought.clone(),
                 at: Instant::now(),
             };
             memory.held.insert(key, held);
         }
-        Ok(verdict)
+        Ok(Judged {
+            verdict,
+            brought,
+            news,
+        })
     }
 
     /// While main holds `commit`, which did not pass the gate: Tenir's own
@@ -714,7 +886,7 @@ where
     ) -> Result<Option<Status>, Error> {
         for (id, decided) in &record.decisions {
             if decided.cluster != self.cluster
-                || !decided.cause.starts_with("refused/")
+                || !decided.cause.starts_with(REFUSED)
                 || !decided.is_open()
             {
                 continue;
