@@ -1,0 +1,9 @@
+# An approval from outside growth is none of growth's.
+base: lab
+head: resize-alone
+author: tenir[bot]
+pushed: ["tenir[bot]", mallory]
+approvals: [avery, carol, mallory]
+passes: false
+expect:
+  - { change: "workload growth/release-notes changed: allocation", outcome: needs, from: [team growth] }

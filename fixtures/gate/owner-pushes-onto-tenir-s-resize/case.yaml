@@ -1,0 +1,9 @@
+# A member of growth pushes onto Tenir's resize. It needs no approval as
+# alice's own change, and none as Tenir's.
+base: lab
+head: resize-alone
+author: tenir[bot]
+pushed: [alice, "tenir[bot]"]
+passes: true
+expect:
+  - { change: "workload growth/release-notes changed: allocation", outcome: allowed, class: workload-same-version, why: "team growth: pushed by alice" }

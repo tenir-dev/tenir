@@ -1,0 +1,10 @@
+# Tenir opens a resize that the charter lets it make alone, and someone in no
+# crew pushes onto it. The gate cannot tell who changed what, so growth
+# approves the resize, as it would were it theirs.
+base: lab
+head: resize-alone
+author: tenir[bot]
+pushed: ["tenir[bot]", mallory]
+passes: false
+expect:
+  - { change: "workload growth/release-notes changed: allocation", outcome: needs, from: [team growth], class: workload-same-version, why: only its team changes a workload }

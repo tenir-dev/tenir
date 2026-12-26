@@ -1,0 +1,8 @@
+# Tenir pushes onto its own pull request as often as it likes.
+base: lab
+head: resize-alone
+author: tenir[bot]
+pushed: ["tenir[bot]", "Tenir[bot]"]
+passes: true
+expect:
+  - { change: "workload growth/release-notes changed: allocation", outcome: allowed, class: workload-same-version, why: the charter lets Tenir resize growth/release-notes inside its allocation alone }

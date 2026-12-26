@@ -199,9 +199,9 @@ esac
         r#"#!/bin/bash
 case "$*" in
   *check-runs*) cp check.json "${STAND_IN}/check.json" ;;
-  *activity*) printf 'push\talice\nbranch_creation\talice\n' ;;
+  *activity*) printf 'push\talice\t1111\t2222222222222222222222222222222222222222\t2026-12-01T06:00:00Z\nbranch_creation\talice\t0000\t1111\t2026-12-01T05:00:00Z\n' ;;
   *reviews*) ;;
-  *pulls/1) echo '{"state":"open","user":{"login":"alice"},
+  *pulls/1) echo '{"state":"open","created_at":"2026-12-01T05:30:00Z","user":{"login":"alice"},
     "base":{"sha":"1111","ref":"main","repo":{"id":1,"default_branch":"main"}},
     "head":{"sha":"2222222222222222222222222222222222222222","ref":"change","repo":{"id":1}}}' ;;
   *) echo "unknown: gh $*" >&2; exit 1 ;;

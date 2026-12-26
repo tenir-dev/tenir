@@ -357,6 +357,7 @@ run_case() {
   # A pull request whose pushers are not known comes from a fork: its author
   # is the person whose fork it is.
   local order=(0 1); [ $unknown = true ] && [ "${FORK%%/*}" = "${people[1]}" ] && order=(1 0)
+  if [ $unknown = true ] && [[ "$(field "$y" author)" == *"[bot]" ]]; then echo "SKIP $name: an app opens no pull request from a fork"; return; fi
   if [ $unknown = true ] && [ -z "$FORK" ]; then echo "SKIP $name: it needs a fork, TENIR_GATE_FORK"; return; fi
   local map=("tenir[bot]" "$TENIR_GATE_BOT" "Tenir[bot]" "$TENIR_GATE_BOT") n=0
   for l in "${logins[@]}"; do

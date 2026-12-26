@@ -1,0 +1,13 @@
+# Tenir opens a patch that the charter lets it make alone, and someone else
+# pushes onto it. Only Tenir writes these files, so ops approve what the pull
+# request makes of them. The generated file needs nobody: it is what its
+# sources render to, whoever pushed it.
+base: lab
+head: allowed-alone
+author: tenir[bot]
+pushed: ["tenir[bot]", mallory]
+passes: false
+expect:
+  - { change: "component lab/agent-substrate reconfigured: rolloutTimeout", outcome: needs, from: [ops], class: platform-patch, why: "only Tenir writes this, and the pull request is not Tenir's alone (mallory)" }
+  - { change: generated platform/lab/system/agent-substrate/install.yaml changed, outcome: allowed, why: what its sources render to }
+  - { change: changelog lab/20261121t030000-patch added, outcome: needs, from: [ops] }

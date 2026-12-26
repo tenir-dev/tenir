@@ -149,24 +149,43 @@ jobs:
               --jq ".[] | select(.commit_id == \"${head}\" and .state != \"COMMENTED\") | [.user.login, .state] | @tsv" \
               | awk -F'\t' '{ last[$1] = $2 } END { for (u in last) if (last[u] == "APPROVED") print u }' | sort)
 
-            # Everyone who pushed counts, not only who opened it: the pushes,
-            # force pushes and the creation of the head branch since it was
-            # last created, newest first, as this repository's activity has
-            # them. A fork's pushes are not in it, and neither is a push
-            # older than GitHub keeps, nor one by an account GitHub no
-            # longer names: then who pushed is not known, and being the
-            # author meets no need.
+            # Everyone who pushed counts, not only who opened it: whatever
+            # moved the head branch since it was created, a pull request
+            # merged into it too, newest first, as this repository's activity
+            # has it. A creation after the pull request was opened begins
+            # nothing anew, so who pushed before still counts; who restored
+            # the branch as it was deleted pushed nothing. A fork's pushes are
+            # not in the activity, and neither is a push older than GitHub
+            # keeps, nor one by an account GitHub no longer names: then who
+            # pushed is not known, and being the author meets no need. A read
+            # that fails, or that does not have the head's own push yet, is
+            # made again. The last line, a dot, says that the branch's
+            # creation was reached.
             pushers=(--pushers-unknown)
             if [ "$(jq -r '.head.repo.id != null and .head.repo.id == .base.repo.id' <<< "${pull}")" = true ]; then
               ref=$(jq -rn --arg ref "refs/heads/$(jq -r .head.ref <<< "${pull}")" '$ref | @uri')
-              pushed=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/activity?ref=${ref}&direction=desc&per_page=100" \
-                --jq '.[] | select(.activity_type == "push" or .activity_type == "force_push" or .activity_type == "branch_creation") | [.activity_type, (.actor.login // "-")] | @tsv' \
-                | awk -F'\t' '!created { print $2 } $1 == "branch_creation" { created = 1 }' | sort -u) || pushed=""
-              if [ -n "${pushed}" ] && ! grep -qx -- - <<< "${pushed}"; then
+              opened=$(jq -r .created_at <<< "${pull}")
+              for pause in 0 5 10; do
+                sleep "${pause}"
+                pushed=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/activity?ref=${ref}&direction=desc&per_page=100" \
+                  --jq '.[] | [.activity_type, (.actor.login // "-"), .before, .after, .timestamp] | @tsv' \
+                  | awk -F'\t' -v head="${head}" -v opened="${opened}" '
+                      ended { next }
+                      made != "" && !($1 == "branch_deletion" && $3 == at) { print made }
+                      { made = "" }
+                      $1 == "branch_deletion" { next }
+                      !seen { seen = 1; if ($4 "" != head "") { ended = 1; next } }
+                      $1 == "branch_creation" && $5 "" <= opened "" { print $2; print "."; ended = 1; next }
+                      $1 == "branch_creation" { made = $2; at = $4 ""; next }
+                      { print $2 }
+                      END { if (made != "") { print made; print "." } }') || pushed=""
+                if grep -qxF . <<< "${pushed}"; then break; fi
+              done
+              if grep -qxF . <<< "${pushed}" && ! grep -qx -- - <<< "${pushed}"; then
                 pushers=()
                 while IFS= read -r login; do
                   pushers+=(--pushed-by "${login}")
-                done <<< "${pushed}"
+                done < <(grep -vxF . <<< "${pushed}" | sort -u)
               fi
             fi
 

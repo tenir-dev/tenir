@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use octocrab::service::middleware::retry::{RateLimitMetrics, RetryConfig};
-use octocrab::{OctoBody, Octocrab};
+use octocrab::{OctoBody, Octocrab, Page};
 use ring::rand::SystemRandom;
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Value, json};
@@ -303,18 +303,34 @@ impl GitHub {
         .await
     }
 
-    /// The logins that pushed to `branch` until then, as [`pushed`] reads them.
+    /// The logins that pushed to `branch`, as [`pushed`] reads them: of `pull`
+    /// alone, when it is given, up to its merge.
     async fn pushed_to(
         &self,
         branch: &str,
-        until: Option<Timestamp>,
+        pull: Option<&Value>,
     ) -> Result<Option<Vec<String>>, Error> {
         let route = format!(
             "{}/activity?ref={}&direction=desc&per_page=100",
             self.base(),
             url_encoded(&format!("refs/heads/{branch}"))
         );
-        Ok(pushed(&self.get(route).await?, until))
+        // The activity's pages go by a cursor, not by a number.
+        let client = self.client().await?;
+        let mut page: Page<Value> = client.get(route, None::<&()>).await.map_err(host)?;
+        let mut activity = page.take_items();
+        while let Some(mut next) = client.get_page(&page.next).await.map_err(host)? {
+            activity.append(&mut next.take_items());
+            page = next;
+        }
+        let time = |of: &str| Timestamp::parse(pull?[of].as_str()?).ok();
+        let head = pull.and_then(|pull| pull["head"]["sha"].as_str());
+        Ok(pushed(
+            &activity,
+            time("created_at"),
+            time("merged_at"),
+            head,
+        ))
     }
 
     /// The last entry of main's activity that left main at `revision`, among
@@ -448,10 +464,13 @@ impl GitHost for GitHub {
         work.checkout(&change.branch)?;
         // A keeper that restarts halfway through a draft pushes it again.
         let message = format!("Update pull request #{}", change.number);
+        let head = work.rev_parse("HEAD")?;
         if work.commit_changes(&files, &message)?.is_none() {
             return Ok(());
         }
-        work.push(&change.branch)
+        // Only on the branch as it was read: a branch that someone deleted
+        // since would be made anew as Tenir's, with what others pushed to it.
+        work.push_replacing(&change.branch, &head)
     }
 
     async fn rebuild_change(
@@ -754,13 +773,13 @@ impl GitHost for GitHub {
         let reviews = self
             .every_page(&format!("{base}/pulls/{number}/reviews"))
             .await?;
-        // Everyone who pushed to its branch, up to its merge, since the
-        // branch was last created; a fork's pushes are not in the activity.
+        // Everyone who pushed to its branch, up to its merge; a fork's pushes
+        // are not in the activity.
         let same_repository = pull["head"]["repo"]["id"].as_u64().is_some()
             && pull["head"]["repo"]["id"] == pull["base"]["repo"]["id"];
         let mut pushers = None;
         if same_repository && let Some(branch) = pull["head"]["ref"].as_str() {
-            pushers = self.pushed_to(branch, at).await?;
+            pushers = self.pushed_to(branch, Some(&pull)).await?;
         }
         Ok(Some(Brought {
             actor: pull["user"]["login"]
@@ -2645,30 +2664,50 @@ fn merged_as(pulls: &Value, revision: &Revision) -> Option<Value> {
         .cloned()
 }
 
-/// The logins that pushed to a branch, from its activity, newest first: the
-/// pushes, force pushes and its creation up to `until`, since it was last
-/// created. `None` when the activity does not reach its creation or names
-/// an account GitHub no longer has.
-fn pushed(activity: &Value, until: Option<Timestamp>) -> Option<Vec<String>> {
+/// The logins that pushed to a branch, from its activity, newest first:
+/// whatever moved it up to `until`, since it was created, a pull request
+/// merged into it too. A creation after the pull request was `opened` begins
+/// nothing anew, so who pushed before still counts; who restored the branch
+/// as it was deleted pushed nothing. `None` when the activity does not reach
+/// the creation, names an account GitHub no longer has, or does not have the
+/// push of `head` yet. The gate's workflow reads the same by the same rules.
+fn pushed(
+    activity: &[Value],
+    opened: Option<Timestamp>,
+    until: Option<Timestamp>,
+    head: Option<&str>,
+) -> Option<Vec<String>> {
+    let time = |entry: &Value| Timestamp::parse(entry["timestamp"].as_str()?).ok();
+    let is_later = |entry: &Value| time(entry).zip(until).is_some_and(|(at, until)| at > until);
+    let is = |entry: &Value, kind: &str| entry["activity_type"].as_str() == Some(kind);
+    let mut entries = activity.iter().filter(|e| !is_later(e)).peekable();
+    let mut wanted = head;
     let mut logins: Vec<String> = Vec::new();
-    for entry in activity.as_array().into_iter().flatten() {
-        let at = entry["timestamp"]
-            .as_str()
-            .and_then(|at| Timestamp::parse(at).ok());
-        if let (Some(at), Some(until)) = (at, until)
-            && at > until
+    while let Some(entry) = entries.next() {
+        if is(entry, "branch_deletion") {
+            continue;
+        }
+        if let Some(head) = wanted.take()
+            && entry["after"].as_str() != Some(head)
         {
+            return None;
+        }
+        let is_creation = is(entry, "branch_creation");
+        let since = |opened| time(entry).is_some_and(|at| at <= opened);
+        let is_first = is_creation && opened.is_none_or(since);
+        let is_restored = |was: &&Value| {
+            is(was, "branch_deletion")
+                && was["before"].is_string()
+                && was["before"] == entry["after"]
+        };
+        if is_creation && !is_first && entries.peek().is_some_and(is_restored) {
             continue;
         }
-        let kind = entry["activity_type"].as_str().unwrap_or_default();
-        if !matches!(kind, "push" | "force_push" | "branch_creation") {
-            continue;
+        let login = entry["actor"]["login"].as_str()?;
+        if !logins.iter().any(|l| l.eq_ignore_ascii_case(login)) {
+            logins.push(login.to_owned());
         }
-        let login = entry["actor"]["login"].as_str()?.to_owned();
-        if !logins.iter().any(|l| l.eq_ignore_ascii_case(&login)) {
-            logins.push(login);
-        }
-        if kind == "branch_creation" {
+        if is_first || (is_creation && entries.peek().is_none()) {
             logins.sort();
             return Some(logins);
         }
@@ -2903,29 +2942,83 @@ mod tests {
 
     use super::*;
 
+    /// An entry of a branch's activity: what it was, when, by whom, and where
+    /// the branch was before and after.
+    fn moved(kind: &str, hour: u8, by: &str, before: &str, after: &str) -> Value {
+        json!({
+            "activity_type": kind, "timestamp": format!("2026-12-01T{hour:02}:00:00Z"),
+            "actor": { "login": by }, "before": before, "after": after,
+        })
+    }
+
     #[test]
     fn who_pushed_is_read_up_to_the_merge_since_the_branch_was_created() {
-        let activity = json!([
-            { "activity_type": "push", "timestamp": "2026-12-01T10:00:00Z", "actor": { "login": "later" } },
-            { "activity_type": "push", "timestamp": "2026-12-01T08:00:00Z", "actor": { "login": "bob" } },
-            { "activity_type": "pr_merge", "timestamp": "2026-12-01T07:30:00Z", "actor": { "login": "carol" } },
-            { "activity_type": "force_push", "timestamp": "2026-12-01T07:00:00Z", "actor": { "login": "alice" } },
-            { "activity_type": "branch_creation", "timestamp": "2026-12-01T06:00:00Z", "actor": { "login": "alice" } },
-            { "activity_type": "push", "timestamp": "2026-11-30T06:00:00Z", "actor": { "login": "before" } }
-        ]);
+        let activity = [
+            moved("push", 10, "later", "4", "5"),
+            moved("push", 8, "bob", "3", "4"),
+            moved("pr_merge", 7, "carol", "2", "3"),
+            moved("force_push", 6, "alice", "1", "2"),
+            moved("branch_creation", 5, "alice", "0", "1"),
+            moved("branch_deletion", 4, "before", "9", "0"),
+            moved("push", 3, "before", "8", "9"),
+        ];
         let merged = Timestamp::parse("2026-12-01T09:00:00Z").ok();
+        let all = ["alice", "bob", "carol"].map(str::to_owned).to_vec();
         assert_eq!(
-            pushed(&activity, merged),
-            Some(vec!["alice".to_owned(), "bob".to_owned()])
+            pushed(&activity, None, merged, Some("4")),
+            Some(all.clone())
         );
-        // Without the branch's creation, or with an account GitHub no longer
-        // names, who pushed is not known.
-        assert_eq!(pushed(&json!([activity[1].clone()]), merged), None);
-        let gone = json!([
-            { "activity_type": "push", "timestamp": "2026-12-01T08:00:00Z", "actor": null },
-            activity[4].clone()
+        assert_eq!(pushed(&activity, None, merged, None), Some(all));
+        // Without the push of the head, without the branch's creation, or with
+        // an account GitHub no longer names, who pushed is not known.
+        assert_eq!(pushed(&activity, None, merged, Some("5")), None);
+        assert_eq!(pushed(&activity[1..2], None, merged, None), None);
+        let mut gone = activity[3..5].to_vec();
+        gone[0]["actor"] = Value::Null;
+        assert_eq!(pushed(&gone, None, merged, None), None);
+    }
+
+    /// Nothing that happens to a branch once its pull request is open takes
+    /// away who pushed to it.
+    #[test]
+    fn a_branch_made_again_keeps_who_pushed_to_it() {
+        let opened = Timestamp::parse("2026-12-01T05:30:00Z").ok();
+        let names = |who: &[&str]| Some(who.iter().map(ToString::to_string).collect::<Vec<_>>());
+        let first = [
+            moved("push", 6, "mallory", "1", "2"),
+            moved("branch_creation", 5, "tenir[bot]", "0", "1"),
+            moved("branch_deletion", 4, "dave", "9", "0"),
+            moved("push", 3, "erin", "8", "9"),
+        ];
+        let after = |newer: &[Value]| [newer, &first[..]].concat();
+        // Restored as it was, which is no push.
+        let restored = after(&[
+            moved("branch_creation", 8, "alice", "0", "2"),
+            moved("branch_deletion", 7, "mallory", "2", "0"),
         ]);
-        assert_eq!(pushed(&gone, merged), None);
+        let both = names(&["mallory", "tenir[bot]"]);
+        assert_eq!(pushed(&restored, opened, None, Some("2")), both);
+        // Made at another commit between, or with a commit on top.
+        let detour = after(&[
+            moved("branch_creation", 10, "alice", "0", "2"),
+            moved("branch_deletion", 9, "carol", "7", "0"),
+            moved("branch_creation", 8, "carol", "0", "7"),
+            moved("branch_deletion", 7, "mallory", "2", "0"),
+        ]);
+        let all = names(&["alice", "carol", "mallory", "tenir[bot]"]);
+        assert_eq!(pushed(&detour, opened, None, Some("2")), all);
+        // A pull request opened since is about the branch as it was made last.
+        let later = Timestamp::parse("2026-12-01T10:30:00Z").ok();
+        assert_eq!(pushed(&detour, later, None, Some("2")), names(&["alice"]));
+        // Whatever the clocks say, the first entry of all is its creation, and
+        // a deletion before that says that more is missing.
+        let early = Timestamp::parse("2026-12-01T04:59:59Z").ok();
+        assert_eq!(pushed(&first[..2], early, None, Some("2")), both);
+        assert_eq!(pushed(&first[..3], early, None, Some("2")), None);
+    }
+
+    #[test]
+    fn a_branch_in_a_query_is_encoded() {
         assert_eq!(
             url_encoded("refs/heads/tenir/a b"),
             "refs%2Fheads%2Ftenir%2Fa%20b"

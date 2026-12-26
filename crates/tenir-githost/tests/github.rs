@@ -3502,13 +3502,27 @@ async fn says_who_pushed_to_an_open_change() {
         .await
         .expect("openssl makes the app's key");
     let of = |kind: &str, by: &str| json!({ "activity_type": kind, "timestamp": "2026-12-20T00:00:00Z", "actor": { "login": by } });
+    // The creation is on the second page, which only its cursor leads to.
+    let next = format!(
+        "<{}{REPO}/activity?after=cursor>; rel=\"next\"",
+        server.uri()
+    );
     Mock::given(method("GET"))
         .and(path(format!("{REPO}/activity")))
         .and(query_param("ref", "refs/heads/tenir/ax"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            of("force_push", "alice"),
-            of("branch_creation", "tenir[bot]"),
-        ])))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", next.as_str())
+                .set_body_json(json!([of("force_push", "alice")])),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/activity")))
+        .and(query_param("after", "cursor"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!([of("branch_creation", "tenir[bot]")])),
+        )
         .mount(&server)
         .await;
     let pushers = host.pushers(&three()).await.unwrap().unwrap();

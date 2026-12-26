@@ -405,3 +405,53 @@ async fn a_pull_request_brings_back_nothing_that_main_lost() {
         assert_eq!(setup.argo.applies("tenir-apps"), setup.first);
     }
 }
+
+/// A pull request that Tenir opened with a resize of its own, and each push
+/// onto it since, merged by hand.
+async fn merged_with_pushes(setup: &Setup, pushes: &[(&str, &str)], approved_by: &str) -> String {
+    let host = &setup.keeper.host;
+    let change = NewChange {
+        branch: "tenir/resize".into(),
+        title: "Resize".into(),
+        body: String::new(),
+        files: resized("2"),
+    };
+    let change = host.open_change_as(change, "tenir[bot]").unwrap();
+    for (cpu, login) in pushes {
+        host.push_to_change_as(&change, resized(cpu), login)
+            .unwrap();
+    }
+    if !approved_by.is_empty() {
+        host.approve(&change, approved_by).unwrap();
+    }
+    host.merge(&change).await.unwrap();
+    head(&setup.bare)
+}
+
+/// What someone pushed onto Tenir's own pull request is not Tenir's: merged
+/// all the same, it is not applied.
+#[tokio::test]
+async fn a_push_onto_tenir_s_pull_request_by_someone_off_the_team_is_not_applied() {
+    for pushes in [
+        &[("3", "mallory")][..],
+        &[("3", "mallory"), ("2", "tenir[bot]")],
+        &[("3", "alice"), ("2", "mallory")],
+    ] {
+        let setup = setup();
+        let bad = merged_with_pushes(&setup, pushes, "").await;
+        refused_and_decided(&setup, &bad, &setup.first).await;
+    }
+}
+
+#[tokio::test]
+async fn tenir_s_pull_request_is_applied_with_its_own_pushes_the_team_s_or_an_approval() {
+    for (pushes, approved_by) in [
+        (&[("3", "tenir[bot]"), ("1500m", "tenir[bot]")][..], ""),
+        (&[("3", "alice")], ""),
+        (&[("3", "mallory")], "bob"),
+    ] {
+        let setup = setup();
+        merged_with_pushes(&setup, pushes, approved_by).await;
+        applies_main(&setup).await;
+    }
+}

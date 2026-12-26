@@ -357,6 +357,10 @@ cd .. && rm -rf record-gate /tmp/gate
 
 A change under `.github/` needs ops; opened by someone in ops, it passes as theirs.
 
+### The release after 0.9.0: a merge into the branch counts as a push
+
+The new workflow reads who pushed as the keeper of this release does. It also counts who merged another pull request into the branch, and who pushed before the branch was deleted and made again, and it says that who pushed is not known when the activity does not reach the branch's creation. An earlier copy misses those, and a copy from before 0.6.0 names nobody who pushed. The keeper judges `main` by all of them, so it may refuse a commit whose check passed. Replace the workflow, as above, once the keeper runs this release.
+
 ### The release after 0.7.0: the keeper checks the images
 
 From this release the new workflow reads no workload's image, and the keeper checks them alone. An older keeper checks no image, so move in this order:

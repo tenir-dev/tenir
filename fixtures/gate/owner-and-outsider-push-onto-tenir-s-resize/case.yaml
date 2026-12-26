@@ -1,0 +1,8 @@
+# alice is in growth, and not everyone who pushed is.
+base: lab
+head: resize-alone
+author: tenir[bot]
+pushed: [alice, mallory, "tenir[bot]"]
+passes: false
+expect:
+  - { change: "workload growth/release-notes changed: allocation", outcome: needs, from: [team growth] }

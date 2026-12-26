@@ -333,12 +333,15 @@ fn asked(base: &Snapshot, head: &Snapshot, actor: &str, change: &str) -> Vec<Str
         snapshot,
         errors: &[],
     };
+    // Tenir's changes are its own alone, and a person's authorship meets no
+    // need, so that each is asked.
+    let pushers = [actor.to_owned()];
     let report = verdict_as_if_models_were_served(
         revision(base),
         revision(head),
         Request {
             actor,
-            pushers: None,
+            pushers: actor.ends_with("[bot]").then_some(&pushers),
             approvals: &[],
             rendered: true,
             now: tenir_record::values::Timestamp::parse(&judged_at()).unwrap(),

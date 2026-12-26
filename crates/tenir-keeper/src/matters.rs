@@ -125,6 +125,13 @@ pub fn seen(seen: &Seen<'_>) -> Vec<Matter> {
         }
         // Approved, and not judged since: the approval is not what lacks.
         let unjudged = seen.unjudged.get(&change.change.number);
+        // Who approves it approves what they pushed too.
+        let opened = match tenir_chat::words::is_not_tenirs_alone(summary) {
+            true => {
+                "Tenir opened a change that it may not make alone, and it is not Tenir's alone: its pull request says who else had a hand in it."
+            }
+            false => "Tenir opened a change that it may not make alone.",
+        };
         matters.push(Matter {
             key: change_key(change.change.number),
             kind: MatterKind::Change,
@@ -132,10 +139,10 @@ pub fn seen(seen: &Seen<'_>) -> Vec<Matter> {
             workload: None,
             since: seen.now.to_string(),
             what: unjudged.map_or_else(
-                || "Tenir opened a change that it may not make alone.".into(),
+                || opened.into(),
                 |words| {
                     format!(
-                        "Tenir opened a change that it may not make alone. It is approved by {}, and {words}.",
+                        "{opened} It is approved by {}, and {words}.",
                         change.approvals.join(", ")
                     )
                 },
@@ -1016,6 +1023,21 @@ mod tests {
             matter.link.as_deref(),
             Some("https://github.com/example/record/pull/16")
         );
+    }
+
+    /// Who approves a change of Tenir's that someone else pushed onto reads
+    /// so where they approve it.
+    #[test]
+    fn a_change_that_is_not_tenir_s_alone_says_so() {
+        let mut tick = Tick::at("2026-11-20T07:05:00Z");
+        let mut what = |why: &str| {
+            let summary = format!("waits for approval from ops (a-login): {why}");
+            tick.waiting = vec![change(16, "Patch it", Gate::Failed { summary })];
+            tick.seen().remove(0).what
+        };
+        let theirs = format!("{} (mallory)", tenir_charter::NOT_TENIRS_ALONE);
+        assert!(what(&theirs).contains("it is not Tenir's alone"));
+        assert!(!what("authority.team is ask").contains("alone:"));
     }
 
     #[test]

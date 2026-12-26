@@ -1,0 +1,11 @@
+# The same pull request, approved by ops.
+base: lab
+head: allowed-alone
+author: tenir[bot]
+pushed: ["tenir[bot]", mallory]
+approvals: [avery]
+passes: true
+expect:
+  - { change: "component lab/agent-substrate reconfigured: rolloutTimeout", outcome: allowed, class: platform-patch, why: "ops: approved by avery" }
+  - { change: generated platform/lab/system/agent-substrate/install.yaml changed, outcome: allowed, why: what its sources render to }
+  - { change: changelog lab/20261121t030000-patch added, outcome: allowed, why: "ops: approved by avery" }
