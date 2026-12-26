@@ -24,6 +24,8 @@ use tenir_keeper::{GitDir, Keeper, NoChecks, Status};
 use tenir_packs::Index;
 use tenir_record::{Name, RecordError, Snapshot};
 
+mod who_brought;
+
 fn tree(root: &Path) -> Files {
     fn walk(root: &Path, dir: &Path, out: &mut Files) {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -588,6 +590,8 @@ fn pushed_by(login: &str) -> Option<Brought> {
         approvals: Vec::new(),
         at: Some(tenir_keeper::now()),
         change: None,
+        from: None,
+        made_on: None,
     })
 }
 
@@ -617,6 +621,8 @@ async fn a_host_that_answers_late_is_asked_again_and_nothing_is_refused() {
             approvals: Vec::new(),
             at: None,
             change: None,
+            from: None,
+            made_on: None,
         }),
     ] {
         setup.keeper.host.say_brought(&declared, nothing);
