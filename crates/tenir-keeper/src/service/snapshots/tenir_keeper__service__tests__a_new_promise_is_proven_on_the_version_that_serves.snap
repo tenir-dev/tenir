@@ -1,0 +1,6 @@
+---
+source: crates/tenir-keeper/src/service/tests.rs
+expression: "said.join(\"\\n\")"
+---
+serves its callers with 2 copies; browse and pay each passed 5 of their last 5 rounds, the last at 14:10 UTC. Its team changed what it promises, and its scenarios run since 14:13 UTC, 5 rounds of each
+its team asks more of it than it does: browse passed 1 of 3 rounds, and 4 of 5 have to (GET `/items` took 412ms to answer, over 300ms). It goes on serving, and Tenir runs its scenarios again once shop accepts a change of its file

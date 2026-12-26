@@ -1,0 +1,7 @@
+---
+source: crates/tenir-keeper/tests/place_service.rs
+expression: "said.join(\"\\n\")"
+---
+unmet: placed on lab; none of its 2 copies answers on /healthz so far
+unmet: placed on lab; its 2 copies answer, and it has no scenarios to pass first. Tenir opens it to its callers after #3, which has just merged
+a draft: serves its callers with 2 copies; it has no scenarios, so nothing says that its answers are right

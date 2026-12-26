@@ -1,0 +1,7 @@
+---
+source: crates/tenir-keeper/src/service/tests.rs
+expression: "said.join(\"\\n\")"
+---
+serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:05 UTC. Its file asks for a new version, 678c. Tenir does not bring in new versions yet, so a49e goes on serving
+placed on lab; its file asks for another version by now, 678c, and a49e has served nobody
+Tenir is placing 678c in place of a49e

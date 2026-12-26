@@ -18,6 +18,7 @@ use tenir_record::service::{PlacedService, ServicePhase};
 use tenir_record::values::{Timestamp, WorkloadRef};
 use tenir_record::{Name, RecordError, Snapshot};
 
+use super::Unapplied;
 use super::evidence::{Ran, entry};
 use super::leads::{Do, Look, Of, Remembers};
 use super::on_cluster::Shown;
@@ -99,6 +100,7 @@ struct Of1 {
     now: Timestamp,
     remembers: Remembers,
     unapplied: Option<String>,
+    taken: BTreeMap<Name, Result<bool, String>>,
 }
 
 impl Of1 {
@@ -110,6 +112,7 @@ impl Of1 {
             now: at("14:12"),
             remembers: Remembers::new("a49eb7ec", at("14:00")),
             unapplied: None,
+            taken: BTreeMap::new(),
         };
         one.proven(1, "14:05", &[("browse", "ppppp"), ("pay", "ppppp")]);
         one.schedule("14:06", false);
@@ -201,6 +204,7 @@ impl Of1 {
             now: self.now,
             prefix: "tenir/",
             scales: &Ok(true),
+            taken: &self.taken,
             open: &BTreeMap::new(),
             unapplied: self.unapplied.as_deref(),
         };
@@ -319,16 +323,11 @@ fn an_open_decision_about_it_leaves_it_unmet() {
     let mut one = Of1::serves();
     let decision = json!({
         "kind": "Decision", "version": "v1alpha1", "cluster": "lab", "about": "shop/checkout",
-        "owner": "team:shop", "cause": "run/shop/checkout", "question": "What now?",
-        "options": [{ "id": "leave", "summary": "Leave it.", "cost": "None.", "undo": "none" }],
+        "owner": { "team": "shop" }, "cause": "allocation/shop/checkout/room", "question": "What now?",
+        "options": [{ "id": "leave", "summary": "Leave it.", "cost": "None." }],
         "fallback": "It stays.", "openedAt": "2026-12-26T14:10:00Z",
     });
-    let Ok(decision) = serde_json::from_value(decision.clone()) else {
-        panic!(
-            "not a decision: {:?}",
-            serde_json::from_value::<tenir_record::Decision>(decision)
-        );
-    };
+    let decision = serde_json::from_value(decision).unwrap();
     let id = tenir_record::Id::new("checkout-room").unwrap();
     one.record.decisions.insert(id, decision);
     let said = one.says(WorkloadState::Unmet);
@@ -440,4 +439,86 @@ fn a_cluster_without_the_application_says_what_to_do() {
     one.unapplied = Some("Argo CD has no application tenir-services".into());
     said.push(one.says(WorkloadState::Unmet));
     insta::assert_snapshot!(said.join("\n"));
+}
+
+/// Whoever made a namespace keeps rights in it, so nothing of a team's goes
+/// there, and no Secret is asked for in it.
+#[test]
+fn nothing_is_placed_in_a_namespace_that_somebody_else_made() {
+    let mut one = Of1::serves();
+    one.record
+        .platforms
+        .values_mut()
+        .next()
+        .unwrap()
+        .services
+        .clear();
+    let shop = Name::new("shop").unwrap();
+    let mut said = Vec::new();
+    for (answer, leads, holds) in [
+        (Ok(true), 0, false),
+        (Err("503".to_owned()), 0, true),
+        (Ok(false), 1, false),
+    ] {
+        one.taken = [(shop.clone(), answer)].into();
+        let of = one.looks();
+        assert_eq!((of.leads.len(), of.holds), (leads, holds), "{}", of.line);
+        said.push(of.line);
+    }
+    one.unapplied = Some("Argo CD has no application tenir-services".into());
+    let of = one.looks();
+    assert!(of.leads.is_empty() && of.holds);
+    said.push(of.line);
+    insta::assert_snapshot!(said.join("\n"));
+}
+
+/// What is said of the application, for an Argo CD of the cluster's own and
+/// for Tenir's.
+#[test]
+fn the_application_that_is_missing_says_whose_turn_it_is() {
+    let (mut record, _) = record();
+    let cluster = Name::new("lab").unwrap();
+    let packs = tenir_packs::Index::builtin().unwrap();
+    let inputs = crate::plan::Inputs {
+        keeper_image: String::new(),
+        keeper_identity: String::new(),
+        record_repository: "https://github.com/acme/record.git".into(),
+        default_storage_class: None,
+        gitops_present: false,
+        today: None,
+        also: Vec::new(),
+        registry_endpoints: Vec::new(),
+        registry_read: false,
+        issuer: Default::default(),
+        for_models: None,
+    };
+    let of = |record: &Snapshot, why: Unapplied| why.words(record, &cluster, &packs, &inputs);
+    let mut said = vec![
+        of(&record, Unapplied::Missing),
+        of(&record, Unapplied::Unpinned),
+    ];
+    let version = packs.get("argo-cd").unwrap().pin.version();
+    let argo = json!({ "name": "argo-cd", "pack": "argo-cd", "version": version, "reason": "It applies the record." });
+    let argo = serde_json::from_value(argo).unwrap();
+    let platform = record.platforms.get_mut(&cluster).unwrap();
+    platform.components = vec![argo];
+    said.push(of(&record, Unapplied::Missing));
+    let platform = record.platforms.get_mut(&cluster).unwrap();
+    platform.components[0].version = "v3.4.0".into();
+    said.push(of(&record, Unapplied::Missing));
+    insta::assert_snapshot!(said.join("\n"));
+}
+
+/// The copies of a version that was stopped are gone on purpose: nothing is
+/// proven, started or called late.
+#[test]
+fn a_version_that_was_stopped_is_not_missing() {
+    let mut one = Of1::serves();
+    one.service().versions[0].phase = ServicePhase::Proving;
+    one.service().versions[0].stopped = true;
+    one.shown().deployments.clear();
+    one.now = at("18:00");
+    let of = one.looks();
+    assert!(of.leads.is_empty() && of.does.is_empty());
+    assert!(of.line.contains("took its copies down"), "{}", of.line);
 }

@@ -1,0 +1,7 @@
+---
+source: crates/tenir-keeper/src/service/tests.rs
+expression: "said.join(\"\\n\")"
+---
+placed on lab; Argo CD brings it to the cluster now
+placed on lab; nothing of it is on the cluster since 14:12 UTC. Ops look at why Argo CD has not applied tenir-services
+placed on lab; nothing of it is on the cluster yet: Argo CD has no application tenir-services

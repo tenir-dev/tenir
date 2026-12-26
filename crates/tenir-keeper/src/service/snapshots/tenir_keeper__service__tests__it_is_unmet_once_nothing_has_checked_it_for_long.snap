@@ -1,0 +1,9 @@
+---
+source: crates/tenir-keeper/src/service/tests.rs
+expression: "said.join(\"\\n\")"
+---
+serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:16 UTC
+not checked since 14:16 UTC: no round has ended since, and the cluster does not say why. Ops look at the CronJob checkout-check in tenir-services-shop
+not checked since 14:16 UTC: its last round told nothing: the check ended without a result, and Kubernetes says BackoffLimitExceeded
+not checked since 14:16 UTC: somebody suspended its schedule, the CronJob checkout-check in tenir-services-shop. Ops let it go on
+not checked since 14:16 UTC: its schedule, the CronJob checkout-check, is not in tenir-services-shop. Ops look at whether Argo CD has applied tenir-services

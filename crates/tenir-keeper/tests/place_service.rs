@@ -146,6 +146,8 @@ struct InTheShop {
     /// The guard as Argo CD applied it last.
     guard: String,
     unread: bool,
+    /// Somebody else made the namespace.
+    taken: bool,
     /// Every proof that was started, in order.
     started: Vec<String>,
 }
@@ -160,6 +162,7 @@ impl OnLab {
             shown: Shown::default(),
             guard: String::new(),
             unread: false,
+            taken: false,
             started: Vec::new(),
         })))
     }
@@ -330,6 +333,11 @@ impl OnCluster for OnLab {
             Ok(there.shown.clone())
         };
         Box::pin(async move { shown })
+    }
+
+    fn is_taken<'a>(&'a self, _: &'a Name) -> Answer<'a, bool> {
+        let theirs = self.has().taken;
+        Box::pin(async move { Ok(theirs) })
     }
 
     fn scales(&self) -> Answer<'_, bool> {
@@ -1257,4 +1265,21 @@ async fn a_retired_service_stays_until_tenir_can_take_it_off() {
     assert!(world.titles().await.is_empty());
     assert_eq!(world.phase("checkout").await, Some(ServicePhase::Serving));
     insta::assert_snapshot!(said);
+}
+
+/// Somebody made the team's namespace before Tenir did: nothing is placed, and
+/// an open placement is taken back. It comes once the namespace is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_namespace_that_somebody_else_made_gets_nothing() {
+    let mut world = World::of(&record(false));
+    world.hold("platform/lab/services/", Gate::Pending);
+    world.says().await;
+    assert_eq!(world.titles().await.len(), 1);
+    world.on.has().taken = true;
+    let said = world.says().await;
+    assert!(said.contains("which somebody else made"), "{said}");
+    assert!(world.titles().await.is_empty());
+    world.on.has().taken = false;
+    world.lets_go();
+    world.until("checkout", ServicePhase::Proving).await;
 }

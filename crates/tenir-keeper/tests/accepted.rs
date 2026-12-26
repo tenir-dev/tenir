@@ -470,6 +470,10 @@ impl OnCluster for NoServices {
         Box::pin(async { Ok(Shown::default()) })
     }
 
+    fn is_taken<'a>(&'a self, _: &'a Name) -> Answer<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn scales(&self) -> Answer<'_, bool> {
         Box::pin(async { Ok(false) })
     }

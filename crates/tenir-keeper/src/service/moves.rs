@@ -254,8 +254,17 @@ where
                 heads.insert(change.change.branch.clone(), there);
             }
         }
+        // A namespace is looked at until the first service of its team is there.
+        let mut taken = BTreeMap::new();
+        for w in &known {
+            if !shown.contains_key(&w.team) && !taken.contains_key(&w.team) {
+                taken.insert(w.team.clone(), on.is_taken(&w.team).await);
+            }
+        }
         let scales = on.scales().await;
         let unapplied = self.services.unapplied();
+        let unapplied =
+            unapplied.map(|why| why.words(record, &self.cluster, &self.packs, &self.inputs));
         let image = tenir_image(platform, &self.packs);
         let look = Look {
             record,
@@ -266,6 +275,7 @@ where
             now: on.now(),
             prefix: &self.branch_prefix,
             scales: &scales,
+            taken: &taken,
             open: &heads,
             unapplied: unapplied.as_deref(),
         };
@@ -283,16 +293,14 @@ where
             let steps = Vec::new();
             found.insert(w.clone(), Found { of, steps });
         }
-        // Nothing is closed for what could not be read now.
-        let unread: BTreeSet<WorkloadRef> = platform
-            .services
+        let held: BTreeSet<WorkloadRef> = found
             .iter()
-            .filter(|s| shown.get(&s.workload.team).is_some_and(Result::is_err))
-            .map(|s| s.workload.clone())
+            .filter(|(_, found)| found.of.holds)
+            .map(|(w, _)| w.clone())
             .collect();
         self.do_on_the_cluster(on.as_ref(), &may, &mut found).await;
         let moved = self
-            .move_services(record, head, platform, &open, &may, &unread, &mut found)
+            .move_services(record, head, platform, &open, &may, &held, &mut found)
             .await;
         self.say_services(record, &found);
         let moved = moved?;
@@ -366,7 +374,7 @@ where
 
     /// Holds Tenir's open changes of services to what the services lead to
     /// now, then opens the first that is not open. `may` is what this tick
-    /// lets them do.
+    /// lets them do. What is open of one of the services `held` stays.
     #[allow(clippy::too_many_arguments)]
     async fn move_services(
         &self,
@@ -375,7 +383,7 @@ where
         platform: &Platform,
         open: &[ChangeStatus],
         may: &May,
-        unread: &BTreeSet<WorkloadRef>,
+        held: &BTreeSet<WorkloadRef>,
         found: &mut BTreeMap<WorkloadRef, Found>,
     ) -> Result<Option<Status>, Error> {
         let moves = !matches!(may, May::Look(_));
@@ -389,7 +397,7 @@ where
         for change in open {
             let at = format!("#{}", change.change.number);
             let Some(lead) = leads.iter().find(|l| l.branch == change.change.branch) else {
-                if moves && !self.is_of_one(change, unread) {
+                if moves && !self.is_of_one(change, held) {
                     self.withdraw_change(
                         change,
                         "The service, its file, its copies or what its scenarios came to are not as they were, and Tenir opens what the service leads to now.",

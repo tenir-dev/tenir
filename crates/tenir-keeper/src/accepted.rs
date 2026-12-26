@@ -31,6 +31,7 @@ use tenir_record::{Name, RecordError, Snapshot, Version};
 
 use crate::branch;
 use crate::execute::Checker;
+use crate::service::Unapplied;
 use crate::{Error, Keeper, RecordSource, Status, now};
 
 /// What the gate checks besides the record, from the two revisions, as
@@ -576,7 +577,7 @@ where
                     // allows them. The status of each service that is placed
                     // says what to do.
                     Err(tenir_cluster::Error::Missing(_)) if app == &self.services_app => {
-                        self.services.are_applied(Some(self.no_application_words()));
+                        self.services.are_applied(Some(Unapplied::Missing));
                         continue;
                     }
                     Err(e) => return Err(engine(e)),
@@ -603,10 +604,14 @@ where
                         continue;
                     }
                     Err(e) if app == &self.services_app => {
-                        self.services.are_applied(Some(format!(
-                            "Argo CD's application {} could not be moved to the commit {accepted}, and Tenir tries again at each tick. Where this lasts, ops apply the Role tenir-keeper-pin that `tenir install` prints. The cluster said: {e}",
-                            app.name
-                        )));
+                        if e.refused() {
+                            self.services.are_applied(Some(Unapplied::Unpinned));
+                        }
+                        self.say_once(format!(
+                            "{}/{} could not be pinned to {accepted}, so nothing new of a service reaches the cluster: {e}. \
+                             The keeper goes on with the rest of the platform and tries again at each tick",
+                            app.namespace, app.name
+                        ));
                         continue;
                     }
                     pinned => pinned.map_err(engine)?,
@@ -637,17 +642,6 @@ where
                 self.refuse(head, &accepted, &commit, &why).await.map(Some)
             }
         }
-    }
-
-    /// What to do about the application for `services/`, which is not on the
-    /// cluster.
-    fn no_application_words(&self) -> String {
-        format!(
-            "Argo CD has no application {name}. Where the cluster's own Argo CD applies the record, ops run `tenir install --cluster {cluster} --repository {repository} --gitops argo-cd --charter charter/{cluster}.yaml` and apply the project, the application and the Role tenir-keeper-pin that it prints. Tenir's own Argo CD gets it with a change of its settings",
-            name = self.services_app.name,
-            cluster = self.cluster,
-            repository = self.inputs.record_repository
-        )
     }
 
     /// Whether the application for `models/` may be missing while the record

@@ -78,6 +78,9 @@ pub(super) struct Look<'a> {
     pub prefix: &'a str,
     /// Whether the cluster can scale copies, or why that is not known.
     pub scales: &'a Result<bool, String>,
+    /// For each team without a service on the platform, whether somebody else
+    /// made the namespace that its services get, or why that is not known.
+    pub taken: &'a BTreeMap<Name, Result<bool, String>>,
     /// The record as the head of each open change of a service has it, by its
     /// branch.
     pub open: &'a BTreeMap<String, Snapshot>,
@@ -188,6 +191,9 @@ pub(super) struct Of {
     pub view: Option<ServiceView>,
     /// Whether something about it goes on, so that the keeper is not idle.
     pub busy: bool,
+    /// Whether what is open for it stays as it is: it could not be told now
+    /// what it leads to.
+    pub holds: bool,
 }
 
 impl Of {
@@ -200,6 +206,16 @@ impl Of {
             does: Vec::new(),
             view: None,
             busy: false,
+            holds: false,
+        }
+    }
+
+    /// It waits, and an open change of it with it.
+    fn held(line: String) -> Self {
+        Self {
+            busy: true,
+            holds: true,
+            ..Self::new(WorkloadState::Unmet, line)
         }
     }
 }
@@ -297,10 +313,10 @@ fn failed_words(proven: &Proven) -> String {
     let failed = proven.scenarios.iter().filter(|(_, s)| !s.passed);
     let failed: Vec<String> = failed
         .map(|(name, s)| {
-            let passed = s.letters.chars().filter(|l| *l == 'p').count();
+            let failed = s.letters.chars().filter(|l| *l == 'f').count();
             let why = s.why.as_ref().map(|why| format!(" ({why})"));
             format!(
-                "{name} passed {passed} of {} rounds, and {} have to{}",
+                "{name} failed {failed} of {} rounds, and {} have to pass{}",
                 s.letters.len(),
                 s.rule,
                 why.unwrap_or_default()
@@ -482,6 +498,29 @@ impl Look<'_> {
                 );
             }
         };
+        let namespace = services_namespace(&w.team);
+        match self.taken.get(&w.team) {
+            Some(Ok(true)) => {
+                return Of::new(
+                    WorkloadState::Unmet,
+                    format!(
+                        "accepted, and Tenir places nothing in the namespace {namespace}, which somebody else made: whoever that is keeps their rights in it, and could read the Secrets of {}. Ops delete the namespace once nobody needs what is in it, and Tenir then makes its own",
+                        w.team
+                    ),
+                );
+            }
+            Some(Err(why)) => {
+                return Of::held(format!(
+                    "accepted; Tenir places it on {cluster} once the cluster says who made the namespace {namespace}, and asks again by itself. It said: {why}"
+                ));
+            }
+            Some(Ok(false)) | None => {}
+        }
+        if let Some(why) = self.unapplied {
+            return Of::held(format!(
+                "accepted, and Tenir cannot place it on {cluster}: {why}"
+            ));
+        }
         let lead = self.place(w, dir, &asked, None);
         let mut of = Of::new(WorkloadState::Unmet, "accepted");
         of.busy = true;
@@ -520,14 +559,9 @@ impl Look<'_> {
         let shown = match shown {
             Ok(shown) => shown,
             Err(why) => {
-                let mut of = Of::new(
-                    WorkloadState::Unmet,
-                    format!(
-                        "placed on {cluster}; Tenir cannot see its copies now, and asks again by itself. The cluster said: {why}"
-                    ),
-                );
-                of.busy = true;
-                return of;
+                return Of::held(format!(
+                    "placed on {cluster}; Tenir cannot see its copies now, and asks again by itself. The cluster said: {why}"
+                ));
             }
         };
         let copies = copies(service, version, self.charter, shown, self.now);
@@ -537,7 +571,17 @@ impl Look<'_> {
             Some(why) => Err(why),
             None => version_asked(self.charter, &service.workload, dir),
         };
-        let mut of = if version.phase == ServicePhase::Serving {
+        let mut of = if version.stopped {
+            // Only the copies are gone: its addresses and its network rules
+            // are there, and nothing about it is late.
+            Of::new(
+                WorkloadState::Unmet,
+                format!(
+                    "placed on {cluster}; Tenir took its copies down, since they could not run. It goes on once {} accepts a change of its image or its settings",
+                    service.workload.team
+                ),
+            )
+        } else if version.phase == ServicePhase::Serving {
             self.serves(service, version, &copies, shown, remembers)
         } else {
             self.comes_up(service, version, &copies, shown, remembers)
@@ -920,7 +964,7 @@ impl Look<'_> {
             let since = remembers.absent.unwrap_or(self.now);
             if later(since, APPLIED_WITHIN) <= self.now {
                 return format!(
-                    "nothing of it is on the cluster since {}. Ops look at why Argo CD has not applied tenir-services",
+                    "nothing of it has come to the cluster since {}. Ops look at why Argo CD has not applied tenir-services",
                     clock(since, self.now)
                 );
             }
@@ -1178,7 +1222,7 @@ impl Look<'_> {
             return Ok(());
         }
         let because = match (&copies.waits, copies.there, self.unapplied) {
-            (Some(waits), ..) => format!("{}", capital(&waits.what)),
+            (Some(waits), ..) => capital(&waits.what),
             (None, false, Some(why)) => format!("Nothing of it is on the cluster: {why}"),
             (None, false, None) => {
                 "Nothing of it is on the cluster. Ops look at why Argo CD has not applied tenir-services"

@@ -9,7 +9,7 @@ use std::pin::Pin;
 
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
-use k8s_openapi::api::core::v1::{Event, Pod};
+use k8s_openapi::api::core::v1::{Event, Namespace, Pod};
 use kube::api::ListParams;
 use tenir_cluster::jobs::{JobState, result_of};
 use tenir_cluster::{Reader, Writer};
@@ -62,6 +62,9 @@ pub trait OnCluster: Send + Sync {
     }
     /// What the namespace of `team`'s services holds.
     fn shown<'a>(&'a self, team: &'a Name) -> Answer<'a, Shown>;
+    /// Whether the namespace of `team`'s services is there and somebody else
+    /// made it.
+    fn is_taken<'a>(&'a self, team: &'a Name) -> Answer<'a, bool>;
     /// Whether something on the cluster can scale the copies of a service: it
     /// measures what pods use.
     fn scales(&self) -> Answer<'_, bool>;
@@ -83,6 +86,9 @@ pub struct Cluster {
 
 /// The API that says what pods use, which the autoscaler counts by.
 const METRICS: &str = "metrics.k8s.io";
+
+/// The label by which Tenir's own objects are known.
+const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 
 impl OnCluster for Cluster {
     fn shown<'a>(&'a self, team: &'a Name) -> Answer<'a, Shown> {
@@ -111,6 +117,15 @@ impl OnCluster for Cluster {
                 shown.events = events.map(|list| list.items).unwrap_or_default();
             }
             Ok(shown)
+        })
+    }
+
+    fn is_taken<'a>(&'a self, team: &'a Name) -> Answer<'a, bool> {
+        Box::pin(async move {
+            let namespace = services_namespace(team);
+            let found = self.reader.get::<Namespace>(&namespace);
+            let found = found.await.map_err(|e| e.to_string())?;
+            Ok(found.is_some_and(|there| label(&there.metadata, MANAGED_BY) != "tenir"))
         })
     }
 

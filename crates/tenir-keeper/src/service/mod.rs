@@ -6,8 +6,8 @@
 //! opens it to its callers, and says whether it is kept.
 //!
 //! On each tick it works out from the record and the cluster what each service
-//! leads to ([`leads`]), and holds Tenir's open changes of services to that
-//! ([`moves`]). A service that waits, or that the gate refuses, holds up
+//! leads to (`leads`), and holds Tenir's open changes of services to that
+//! (`moves`). A service that waits, or that the gate refuses, holds up
 //! nothing else.
 //!
 //! What checks a service while it serves is a schedule in the cluster, which
@@ -31,12 +31,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sha2::{Digest, Sha256};
+use tenir_packs::Index;
+use tenir_packs::needs::ARGO_CD;
 use tenir_record::charter::WorkloadType;
 use tenir_record::service::ServicePhase;
 use tenir_record::values::WorkloadRef;
 use tenir_record::{Name, Snapshot};
 
 use crate::Keeper;
+use crate::plan::Inputs;
 use crate::state::{WorkloadState, WorkloadView};
 use leads::{Remembers, declared_words, gone_words};
 use on_cluster::OnCluster;
@@ -95,6 +98,51 @@ pub(crate) struct Said {
     view: Option<ServiceView>,
 }
 
+/// Why nothing of a service reaches the cluster: Argo CD's application for them
+/// is not as the others are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unapplied {
+    /// Argo CD does not have it.
+    Missing,
+    /// The cluster does not let the keeper pin it.
+    Unpinned,
+}
+
+/// The oldest Argo CD of a cluster's own that takes the services' application
+/// as it is rendered.
+const ARGO_CD_LEAST: &str = "3.2";
+
+impl Unapplied {
+    /// What that is, and what to do about it. An Argo CD of the cluster's own
+    /// is not Tenir's to change, so ops apply there what `tenir install`
+    /// prints.
+    fn words(self, record: &Snapshot, cluster: &Name, packs: &Index, inputs: &Inputs) -> String {
+        const NAME: &str = "tenir-services";
+        let platform = record.platforms.get(cluster);
+        let own = platform.and_then(|p| p.component(ARGO_CD));
+        let what = match self {
+            Self::Missing => "Argo CD has no application",
+            Self::Unpinned => "Tenir may not pin Argo CD's application",
+        };
+        let Some(own) = own else {
+            return format!(
+                "{what} {NAME}, so no service can be placed. Ops run `tenir install --cluster {cluster} --repository {} --gitops argo-cd --charter charter/{cluster}.yaml`, and apply the project, the application and the Role tenir-keeper-pin that it prints. The cluster's Argo CD has to be {ARGO_CD_LEAST} or newer",
+                inputs.record_repository
+            );
+        };
+        let pinned = packs.get(ARGO_CD).map(|pack| pack.pin.version());
+        match pinned.filter(|pinned| *pinned != own.version) {
+            Some(pinned) => format!(
+                "Argo CD waits at {}, and only {pinned} brings the application {NAME} as this release needs it. Argo CD's upgrade comes first",
+                own.version
+            ),
+            None => format!(
+                "{what} {NAME} yet. It comes with a change of Argo CD's settings, which Tenir makes itself"
+            ),
+        }
+    }
+}
+
 /// The services that the keeper carries. All of it but the cluster is a cache
 /// that a restart empties.
 #[derive(Default)]
@@ -106,7 +154,7 @@ pub struct Services {
     said: Mutex<BTreeMap<WorkloadRef, Said>>,
     /// Why Argo CD does not apply services, as the keeper last found when it
     /// pinned the applications.
-    unapplied: Mutex<Option<String>>,
+    unapplied: Mutex<Option<Unapplied>>,
     /// Whether this tick has looked at them.
     looked: AtomicBool,
 }
@@ -122,13 +170,13 @@ impl Services {
         self.said.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn unapplied(&self) -> Option<String> {
+    fn unapplied(&self) -> Option<Unapplied> {
         let why = self.unapplied.lock();
-        why.unwrap_or_else(PoisonError::into_inner).clone()
+        *why.unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Argo CD applies services, or does not, and why.
-    pub(crate) fn are_applied(&self, unapplied: Option<String>) {
+    pub(crate) fn are_applied(&self, unapplied: Option<Unapplied>) {
         let mut why = self
             .unapplied
             .lock()
