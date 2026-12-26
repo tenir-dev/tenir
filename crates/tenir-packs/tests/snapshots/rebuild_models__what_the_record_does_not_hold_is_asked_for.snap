@@ -8,7 +8,7 @@ expression: "&notes[from..]"
 - KServe v0.21.0 is there. The platform used the cluster's own, so this repository does not hold it.
 - Nodes with the labels `cloud.google.com/gke-accelerator=nvidia-h100-80gb` have 4 GPUs (`nvidia.com/gpu`) to spare: for support/support-assistant.
 - Prometheus answers at `http://prometheus.monitoring.svc:9090`, as the charter says. The models serve without it, and nothing measures them.
-- The API server's `issuer` is `https://kubernetes.default.svc.cluster.local`: `kubectl get --raw /.well-known/openid-configuration` shows it. The door in front of the models refuses every caller whose token has another one. A new cluster of a cloud often has another. Then first run `sed -i.old 's|https://kubernetes.default.svc.cluster.local|<the new issuer>|g' platform/lab/serving/model-door/config.yaml platform/lab/serving/model-door/door.yaml`.
+- The API server's `issuer` is `https://kubernetes.default.svc.cluster.local`: `kubectl get --raw /.well-known/openid-configuration` shows it. The door in front of the models refuses every caller whose token has another one. A new cluster of a cloud often has another. Then first run `sed -i.old 's|https://kubernetes.default.svc.cluster.local|<the new issuer>|g' platform/lab/serving/model-door/config.yaml platform/lab/serving/model-door/door.yaml`, and commit both files, or Argo CD puts the old issuer back.
 
 ## Before the build
 
