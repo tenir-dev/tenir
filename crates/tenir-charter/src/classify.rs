@@ -144,6 +144,13 @@ impl Classified {
     }
 }
 
+/// Whether a field of a workload's file is the size that Tenir may change by
+/// itself: the whole allocation of a task or an agent, and the CPU and memory
+/// of one copy of a service, whose `atOnce` is its team's.
+fn is_a_size(field: &str) -> bool {
+    matches!(field, "allocation" | "allocation.cpu" | "allocation.memory")
+}
+
 /// Classifies every change. A component installed in the same change set as
 /// another is removed on the same cluster is a swap. A component new on the
 /// platform is followed by a step change for each step its head brings.
@@ -195,7 +202,7 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
                     Some(UndoKind::Revert),
                 ),
                 Change::WorkloadChanged { workload, fields } => {
-                    let class = if fields.iter().all(|f| f == "allocation") {
+                    let class = if fields.iter().all(|f| is_a_size(f)) {
                         ChangeClass::WorkloadSameVersion
                     } else {
                         ChangeClass::WorkloadNewVersion
@@ -237,8 +244,10 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
                 // placed that was not placed with the charter's approval;
                 // the entry loses its mark alone, which the placement rules
                 // hold it to. A model whose files are fetched, and one that
-                // passed its proof, are the same. The note of one that was
-                // retired, or of a caller it dropped, places nothing at all.
+                // passed its proof, are the same, and so are the steps of a
+                // service's versions and the bounds of its copies. The note of
+                // a model that was retired, or of a caller it dropped, places
+                // nothing at all.
                 Change::PlatformAdded { cluster }
                 | Change::ComponentNoted { cluster, .. }
                 | Change::AgentServes { cluster, .. }
@@ -247,6 +256,10 @@ pub fn classify(changes: &[Change], packs: &dyn PackIndex) -> Vec<Classified> {
                 | Change::ModelFetched { cluster, .. }
                 | Change::ModelServes { cluster, .. }
                 | Change::ModelMovesOn { cluster, .. }
+                | Change::ServiceRaised { cluster, .. }
+                | Change::ServiceServes { cluster, .. }
+                | Change::ServiceVersionEnded { cluster, .. }
+                | Change::ServiceNoted { cluster, .. }
                 | Change::RetiredModelNoted { cluster, .. }
                 | Change::FormerCallerNoted { cluster, .. } => (
                     Subject::PlatformNote {

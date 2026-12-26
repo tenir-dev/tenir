@@ -26,7 +26,8 @@
 //! without a trial, when its form is accepted again.
 //!
 //! A model is held to its accepted file, to the moves its versions may make
-//! and to its proof by the rules of `model.rs`.
+//! and to its proof by the rules of `model.rs`, and a service by those of
+//! `service.rs`.
 
 use tenir_record::platform::Placed;
 use tenir_record::workload::Completeness;
@@ -220,6 +221,7 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
         }
     }
     errors.extend(crate::model::placements(base, head));
+    errors.extend(crate::service::placements(base, head));
     errors
 }
 

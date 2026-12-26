@@ -1,0 +1,5 @@
+kind: Workload
+version: v1alpha1
+type: service
+team: shop
+image: ghcr.io/acme/shop/stock:1.4

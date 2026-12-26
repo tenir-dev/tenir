@@ -1,0 +1,10 @@
+# Going back is not built yet.
+base: services-held
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "gives the callers of shop/checkout back to version a49eb7ec, which is held: going back to a version is not built yet"
+expect:
+  - { change: "service shop/checkout serves with its version a49eb7ec on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }

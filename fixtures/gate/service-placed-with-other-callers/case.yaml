@@ -1,0 +1,10 @@
+# Nobody gets in by the platform alone.
+base: services
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "places shop/cart with another serve.callers than its accepted file and the charter give it"
+expect:
+  - { change: "workload shop/cart placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }

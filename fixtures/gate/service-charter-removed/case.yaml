@@ -1,0 +1,10 @@
+# What the copies run with is written from the charter.
+base: services
+servicesServed: true
+remove:
+  - charter/lab.yaml
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab removed", outcome: refused, why: "lab has services placed, and what they run with is written from its charter: shop/checkout. Ops can keep the charter" }

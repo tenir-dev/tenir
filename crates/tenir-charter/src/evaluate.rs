@@ -511,13 +511,21 @@ impl Judge<'_> {
             let volumes = crate::model::volumes_broken(self.base, self.head, cluster);
             // Nor has a copy room for more than its memory.
             let tiers = crate::model::tiers_broken(self.base, self.head, cluster);
-            let why: Vec<String> = broken.into_iter().chain(volumes).chain(tiers).collect();
+            // Nor do services lose what they run with.
+            let services = crate::service::broken_by_charter(self.base, self.head, cluster);
+            let why: Vec<String> = broken
+                .into_iter()
+                .chain(volumes)
+                .chain(tiers)
+                .chain(services)
+                .collect();
             if !why.is_empty() {
                 return refused(why.join(". "));
             }
         }
         if let Change::CharterRemoved { .. } = c.change
             && let Some(why) = crate::model::charter_needed(self.base, self.head, cluster)
+                .or_else(|| crate::service::charter_needed(self.head, cluster))
         {
             return refused(why);
         }
@@ -527,6 +535,9 @@ impl Judge<'_> {
         // What ops read, whether one of them approves the change or made it.
         let mut kept = crate::model::callers_kept(self.base, self.head, cluster);
         kept.extend(crate::model::moved_by_charter(
+            self.base, self.head, cluster,
+        ));
+        kept.extend(crate::service::moved_by_charter(
             self.base, self.head, cluster,
         ));
         let with_kept = |why: String| [&[why], kept.as_slice()].concat().join("; ");
@@ -701,11 +712,21 @@ impl Judge<'_> {
                 "model.source {why}. Its team writes the hf:// source that they came from in workloads/{w}/workload.yaml instead, or keeps files of its own in a volume with another name"
             ));
         }
+        // Before it too: a secret in a service's file, and what a service has
+        // to do with this one that nothing added to the file mends.
+        let sized = matches!(
+            &c.change,
+            Change::WorkloadChanged { .. } if c.class == Some(ChangeClass::WorkloadSameVersion)
+        );
+        if let Some(why) = crate::service::misplaced(charter, self.base, self.head, w, dir, sized) {
+            return refused(why);
+        }
         let missing = workload.missing(dir.scenarios.len());
         if !missing.is_empty() {
-            let how = workload.model.as_ref().map_or_else(String::new, |model| {
-                crate::model::how_to_complete(w, model, charter)
-            });
+            let how = match &workload.model {
+                Some(model) => crate::model::how_to_complete(w, model, charter),
+                None => crate::service::how_to_complete(w, workload).unwrap_or_default(),
+            };
             return refused(format!(
                 "not ready to accept: it still needs {}{how}",
                 missing.join(", ")
@@ -785,7 +806,8 @@ impl Judge<'_> {
             })
             .map(|(_, dir)| &dir.workload)
             .collect();
-        for (class, why) in beyond_charter(charter, w, workload, &others) {
+        let known = crate::service::Known::of(charter, self.base, self.head, w);
+        for (class, why) in beyond_charter(charter, w, workload, &others, &known) {
             let before = needs.len();
             if let Some(Outcome::Refused { why: rule }) =
                 self.authority_need(charter, class, UndoKind::Revert, None, &mut needs)
@@ -1337,8 +1359,8 @@ impl Judge<'_> {
     }
 }
 
-/// Who may call the workload: the callers of an agent or of a model.
-fn callers_of(workload: &Workload) -> &[Caller] {
+/// Who may call the workload: the callers of an agent, a model or a service.
+pub(crate) fn callers_of(workload: &Workload) -> &[Caller] {
     match (&workload.model, &workload.service, &workload.serve) {
         (Some(model), _, _) => &model.callers,
         (None, Some(service), _) => &service.serve.callers,
@@ -1353,6 +1375,7 @@ fn beyond_charter(
     me: &WorkloadRef,
     workload: &Workload,
     others: &[&Workload],
+    known: &crate::service::Known<'_>,
 ) -> Vec<(ChangeClass, String)> {
     let team = &me.team;
     let mut out = Vec::new();
@@ -1370,7 +1393,7 @@ fn beyond_charter(
         beyond.push(format!("credential {model}"));
     }
     for host in &workload.reach.hosts {
-        if !reach.is_some_and(|r| r.hosts.contains(host)) {
+        if !reach.is_some_and(|r| r.hosts.contains(host)) && !known.has_host(host) {
             beyond.push(format!("host {host}"));
         }
     }
@@ -1387,7 +1410,7 @@ fn beyond_charter(
     }
     let outside: Vec<String> = callers_of(workload)
         .iter()
-        .filter(|c| !charter.lets_call(team, c))
+        .filter(|c| !charter.lets_call(team, c) && !known.has_caller(c))
         .map(Caller::to_string)
         .collect();
     if !outside.is_empty() {
@@ -1485,8 +1508,10 @@ fn beyond_charter(
                             .map(|o| f(o) * u128::from(o.at_once))
                             .sum::<u128>()
                     };
-                    let cpu = held(|o| o.cpu.millis()) + a.cpu.millis() * runs;
-                    let memory = held(|o| o.memory.millis()) + a.memory.millis() * runs;
+                    let cpu = held(|o| o.cpu.millis()) + known.beside.cpu + a.cpu.millis() * runs;
+                    let memory = held(|o| o.memory.millis())
+                        + known.beside.memory
+                        + a.memory.millis() * runs;
                     // Summed in 64 bits: each is a u32, and a team may hold
                     // many that are large.
                     // Only tasks count as runs at once.

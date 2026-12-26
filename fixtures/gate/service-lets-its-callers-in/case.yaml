@@ -1,0 +1,9 @@
+# The proof passed, and the change that records it lets the callers in.
+base: services-proving
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "service shop/checkout serves with its version a49eb7ec on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }
+  - { change: "changelog lab/prove-shop-checkout-a49eb7ec-1 added", outcome: allowed, why: "Tenir writes the changelog" }

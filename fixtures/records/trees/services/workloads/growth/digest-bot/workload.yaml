@@ -1,0 +1,10 @@
+kind: Workload
+version: v1alpha1
+type: agent
+team: growth
+image: ghcr.io/acme/agents/digest-bot@sha256:7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d
+serve:
+  ready: /healthz
+  callers: ["pod:helpdesk/web"]
+  resumeWithin: 5s
+allocation: { cpu: 100m, memory: 128Mi, atOnce: 4 }

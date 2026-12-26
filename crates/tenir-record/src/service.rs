@@ -93,6 +93,10 @@ pub const CHECK_EVERY_DEFAULT: &str = "10m";
 /// The most rounds that a service's pass rule looks back over.
 pub const ROUNDS_MAX: u32 = 20;
 
+/// The longest that all rounds of a version's proof may take together, two
+/// hours, as for an agent's proof.
+pub const PROOF_SECONDS_MAX: u64 = 2 * 60 * 60;
+
 /// The most versions of one service at once.
 pub const VERSIONS_MAX: usize = 2;
 
@@ -101,6 +105,12 @@ pub const VERSIONS_MAX: usize = 2;
 const EVEN_MINUTES: [u64; 19] = [
     1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720, 1440,
 ];
+
+/// The fewest copies that Tenir runs of a service that may have `at_once`: two,
+/// so that one can be replaced while the other answers, or the one it may have.
+pub fn floor(at_once: u32) -> u32 {
+    at_once.min(2)
+}
 
 /// What is wrong with the name of a service.
 pub fn name_problems(name: &Name) -> Vec<String> {
@@ -173,17 +183,54 @@ pub(crate) fn check_every_problem(every: &Duration) -> Option<String> {
     ))
 }
 
+/// The longest that so many requests of the checks may take, one after
+/// another, in thousandths of a second: each may take as long as an answer
+/// may, and a second to send it and to judge it.
+pub fn longest_millis(requests: u64, answer: &AnswerTime) -> u64 {
+    answer
+        .millis()
+        .saturating_add(1_000)
+        .saturating_mul(requests)
+}
+
+/// Why the proof of a version may take too long, if it may: every one of the
+/// `scenarios` runs in it, one after another, for as many rounds as the pass
+/// rule looks back over.
+pub fn proof_problem(scenarios: usize, answer: &AnswerTime, pass: &PassRule) -> Option<String> {
+    let scenarios = u64::try_from(scenarios).unwrap_or(u64::MAX);
+    let round = longest_millis(scenarios, answer);
+    let whole = round.saturating_mul(u64::from(pass.runs));
+    let most = PROOF_SECONDS_MAX * 1_000;
+    if whole <= most {
+        return None;
+    }
+    let sends = match scenarios {
+        1 => "its scenario".to_owned(),
+        n => format!("its {n} scenarios, one after another,"),
+    };
+    let often = match pass.runs {
+        1 => "once".to_owned(),
+        n => format!("{n} times"),
+    };
+    let fewer = match most / round {
+        0 => String::new(),
+        rounds => format!("write a pass rule of {rounds} rounds or fewer, "),
+    };
+    Some(format!(
+        "the proof of a version runs {sends} {often} and may take {}, since each may take serve.answerWithin and a second, and it has {} at most: {fewer}make serve.answerWithin shorter, or take a scenario out",
+        long_words(whole.div_ceil(1_000)),
+        long_words(PROOF_SECONDS_MAX),
+    ))
+}
+
 /// Why a round of the checks may not be over when the next one starts, if it
-/// may not: `scenarios`, those that run on the cadence, go one after another,
-/// and each may take as long as an answer may, and a second to send it and to
-/// judge it.
+/// may not: `scenarios`, those that run on the cadence, go one after another.
 pub(crate) fn cadence_problem(
     scenarios: usize,
     answer: &AnswerTime,
     every: &Duration,
 ) -> Option<String> {
-    let each = answer.millis().saturating_add(1_000);
-    let millis = each.saturating_mul(u64::try_from(scenarios).unwrap_or(u64::MAX));
+    let millis = longest_millis(u64::try_from(scenarios).unwrap_or(u64::MAX), answer);
     if millis <= every.seconds().saturating_mul(1_000) {
         return None;
     }

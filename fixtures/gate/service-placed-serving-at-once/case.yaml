@@ -1,0 +1,10 @@
+# A version takes no call before its proof.
+base: services
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "brings version 5fedde2e of shop/cart as serving: a version comes as proving, and takes calls once its proof has passed"
+expect:
+  - { change: "workload shop/cart placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }

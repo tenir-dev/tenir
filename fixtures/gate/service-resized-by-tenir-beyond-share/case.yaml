@@ -1,0 +1,8 @@
+# Beyond the share it is not Tenir's to give.
+base: services
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/checkout changed: allocation.memory", outcome: needs, from: [ops], why: "beyond shop's allocation of 8 CPU, 12Gi" }

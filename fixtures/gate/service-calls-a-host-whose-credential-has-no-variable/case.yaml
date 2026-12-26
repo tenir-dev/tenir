@@ -1,0 +1,8 @@
+# A copy could not read the credential for this host. Ops have to say how it gets it.
+base: services
+servicesServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/stock declared", outcome: refused, why: "reach.hosts names api.mail.example, and the charter's credential shop-mail for that host names no variable that a copy could read it from: ask ops to write one as env under credentials.shop-mail in charter/lab.yaml" }

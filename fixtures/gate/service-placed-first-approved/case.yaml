@@ -1,0 +1,9 @@
+# And ops approve it.
+base: services-accepted
+head: service-placed-first-brings-its-team
+servicesServed: true
+author: tenir[bot]
+approvals: [avery]
+passes: true
+expect:
+  - { change: "workload shop/checkout placed on lab, with its new team", outcome: allowed, why: "ops: approved by avery" }

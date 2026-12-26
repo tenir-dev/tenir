@@ -1,0 +1,8 @@
+# A variable that a credential of the team comes as is not a setting, whether or not this service gets the credential.
+base: services
+servicesServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/stock declared", outcome: refused, why: "settings has STRIPE_KEY, the variable that shop's credential shop-stripe comes as: take STRIPE_KEY out of settings, and a copy gets the credential when reach.hosts names api.stripe.com" }

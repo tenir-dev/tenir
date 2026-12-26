@@ -11,8 +11,11 @@ use std::collections::BTreeMap;
 use tenir_record::agent::Caller;
 use tenir_record::charter::{Charter, Sandbox, WorkloadType};
 use tenir_record::platform::Platform;
-use tenir_record::service::{PlacedScenario, PlacedService, ServiceCredential, ServiceVersion};
-use tenir_record::workload::AskFirst;
+use tenir_record::service::{
+    PlacedScenario, PlacedService, ServiceCredential, ServiceVersion, floor, proof_problem,
+};
+use tenir_record::values::AnswerTime;
+use tenir_record::workload::{AskFirst, PassRule};
 use tenir_record::{Completeness, Name, Scenario, Snapshot, Workload, from_yaml};
 
 fn text(path: &str) -> String {
@@ -223,6 +226,30 @@ fn the_scenarios_of_the_checks_fit_between_two_of_them() {
         unsaid[0].contains("every 10m may take 12m3s") && unsaid[0].contains("checkEvery: 15m"),
         "{unsaid:#?}"
     );
+}
+
+/// A proof runs every scenario for as many rounds as the pass rule looks back
+/// over, and all of it fits in two hours.
+#[test]
+fn a_proof_is_over_in_two_hours() {
+    let problem = |scenarios: usize, answer: &str, pass: &str| {
+        let answer = AnswerTime::parse(answer).unwrap();
+        proof_problem(scenarios, &answer, &PassRule::parse(pass).unwrap())
+    };
+    assert_eq!(problem(23, "5m", "1 of 1"), None);
+    assert_eq!(
+        problem(24, "5m", "1 of 1").unwrap(),
+        "the proof of a version runs its 24 scenarios, one after another, once and may take 2h24s, since each may take serve.answerWithin and a second, and it has 2h at most: make serve.answerWithin shorter, or take a scenario out"
+    );
+    // 400 requests of 18 seconds are two hours to the second.
+    assert_eq!(problem(20, "17s", "18 of 20"), None);
+    let why = problem(20, "18s", "18 of 20").unwrap();
+    assert!(
+        why.contains("20 times and may take 2h6m40s") && why.contains("of 18 rounds or fewer"),
+        "{why}"
+    );
+    assert_eq!(problem(0, "5m", "18 of 20"), None);
+    assert_eq!([1, 2, 6].map(floor), [1, 2, 2]);
 }
 
 /// A request alone may be an agent's or a service's. What only one of them

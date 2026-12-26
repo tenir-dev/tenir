@@ -1,0 +1,9 @@
+# And ops may approve it.
+base: services
+head: service-caller-outside-charter
+servicesServed: true
+author: alice
+approvals: [avery]
+passes: true
+expect:
+  - { change: "workload shop/stock declared", outcome: allowed, why: "alice is the author; ops: approved by avery" }

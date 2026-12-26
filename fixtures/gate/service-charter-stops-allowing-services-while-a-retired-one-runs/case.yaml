@@ -1,0 +1,8 @@
+# Tenir takes the retired one off first.
+base: services-retired
+servicesServed: true
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: mayRun", outcome: refused, why: "mayRun would no longer allow services, and lab still has shop/checkout. Tenir takes it off first: make this change again after that" }

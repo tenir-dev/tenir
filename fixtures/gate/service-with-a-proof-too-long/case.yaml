@@ -1,0 +1,8 @@
+# Three scenarios, twenty rounds and answers of up to three minutes take longer than a proof may.
+base: services
+servicesServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/stock declared", outcome: refused, why: "the proof of a version runs its 3 scenarios, one after another, 20 times and may take 3h1m, since each may take serve.answerWithin and a second, and it has 2h at most: write a pass rule of 13 rounds or fewer, make serve.answerWithin shorter, or take a scenario out" }

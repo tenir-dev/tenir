@@ -1,0 +1,11 @@
+# Every scenario runs in a proof.
+base: services-proving
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "and its proof prove-shop-checkout-a49eb7ec-1 has no step for the scenario pay"
+expect:
+  - { change: "service shop/checkout serves with its version a49eb7ec on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }
+  - { change: "changelog lab/prove-shop-checkout-a49eb7ec-1 added", outcome: allowed, why: "Tenir writes the changelog" }

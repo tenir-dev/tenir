@@ -1,0 +1,8 @@
+# And how the copies are scaled.
+base: services
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "service shop/checkout noted on lab: scaling", outcome: allowed, why: "Tenir's own notes in platform.yaml" }

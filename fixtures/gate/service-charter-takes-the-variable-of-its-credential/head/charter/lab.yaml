@@ -1,0 +1,33 @@
+# Two teams. shop runs services, and the services of growth and the namespace web may call them.
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams: { shop: [alice, bob], growth: [carol] }
+mayRun:
+  - { type: task, sandbox: gvisor }
+  - { type: agent, sandbox: gvisor }
+  - { type: service, sandbox: none }
+allocations:
+  shop: { cpu: "8", memory: 12Gi, atOnce: 1 }
+  growth: { cpu: "4", memory: 8Gi, atOnce: 4 }
+  draft: { cpu: "1", memory: 1Gi, atOnce: 1, expiresAfter: 1h }
+reach:
+  shop: { credentials: [shop-mail, shop-stripe], hosts: [api.mail.example, api.stripe.com] }
+credentials:
+  shop-mail: { host: api.mail.example }
+  shop-stripe: { host: api.stripe.com }
+callers:
+  shop: { teams: [growth], namespaces: [web] }
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask
