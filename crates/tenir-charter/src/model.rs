@@ -2134,6 +2134,17 @@ mod tests {
         dir.workload.model.as_mut().unwrap()
     }
 
+    /// Has the file of `answers` and the share of its team give it three GPUs, so
+    /// that two copies run and the third stays free.
+    fn for_two_copies(record: &mut Snapshot) {
+        let gpu = Name::new("nvidia-h100-80gb").unwrap();
+        accepted(record).gpus = BTreeMap::from([(gpu.clone(), 3)]);
+        let charter = record.charters.get_mut(&lab()).unwrap();
+        let growth = Name::new("growth").unwrap();
+        let share = charter.allocations.get_mut(&growth).unwrap();
+        share.gpus.insert(gpu, 3);
+    }
+
     fn faults(base: &Snapshot, head: &Snapshot) -> Vec<String> {
         placements(base, head)
             .into_iter()
@@ -2305,7 +2316,11 @@ mod tests {
         let mut fewer = head.clone();
         entry(&mut fewer).versions.truncate(1);
         entry(&mut fewer).versions[0].replicas = 2;
-        let said = faults(&tree("models-beside"), &fewer);
+        let mut beside = tree("models-beside");
+        for record in [&mut beside, &mut fewer] {
+            for_two_copies(record);
+        }
+        let said = faults(&beside, &fewer);
         assert_eq!(said.len(), 1, "{said:#?}");
         assert!(said[0].contains("whose maxModelLen is 131072"), "{said:#?}");
     }
@@ -2324,7 +2339,21 @@ mod tests {
         let mut head = base.clone();
         entry(&mut head).versions.truncate(1);
         assert_eq!(faults(&base, &head), Vec::<String>::new());
+        // So it does where more copies serve than its GPUs give by now, and so
+        // does a caller.
+        let (mut more, mut gone) = (base.clone(), head.clone());
+        for record in [&mut more, &mut gone] {
+            entry(record).versions[0].replicas = 2;
+        }
+        assert_eq!(faults(&more, &gone), Vec::<String>::new());
+        let mut without = more.clone();
+        entry(&mut without).callers.pop();
+        accepted(&mut without).callers.pop();
+        assert_eq!(faults(&more, &without), Vec::<String>::new());
         // With anything else, the entry is held to the file.
+        for record in [&mut base, &mut head] {
+            for_two_copies(record);
+        }
         entry(&mut head).versions[0].replicas = 2;
         assert_eq!(
             faults(&base, &head),
@@ -2384,6 +2413,9 @@ mod tests {
         let mut head = base.clone();
         entry(&mut head).callers.pop();
         assert_eq!(faults(&base, &head), Vec::<String>::new());
+        for record in [&mut base, &mut head] {
+            for_two_copies(record);
+        }
         entry(&mut head).versions[0].replicas = 2;
         assert_eq!(faults(&base, &head), Vec::<String>::new());
 
@@ -4190,6 +4222,9 @@ mod tests {
         let mut head = base.clone();
         entry(&mut head).callers.pop();
         entry(&mut head).versions[0].replicas = 2;
+        for record in [&mut base, &mut head] {
+            for_two_copies(record);
+        }
         assert_eq!(faults(&base, &head), Vec::<String>::new());
 
         // One on trial follows its file, and may be changed without it too.

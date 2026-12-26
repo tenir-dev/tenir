@@ -59,7 +59,7 @@ use numbers::Numbers;
 const MODEL: &str = "workloads/growth/answers/workload.yaml";
 /// Tenir's Prometheus, and one that a charter can name.
 const OWN: &str = "http://prometheus.tenir-prometheus.svc:9090";
-const OTHER: &str = "http://main.monitoring.svc:9090";
+const NAMED: &str = "http://main.monitoring.svc:9090";
 const CHARTER: &str = "charter/lab.yaml";
 const SHOP: &str = "hf://Qwen/Qwen3-8B:9c925d64d72725edaf899c6cb9c377fd0709d9c5";
 
@@ -475,7 +475,7 @@ impl OnCluster for OnLab {
     }
 
     fn prometheus(&self, address: &str) -> Option<Result<Prometheus, Why>> {
-        assert!([OWN, OTHER].contains(&address), "{address}");
+        assert!([OWN, NAMED].contains(&address), "{address}");
         let there = self.has().prometheus.clone();
         there.map(|there| Prometheus::at(&there))
     }
@@ -486,7 +486,7 @@ impl OnCluster for OnLab {
         query: &'a str,
         _: Timestamp,
     ) -> Answer<'a, Option<f64>> {
-        assert!([OWN, OTHER].contains(&address), "{address}");
+        assert!([OWN, NAMED].contains(&address), "{address}");
         assert!(query.contains("namespace=\"tenir-models-growth\",version=\"answers-"));
         let mut there = self.has();
         there.asked += 1;

@@ -856,13 +856,8 @@ where
         let needs = known.unwrap_or(runs.max(least));
         if needs > fit {
             seen.callers_stay.insert(workload);
-            return Some(lacks_for_both(
-                model,
-                serves,
-                newer,
-                (needs, fit),
-                known.is_some(),
-            ));
+            let more = more_gpus(from, cluster, model, needs, (serves, newer));
+            return Some(lacks_for_both(&more, (needs, fit), known.is_some()));
         }
         let count = needs.max(least.min(fit)).min(serves.replicas.max(needs));
         let fits = model.scaling.is_none() && (needs..=fit).contains(&serves.replicas);
@@ -908,14 +903,14 @@ fn goes_at_once(runs: u32, most: u32) -> Option<String> {
     Some(format!("{go}, and {each} ends the answers that it began"))
 }
 
-/// Until when `newer` cannot take the callers of `serves` over: their calls need
-/// `needs` copies of both versions, and `fit` of each fit.
-fn lacks_for_both(
+/// Who gives `model` the GPUs for `needs` copies of both versions, and where: its
+/// team in its file, and ops where the team's share has not as many.
+fn more_gpus(
+    from: &From<'_>,
+    cluster: &Name,
     model: &PlacedModel,
-    serves: &ModelVersion,
-    newer: &ModelVersion,
-    (needs, fit): (u32, u32),
-    is_known: bool,
+    needs: u32,
+    (serves, newer): (&ModelVersion, &ModelVersion),
 ) -> String {
     let (workload, team, kind) = (model.workload(), &model.team, &newer.gpu.kind);
     let of_each = if serves.gpu.kind == *kind {
@@ -924,12 +919,37 @@ fn lacks_for_both(
         newer.gpu.count
     };
     let gpus = needs.saturating_mul(of_each);
-    let raises = format!(
-        "`{kind}` at {gpus} under `allocation.gpus` in `workloads/{workload}/workload.yaml`, as far as its share goes"
-    );
+    let file = from.record.workloads.get(&workload);
+    let file = file.and_then(|dir| dir.workload.model.as_ref()?.gpus.get(kind));
+    let in_file = file.is_none_or(|may| *may < gpus).then(|| {
+        format!(
+            "{team} raises `{kind}` to {gpus} under `allocation.gpus` in `workloads/{workload}/workload.yaml`"
+        )
+    });
+    // The team's other models have their part of the share.
+    let others = from.platform.models.iter();
+    let others = others.filter(|m| m.team == *team && m.name != model.name);
+    let others = others.flat_map(|m| &m.versions);
+    let others = others.filter(|v| v.gpu.kind == *kind);
+    let others = others.map(|v| v.gpu.count.saturating_mul(v.replicas));
+    let all = others.fold(gpus, u32::saturating_add);
+    let share = from.charter.team_allocation(team);
+    let share = share.and_then(|share| share.gpus.get(kind)).copied();
+    let in_share = (share.unwrap_or(0) < all)
+        .then(|| format!("ops raise `{kind}` of {team} to {all} in `charter/{cluster}.yaml`"));
+    let both: Vec<String> = in_file.into_iter().chain(in_share).collect();
+    if both.is_empty() {
+        return format!("{team}'s share has {gpus} `{kind}` free for it");
+    }
+    both.join(" and ")
+}
+
+/// Until when the callers do not move to a newer version: their calls need
+/// `needs` copies of both, and `fit` of each fit. `more` is who changes that.
+fn lacks_for_both(more: &str, (needs, fit): (u32, u32), is_known: bool) -> String {
     if !is_known || fit == 0 {
         return format!(
-            "once there are the GPUs for {} of both versions, as many as serve now: nothing says with how few its calls would do. For that {team} gives it {raises}",
+            "once there are the GPUs for {} of both versions, as many as serve now, since nothing says with how few its calls would do: once {more}",
             copies(needs)
         );
     }
@@ -938,7 +958,7 @@ fn lacks_for_both(
         n => format!("{n} copies are"),
     };
     format!(
-        "in a quieter hour, once {enough} enough for its calls: they need {} now, and both versions run as many until the new one has taken over. {team} has it sooner with {raises}",
+        "in a quieter hour, once {enough} enough for its calls: they need {} now, and both versions run as many until the new one has taken over. Or sooner, once {more}",
         copies(needs)
     )
 }

@@ -359,7 +359,10 @@ async fn a_new_version_waits_while_its_callers_need_every_copy() {
     let says = lab.passes_its_proof().await;
     let then = "in a quieter hour, once 2 copies are enough for its calls: they need 3 copies now";
     assert!(says.contains(then), "{says}");
-    assert!(says.contains("`nvidia-h100-80gb` at 6"), "{says}");
+    assert!(
+        says.contains("growth raises `nvidia-h100-80gb` to 6"),
+        "{says}"
+    );
     let placed = lab.way.placed().await;
     assert!(placed.scaling.is_some());
     assert!(placed.tried().is_some());
@@ -424,7 +427,10 @@ async fn with_room_for_three_the_callers_move_in_a_quieter_hour() {
     let says = lab.passes_its_proof().await;
     let then = "in a quieter hour, once 1 copy is enough for its calls: they need 2 copies now";
     assert!(says.contains(then), "{says}");
-    assert!(says.contains("`nvidia-h100-80gb` at 4"), "{says}");
+    assert!(
+        says.contains("growth raises `nvidia-h100-80gb` to 4"),
+        "{says}"
+    );
     // Without a number of its calls nothing says that one would do.
     lab.knows = false;
     lab.needs = 1;
@@ -495,14 +501,14 @@ async fn without_a_prometheus_the_copies_stay_and_nothing_else_waits() {
     lab.needs = 3;
     lab.ticks(1).await;
     let registry = "registry: ghcr.io/acme/agents";
-    let named = format!("{registry}\n  prometheus: {OTHER}");
+    let named = format!("{registry}\n  prometheus: {NAMED}");
     lab.way.world.charters(registry, &named).await;
     for _ in 0..8 {
         lab.ticks(1).await;
         lab.tick().await;
     }
     let file = lab.scaler_file().await.unwrap();
-    assert!(file.contains(OTHER), "{file}");
+    assert!(file.contains(NAMED), "{file}");
     let main = lab.way.world.main().await;
     let has = |main: &Snapshot| {
         let components = &main.platforms[&self::lab()].components;
@@ -576,6 +582,11 @@ async fn a_model_that_is_retired_goes_after_what_scales_it() {
         lab.way.said.push(says);
     }
     assert!(lab.way.world.placed("answers").await.is_none());
+    for _ in 0..10 {
+        lab.ticks(1).await;
+        lab.tick().await;
+    }
+    assert!(!lab.has_keda().await, "nothing is left for it to do");
     insta::assert_snapshot!(lab.way.told("<none>"));
 }
 

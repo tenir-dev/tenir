@@ -899,12 +899,19 @@ async fn a_file_that_is_lowered_midway_is_followed() {
     let newer = way.tried().await.unwrap();
     way.said.clear();
     way.opened.clear();
+    // One copy of it still fits, and it goes on being tried.
     way.commit(file(NEXT, 3));
     for _ in 0..3 {
         way.starts_again();
         way.tick().await;
     }
-    assert_eq!(way.placed().await, older);
+    assert_eq!(way.tried().await.unwrap().id, newer.id);
+    // Now none does. What serves stays, on as many copies as its GPUs give.
+    way.commit(file(NEXT, 2));
+    let had = std::mem::take(&mut way.older);
+    way.until(100, |m| m.tried().is_none()).await;
+    let alone = way.placed().await.versions;
+    assert_eq!(alone[0].id, older.versions[0].id);
     way.commit(file(NEXT, 4));
     way.until(100, |m| m.versions.len() == 2 && m.tried().is_none())
         .await;
@@ -920,13 +927,15 @@ async fn a_file_that_is_lowered_midway_is_followed() {
     way.commit(file(NEXT, 4));
     way.until(100, |m| m.versions.len() == 1).await;
     way.said = vec![says];
+    way.older.0 = had.0;
     insta::assert_snapshot!(way.told(&newer.id));
 }
 
-/// Ops give the team less while a version is tried. Its accepted file has the
-/// GPUs of both already, so the callers move all the same.
+/// Ops give the team less while a version is tried. The cluster lets no copy run
+/// beyond the share, whatever the file allows: the callers stay where they are
+/// until ops give it back, and the status says so.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_charter_that_is_cut_midway_holds_no_switch_up() {
+async fn a_charter_that_is_cut_midway_holds_the_callers() {
     let mut way = Way::of(2, 4, 4).await;
     way.commit(file(NEXT, 4));
     way.until(100, |m| {
@@ -935,6 +944,20 @@ async fn a_charter_that_is_cut_midway_holds_no_switch_up() {
     .await;
     way.world
         .charters("nvidia-h100-80gb: 4", "nvidia-h100-80gb: 3")
+        .await;
+    for _ in 0..6 {
+        way.starts_again();
+        way.tick().await;
+        if way.world.on.runs().is_some() {
+            way.world.on.measures(100);
+        }
+    }
+    let says = way.tick().await;
+    assert!(way.tried().await.is_some(), "{says}");
+    let gives = "ops raise `nvidia-h100-80gb` of growth to 4 in `charter/lab.yaml`";
+    assert!(says.contains(gives), "{says}");
+    way.world
+        .charters("nvidia-h100-80gb: 3", "nvidia-h100-80gb: 4")
         .await;
     way.until(100, |m| m.versions.len() == 1).await;
     let after = way.placed().await;

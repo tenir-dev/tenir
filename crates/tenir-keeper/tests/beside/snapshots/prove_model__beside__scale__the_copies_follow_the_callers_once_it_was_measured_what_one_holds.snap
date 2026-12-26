@@ -2,11 +2,11 @@
 source: crates/tenir-keeper/tests/beside/scale.rs
 expression: "lab.way.told(\"<none>\")"
 ---
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 1 copy serves now. That number follows its callers once KEDA is there. Tenir sets the number of its copies to 2 in #3
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 1 copy serves now. Tenir sets the number of its copies to 2 in #3
 
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 1 copy serves now. That number follows its callers once KEDA is there. Tenir sets the number of its copies to 2 in #3 after #2, which has just merged
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 1 copy serves now. Tenir sets the number of its copies to 2 in #3 after #2, which has just merged
 
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 1 copy serves now. That number follows its callers once KEDA is there. Tenir sets the number of its copies to 2 in #3, which the gate refuses: the changelog only grows: only a declined entry is removed, by ops, to take the decline back
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 1 copy serves now. Tenir sets the number of its copies to 2 in #3, which the gate refuses: the changelog only grows: only a declined entry is removed, by ops, to take the decline back
 
 serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 1 copy serves now. Tenir has the number of its copies follow its callers in #6
 
@@ -16,7 +16,7 @@ serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. 
 
 serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. 2 copies serve now, between 2 and 3, as its callers need them
 
-2 copies serve now; between 2 and 3, one more at 32 calls at a time on each; the GPUs of one copy more stay free, to try a new version
+2 copies serve now; between 2 and 3, one more at about 32 calls at a time on each; the GPUs of one copy more stay free, to try a new version
 
 # Pull requests
 Install keda v2.21.2: the kinds step
