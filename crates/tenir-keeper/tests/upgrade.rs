@@ -1612,11 +1612,14 @@ async fn a_hand_edit_brings_in_no_version_while_components_wait() {
             approvals: vec!["avery".into()],
             at: None,
             change: None,
+            from: None,
+            made_on: None,
         };
         let refused = Judge::offline()
             .judge(
                 keeper.host.repository(),
                 &applied,
+                &[],
                 &pushed,
                 Some(&brought),
                 &packs,

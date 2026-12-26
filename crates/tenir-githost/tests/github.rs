@@ -2505,18 +2505,17 @@ fn merged_pull() -> serde_json::Value {
         "number": 30, "state": "closed", "merged_at": "2026-12-02T13:23:43Z",
         "merge_commit_sha": "cfdac0b", "user": { "login": "alice" },
         "head": { "sha": "681e5db", "ref": "declare/growth/echo", "repo": { "id": 1 } },
-        "base": { "ref": "main", "repo": { "id": 1 } },
+        "base": { "ref": "main", "sha": "1111111", "repo": { "id": 1 } },
     })
 }
 
 /// What GitHub answers of who brought `cfdac0b`: the pull requests it ties
-/// the commit to, those closed last, and main's pushes. Its activity has the
-/// merge's own entry, which names bob, who merged it.
+/// the commit to, those closed last, and main's activity.
 async fn brought(
     server: &MockServer,
     tied: serde_json::Value,
     closed: serde_json::Value,
-    pushes: serde_json::Value,
+    activity: serde_json::Value,
 ) {
     let answers = [
         (format!("{REPO}/commits/cfdac0b/pulls"), None, tied),
@@ -2535,8 +2534,8 @@ async fn brought(
         ),
         (
             format!("{REPO}/activity"),
-            Some([("ref", "refs/heads/main"), ("activity_type", "push")]),
-            pushes,
+            Some([("ref", "refs/heads/main"), ("direction", "desc")]),
+            activity,
         ),
         (
             format!("{REPO}/activity"),
@@ -2559,28 +2558,31 @@ async fn brought(
             .mount(server)
             .await;
     }
-    // Main's activity of every kind, for whoever asks for it whole.
-    Mock::given(method("GET"))
-        .and(path(format!("{REPO}/activity")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            { "activity_type": "pr_merge", "before": "65f771d", "after": "cfdac0b",
-              "timestamp": "2026-12-02T13:23:43Z", "actor": { "login": "bob" } },
-        ])))
-        .with_priority(9)
-        .mount(server)
-        .await;
+}
+
+/// How main came to `cfdac0b`, as its activity says it.
+fn moved(kind: &str, by: &str) -> serde_json::Value {
+    json!({
+        "activity_type": kind, "before": "65f771d", "after": "cfdac0b",
+        "timestamp": "2026-12-02T13:23:43Z", "actor": { "login": by },
+    })
+}
+
+/// The merge's own entry, which names bob, who merged it.
+fn merge() -> serde_json::Value {
+    json!([moved("pr_merge", "bob")])
 }
 
 async fn asked(
     tied: serde_json::Value,
     closed: serde_json::Value,
-    pushes: serde_json::Value,
+    activity: serde_json::Value,
 ) -> Option<tenir_githost::Brought> {
     let (server, dir) = (MockServer::start().await, TempDir::new().unwrap());
     let host = github(&server, &dir)
         .await
         .expect("openssl makes the app's key");
-    brought(&server, tied, closed, pushes).await;
+    brought(&server, tied, closed, activity).await;
     host.brought(&Revision("cfdac0b".into())).await.unwrap()
 }
 
@@ -2588,12 +2590,14 @@ async fn asked(
 /// until then the pull requests closed last hold it, with the same answer.
 #[tokio::test]
 async fn a_merge_is_found_before_github_ties_it_to_its_pull_request() {
-    let tied = asked(json!([merged_pull()]), json!([]), json!([])).await;
+    let tied = asked(json!([merged_pull()]), json!([]), merge()).await;
     let found = tied.clone().expect("who brought it");
     assert_eq!(found.actor, "alice", "its author, not who merged it");
     assert_eq!(found.pushers, Some(vec!["alice".to_owned()]));
     assert_eq!(found.approvals, ["avery"], "of the head alone");
     assert_eq!(found.change, Some(30));
+    assert_eq!(found.from.as_deref(), Some("65f771d"), "where main was");
+    assert_eq!(found.made_on.as_deref(), Some("1111111"));
     assert!(found.is_complete());
 
     // Closed without a merge, or merged as another commit: not this one's.
@@ -2602,12 +2606,7 @@ async fn a_merge_is_found_before_github_ties_it_to_its_pull_request() {
     let mut other = merged_pull();
     other["merge_commit_sha"] = json!("fffffff");
     other["user"]["login"] = json!("mallory");
-    let late = asked(
-        json!([]),
-        json!([unmerged, other, merged_pull()]),
-        json!([]),
-    )
-    .await;
+    let late = asked(json!([]), json!([unmerged, other, merged_pull()]), merge()).await;
     assert_eq!(late, tied);
 }
 
@@ -2615,22 +2614,37 @@ async fn a_merge_is_found_before_github_ties_it_to_its_pull_request() {
 /// merged it, which the activity says, is nobody the gate judges by.
 #[tokio::test]
 async fn a_merge_without_its_pull_request_yet_names_nobody() {
-    assert_eq!(asked(json!([]), json!([]), json!([])).await, None);
+    assert_eq!(asked(json!([]), json!([]), merge()).await, None);
+}
+
+/// Nor is a commit its pull request's where GitHub did not merge it: the
+/// activity does not have it, or main was forced to it since.
+#[tokio::test]
+async fn a_pull_request_that_github_did_not_merge_names_nobody() {
+    for activity in [
+        json!([]),
+        json!([moved("force_push", "mallory"), moved("pr_merge", "bob")]),
+        json!([moved("branch_creation", "mallory")]),
+    ] {
+        let found = asked(json!([merged_pull()]), json!([]), activity).await;
+        assert_eq!(found, None);
+    }
 }
 
 #[tokio::test]
 async fn a_push_to_main_is_its_pusher_s() {
-    let pushes = json!([
-        { "activity_type": "push", "before": "65f771d", "after": "cfdac0b",
-          "timestamp": "2026-12-02T13:23:43Z", "actor": { "login": "mallory" } },
-    ]);
-    let found = asked(json!([]), json!([]), pushes)
-        .await
-        .expect("who pushed it");
-    assert_eq!(found.actor, "mallory");
-    assert_eq!(found.change, None);
-    assert!(found.approvals.is_empty());
-    assert!(found.is_complete());
+    let pushes = json!([moved("push", "mallory")]);
+    // Also when GitHub takes it for the merge of a pull request.
+    for tied in [json!([]), json!([merged_pull()])] {
+        let found = asked(tied, json!([]), pushes.clone())
+            .await
+            .expect("who pushed it");
+        assert_eq!(found.actor, "mallory");
+        assert_eq!(found.change, None);
+        assert_eq!(found.from.as_deref(), Some("65f771d"));
+        assert!(found.approvals.is_empty());
+        assert!(found.is_complete());
+    }
 }
 
 /// A pull request at `head`, opened when main was at `base`.

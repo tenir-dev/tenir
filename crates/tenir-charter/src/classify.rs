@@ -92,6 +92,58 @@ pub struct Classified {
     pub undo: Option<UndoKind>,
 }
 
+impl Classified {
+    /// Whether `path` is one of the files that this change is read from. A
+    /// change that names no file is at none.
+    pub(crate) fn is_at(&self, path: &str) -> bool {
+        let file = |of: RecordPath| of.to_string() == path;
+        match (&self.subject, &self.change) {
+            (Subject::Workload { workload }, _) => {
+                path.starts_with(&format!("workloads/{workload}/"))
+            }
+            (Subject::Charter { cluster }, _) => file(RecordPath::Charter {
+                cluster: cluster.clone(),
+            }),
+            (Subject::Decision { id }, _) => file(RecordPath::Decision { id: id.clone() }),
+            (
+                Subject::Platform { cluster }
+                | Subject::PlatformNote { cluster }
+                | Subject::Build { cluster },
+                _,
+            ) => file(RecordPath::Platform {
+                cluster: cluster.clone(),
+            }),
+            (
+                _,
+                Change::ChangelogAdded { cluster, entry }
+                | Change::ChangelogGrew { cluster, entry }
+                | Change::ChangelogRewritten { cluster, entry, .. }
+                | Change::ChangelogRemoved { cluster, entry },
+            ) => file(RecordPath::ChangelogEntry {
+                cluster: cluster.clone(),
+                entry: entry.clone(),
+            }),
+            (
+                _,
+                Change::Patch {
+                    cluster, file: at, ..
+                },
+            ) => file(RecordPath::Patch {
+                cluster: cluster.clone(),
+                file: at.clone(),
+            }),
+            (_, Change::Readme { .. }) => file(RecordPath::Readme),
+            (
+                _,
+                Change::Generated { path: at, .. }
+                | Change::Gate { path: at, .. }
+                | Change::Outside { path: at, .. },
+            ) => at == path,
+            _ => false,
+        }
+    }
+}
+
 /// Classifies every change. A component installed in the same change set as
 /// another is removed on the same cluster is a swap. A component new on the
 /// platform is followed by a step change for each step its head brings.

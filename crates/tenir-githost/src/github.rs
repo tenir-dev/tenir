@@ -317,6 +317,23 @@ impl GitHub {
         Ok(pushed(&self.get(route).await?, until))
     }
 
+    /// The last entry of main's activity that left main at `revision`, among
+    /// the newest hundred.
+    async fn moved_main(&self, revision: &Revision) -> Result<Option<Value>, Error> {
+        let route = format!(
+            "{}/activity?ref={}&direction=desc&per_page=100",
+            self.base(),
+            url_encoded(&format!("refs/heads/{MAIN}"))
+        );
+        let activity = self.get(route).await?;
+        Ok(activity
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["after"].as_str() == Some(revision.0.as_str()))
+            .cloned())
+    }
+
     async fn status(&self, number: u64) -> Result<ChangeStatus, Error> {
         let base = self.base();
         let pull = self.get(format!("{base}/pulls/{number}")).await?;
@@ -680,16 +697,40 @@ impl GitHost for GitHub {
         Ok(())
     }
 
-    /// The pull request merged into main as `revision`, with who opened
-    /// it, who pushed to it and who approved its head, as the gate's
-    /// workflow reads them; otherwise who pushed `revision` onto main, from
-    /// the repository's activity. GitHub may tie a commit to its pull
-    /// request only some time after the merge, so the pull requests closed
-    /// last are read too. Who merged a pull request, which the activity
-    /// says at once, is nobody the gate judges by, so a merge whose pull
-    /// request is not found yet is `None`.
+    /// Who put main at `revision` last, from the repository's activity. A
+    /// push by hand is its pusher's, also when GitHub takes the commit for
+    /// the merge of a pull request, since it may hold more than that one. A
+    /// merge that GitHub made is the pull request's, with who opened it, who
+    /// pushed to it and who approved its head, as the gate's workflow reads
+    /// them. GitHub may tie a commit to its pull request only some time after
+    /// the merge, so the pull requests closed last are read too. Who merged a
+    /// pull request, which the activity says at once, is nobody the gate
+    /// judges by, so a merge whose pull request is not found yet is `None`.
+    /// So is a commit that main was forced to, and one that the activity does
+    /// not have.
     async fn brought(&self, revision: &Revision) -> Result<Option<Brought>, Error> {
         let base = self.base();
+        let Some(moved) = self.moved_main(revision).await? else {
+            return Ok(None);
+        };
+        let from = moved["before"].as_str().map(str::to_owned);
+        match moved["activity_type"].as_str() {
+            Some("push") => {
+                return Ok(moved["actor"]["login"].as_str().map(|actor| Brought {
+                    actor: actor.to_owned(),
+                    pushers: Some(vec![actor.to_owned()]),
+                    approvals: Vec::new(),
+                    at: moved["timestamp"]
+                        .as_str()
+                        .and_then(|at| Timestamp::parse(at).ok()),
+                    change: None,
+                    from,
+                    made_on: None,
+                }));
+            }
+            Some("pr_merge" | "merge_queue_merge") => {}
+            _ => return Ok(None),
+        }
         let pulls = self
             .get(format!("{base}/commits/{}/pulls", revision.0))
             .await?;
@@ -703,28 +744,7 @@ impl GitHost for GitHub {
             merged = merged_as(&closed, revision);
         }
         let Some(pull) = merged else {
-            let route = format!(
-                "{base}/activity?ref={}&activity_type=push&direction=desc&per_page=100",
-                url_encoded(&format!("refs/heads/{MAIN}"))
-            );
-            let activity = self.get(route).await?;
-            let push = activity
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|a| a["after"].as_str() == Some(revision.0.as_str()));
-            return Ok(push.and_then(|push| {
-                let actor = push["actor"]["login"].as_str()?.to_owned();
-                Some(Brought {
-                    pushers: Some(vec![actor.clone()]),
-                    actor,
-                    approvals: Vec::new(),
-                    at: push["timestamp"]
-                        .as_str()
-                        .and_then(|at| Timestamp::parse(at).ok()),
-                    change: None,
-                })
-            }));
+            return Ok(None);
         };
         let number = pull["number"].as_u64().unwrap_or_default();
         let head = pull["head"]["sha"].as_str().unwrap_or_default().to_owned();
@@ -751,6 +771,8 @@ impl GitHost for GitHub {
             approvals: approvals(&of_head(&reviews, &head)),
             at,
             change: Some(number),
+            from,
+            made_on: pull["base"]["sha"].as_str().map(str::to_owned),
         }))
     }
 

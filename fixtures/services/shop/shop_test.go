@@ -4,10 +4,10 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -340,33 +340,43 @@ func TestItFinishesWhatItHasBegun(t *testing.T) {
 	}
 }
 
-// A caller that keeps its connection and sends one POST after another, which
-// its client never sends twice, loses none while the shop ends. It may find
-// nobody there any more, once the shop has gone.
-func TestACallerThatKeepsItsConnectionLosesNothing(t *testing.T) {
+// A caller that keeps one connection and sends one POST after another over it,
+// which its client never sends twice, loses none while the shop ends: the shop
+// tells it to go before it closes the connection. What the caller does next is
+// not tested: in a cluster, its address leads to another copy by then.
+func TestACallerThatKeepsItsConnectionIsToldToGo(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	stop, ended := make(chan os.Signal, 1), make(chan error, 1)
 	go func() { ended <- serve(listener, newShop(set(t, nil)), stop) }()
-	client := http.Client{Transport: &http.Transport{}}
-	answered := 0
-	for {
+	connections := 0
+	client := http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			connections++
+			return (&net.Dialer{}).DialContext(ctx, network, address)
+		},
+	}}
+	for answered := 0; ; answered++ {
 		if answered == 50 {
 			stop <- syscall.SIGTERM
 		}
 		response, err := client.Post("http://"+listener.Addr().String()+"/pay", "text/plain", strings.NewReader("order"))
 		if err != nil {
-			var dial *net.OpError
-			if !errors.As(err, &dial) || dial.Op != "dial" {
-				t.Errorf("a request was lost after %d answers: %v", answered, err)
-			}
-			break
+			t.Fatalf("a request was lost after %d answers: %v", answered, err)
 		}
 		_, _ = io.Copy(io.Discard, response.Body)
 		response.Body.Close()
-		answered++
+		if response.Close {
+			if answered < 50 {
+				t.Errorf("it was told to go after %d answers, before the shop was told to end", answered)
+			}
+			if connections != 1 {
+				t.Errorf("it needed %d connections: the shop closed one without a word", connections)
+			}
+			break
+		}
 		time.Sleep(time.Millisecond)
 	}
 	if err := <-ended; err != nil {
