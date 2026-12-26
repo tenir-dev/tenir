@@ -5,4 +5,4 @@ author: alice
 approvals: []
 passes: false
 expect:
-  - { change: "workload shop/stock declared", outcome: refused, why: "request.body in scenario browse looks like it holds a secret (the rule generic-api-key). Write a made-up value instead, and replace the secret: it is in the pull request's history now" }
+  - { change: "workload shop/stock declared", outcome: refused, why: "the member api_key of request.body in scenario browse looks like it holds a secret (the rule generic-api-key). Write a made-up value instead, and replace the secret: it is in the pull request's history now" }

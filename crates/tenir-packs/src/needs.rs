@@ -8,7 +8,8 @@
 //! before it is placed, and `pool` in `trial.rs`, what a task's trial runs in.
 
 use tenir_charter::models::SERVED;
-use tenir_record::charter::WorkloadType;
+use tenir_charter::services;
+use tenir_record::charter::{Charter, WorkloadType};
 
 use crate::index::{Index, WORKER_POOL};
 
@@ -49,6 +50,13 @@ pub fn as_if_models_were_served(kind: WorkloadType) -> &'static [&'static str] {
         // It runs on Kubernetes as it is.
         WorkloadType::Service => &[],
     }
+}
+
+/// Whether Argo CD gets what applies services on a cluster of `charter`: the
+/// charter allows them, in a build that runs them.
+pub fn applies_services(charter: &Charter) -> bool {
+    let mut may_run = charter.may_run.iter();
+    services::SERVED && may_run.any(|entry| entry.kind == WorkloadType::Service)
 }
 
 /// The packs that leave the platform once no workload needs them, in the

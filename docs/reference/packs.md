@@ -312,6 +312,33 @@ With KServe on the cluster, Tenir's own or not, and the door in front of models 
 
 The end-to-end suite keeps two packs of its own under `suite/packs/`: `suite-fault`, whose check never passes, and `previous/ax`, the AX pack of the previous Tenir release, for the upgrade scenario. Neither is part of a release.
 
+## What a service is in the cluster
+
+No pack runs a service: it is plain Kubernetes objects, which Tenir renders from the service's entry in `platform.yaml` and from the charter's `services`, `registry` and `mayRun`. The gate refuses every service in this release, so no record holds these files yet.
+
+| File under `platform/<cluster>/` | What it holds |
+| --- | --- |
+| `system/tenir-services-<team>/namespace.yaml` | The namespace of the team's services, which enforces the restricted Pod Security level. The NetworkPolicy `tenir.nothing`, which closes every pod there both ways, and `tenir.checks`, by which the checks look up names and reach the services. The quota. The accounts `service` and `tenir-scenario`, which have no right in Kubernetes and give no pod a token. |
+| `system/tenir-services-<team>/guard.yaml` | The guard on the keeper's right there. |
+| `system/tenir-services-<team>/keeper.yaml` | That right, the Role `tenir-keeper-services` with its RoleBinding. It is applied after its guard. |
+| `services/<team>/<name>/<id>.yaml` | One version: its Deployment, the autoscaler that sets how many copies it has, and, from two copies on, a PodDisruptionBudget. |
+| `services/<team>/<name>/addresses.yaml` | The Service `<name>`, which callers use at `http://<name>.tenir-services-<team>.svc` once a version serves, and the Service `<name>-candidate` of a version that is being proven or held, which only the checks may call. |
+| `services/<team>/<name>/network.yaml` | The NetworkPolicies: `<name>.reach`, what the copies reach and which checks may call them; `<name>.callers`, who else may; and `<name>.calls.<team>.<callee>`, the way out to each service that lists this one as a caller. |
+| `services/<team>/<name>/checks.yaml` | What the checks send, in one ConfigMap for each promise that a version is judged by, and the CronJob `<name>-check`. A service whose scenarios are all `during: proof` has no CronJob, and a draft has no such file. |
+
+- **A copy.** It runs as the user of its image, which may not be root, with no token, no privilege and at most 2Gi of its node's disk. It asks for exactly the CPU and memory it may use. It has 5 minutes to answer 200 on the ready path for the first time. After three misses, 5 seconds apart, it gets no more calls, and after six, 10 seconds apart, Kubernetes starts it again.
+- **When a copy stops**, it goes on answering for 10 seconds and the time of its longest answer, while the address forgets it. Then it gets SIGTERM and has 30 seconds to end. A change of `answerWithin` changes that pause, so it replaces the copies, one at a time.
+- **How many copies run.** Kubernetes' own autoscaler keeps them between `atLeast` and `atMost`, at 70% of the CPU they ask for. Where the entry says `scaling: fixed`, `atLeast` copies run. The Deployment names `atLeast` in both cases. Where there is an autoscaler, it also carries the annotation `argocd.argoproj.io/ignore-differences`, and Argo CD leaves the count to the autoscaler. A fixed count is the record's, and one that somebody sets by hand is put back.
+- **The settings reach the copy as they are written.** Kubernetes would read `$(NAME)` in a value as another variable, so Tenir writes each `$` twice in the Deployment.
+- **What a service reaches.** Name lookups on port 53: the pods of `kube-system` labelled `k8s-app: kube-dns` or `node-local-dns`, and link-local addresses, where a cache on each node or the cloud's own resolver answers. A cloud's metadata service, on port 80 there, stays closed. Then the services that list it as a caller, and, when its file names a host, port 443 of every public IPv4 address. A NetworkPolicy cannot name a host. The private ranges stay closed, and so does all of IPv6, so a host that has only such an address cannot be reached.
+- **The Secrets.** Ops make each credential of a service in `tenir-services-<team>`, under its name in the charter, the charter's `services.pullSecret`, and its `registry.pullSecret`, which pulls Tenir's own image for the checks. A copy waits until its credential is there.
+- **The checks.** The CronJob runs a round every `checkEvery`, and at least every 10 minutes while the version before is held. Its minute comes from the service's name. It keeps as many finished rounds of each ending as the pass rule looks back over, and five more.
+- **The quotas.** `tenir-services` is for the copies: twice the team's share of CPU and memory in the charter, or twice what the bounds of the placed versions allow where that is more. A copy that is ending still counts, at the size it had, so a tighter quota would stop a service's own rollout. `tenir-checks` is for the checks alone, two for each service, so that no number of them keeps a copy out.
+- **A version that Tenir stopped** has no Deployment, no autoscaler and no budget. Everything else is there as if it ran. So its part of the NetworkPolicies stays while its last copies end their answers, where the version that stays has another port or names no host.
+- **When a service is retired**, its copies, addresses and checks go in one change, and its NetworkPolicies stay as they were until the next, for the copies that end their last answers.
+
+**An Argo CD of the cluster's own** needs version 3.2 or later to apply services: before that, it does not know how to try a sync again with the newest commit. `tenir install --gitops argo-cd --charter` prints the project, the application and the Role `tenir-keeper-pin` when the charter allows a service, for you to apply. From 3.6 on, a service whose fixed count gets an autoscaler keeps its copies in that change. An older one sets it to one copy until the autoscaler brings the others.
+
 ## Directory layout
 
 ```text
@@ -816,6 +843,8 @@ A template sees these values:
 | `installed` | The packs of the platform's components whose install is done, by pack name. A component that an upgrade or a removal moves stays in it until it leaves the platform, or in `serving/` until its removal starts. The `tenir` pack uses it, so that the keeper mounts the certificate that Agent Substrate issues once `"agent-substrate" in installed`, and the `prometheus` pack, to let in KEDA's operator. A pack's checks see it empty. |
 | `serving` | True where Argo CD applies `serving/`: from the first component there until a removal has ended with none left. Only the `argo-cd` pack uses it, for the project and the application `tenir-serving` and the keeper's right to pin it. A pack's checks see it false. |
 | `servesModels` | True once the platform can serve a model: Tenir's KServe is installed, or the door in front of models is on the platform, which is so where the cluster had its own KServe. The `argo-cd` pack then renders the models' project and application, and the `tenir` pack lets the keeper read the models' kinds. A pack's checks see it false. |
+| `servesServices` | True while Argo CD's component has `services: true`, which says that the charter allows services, or while a service is placed. Only the `argo-cd` pack uses it, for the project and the application `tenir-services` and the keeper's right to pin it. A pack's checks see it false. |
+| `nothingForApps` | True where the platform can serve models or services and has no task and no agent placed, so that nothing is rendered under `apps/`. Only the `argo-cd` pack uses it: Argo CD cannot compare an application whose path is missing, so `tenir-apps` then takes the cluster's directory and counts only what is under `apps/`. A pack's checks see it false. |
 | `building` | True while the cluster is empty or its first build is under way: `platform.yaml` holds nothing but Argo CD and Tenir as `tenir install` applied them, or has `build`. Only the `argo-cd` pack uses it, to give `tenir-system` `retry: { limit: 0 }` then, so that a wave that fails stops the build's sync instead of being retried past. A pack's checks see it false. |
 | `keeperNamespace` | Where the keeper runs: the `namespace` of the platform's Tenir. Only the `prometheus` pack uses it, to let the keeper alone in. A pack's checks see it empty. |
 | `models.namespaces`, `models.served` | The platform's models: the namespaces of their teams, each once and sorted, and for every model its `namespace`, its `name` and its `servedName`, the name that callers send. Only the `prometheus` pack, for what it scrapes and reaches, and the `keda` pack, for what it watches, use them. A pack's checks see both empty. |
@@ -992,6 +1021,7 @@ Every parameter of the shipped packs, with what fills it:
 | | `recordRepository` | `keeper.recordRepository` | | `reach`, `revert` | the record repository, as Argo CD clones it |
 | | `revision` | | `main` | `platform-upgrade`, `revert` | |
 | | `polling`, `pollingJitter` | | `30s`, `10s` | `platform-patch`, `revert` | |
+| | `services` | `charter.mayRun` | empty | `platform-patch`, `revert` | `true` once the charter allows services: Argo CD then has the project and the application that apply them. The keeper fills it with the install, or by a settings change, and takes it back once the charter allows no service and none is placed |
 | `tenir` | `namespace` | | `tenir-system` | `platform-upgrade`, `restore` | |
 | | `image` | `keeper.image` | empty | `platform-upgrade`, `revert` | the keeper's image |
 | | `recordRepository` | `keeper.recordRepository` | | `reach`, `revert` | the record repository |

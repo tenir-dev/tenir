@@ -142,3 +142,34 @@ spec:
     - { group: rbac.authorization.k8s.io, kind: RoleBinding }
     - { group: serving.kserve.io, kind: LLMInferenceService }
 {%- endif %}
+{%- if servesServices %}
+---
+{#- There while the charter allows services or one is placed. It admits no
+    Secret, since the record holds none, no Job, since the keeper creates those
+    itself, and no ServiceAccount, Role or RoleBinding: a binding there could
+    name any cluster role. #}
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: tenir-services
+  namespace: {{ params.namespace }}
+spec:
+  description: What runs the services, from platform/{{ cluster }}/services/, namespaced only, in the namespaces of the teams' services.
+  sourceRepos:
+    - {{ params.recordRepository | tojson }}
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: tenir-services-*
+  clusterResourceWhitelist: []
+  # The kinds the renderer writes under services/, and no other. The
+  # namespaces, their quotas, the accounts and what the keeper may do there are
+  # under system/.
+  namespaceResourceWhitelist:
+    - { group: "", kind: ConfigMap }
+    - { group: "", kind: Service }
+    - { group: apps, kind: Deployment }
+    - { group: autoscaling, kind: HorizontalPodAutoscaler }
+    - { group: batch, kind: CronJob }
+    - { group: networking.k8s.io, kind: NetworkPolicy }
+    - { group: policy, kind: PodDisruptionBudget }
+{%- endif %}

@@ -395,13 +395,9 @@ fn refused_by_the_filter(dir: &WorkloadDir) -> Option<String> {
             Some(Check::Answer(answer)) => answer.body.as_deref().unwrap_or_default(),
             _ => "",
         };
-        let mut parts = vec![
-            ("request.path".to_owned(), request.path.as_str().to_owned()),
-            ("request.body".to_owned(), body.to_owned()),
-            ("check.answer.body".to_owned(), answer.to_owned()),
-        ];
+        let mut parts = Vec::new();
         // The rules look for a name right before its value, which the quotes
-        // of JSON are between.
+        // of JSON may be between. First, since it says which member it is.
         if let Ok(json) = serde_json::from_str::<Value>(body) {
             members(&json, "", &mut |name, value| {
                 parts.push((
@@ -409,6 +405,13 @@ fn refused_by_the_filter(dir: &WorkloadDir) -> Option<String> {
                     format!("{name}={value}"),
                 ));
             });
+        }
+        for (part, text) in [
+            ("request.path", request.path.as_str()),
+            ("request.body", body),
+            ("check.answer.body", answer),
+        ] {
+            parts.push((part.to_owned(), text.to_owned()));
         }
         parts.into_iter().find_map(|(part, text)| {
             let rule = rule(&text)?;

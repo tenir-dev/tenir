@@ -442,6 +442,7 @@ fn every_application_is_admitted_by_its_project() {
         [
             "tenir-apps",
             "tenir-models",
+            "tenir-services",
             "tenir-serving",
             "tenir-system"
         ]
