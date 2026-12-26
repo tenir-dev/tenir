@@ -32,6 +32,8 @@ ssh-keygen -q -t ed25519 -N '' -C checks -f "${PRIVATE}/git-admin"
 kubectl create namespace tenir-suite
 kubectl -n tenir-suite create secret generic git-server-admin --from-file=authorized_key="${PRIVATE}/git-admin.pub"
 kubectl apply -f "${root}/suite/cluster/git-server.yaml"
+# On the node that no check drains.
+kubectl -n tenir-suite patch deployment git-server --type merge -p '{"spec":{"template":{"spec":{"nodeName":"checks-control-plane"}}}}'
 kubectl -n tenir-suite rollout status deployment/git-server --timeout=5m
 kubectl -n argocd rollout status statefulset/argocd-application-controller --timeout=5m
 kubectl -n argocd rollout status deployment/argocd-repo-server --timeout=5m

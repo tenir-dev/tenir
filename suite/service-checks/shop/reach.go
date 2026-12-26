@@ -26,8 +26,12 @@ func reach(targets []string) {
 	}
 }
 
-func open(target string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func open(target string) error { return openWithin(target, 5*time.Second) }
+
+func quick(target string) error { return openWithin(target, time.Second) }
+
+func openWithin(target string, limit time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	if name, lookup := strings.CutSuffix(target, ":"); lookup {
 		_, err := net.DefaultResolver.LookupHost(ctx, name)

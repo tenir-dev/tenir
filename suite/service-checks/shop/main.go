@@ -13,7 +13,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: shop serve|load|drive|reach")
+		fmt.Fprintln(os.Stderr, "usage: shop serve|load|drive|reach|closed|eager")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -25,6 +25,11 @@ func main() {
 		drive(os.Args[2:])
 	case "reach":
 		reach(os.Args[2:])
+	case "closed":
+		closed(os.Args[2:])
+	case "eager":
+		reach(os.Args[2:])
+		serve()
 	default:
 		fmt.Fprintln(os.Stderr, "unknown command", os.Args[1])
 		os.Exit(2)
