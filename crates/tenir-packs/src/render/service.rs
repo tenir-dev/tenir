@@ -10,7 +10,7 @@
 //! - `services/<team>/<name>/addresses.yaml`: the address that callers use,
 //!   and the one of the version that only the checks call.
 //! - `services/<team>/<name>/network.yaml`: who may call the service and what
-//!   it may reach ([`network`]).
+//!   it may reach.
 //! - `services/<team>/<name>/checks.yaml`: what its checks send, and their
 //!   schedule ([`checks`]).
 //! - `system/tenir-services-<team>/namespace.yaml`: the namespace of a team's
