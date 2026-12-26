@@ -1383,7 +1383,7 @@ async fn accept_now(
     match gate(&checks, prepared.app) {
         Gate::Passed => {}
         Gate::Pending => {
-            return Err(Error::NotMergeable {
+            return Err(Error::Waits {
                 number,
                 why: format!(
                     "{}it is approved, and waits on the gate: run tenir accept again once the gate has passed",
@@ -1584,7 +1584,7 @@ async fn accept_waiting(
                     .to_do()
                     .map(|what| format!(". {what}"))
                     .unwrap_or_default();
-                return Err(Error::NotMergeable {
+                return Err(Error::Waits {
                     number,
                     why: format!(
                         "{}it is approved, and {}{to_do}. Run tenir accept again once the gate has passed",
@@ -1595,7 +1595,7 @@ async fn accept_waiting(
             }
         }
         if tokio::time::Instant::now() + wait.every > until {
-            return Err(Error::NotMergeable {
+            return Err(Error::Waits {
                 number,
                 why: format!(
                     "{}it is approved, and the gate gave no verdict on its head within {within}: run tenir accept again once the gate has passed",

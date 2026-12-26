@@ -15,11 +15,13 @@ use tenir_oci::registry::CredentialSource;
 use tenir_packs::{gate, mirror};
 use tenir_record::{RecordError, Snapshot};
 
+use super::exit::{self, OrUnread as _};
+
 #[derive(Debug, clap::Args)]
 pub struct Verify {
-    /// The record repository.
-    #[arg(long, default_value = ".")]
-    pub repo: PathBuf,
+    /// The folder that holds the record: a clone of its repository.
+    #[arg(long, value_name = "FOLDER", default_value = ".", alias = "repo")]
+    pub dir: PathBuf,
     /// The revision the change merges into. Its charter decides.
     #[arg(long)]
     pub base: String,
@@ -334,9 +336,16 @@ pub fn not_the_default_branch(base_branch: &str, default_branch: &str) -> Option
     })
 }
 
-/// Exits with 0 when every change is allowed, 1 when one is not, and 2
-/// when the revisions cannot be read.
+/// Exits with 0 when every change is allowed, 1 when one is not, and 66
+/// when the revisions cannot be read, so that there is no verdict. The copies
+/// of the gate's workflow in the records read any status but 0 and 1 as "the
+/// pull request could not be read", so 1 stays the refusal's alone.
 pub fn run(args: &Verify) -> anyhow::Result<ExitCode> {
+    judge(args).or_unread()
+}
+
+fn judge(args: &Verify) -> anyhow::Result<ExitCode> {
+    super::on::folder(&args.dir)?;
     let actor_alone = [args.actor.clone()];
     let pushers = if args.pushers_unknown {
         None
@@ -346,7 +355,7 @@ pub fn run(args: &Verify) -> anyhow::Result<ExitCode> {
         Some(&args.pushed_by[..])
     };
     let mut report = report(
-        &args.repo,
+        &args.dir,
         &args.base,
         &args.head,
         &args.actor,
@@ -374,7 +383,7 @@ pub fn run(args: &Verify) -> anyhow::Result<ExitCode> {
     Ok(if report.passed {
         ExitCode::SUCCESS
     } else {
-        ExitCode::from(1)
+        ExitCode::from(exit::FAILED)
     })
 }
 

@@ -980,7 +980,7 @@ async fn accept_waits_while_the_gate_s_check_is_missing() {
     no_merge(&server, "PR_seven", "merging pull request #7").await;
     let error = accept(&server, &notes(None)).await.unwrap_err();
     assert!(
-        matches!(&error, Error::NotMergeable { number: 7, why } if why.contains("waits on the gate")),
+        matches!(&error, Error::Waits { number: 7, why } if why.contains("waits on the gate")),
         "{error}"
     );
 }
@@ -1250,7 +1250,7 @@ async fn accept_commits_the_draft_only_on_the_head_that_it_read() {
             }
             // It landed all the same.
             Then::LandsUnsaid => {
-                "pull request #7 cannot be merged: Tenir's draft is committed to it in your name, it is approved, and waits on the gate: run tenir accept again once the gate has passed"
+                "pull request #7 is not merged yet: Tenir's draft is committed to it in your name, it is approved, and waits on the gate: run tenir accept again once the gate has passed"
             }
             Then::Fails => {
                 "GitHub answered 502 Bad Gateway. Nothing is committed, approved or merged: accept again, and it goes on from there"
@@ -1388,7 +1388,7 @@ async fn accept_commits_tenir_s_draft_in_the_person_s_name() {
     no_merge(&server, "PR_seven", "merging pull request #7").await;
     let error = accept(&server, &notes(Some(424242))).await.unwrap_err();
     assert!(
-        matches!(&error, Error::NotMergeable { number: 7, why }
+        matches!(&error, Error::Waits { number: 7, why }
             if why.starts_with("Tenir's draft is committed to it in your name") && why.contains("waits on the gate")),
         "{error}"
     );
@@ -2428,7 +2428,7 @@ async fn accept_stops_waiting_when_the_gate_gives_no_verdict_in_time() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, Error::NotMergeable { number: 7, why }
+        matches!(&error, Error::Waits { number: 7, why }
             if why.contains("the gate gave no verdict on its head within 1 second")),
         "{error}"
     );

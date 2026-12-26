@@ -22,6 +22,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use tenir_api::actions::Edit;
 use tenir_api::leaving;
 use tenir_api::said::{ACCEPT_IT, MERGE_IT_YOURSELF, Said};
 use tenir_api::signin::{self, SignIn};
@@ -576,16 +577,17 @@ impl People {
                 Some(Said::decide(&record, decision, option)),
                 true,
             ),
-            Request::Hold => (
-                tenir_api::actions::hold(&record, &login).map_err(refused)?,
-                Some(Said::hold(&record)),
-                true,
-            ),
-            Request::Release => (
-                tenir_api::actions::release(&record, &login).map_err(refused)?,
-                Some(Said::release(&record)),
-                true,
-            ),
+            // What is so already opens nothing, and the thread reads that.
+            Request::Hold => match tenir_api::actions::hold(&record, &login).map_err(refused)? {
+                Edit::Already(so) => return Ok(so.into()),
+                Edit::Change(change) => (change, Some(Said::hold(&record)), true),
+            },
+            Request::Release => {
+                match tenir_api::actions::release(&record, &login).map_err(refused)? {
+                    Edit::Already(so) => return Ok(so.into()),
+                    Edit::Change(change) => (change, Some(Said::release(&record)), true),
+                }
+            }
             Request::NewVersion { workload: w, image } => (
                 tenir_api::actions::new_version(&record, &login, &workload(w)?, image)
                     .map_err(refused)?,
@@ -1375,6 +1377,18 @@ mod tests {
             waits.text,
             "Tenir is not held on lab until #40 is merged.\navery opened #40, Hold lab. Merge it on GitHub yourself once the gate has passed: Tenir merges only its own pull requests."
         );
+    }
+
+    #[tokio::test]
+    async fn what_is_so_already_opens_nothing_and_the_thread_reads_it() {
+        let w = world("avery").await;
+        let avery = signed_in(&w, "avery");
+        let said = w.people.carry(&avery, &Request::Release).await.unwrap();
+        assert_eq!(
+            said.text,
+            "Tenir is not held on lab, so there is nothing to release."
+        );
+        assert!(w.hands.done.lock().unwrap().is_empty(), "nothing is opened");
     }
 
     #[tokio::test]

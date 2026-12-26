@@ -1286,8 +1286,8 @@ fn tail(out: &mut String, card: &Card<'_>) {
     }
     let _ = writeln!(
         out,
-        "\nAccept it with `tenir accept {}`: it commits the drafted files to this pull request in your name, then approves and merges it once the gate has passed. Or change the file in this pull request yourself, or close it.\n",
-        card.workload
+        "\nAccept it with `tenir accept {}`: it commits the drafted files to this pull request in your name, then approves and merges it once the gate has passed. If your computer knows several clusters, add `--cluster {}`. Or change the file in this pull request yourself, or close it.\n",
+        card.workload, card.charter.cluster
     );
     // Tenir's mark and what follows it come last, so that nothing written
     // into the card from the trial or the engine comes after them.

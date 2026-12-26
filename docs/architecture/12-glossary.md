@@ -24,7 +24,7 @@ This page defines the words the architecture pages use that [concepts](../concep
 | **gVisor** | The [sandbox](https://gvisor.dev/) each actor runs in, which separates the agent from the worker. |
 | **Key relay** | A container beside the door's Envoy that serves the API server's signing keys to it, on the pod's loopback address. It runs Tenir's image as `tenir key-relay`. |
 | **Lease** | The Kubernetes Lease `tenir-keeper` in `tenir-system`. The keeper that holds it is the one that acts. |
-| **Local Git host** | A Git host kept in a directory on disk, which Tenir's tests, the end-to-end suite and `--local` use in place of GitHub. |
+| **Local Git host** | A Git host kept in a directory on disk, which Tenir's tests, the end-to-end suite and `--dir` use in place of GitHub. |
 | **Part** | One of Tenir's runnable units, with the place it runs: the command line, the keeper, the gate, an engine job, a run driver, a trial or a wrap Job. These pages say part, because container means something else on Kubernetes. |
 | **Platform check** | A check of an installed component that the keeper runs on its own, besides the checks that prove a step. |
 | **Router** | Agent Substrate's `atenet-router`, which admits only listed identities. The keeper runs a scenario's check command in a task through it. |

@@ -2,5 +2,5 @@
 source: crates/tenir/tests/night.rs
 expression: said
 ---
-growth/release-notes is not retired yet. To retire it, merge #6: https://github.com/acme/record/pull/6
-Until then it stays as it is. Merge #6 yourself once the gate has passed.
+growth/release-notes is not retired yet. To retire it, merge #5: https://github.com/acme/record/pull/5
+Until then it stays as it is. Merge #5 yourself once the gate has passed.

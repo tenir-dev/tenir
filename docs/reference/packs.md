@@ -450,7 +450,7 @@ The `source` is a sentence that says where upstream states the requirement: the 
 | `registry` | The workers can pull from the charter's registry. |
 | `snapshotStorage` | The settings say where snapshots go (`storage.snapshotLocation`), and the Secret the object-store plugin reads, if any, is in Agent Substrate's namespace, as its metadata shows: the one the settings name, or `ate-snapshot-store-keys` for a bucket in the form of 0.8.0 and 0.8.1. Tenir never reads the Secret, and it judges no store by its kind: the first snapshot that Agent Substrate writes proves the store works. Unknown when nothing is given. |
 
-`tenir preflight` reads a cluster and judges it against the requirements of every pack in the release but the four that only models need, or, with `--charter`, of the packs that the workload types in the charter's `mayRun` need and of the registry for every type, each as met, not met or unknown, with its source and a reason. A fact it could not read makes its requirements unknown, never met. See the [CLI reference](cli.md) for its options. The keeper does not judge requirements again before it installs a component.
+`tenir preflight` reads a cluster and judges it against the requirements of every pack in the release but the four that only models need, or, with `--charter`, of the packs that the workload types in the charter's `mayRun` need and of the registry for every type, each as met, not met or unknown, with its source and a reason. A fact it could not read makes its requirements unknown, never met. For a charter that allows models, it also judges the GPUs that the charter describes against the cluster's nodes. See the [CLI reference](cli.md#tenir-preflight) for that and for its options. The keeper does not judge requirements again before it installs a component.
 
 ### Room for the whole platform
 
@@ -989,7 +989,7 @@ This applies to `{{ images.<name> }}` in templates, to the images the renderer p
 Copying the images in is your step, not Tenir's, and they must be in the mirror before the components that use them are built. `tenir render --copies` prints the copies a cluster's components need, as `from to` on each line:
 
 ```bash
-tenir render --repo . --cluster lab --copies
+tenir render --dir . --cluster lab --copies
 ```
 
 `tenir copy-images --to <mirror>` copies every image the release runs, Tenir's own included, with your Docker credentials, by digest; a second run copies nothing. Any other tool that copies by digest does the same. Before an upgrade, the keeper opens no move of a component until the mirror holds every image the plan pins, and `tenir status` names those missing. Without a mirror, the keeper waits for no copy. [How the upstream projects behave](upstream.md#private-images-on-kind) says why, on kind, the mirror must be one that workers can read without signing in.

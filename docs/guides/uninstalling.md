@@ -15,6 +15,8 @@ On a cluster that `tenir onboard` set up:
 tenir onboard down
 ```
 
+On a machine that has onboarded several clusters, name the one in every `tenir onboard` command on this page: `tenir onboard down --cluster lab`, and `tenir onboard --cluster lab` to put Tenir back.
+
 It asks first, unless you pass `--yes`, and goes through the context that onboarding was given. Then it says what was removed, what stays, whether what stays is ready, and what to do next:
 
 ```text
@@ -45,15 +47,15 @@ On a cluster that was set up by hand, or to see each command first, print the co
 `tenir install --uninstall` prints the commands for one cluster, in order, with the namespaces of the packs in the release you run. It prints only; nothing is deleted until you run them.
 
 ```bash
-tenir install --cluster lab --uninstall --repository https://github.com/<owner>/<record>
+tenir install --cluster lab --uninstall --record <owner>/<record>
 ```
 
-`--repository` is your record, as you gave it when you installed Tenir. Without it, put your record in the third command yourself: until then, that command deletes nothing.
+`--record` is your record on GitHub, or the address you gave when you installed Tenir. Without it, put your record in the third command yourself: until then, that command deletes nothing.
 
 If Argo CD was on the cluster before Tenir, add `--gitops argo-cd`. The commands are the same; the notes on what stays then say that Argo CD stays as it was before Tenir.
 
 ```bash
-tenir install --cluster lab --uninstall --repository https://github.com/<owner>/<record> --gitops argo-cd
+tenir install --cluster lab --uninstall --record <owner>/<record> --gitops argo-cd
 ```
 
 ### Run them
