@@ -1,0 +1,10 @@
+# A task is not placed as a service.
+base: services
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "places shop/stock-report under services, and its file is a task's: a task is placed under workloads"
+expect:
+  - { change: "workload shop/stock-report placed on lab", outcome: allowed }

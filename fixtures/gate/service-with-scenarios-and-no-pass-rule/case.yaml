@@ -1,0 +1,8 @@
+# Scenarios without a pass rule judge nothing.
+base: services
+servicesServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/stock declared", outcome: refused, why: "it still needs a pass rule for the scenarios. Write it in workloads/shop/stock/workload.yaml, such as `pass: 4 of 5`" }

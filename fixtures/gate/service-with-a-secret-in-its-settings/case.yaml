@@ -1,0 +1,8 @@
+# A setting that looks like a secret is refused by the variable's name, and its value is not repeated.
+base: services
+servicesServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/stock declared", outcome: refused, why: "settings.WAREHOUSE_TOKEN looks like a secret (the rule generic-api-key). Ask ops for a credential instead, and replace this one: it is in the pull request's history now" }

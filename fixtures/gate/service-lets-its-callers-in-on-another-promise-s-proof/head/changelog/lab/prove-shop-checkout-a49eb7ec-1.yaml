@@ -1,0 +1,25 @@
+kind: ChangelogEntry
+version: v1alpha1
+summary: Prove shop/checkout
+reason: shop/checkout runs its version a49eb7ec on the platform
+class: workload-same-version
+undo: none
+rule: { field: authority.workload-same-version, authority: alone }
+workloads: [shop/checkout]
+openedAt: 2026-11-21T08:00:00Z
+steps:
+  - id: browse
+    summary: "browse passed 5 of 5 rounds"
+    startedAt: 2026-11-21T08:00:00Z
+    finishedAt: 2026-11-21T08:01:00Z
+    result: passed
+    checks:
+      - { name: promise-58058e75, result: passed, at: 2026-11-21T08:01:00Z, evidence: "5 of 5 rounds, the longest answer after 42 ms" }
+  - id: pay
+    summary: "pay passed 5 of 5 rounds"
+    startedAt: 2026-11-21T08:01:00Z
+    finishedAt: 2026-11-21T08:02:00Z
+    result: passed
+    checks:
+      - { name: promise-58058e75, result: passed, at: 2026-11-21T08:02:00Z, evidence: "5 of 5 rounds, the longest answer after 42 ms" }
+outcome: done

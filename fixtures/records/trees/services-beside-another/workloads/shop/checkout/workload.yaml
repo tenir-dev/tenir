@@ -1,0 +1,16 @@
+kind: Workload
+version: v1alpha1
+type: service
+team: shop
+image: ghcr.io/acme/shop/checkout@sha256:4be1a6d04be1a6d04be1a6d04be1a6d04be1a6d04be1a6d04be1a6d04be1a6d0
+serve:
+  ready: /healthz
+  callers: [shop/cart, "namespace:partners", "namespace:web"]
+  answerWithin: 200ms
+  checkEvery: 10m
+settings:
+  LOG_LEVEL: info
+reach:
+  hosts: [api.partners.example, api.stripe.com]
+pass: 4 of 5
+allocation: { cpu: "1", memory: 512Mi, atOnce: 6 }

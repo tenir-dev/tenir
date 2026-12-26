@@ -1,0 +1,8 @@
+# What checkout holds for a moment is not cart's to wait for.
+base: services-beside-another
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "workload shop/cart placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }

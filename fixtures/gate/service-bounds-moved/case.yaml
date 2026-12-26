@@ -1,0 +1,8 @@
+# Between the fewest copies and the most that the file allows, the bounds are Tenir's.
+base: services
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "service shop/checkout noted on lab: atLeast, atMost", outcome: allowed, why: "Tenir's own notes in platform.yaml" }

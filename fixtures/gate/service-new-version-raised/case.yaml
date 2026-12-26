@@ -1,0 +1,9 @@
+# The new version passed its proof. It gets the copies to take over with, and nobody is asked.
+base: services-beside
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "service shop/checkout raises its version 736c1c0e on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }
+  - { change: "changelog lab/prove-shop-checkout-736c1c0e-1 added", outcome: allowed, why: "Tenir writes the changelog" }

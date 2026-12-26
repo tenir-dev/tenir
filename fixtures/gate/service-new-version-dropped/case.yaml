@@ -1,0 +1,8 @@
+# It failed its proof, and goes. The file may go on asking for it.
+base: services-beside
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "service shop/checkout ends its version 736c1c0e on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }

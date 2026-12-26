@@ -1,0 +1,10 @@
+# Both versions together stay inside the team's share.
+base: services-asked
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "lets shop/checkout use 9000m CPU and 6144Mi, by the bounds of its versions together, which makes 9000m CPU and 6144Mi with shop's other workloads: the charter gives shop 8000m CPU and 12288Mi (allocations.shop). Lower atMost of a version, wait until fewer copies run, or ask ops to raise shop's share"
+expect:
+  - { change: "workload shop/checkout replaced on lab: version 736c1c0e", outcome: allowed }

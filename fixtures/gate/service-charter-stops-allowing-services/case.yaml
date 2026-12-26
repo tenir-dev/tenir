@@ -1,0 +1,8 @@
+# Accepted services could never change again.
+base: services
+servicesServed: true
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: mayRun", outcome: refused, why: "the change would break what the record accepts: mayRun would no longer allow services, and the record accepts shop/cart and shop/checkout. Ops can keep what the charter says there, or the team changes or retires the service first" }

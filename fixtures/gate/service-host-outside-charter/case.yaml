@@ -1,0 +1,8 @@
+# So does a host that the charter does not give the team.
+base: services
+servicesServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/stock declared", outcome: needs, from: [ops], why: "beyond shop's reach: host api.example.net; authority.reach is ask" }

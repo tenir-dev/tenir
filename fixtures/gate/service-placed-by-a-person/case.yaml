@@ -1,0 +1,9 @@
+# Nobody but Tenir writes the platform.
+base: services
+head: service-placed
+servicesServed: true
+author: alice
+approvals: [avery]
+passes: false
+expect:
+  - { change: "workload shop/cart placed on lab", outcome: refused, why: "Tenir writes platform.yaml: change workloads/shop/cart/workload.yaml instead, and Tenir follows it" }

@@ -1,0 +1,8 @@
+# Beside checkout, cart and the task, eight copies of one CPU are more than shop has.
+base: services
+servicesServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/stock declared", outcome: needs, from: [ops], why: "with shop's other workloads it takes 13000m CPU, 9216Mi, beyond shop's allocation of 8 CPU, 12Gi; authority.allocation is ask" }

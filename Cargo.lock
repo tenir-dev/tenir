@@ -3989,6 +3989,7 @@ dependencies = [
  "serde_json",
  "tenir-packs",
  "tenir-record",
+ "tenir-secrets",
 ]
 
 [[package]]

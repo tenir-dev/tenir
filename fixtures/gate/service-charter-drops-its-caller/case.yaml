@@ -1,0 +1,8 @@
+# Nothing but the service's own file ends a caller's access, and ops read that.
+base: services
+servicesServed: true
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: callers", outcome: allowed, why: "callers.shop no longer lets namespace:web call service shop/cart, and that caller keeps its access until shop takes it out of serve.callers in workloads/shop/cart/workload.yaml" }

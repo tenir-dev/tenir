@@ -1,0 +1,9 @@
+# The size of a copy has nothing to do with who calls it.
+base: services-called-by-what-is-a-task-now
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "workload shop/checkout changed: allocation.memory", outcome: allowed, class: workload-same-version }
+  - { change: "workload shop/checkout replaced on lab: memory", outcome: allowed, class: workload-same-version }

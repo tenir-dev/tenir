@@ -1,0 +1,8 @@
+# Without the variable, no new copy could be placed.
+base: services
+servicesServed: true
+author: avery
+approvals: []
+passes: false
+expect:
+  - { change: "charter lab changed: credentials", outcome: refused, why: "service shop/checkout: credentials.shop-stripe would have no env, and a copy reads the credential for api.stripe.com from that variable" }

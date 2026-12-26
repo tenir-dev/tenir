@@ -1,0 +1,8 @@
+# The same of a host.
+base: services
+servicesServed: true
+author: avery
+approvals: []
+passes: true
+expect:
+  - { change: "charter lab changed: reach", outcome: allowed, why: "reach.shop.hosts no longer gives api.stripe.com, and service shop/checkout may go on calling that host until shop takes it out of reach.hosts in workloads/shop/checkout/workload.yaml" }

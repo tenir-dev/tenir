@@ -1,0 +1,10 @@
+# Another image than the accepted one is not placed.
+base: services-asked
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "version ed0c6f53 of shop/checkout differs from its accepted file and the charter in image: "
+expect:
+  - { change: "workload shop/checkout replaced on lab: atMost, version ed0c6f53", outcome: allowed }

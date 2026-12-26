@@ -1,0 +1,10 @@
+# What is placed is what was accepted.
+base: services
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "version 44b774c8 of shop/cart differs from its accepted file and the charter in settings and cpu: write it as they have it, or have its team accept the change first"
+expect:
+  - { change: "workload shop/cart placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }

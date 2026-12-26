@@ -1,0 +1,10 @@
+# Nor is using a version that failed, on its team's word.
+base: services-beside
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "marks version 736c1c0e of shop/checkout with anyway: using a version that failed its scenarios is not built yet, so leave anyway out"
+expect:
+  - { change: "service shop/checkout raises its version 736c1c0e on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }
