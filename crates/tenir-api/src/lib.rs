@@ -18,6 +18,11 @@ pub mod leaving;
 pub mod said;
 pub mod signin;
 
+/// Nothing failed: what was asked for waits, as the words say.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct Waits(pub String);
+
 /// An action the charter does not allow the person.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{login} may not {what}: only {crew} may")]

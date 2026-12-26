@@ -2,5 +2,5 @@
 source: crates/tenir/tests/night.rs
 expression: said
 ---
-Tenir is still held on lab. To release it, merge #5: https://github.com/acme/record/pull/5
-Until then it changes nothing there. Merge #5 yourself once the gate has passed.
+Tenir is still held on lab. To release it, merge #4: https://github.com/acme/record/pull/4
+Until then it changes nothing there. Merge #4 yourself once the gate has passed.

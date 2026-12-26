@@ -10,8 +10,9 @@ Start here:
   onboard      Take your own cluster and registry, with a signed-in gh, to a task that Tenir keeps; `discover` first, which only reads
   preflight    Read what a cluster offers and judge it against what the platform needs
   login        Sign in through the `tenir` GitHub App's device flow
-  logout       Sign out: remove the sign-in this machine keeps
-  whoami       Who this machine is signed in as
+  logout       Sign out: remove the sign-ins this machine keeps, or one cluster's
+  whoami       Who this machine is signed in as, which clusters it knows, and which one a command goes to when it names none
+  use          Name the cluster that a command goes to when it names none
 
 Every day:
   declare      Declare an image as a team's workload, in a pull request in your name

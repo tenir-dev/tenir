@@ -40,7 +40,7 @@
     </form>
   </details>
   {%- else %}
-  <p class="why-not">Declare a workload: that is done in your own name, which is off in this console. Run <code>tenir declare &lt;image&gt; --team {{ shell.teams[0] }}</code>, or ask ops to let people act in their own name here.</p>
+  <p class="why-not">Declare a workload: that is done in your own name, which is off in this console. Run <code>tenir declare &lt;image&gt; --team {{ shell.teams[0] }}</code>, with <code>--cluster {{ shell.cluster }}</code> if your computer knows several clusters, or ask ops to let people act in their own name here.</p>
   {%- endif %}
 </section>
 {%- endif %}

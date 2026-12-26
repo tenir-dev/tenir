@@ -284,7 +284,7 @@ A pin holds a component back; it never moves it to the pin's version. With `--un
 tenir hold --cluster lab
 ```
 
-`tenir hold` opens a pull request that sets the charter's `state` to `held`. Until you merge it, Tenir is not held, and the command says so with the link. Once it has merged, the keeper makes no change at all, and the gate fails every pull request from Tenir, approved or not. The merge runs the gate again for every open pull request. Scheduled runs go on. A change under way stays at the step it had reached.
+`tenir hold` opens a pull request that sets the charter's `state` to `held`. Until you merge it, Tenir is not held, and the command says so with the link and ends with status 2, since it waits on you. On a cluster that is held already, it says so and opens nothing. Once it has merged, the keeper makes no change at all, and the gate fails every pull request from Tenir, approved or not. The merge runs the gate again for every open pull request. Scheduled runs go on. A change under way stays at the step it had reached.
 
 ```bash
 tenir release --cluster lab
@@ -346,7 +346,7 @@ The gate's workflow, `.github/workflows/tenir-verify.yml`, belongs to ops, and T
 When a release changes the workflow itself, a record made with an earlier release keeps its own copy until ops replace it. Write the new release's copy with `tenir init` in a scratch directory, with any arguments, and take only that file into the record through a pull request in an ops member's name:
 
 ```bash
-tenir init --repo /tmp/gate --cluster lab --ops "$(gh api user --jq .login)"
+tenir init --dir /tmp/gate --cluster lab --ops "$(gh api user --jq .login)"
 gh repo clone acme/record record-gate && cd record-gate
 git switch -c gate-workflow
 cp /tmp/gate/.github/workflows/tenir-verify.yml .github/workflows/tenir-verify.yml

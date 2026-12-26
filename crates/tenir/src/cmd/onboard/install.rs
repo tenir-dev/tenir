@@ -69,7 +69,7 @@ fn manifests(
 ) -> anyhow::Result<String> {
     bootstrap::manifests(&Install {
         cluster: cluster.to_owned(),
-        repository: Some(repository),
+        record: Some(repository),
         gitops: Gitops::None,
         image: Some(image.to_owned()),
         registry_endpoint: endpoint.into_iter().cloned().collect(),
@@ -95,6 +95,7 @@ pub async fn make(inputs: &Inputs<'_>) -> anyhow::Result<(String, Keeper)> {
     )?;
     let objects = apply::objects(&manifests)?;
     let keeper = KeeperService {
+        kubeconfig: inputs.kubeconfig.map(Path::to_owned),
         context: inputs.context.to_owned(),
         ..service(&objects)?
     };
@@ -133,6 +134,7 @@ fn service(objects: &[Value]) -> anyhow::Result<KeeperService> {
         .and_then(|p| u16::try_from(p).ok())
         .context("the Service tenir-keeper has no port")?;
     Ok(KeeperService {
+        kubeconfig: None,
         context: String::new(),
         namespace: namespace.to_owned(),
         service: KEEPER.to_owned(),
@@ -382,6 +384,7 @@ mod tests {
         assert_eq!(
             service(&objects).expect("found"),
             KeeperService {
+                kubeconfig: None,
                 context: String::new(),
                 namespace: "tenir-system".into(),
                 service: "tenir-keeper".into(),

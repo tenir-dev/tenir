@@ -221,6 +221,36 @@ async fn acting(act_for_people: bool) -> Acting {
     }
 }
 
+/// What the charter says already opens nothing: the page says what is so.
+#[tokio::test]
+async fn a_release_of_a_cluster_that_is_not_held_opens_nothing() {
+    let acting = acting(true).await;
+    let cookie = sign_in(&acting.world, "avery").await;
+    let said = act(
+        &acting.world,
+        &cookie,
+        &[("kind", "release"), ("confirmed", "yes")],
+    )
+    .await;
+    let read = text(&said.body);
+    assert_eq!(said.status, StatusCode::OK, "{read}");
+    assert!(
+        read.contains("Tenir is not held on lab, so there is nothing to release."),
+        "{read}"
+    );
+    assert!(read.contains("Nothing to do"), "{read}");
+    assert!(
+        acting
+            .hands
+            .host
+            .all_open_changes()
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing is opened"
+    );
+}
+
 /// The form of a page, as a person posts it: its fields and the session's.
 async fn act(world: &World, cookie: &str, fields: &[(&str, &str)]) -> common::Answer {
     let home = get(&world.app, "/", &[("__Host-tenir", cookie)]).await;

@@ -11,7 +11,7 @@ use anyhow::Context;
 use tenir_cluster::secret::{Ensured, ensure_random_in_cluster};
 
 #[derive(Debug, clap::Args)]
-pub struct EnsureSecret {
+pub struct Ensure {
     #[arg(long)]
     pub namespace: String,
     #[arg(long)]
@@ -21,7 +21,7 @@ pub struct EnsureSecret {
     pub key: String,
 }
 
-pub fn run(args: &EnsureSecret) -> anyhow::Result<ExitCode> {
+pub fn run(args: &Ensure) -> anyhow::Result<ExitCode> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -14,15 +14,16 @@ use tenir_record::Snapshot;
 
 #[derive(Debug, clap::Args)]
 pub struct Starts {
-    /// The record repository.
-    #[arg(long, default_value = ".")]
-    pub repo: PathBuf,
+    /// The folder that holds the record: a clone of its repository.
+    #[arg(long, value_name = "FOLDER", default_value = ".", alias = "repo")]
+    pub dir: PathBuf,
     /// The revision whose changes under way to read, such as the base.
     pub revision: String,
 }
 
 pub fn run(args: &Starts) -> anyhow::Result<ExitCode> {
-    let (snapshot, _) = Snapshot::from_git(&args.repo, &args.revision)
+    super::on::folder(&args.dir)?;
+    let (snapshot, _) = Snapshot::from_git(&args.dir, &args.revision)
         .with_context(|| format!("reading the revision {}", args.revision))?;
     // A build under way began from one commit, as each change does.
     let builds = snapshot

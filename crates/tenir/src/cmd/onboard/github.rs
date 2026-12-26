@@ -41,6 +41,9 @@ pub struct Inputs<'a> {
     pub cluster: &'a str,
     /// Whether the state keeps the `tenir-verify` app's key, and Tenir's app's.
     pub apps_kept: (bool, bool),
+    /// The apps of the other onboardings on this machine, with the cluster
+    /// of each.
+    pub others_apps: &'a [(String, String)],
     /// The record repository the state says this onboarding made.
     pub made: Option<&'a super::record::Made>,
 }
@@ -370,7 +373,7 @@ pub async fn with_token(inputs: &Inputs<'_>, token: &str) -> (Vec<Finding>, Obse
             kept,
         });
     }
-    findings.push(apps_finding(&owner, &apps));
+    findings.push(apps_finding(&owner, &apps, inputs.others_apps));
     observed.apps = apps;
     (findings, observed)
 }
@@ -686,7 +689,7 @@ async fn record(
             .unwrap_or("main")
             .to_owned(),
     );
-    let other_name = "choose another name with --repository";
+    let other_name = "choose another name with --record";
     if !private {
         return (
             Finding::missing(
@@ -777,7 +780,7 @@ async fn begun(api: &Api, full: &str, branch: &str, cluster: &str) -> anyhow::Re
     super::record::holds_only_the_initial_commit(&github, full, branch, cluster).await
 }
 
-fn apps_finding(owner: &Owner, apps: &[App]) -> Finding {
+fn apps_finding(owner: &Owner, apps: &[App], others: &[(String, String)]) -> Finding {
     let id = "github.apps";
     let slugs: Vec<&str> = apps.iter().map(|a| a.slug.as_str()).collect();
     if apps.iter().all(|a| a.kept) {
@@ -790,7 +793,21 @@ fn apps_finding(owner: &Owner, apps: &[App]) -> Finding {
             ),
         );
     }
+    let of_another = |app: &&App| others.iter().find(|(slug, _)| *slug == app.slug);
     if let Some(taken) = apps.iter().find(|a| a.on_github && !a.kept) {
+        if let Some((_, cluster)) = of_another(&taken) {
+            return Finding::missing(
+                id,
+                Probe::Github,
+                format!(
+                    "The app {} is {cluster}'s, which was onboarded from this machine under the same owner.",
+                    taken.slug
+                ),
+                format!(
+                    "leave it, since {cluster} needs it, and choose another owner for this cluster with --owner"
+                ),
+            );
+        }
         let settings = if owner.kind == "organization" {
             format!(
                 "https://github.com/organizations/{}/settings/apps/{}/advanced",
@@ -899,6 +916,7 @@ mod tests {
             repository: "tenir-record",
             cluster: "tenir",
             apps_kept: (false, false),
+            others_apps: &[],
             made: None,
         }
     }

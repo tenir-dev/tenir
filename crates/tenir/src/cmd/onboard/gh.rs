@@ -16,6 +16,7 @@ use tenir_record::values::Timestamp;
 use tokio::time::Instant;
 
 use super::exec::{self, Read};
+use crate::cmd::login::Whose;
 
 /// The waits before a request that got no answer is sent again, in a step
 /// that acts. A step that only waits is patient for longer:
@@ -34,7 +35,7 @@ pub struct GitHub<'a> {
     token: std::sync::Mutex<String>,
     /// Whether the token is the person's sign-in, read again before each
     /// call so that a wait of hours never uses one that has ended.
-    signed_in: bool,
+    signed_in: Option<Whose>,
     waits: &'static [Duration],
     /// When the head of each pull request that waits was first asked about.
     heads: std::sync::Mutex<BTreeMap<String, Timestamp>>,
@@ -105,7 +106,7 @@ impl GitHub<'_> {
                 .build()?,
             base: api.trim_end_matches('/').to_owned(),
             token: std::sync::Mutex::new(token.to_owned()),
-            signed_in: false,
+            signed_in: None,
             waits: WAITS,
             heads: std::sync::Mutex::default(),
             patient: None,
@@ -123,7 +124,7 @@ impl GitHub<'_> {
             token: std::sync::Mutex::new(
                 self.token.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             ),
-            signed_in: self.signed_in,
+            signed_in: self.signed_in.clone(),
             waits: self.waits,
             heads: std::sync::Mutex::default(),
             patient: Some(Patient {
@@ -134,17 +135,21 @@ impl GitHub<'_> {
     }
 
     /// With the person's sign-in, renewed whenever it is due.
-    pub async fn signed_in(api: &str, sign_in: &crate::cmd::login::SignIn) -> anyhow::Result<Self> {
+    pub fn signed_in(
+        api: &str,
+        sign_in: &crate::cmd::login::SignIn,
+        whose: &Whose,
+    ) -> anyhow::Result<Self> {
         let mut github = Self::new(api, &sign_in.token)?;
-        github.signed_in = true;
+        github.signed_in = Some(whose.clone());
         Ok(github)
     }
 
     /// The token for the next call: the sign-in's, renewed and kept first
     /// when it is due.
     async fn token(&self) -> anyhow::Result<String> {
-        if self.signed_in {
-            let fresh = crate::cmd::login::identity().await?;
+        if let Some(whose) = &self.signed_in {
+            let fresh = crate::cmd::login::identity(whose).await?;
             super::shown::hold("token", &fresh.token);
             if let Some(refresh) = &fresh.refresh_token {
                 super::shown::hold("refresh-token", refresh);

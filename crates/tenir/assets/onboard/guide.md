@@ -36,6 +36,8 @@ Every `tenir onboard` command ends with one of these:
 tenir onboard discover
 ```
 
+`tenir whoami` lists the clusters that this computer knows. To onboard another one, name it here already, as in `tenir onboard discover --cluster prod --context <its context>`: without `--cluster`, this can read one that was onboarded before.
+
 It changes nothing. Show the person what it found. Each finding is in one of four states:
 
 - `found`: there, and right.
@@ -53,11 +55,11 @@ Ask the person, in one message:
 - the registry path Tenir pushes the images it builds to (`--registry`), such as `registry.example.com/acme/agents`, and the Secrets of type `kubernetes.io/dockerconfigjson` they made, or will make, for it in `tenir-system`: the one that pushes there (`--push-secret`, `tenir-registry-push` unless they name another), and, if they want others, the one the keeper reads the registry with (`--read-secret`) and a pull secret for Tenir's own images (`--pull-secret`). When one is not there yet, the step `preflight` prints the commands that make it, and waits;
 - whether every pack image should come from a mirror of theirs (`--mirror`). They copy the images in themselves, such as with `tenir copy-images --to <mirror>`, and the step `images` checks that each one is there. Without a mirror, each image comes from where the release pins it;
 - the bucket where Agent Substrate keeps snapshots, as Agent Substrate's own settings: `--snapshot-setting storage.snapshotLocation=<location>`, such as `s3://<bucket>/`, and the other settings their store needs, `--snapshot-plugin-env` for the object-store plugin's variables, and `--snapshot-secret` for the Secret of its keys. The person makes that Secret in `ate-system` themselves, with the commands that the step `preflight` prints: never handle its keys;
-- each choice, with its default: the repository's owner (`--owner`), its name (`--repository`), the cluster's name in the record (`--cluster`) and the first team (`--team`);
+- each choice, with its default: the repository's owner (`--owner`), its name (`--record`), the cluster's name in the record (`--cluster`) and the first team (`--team`);
 - whether they agree to `--yes`, after you say what it creates, as the rules say;
 - whether they agree to `--approve build,placement`, to one of the two, or to neither. Without it, Tenir stops at each of those pull requests, and the person approves it on GitHub.
 
-Pass the same flags to every command below.
+Pass the same flags to every command below. When this computer has onboarded another cluster before, `--cluster` is one of them, always: it says which onboarding you mean.
 
 ## 3. Take the steps
 
@@ -85,4 +87,4 @@ tenir onboard status --json
 
 ## 4. When the task is kept
 
-Tell the person what they now have, as listed at the top. In a new shell, `tenir status` shows what Tenir keeps. Later, `tenir onboard down` takes Tenir off the cluster, after asking, and says what stays: the platform, the registry and the record. Read what it says first to the person before you pass `--yes`: it names what only Tenir can finish.
+Tell the person what they now have, as listed at the top. In a new shell, `tenir status` shows what Tenir keeps. On a computer that knew another cluster already, a command that names none still goes to that one: the last lines of `tenir onboard` say so. Give the person those lines, and do not run `tenir use` for them unasked. Later, `tenir onboard down` takes Tenir off the cluster, after asking, and says what stays: the platform, the registry and the record. Read what it says first to the person before you pass `--yes`: it names what only Tenir can finish.
