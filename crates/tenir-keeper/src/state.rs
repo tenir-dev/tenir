@@ -608,6 +608,10 @@ pub struct WorkloadView {
     pub change: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<DecisionView>,
+    /// The copies, the versions and the last rounds of a service that is on
+    /// the platform.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<crate::service::view::ServiceView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1115,6 +1119,7 @@ pub fn workload_views(
                 card: card(&dir.workload, &names, on),
                 change: open.iter().find(|o| &o.workload == w).map(|o| o.change),
                 decisions: open_decisions,
+                service: None,
             },
         );
     }
@@ -1157,6 +1162,7 @@ pub fn workload_views(
                 },
                 change: Some(o.change),
                 decisions: decisions(&o.workload),
+                service: None,
             },
         );
     }
@@ -1180,6 +1186,11 @@ pub fn workload_views(
             platform
                 .into_iter()
                 .flat_map(|p| p.models.iter().map(|m| m.workload())),
+        )
+        .chain(
+            platform
+                .into_iter()
+                .flat_map(|p| p.services.iter().map(|s| s.workload.clone())),
         )
         .filter(|w| ours(w) && !views.contains_key(w))
         .collect();
@@ -1206,6 +1217,7 @@ pub fn workload_views(
                 card: Vec::new(),
                 change: None,
                 decisions: decisions(&w),
+                service: None,
             },
         );
     }
@@ -1233,6 +1245,7 @@ pub fn workload_views(
                         card: Vec::new(),
                         change: Some(number),
                         decisions: decisions(w),
+                        service: None,
                     },
                 );
             }

@@ -416,7 +416,7 @@ fn plan_by(
         .collect();
     let may_run = |kind: WorkloadType| charter.may_run.iter().any(|m| m.kind == kind);
     // The types with a workload on the cluster: accepted, of a type that the
-    // charter allows, or an agent or a model that is placed.
+    // charter allows, or an agent, a model or a service that is placed.
     let mut kinds: BTreeSet<WorkloadType> = record
         .workloads
         .values()
@@ -432,6 +432,13 @@ fn plan_by(
         .is_some_and(|p| !p.models.is_empty())
     {
         kinds.insert(WorkloadType::Model);
+    }
+    if record
+        .platforms
+        .get(cluster)
+        .is_some_and(|p| !p.services.is_empty())
+    {
+        kinds.insert(WorkloadType::Service);
     }
     let mut needs = Needs::by(table, kinds.iter().copied());
     if charter.must_reuse.prometheus.is_some() {

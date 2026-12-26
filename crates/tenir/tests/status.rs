@@ -125,6 +125,7 @@ fn views() -> Views {
                     fallback: "Runs continue at 2Gi.".into(),
                     opened_at: "2026-11-20T07:00:03Z".into(),
                 }],
+                service: None,
             },
             WorkloadView {
                 workload: "growth/triage".into(),
@@ -133,6 +134,7 @@ fn views() -> Views {
                 card: vec![],
                 change: None,
                 decisions: vec![],
+                service: None,
             },
             WorkloadView {
                 workload: "growth/weekly-digest".into(),
@@ -141,6 +143,7 @@ fn views() -> Views {
                 card: vec![],
                 change: Some(15),
                 decisions: vec![],
+                service: None,
             },
         ],
         moves: vec![],
@@ -258,6 +261,7 @@ async fn a_placement_open_and_then_closed_without_a_merge() {
             card: vec![],
             change: None,
             decisions: vec![],
+            service: None,
         }],
         decisions: Vec::new(),
         blocked: Vec::new(),

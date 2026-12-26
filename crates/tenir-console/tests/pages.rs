@@ -233,6 +233,7 @@ async fn a_model_has_no_runs() {
         card: Vec::new(),
         change: None,
         decisions: Vec::new(),
+        service: None,
     };
     let views = Views {
         matters: Vec::new(),
@@ -481,6 +482,7 @@ async fn an_agent_has_a_page_and_the_workload_list_names_it() {
         card: Vec::new(),
         change: None,
         decisions: Vec::new(),
+        service: None,
     };
     let keeper = standin::serve_record(
         runs(),
@@ -546,6 +548,7 @@ async fn a_placed_agent_says_the_platform_file_lists_it() {
         card: Vec::new(),
         change: None,
         decisions: Vec::new(),
+        service: None,
     };
     let keeper = standin::serve_record(
         runs(),

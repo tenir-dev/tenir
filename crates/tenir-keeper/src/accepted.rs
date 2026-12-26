@@ -530,7 +530,10 @@ where
             memory.keep(&accepted, &commits);
         }
         let mut unpinned = BTreeSet::new();
-        for app in [&self.app, &self.apps, &self.serving_app, &self.models] {
+        // The one for services is asked for in a build that runs them.
+        let services = self.services.on.is_some().then_some(&self.services_app);
+        let apps = [&self.app, &self.apps, &self.serving_app, &self.models];
+        for app in apps.into_iter().chain(services) {
             let at = if app == &self.app {
                 target.revision.clone()
             } else {
@@ -568,9 +571,20 @@ where
                         }
                         continue;
                     }
+                    // Nor does anything else wait for the services' one, which
+                    // comes in a change of Argo CD's settings once the charter
+                    // allows them. The status of each service that is placed
+                    // says what to do.
+                    Err(tenir_cluster::Error::Missing(_)) if app == &self.services_app => {
+                        self.services.are_applied(Some(self.no_application_words()));
+                        continue;
+                    }
                     Err(e) => return Err(engine(e)),
                 }
             };
+            if app == &self.services_app {
+                self.services.are_applied(None);
+            }
             if at != accepted {
                 // The two for models hold models alone: where the keeper may
                 // not pin one, the plan tells ops what to apply.
@@ -586,6 +600,13 @@ where
                              of the platform and tries again at each tick",
                             app.namespace, app.name
                         ));
+                        continue;
+                    }
+                    Err(e) if app == &self.services_app => {
+                        self.services.are_applied(Some(format!(
+                            "Argo CD's application {} could not be moved to the commit {accepted}, and Tenir tries again at each tick. Where this lasts, ops apply the Role tenir-keeper-pin that `tenir install` prints. The cluster said: {e}",
+                            app.name
+                        )));
                         continue;
                     }
                     pinned => pinned.map_err(engine)?,
@@ -616,6 +637,17 @@ where
                 self.refuse(head, &accepted, &commit, &why).await.map(Some)
             }
         }
+    }
+
+    /// What to do about the application for `services/`, which is not on the
+    /// cluster.
+    fn no_application_words(&self) -> String {
+        format!(
+            "Argo CD has no application {name}. Where the cluster's own Argo CD applies the record, ops run `tenir install --cluster {cluster} --repository {repository} --gitops argo-cd --charter charter/{cluster}.yaml` and apply the project, the application and the Role tenir-keeper-pin that it prints. Tenir's own Argo CD gets it with a change of its settings",
+            name = self.services_app.name,
+            cluster = self.cluster,
+            repository = self.inputs.record_repository
+        )
     }
 
     /// Whether the application for `models/` may be missing while the record

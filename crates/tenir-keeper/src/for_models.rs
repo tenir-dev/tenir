@@ -310,20 +310,24 @@ where
         waits: &Status,
     ) -> Option<Status> {
         let platform = record.platforms.get(&self.cluster)?;
-        let change = others.first()?;
-        let moves = |c: &Component| c.change.is_some() && !plan::is_for_models(c.pack.as_str());
-        if self.for_models.is_none()
-            || !matches!(change.gate, Gate::Failed { .. })
-            || !self.places_a_workload(change)
-            || platform.build.is_some()
-            || platform.components.iter().any(moves)
-        {
+        if self.for_models.is_none() || !self.goes_beside(platform, others.first()?) {
             return None;
         }
         let done = self
             .models_part(record, head, platform, open.to_vec(), others)
             .await;
         Some(done.filter(acted).unwrap_or_else(|| waits.clone()))
+    }
+
+    /// Whether models and services go on beside `change`, which is open: it
+    /// places a task or an agent, the gate does not pass it as it is, and
+    /// nothing else of the platform is under change.
+    pub(crate) fn goes_beside(&self, platform: &Platform, change: &ChangeStatus) -> bool {
+        let moves = |c: &Component| c.change.is_some() && !plan::is_for_models(c.pack.as_str());
+        matches!(change.gate, Gate::Failed { .. })
+            && self.places_a_workload(change)
+            && platform.build.is_none()
+            && !platform.components.iter().any(moves)
     }
 
     /// Whether `change` places a task or an agent, or takes one off. Tenir

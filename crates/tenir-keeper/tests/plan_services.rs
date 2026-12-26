@@ -1,9 +1,11 @@
 // Copyright The Tenir Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! How Argo CD on a cluster that Tenir runs already gets the project and the
-//! application of services: by a change of its settings, once the charter
-//! allows services, and until it no longer does and none is placed.
+//! What the plan wants for services. A cluster of services alone gets Argo CD
+//! and Tenir, and nothing that agents or models run on. Argo CD on a cluster
+//! that Tenir runs already gets the project and the application of services by a
+//! change of its settings, once the charter allows services, and until it no
+//! longer does and none is placed.
 
 use std::path::Path;
 
@@ -125,4 +127,34 @@ fn argo_cd_gets_the_application_of_services_by_one_change_and_keeps_it() {
     let back = settings(&record).expect("a change that takes it back");
     assert_eq!(back.changes[0].to, None);
     assert_eq!(settings(&merged(record, back)), None);
+}
+
+fn components(plan: &Plan) -> Vec<&str> {
+    let all = plan.components.iter();
+    all.map(|p| p.component.name.as_str()).collect()
+}
+
+/// Of the two, the first build of an empty cluster brings both, and nothing
+/// more is wanted once they are there, before the service is placed and after.
+#[test]
+fn a_cluster_of_services_alone_wants_argo_cd_and_tenir() {
+    let mut record = tree("services-serving");
+    let services = std::mem::take(&mut record.platforms.get_mut(&lab()).unwrap().services);
+    let first = planned(&record);
+    assert_eq!(components(&first), ["argo-cd", "tenir"]);
+    assert!(first.blocked.is_empty(), "{:#?}", first.blocked);
+
+    let platform = record.platforms.get_mut(&lab()).unwrap();
+    platform.components = first.components.into_iter().map(|p| p.component).collect();
+    let nothing = |record: &Snapshot| {
+        let plan = planned(record);
+        assert_eq!(components(&plan), [""; 0]);
+        assert!(plan.blocked.is_empty(), "{:#?}", plan.blocked);
+    };
+    nothing(&record);
+    record.platforms.get_mut(&lab()).unwrap().services = services;
+    nothing(&record);
+    // Retired, and still there: what applies it and checks it stays too.
+    record.workloads.clear();
+    nothing(&record);
 }
