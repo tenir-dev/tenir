@@ -1058,7 +1058,7 @@ One way of running a model.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `classes` | array | no | The classes that this version is held to, where the model's file asks for others than its callers are promised so far. They become the model's once this version answers every call. Left out when they are the model's. |
+| `classes` | array | no | The classes that this version is held to, where they are others than the model's. Those of a new version become the model's once it answers every call, and the older one keeps its own until it is gone. |
 | `cpuTier` | `Quantity` | no | The memory outside the GPU that keeps prompts already read, for each copy. Left out when there is none. |
 | `gpu` | `ModelGpu` | yes | The GPUs of one copy. |
 | `id` | string | yes | Eight characters computed from the version's settings, which are every field but `classes`, `replicas`, `weight` and `phase`. Tenir writes it. |

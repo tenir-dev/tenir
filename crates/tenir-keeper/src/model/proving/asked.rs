@@ -367,7 +367,7 @@ impl About<'_> {
             (Ends::Untold(why), Some(on)) => (
                 Crew::Team(team.clone()),
                 format!(
-                    "Tenir could not measure the new version {id} of {name}, so {on}. That is Tenir's own trouble and not the version's, and ops look at it: {why}. {}",
+                    "Tenir could not measure the new version {id} of {name}, so {on}. That is Tenir's own trouble and not the version's: {why}. {team} asks ops to look at it. {}",
                     super::super::beside::takes_it_back(model)
                 ),
                 "Try it beside the one that serves again, once ops have looked at that.",

@@ -142,7 +142,8 @@ impl PlacedModel {
 
     /// The newer version of two answers `weight` of 100 calls. With all of
     /// them, the older one is leaving, and what the callers are promised is
-    /// what the newer one was proven for.
+    /// what the newer one was proven for. The older one keeps the classes it
+    /// had: with others its router would start again under its last answers.
     fn moves_to(&mut self, weight: u32) {
         let [older, newer] = self.versions.as_mut_slice() else {
             return;
@@ -153,7 +154,7 @@ impl PlacedModel {
         if weight == 100 {
             older.phase = ModelPhase::Leaving;
             if let Some(classes) = newer.classes.take() {
-                self.classes = classes;
+                older.classes = Some(std::mem::replace(&mut self.classes, classes));
             }
         }
     }
@@ -210,6 +211,8 @@ mod tests {
                     let took_over = newer.weight == 100;
                     assert_eq!(next.classes[0].name.as_str() == "talk", took_over);
                     assert_eq!(newer.classes.is_none(), took_over);
+                    let older = next.classes_for(&next.versions[0]);
+                    assert_eq!(older[0].name.as_str(), "chat");
                 }
                 steps.push(step);
                 model = next;

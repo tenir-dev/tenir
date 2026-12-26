@@ -318,10 +318,9 @@ pub struct ModelVersion {
     /// it guesses none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtp: Option<u32>,
-    /// The classes that this version is held to, where the model's file asks
-    /// for others than its callers are promised so far. They become the
-    /// model's once this version answers every call. Left out when they are
-    /// the model's.
+    /// The classes that this version is held to, where they are others than
+    /// the model's. Those of a new version become the model's once it answers
+    /// every call, and the older one keeps its own until it is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classes: Option<Vec<PlacedClass>>,
     /// How many copies run.
@@ -626,8 +625,9 @@ impl PlacedModel {
         }
     }
 
-    /// What is wrong with the classes of a version's own: only one that is to
-    /// take over from another has any, and only where they are others.
+    /// What is wrong with the classes of a version's own: only one that takes
+    /// over from another has any, or the one that leaves, and only where they
+    /// are others.
     fn validate_classes(
         &self,
         errors: &mut Errors,
@@ -642,11 +642,11 @@ impl PlacedModel {
             |i, _| format!("{field}[{i}].name"),
         );
         let last = self.versions.last().is_some_and(|v| v.id == version.id);
-        let older = self.versions.len() > 1 && self.answers();
-        if !last || !older || version.phase == ModelPhase::Leaving {
+        let two = self.versions.len() > 1 && self.answers();
+        if !two || last == (version.phase == ModelPhase::Leaving) {
             errors.push(
                 field,
-                "only the version that is to take over from another has classes of its own: those of any other are the model's",
+                "only the version that is to take over from another has classes of its own, or the one that leaves: those of any other are the model's",
             );
         } else if classes == self.classes {
             errors.push(field, "are the model's: leave them out");

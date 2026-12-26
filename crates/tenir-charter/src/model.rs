@@ -1122,7 +1122,11 @@ fn entry_faults(
     let mut differs = entry.differs(accepted);
     // A model that answers keeps the name that its callers send.
     let named = was.is_some_and(|was| was.served_name == entry.served_name && was.answers());
+    // Its callers follow the file in a change of their own, which may wait for
+    // a person: until then every other change leaves them as they are.
+    let admits = was.is_some_and(|was| was.callers == entry.callers && was.answers());
     differs.retain(|field| match *field {
+        "serve.callers" => !admits,
         "model.source" => !stays,
         "model.name" => !named,
         "traffic" => !keeps,
@@ -1410,37 +1414,14 @@ fn volume_fault(
         ));
     }
     // The charter had smaller GPUs when the model came, or said too little of
-    // them. Files that are in the volume already need no more room.
-    let brings_files = entry.versions.iter().any(|v| {
-        charter.fetches(&v.source)
-            && was.is_some_and(|was| was.versions.iter().all(|b| b.source != v.source))
-    });
-    let needs = Quantity::of_mi(files_mi(entry, charter));
-    (brings_files && needs > *size && given > *size).then(|| {
+    // them.
+    let least = charter.volume_for(was, &entry.versions)?;
+    let needs = least.needs?;
+    (*size < least.size).then(|| {
         format!(
             "brings a version of {w} into its volume of {size}, and the files of its versions may take {needs}, the memory of the GPUs that they run on: raise its volumeSize to what the charter gives, {given}. Where its StorageClass lets no volume grow, bring a version on fewer or smaller GPUs, or retire {w} and declare it again once Tenir has taken it off"
         )
     })
-}
-
-/// The room that the files in the model's volume may take, in MiB: for each
-/// source, the memory of the GPUs of one copy, which hold its weights. Two
-/// versions with the same files share them, and the smaller copy holds them.
-fn files_mi(entry: &PlacedModel, charter: &Charter) -> u64 {
-    let mut sources: Vec<(&ModelSource, u64)> = Vec::new();
-    for v in entry.versions.iter().filter(|v| charter.fetches(&v.source)) {
-        let Some(gpu) = charter.gpus.get(&v.gpu.kind) else {
-            continue;
-        };
-        let holds = gpu.memory.whole_mi().saturating_mul(v.gpu.count.into());
-        match sources.iter_mut().find(|(of, _)| **of == v.source) {
-            Some((_, least)) => *least = holds.min(*least),
-            None => sources.push((&v.source, holds)),
-        }
-    }
-    sources
-        .iter()
-        .fold(0, |all: u64, (_, holds)| all.saturating_add(*holds))
 }
 
 /// A model starts with none of the settings that are added to one that
@@ -1519,6 +1500,11 @@ fn move_faults(
     }
     for (version, old) in entry.versions.iter().filter_map(|v| Some((v, before(v)?))) {
         let id = &version.id;
+        if old.classes != version.classes {
+            faults.push(format!(
+                "changes the classes of version {id} of {w}: a version keeps the ones that it came with, as it keeps its settings. One that is held to others is tried anew, once this one is gone"
+            ));
+        }
         if old.phase == version.phase && old.weight == version.weight {
             continue;
         }
@@ -1601,7 +1587,10 @@ fn move_faults(
         ModelPhase::Serving => 1,
         ModelPhase::Proving | ModelPhase::Fetching => 2,
     };
-    if faults.is_empty() && !entry.versions.is_sorted_by_key(came) {
+    let at = |v: &ModelVersion| was.versions.iter().position(|b| same_version(b, v));
+    let stay: Vec<usize> = entry.versions.iter().filter_map(at).collect();
+    let in_order = entry.versions.is_sorted_by_key(came) && stay.is_sorted();
+    if faults.is_empty() && !in_order {
         faults.push(format!(
             "lists the versions of {w} in another order than they came: the one that leaves is first, then the one that serves, then the one that is tried"
         ));
@@ -3273,6 +3262,37 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(of_volumes(&smaller, &beside("60Gi", OTHER)).len(), 1);
+
+        // Files of 24Gi leave no room for others of 48Gi in 48Gi. What the
+        // charter's own count gives is what is asked for.
+        let on_smaller = |mut record: Snapshot| {
+            let charter = record.charters.get_mut(&lab()).unwrap();
+            charter.gpus.get_mut(&gpu(H100)).unwrap().memory = quantity("48Gi");
+            let serves = &mut entry(&mut record).versions[0];
+            serves.gpu.kind = gpu("nvidia-l4");
+            serves.id = serves.computed_id();
+            record
+        };
+        let mut serving = on_smaller(serving);
+        entry(&mut serving).volume_size = Some(quantity("48Gi"));
+        let mut next = on_smaller(beside("48Gi", OTHER));
+        let said = of_volumes(&serving, &next);
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(said[0].contains("may take 72Gi"), "{said:#?}");
+        let versions = entry(&mut next).versions.clone();
+        let was = &serving.platforms[&lab()].models[0];
+        let given = serving.charters[&lab()].volume_for(Some(was), &versions);
+        let given = given.unwrap().size;
+        assert_eq!(given, quantity("96Gi"));
+        entry(&mut next).volume_size = Some(given);
+        assert_eq!(of_volumes(&serving, &next), Vec::<String>::new());
+        // A copy on more GPUs than a node has by now may leave too little.
+        let mut versions = versions;
+        versions[0].gpu.count = 4;
+        let given = serving.charters[&lab()].volume_for(Some(was), &versions);
+        let given = given.unwrap();
+        assert_eq!(given.size, quantity("96Gi"));
+        assert_eq!(given.lacks(), Some(&quantity("144Gi")));
     }
 
     /// Ops approve a volume that grows, whoever makes the change and whatever
@@ -4001,7 +4021,7 @@ mod tests {
         assert_eq!(faults(&base, &beside), [UNTOLD]);
         entry(&mut beside).versions[1].classes = Some(promised);
         assert_eq!(faults(&base, &beside), Vec::<String>::new());
-        // It keeps the one that it came with, or takes the file's next one.
+        // It keeps the one that it came with, whatever the file asks for next.
         let mut asks = beside.clone();
         accepted(&mut asks).traffic = traffic("ttft: 1s", "ttft: 2s");
         let mut noted = asks.clone();
@@ -4011,9 +4031,26 @@ mod tests {
         let mut follows = asks.clone();
         let classes = tenir_record::model::classes_of(accepted(&mut asks));
         entry(&mut follows).versions[1].classes = Some(classes);
-        assert_eq!(faults(&asks, &follows), Vec::<String>::new());
+        const HELD: &str = "changes the classes of version 34942485 of growth/answers: a version keeps the ones that it came with, as it keeps its settings. One that is held to others is tried anew, once this one is gone";
+        assert_eq!(faults(&asks, &follows), [HELD]);
         entry(&mut follows).versions[1].classes = None;
-        assert_eq!(faults(&asks, &follows), [UNTOLD]);
+        assert_eq!(faults(&asks, &follows), [HELD, UNTOLD]);
+        // Nor does one that answers some of the calls, or all of them.
+        for steps in 1..=2 {
+            let mut answers = asks.clone();
+            entry(&mut answers).versions[0].replicas = 2;
+            for _ in 0..steps {
+                let (_, next) = entry(&mut answers).next_step().unwrap();
+                *entry(&mut answers) = next;
+            }
+            let mut eased = answers.clone();
+            let classes = tenir_record::model::classes_of(accepted(&mut eased));
+            entry(&mut eased).versions[1].classes = Some(classes);
+            assert!(
+                faults(&answers, &eased).contains(&HELD.to_owned()),
+                "{steps}"
+            );
+        }
         // A caller and a copy need no proof, and come and go.
         accepted(&mut base).callers.pop();
         let mut head = base.clone();
@@ -4129,6 +4166,36 @@ mod tests {
         assert!(
             said[0].contains("in another order than they came"),
             "{said:#?}"
+        );
+        // Two that both serve do not change places: the calls would go back.
+        let mut base = tree("models-beside");
+        entry(&mut base).versions[0].replicas = 2;
+        let (_, next) = entry(&mut base).next_step().unwrap();
+        *entry(&mut base) = next;
+        let mut head = base.clone();
+        entry(&mut head).versions.reverse();
+        let said = faults(&base, &head);
+        assert_eq!(said.len(), 1, "{said:#?}");
+        assert!(
+            said[0].contains("in another order than they came"),
+            "{said:#?}"
+        );
+    }
+
+    /// Another caller may wait for a person, and the new version that the same
+    /// file asks for does not wait with it. A change of the callers is still
+    /// what the file says.
+    #[test]
+    fn a_new_version_comes_before_a_caller_that_the_file_names() {
+        let (mut base, mut head) = (tree("models-serving"), tree("models-beside"));
+        for record in [&mut base, &mut head] {
+            accepted(record).callers.pop();
+        }
+        assert_eq!(faults(&base, &head), Vec::<String>::new());
+        entry(&mut head).callers.remove(0);
+        assert_eq!(
+            faults(&base, &head),
+            ["places growth/answers with another serve.callers than its accepted file"]
         );
     }
 

@@ -445,7 +445,7 @@
       "type": "object",
       "properties": {
         "classes": {
-          "description": "The classes that this version is held to, where the model's file asks\nfor others than its callers are promised so far. They become the\nmodel's once this version answers every call. Left out when they are\nthe model's.",
+          "description": "The classes that this version is held to, where they are others than\nthe model's. Those of a new version become the model's once it answers\nevery call, and the older one keeps its own until it is gone.",
           "type": [
             "array",
             "null"

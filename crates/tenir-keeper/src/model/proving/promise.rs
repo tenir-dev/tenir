@@ -125,7 +125,7 @@ impl Question<'_> {
                 "{team} declares the model again under another name, with a promise that it can keep, as it decided on {on}"
             )),
             GPUS => Some(format!(
-                "{team} names a larger GPU than `{}` in `workloads/{}/workload.yaml`, as it decided on {on}, once ops have given it one in `charter/{}.yaml` where it has none",
+                "{team} names a larger GPU instead of `{}` in `workloads/{}/workload.yaml`, as it decided on {on}, once ops have given it one in `charter/{}.yaml` where it has none",
                 version.gpu.kind,
                 model.workload(),
                 self.asked.cluster
@@ -176,7 +176,7 @@ pub(super) fn asks(
             GPUS,
             "Run it on larger GPUs.",
             format!(
-                "{team} names a larger one than `{}` in `workloads/{}/workload.yaml`, once ops have given it one in `charter/{cluster}.yaml` where it has none. Tenir proves the model on that beside this version, and its callers move there by themselves once it keeps the promise.",
+                "{team} names a larger one instead of `{}` in `workloads/{}/workload.yaml`, once ops have given it one in `charter/{cluster}.yaml` where it has none. Tenir proves the model on that beside this version, and its callers move there by themselves once it keeps the promise.",
                 version.gpu.kind,
                 model.workload()
             ),

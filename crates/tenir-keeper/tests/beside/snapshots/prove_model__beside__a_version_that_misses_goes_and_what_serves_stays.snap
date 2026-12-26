@@ -18,7 +18,7 @@ The new version <newer> of answers misses what it promises, so its version <olde
 
 retry: Try it beside the one that serves again, with the same promise. It takes 1 `nvidia-h100-80gb` again for as long as that takes, and most likely ends the same way.
 
-leave: Leave the new version out. The version that serves goes on as it is, with less than the model's file asks for.
+leave: Leave the new version out. The version that serves goes on as it is, whatever the model's file asks for.
 
 Version <older> of answers serves on as it is, and the new one holds no GPU.
 

@@ -24,6 +24,8 @@ struct Way {
     /// The files of the version that serves, as they were when it did alone.
     older: (String, Files),
     opened: Vec<String>,
+    /// A change waits for a person, which the gate here shows as refused.
+    waits: bool,
 }
 
 /// The files of version `id` of `answers`, as `record` has them.
@@ -40,6 +42,11 @@ impl Way {
     /// `answers` serves, proven, on `copies`, and its file lets it hold `gpus`.
     /// Its charter gives growth `share` of them.
     async fn of(copies: u32, gpus: u32, share: u32) -> Self {
+        Self::with_a_volume_of(None, copies, gpus, share).await
+    }
+
+    /// The same, with its files in a volume of `size`.
+    async fn with_a_volume_of(size: Option<&str>, copies: u32, gpus: u32, share: u32) -> Self {
         let edit = |charter: String| {
             charter.replace(
                 "growth: { cpu: \"1\", memory: 2Gi, atOnce: 1, gpus: { nvidia-h100-80gb: 2",
@@ -51,6 +58,9 @@ impl Way {
         let record = ready(&record);
         let mut placed = proving("answers", &record);
         placed.versions[0].replicas = 1;
+        if let Some(size) = size {
+            placed.volume_size = Some(size.parse().unwrap());
+        }
         let world = World::of(&placing(&record, vec![placed]));
         world.on.has().fetches = Some(Vec::new());
         let mut way = Self {
@@ -58,6 +68,7 @@ impl Way {
             said: Vec::new(),
             older: Default::default(),
             opened: Vec::new(),
+            waits: false,
         };
         way.tick().await;
         way.world.on.measures(100);
@@ -105,6 +116,9 @@ impl Way {
             self.said.push(says.clone());
         }
         for change in self.world.open().await {
+            if let Gate::Failed { summary } = &change.gate {
+                assert!(self.waits, "the gate refuses {}: {summary}", change.title);
+            }
             let title = change.title;
             if !self.opened.contains(&title) {
                 self.opened.push(title);
@@ -600,4 +614,299 @@ async fn a_version_on_another_gpu_takes_over() {
     way.until(100, |m| m.versions.len() == 1).await;
     assert_eq!(gpus(&way.placed().await), both[1..]);
     assert!(way.world.decisions().await.is_empty());
+}
+
+/// The files on main that the door in front of the models, the router of
+/// version `id` of `answers` and its server run by.
+fn runs_by(record: &Snapshot, id: &str) -> String {
+    let files = record.files.iter();
+    let of = |path: &str| {
+        path.starts_with("platform/lab/models/")
+            && (path.contains(id) || !path.contains("/growth/answers/"))
+    };
+    let files = files.filter(|(path, _)| of(path));
+    files
+        .map(|(path, bytes)| format!("# {path}\n{}\n", String::from_utf8_lossy(bytes)))
+        .collect()
+}
+
+/// A new version comes with classes of its own. The callers get them with the
+/// last of the calls, and the door and the router have them then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_with_other_classes_takes_over_with_them() {
+    let mut way = Way::of(2, 4, 4).await;
+    let older = way.placed().await;
+    let names = |classes: &[tenir_record::traffic::PlacedClass]| -> Vec<String> {
+        classes.iter().map(|c| c.name.to_string()).collect()
+    };
+    way.commit(file(NEXT, 4).replace(CHAT, &format!("{CHAT}{BATCH}")));
+    way.until(100, |m| m.versions.len() == 2 && m.tried().is_none())
+        .await;
+    let half = way.placed().await;
+    assert_eq!(names(&half.classes), ["chat"], "still what they had");
+    let newer = half.versions[1].clone();
+    assert_eq!(names(half.classes_for(&newer)), ["chat", "batch"]);
+    way.until(100, |m| m.versions.len() == 1).await;
+    way.ticks(2).await;
+    let after = way.placed().await;
+    assert_eq!(names(&after.classes), ["chat", "batch"]);
+    assert_eq!(after.versions[0].id, newer.id);
+    assert_eq!(after.versions[0].classes, None);
+    assert_eq!(after.versions[0].replicas, older.versions[0].replicas);
+    let runs = runs_by(&way.world.main().await, &newer.id);
+    let has = |text: &str| runs.lines().any(|line| line.contains(text));
+    assert!(has("batch"), "{runs}");
+    assert!(way.world.open().await.is_empty());
+}
+
+/// The older version has its minutes from when the door sends it nothing new,
+/// and not from when that was merged.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_time_to_end_answers_begins_at_the_door() {
+    let mut way = Way::of(1, 2, 2).await;
+    way.commit(file(NEXT, 2));
+    way.until(100, |m| m.versions[0].phase == ModelPhase::Leaving)
+        .await;
+    let minutes = Duration::from_secs(3);
+    way.world.starts_again();
+    way.world.keeper.ends_answers_within = minutes;
+    way.world.door_lags(true);
+    let says = way.tick().await;
+    assert!(says.contains("once every pod of the door"), "{says}");
+    tokio::time::sleep(minutes).await;
+    way.tick().await;
+    way.world.door_lags(false);
+    let says = way.tick().await;
+    assert!(
+        says.contains("minutes after the door sent it the last one"),
+        "{says}"
+    );
+    assert_eq!(way.placed().await.versions.len(), 2);
+    assert!(way.world.open().await.is_empty());
+    tokio::time::sleep(minutes).await;
+    way.ticks(2).await;
+    assert_eq!(way.placed().await.versions.len(), 1);
+}
+
+/// The older version is not taken away while no copy of the newer one is up.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_older_version_stays_while_the_newer_one_is_not_up() {
+    let mut way = Way::of(1, 2, 2).await;
+    way.commit(file(NEXT, 2));
+    way.until(100, |m| m.versions[0].phase == ModelPhase::Leaving)
+        .await;
+    let newer = way.placed().await.versions[1].id.clone();
+    let starting = Shown {
+        kserve: Some(Vec::new()),
+        ..Shown::default()
+    };
+    way.world.on.has().fails = [(format!("answers-{newer}"), starting)].into();
+    for _ in 0..3 {
+        way.starts_again();
+        way.tick().await;
+    }
+    assert_eq!(way.placed().await.versions.len(), 2);
+    assert!(way.world.open().await.is_empty());
+    let says = way.said.last().unwrap();
+    let once = format!("once all copies of version {newer} are ready");
+    assert!(says.contains(&once), "{says}");
+    way.world.on.has().fails.clear();
+    way.until(100, |m| m.versions.len() == 1).await;
+}
+
+/// The files of both versions need more room than the volume has: ops approve
+/// that it grows, and the version comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_volume_grows_for_another_version() {
+    let mut way = Way::with_a_volume_of(Some("100Gi"), 1, 2, 2).await;
+    way.commit(file(NEXT, 2));
+    way.waits = true;
+    way.ticks(2).await;
+    let open = way.world.open().await;
+    let [change] = &open[..] else {
+        panic!("one change: {open:#?}");
+    };
+    let Gate::Failed { summary } = &change.gate else {
+        panic!("ops approve it: {change:#?}");
+    };
+    assert!(summary.contains("ops"), "{summary}");
+    assert!(!summary.contains("raise its volumeSize"), "{summary}");
+    way.world
+        .keeper
+        .host
+        .approve(&change.change, "avery")
+        .unwrap();
+    way.waits = false;
+    way.until(100, |m| m.tried().is_some()).await;
+    let size = way.placed().await.volume_size.unwrap();
+    assert_eq!(size.to_string(), "160Gi");
+    way.until(100, |m| m.versions.len() == 1).await;
+}
+
+/// The file goes on to a version that Tenir cannot try: the one that is tried
+/// now gives its GPUs back, and the status says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_goes_on_to_what_cannot_be_tried_drops_the_version() {
+    let mut way = Way::of(1, 2, 2).await;
+    let older = way.placed().await;
+    way.commit(file(NEXT, 2));
+    way.until(100, |m| m.tried().is_some()).await;
+    let first = way.tried().await.unwrap();
+    way.said.clear();
+    way.opened.clear();
+    way.commit(file(OTHER, 2).replace("prompt: 2000", "prompt: 200000"));
+    for _ in 0..4 {
+        way.starts_again();
+        way.tick().await;
+    }
+    assert_eq!(way.placed().await, older);
+    assert!(way.world.open().await.is_empty());
+    insta::assert_snapshot!(way.told(&first.id));
+}
+
+/// A version is proven for the classes that it came with. When its file asks
+/// for others, it goes, and is tried and proven anew for those.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_that_is_held_to_other_promises_is_tried_anew() {
+    let mut way = Way::of(1, 2, 2).await;
+    way.commit(file(NEXT, 2));
+    way.until(100, |m| {
+        m.tried().is_some_and(|v| v.phase == ModelPhase::Proving)
+    })
+    .await;
+    let first = way.tried().await.unwrap();
+    assert_eq!(first.classes, None);
+    way.said.clear();
+    way.opened.clear();
+    way.commit(file(NEXT, 2).replace("ttft: 1s", "ttft: 2s"));
+    way.until(100, |m| m.tried().is_none()).await;
+    way.until(100, |m| m.tried().is_some()).await;
+    let again = way.tried().await.unwrap();
+    assert_eq!(again.id, first.id);
+    assert!(again.classes.is_some());
+    way.until(100, |m| m.versions.len() == 1).await;
+    let after = way.placed().await;
+    assert_eq!(
+        (&after.classes, &after.versions[0].id),
+        (&again.classes.unwrap(), &first.id)
+    );
+    insta::assert_snapshot!(way.told(&first.id));
+}
+
+/// One change of the file names another caller and another version. The caller
+/// comes in first and the version after it, each in a change that passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_caller_and_another_version_in_one_file() {
+    let mut way = Way::of(1, 2, 2).await;
+    let older = way.placed().await;
+    way.commit(file(NEXT, 2).replace("helpdesk/web", "helpdesk/chat"));
+    way.until(100, |m| m.tried().is_some()).await;
+    let newer = way.tried().await.unwrap();
+    assert_ne!(way.placed().await.callers, older.callers);
+    way.until(100, |m| m.versions.len() == 1).await;
+    assert_eq!(way.opened.len(), 5, "{:#?}", way.opened);
+    assert!(way.opened[1].contains(&newer.id), "{:#?}", way.opened);
+}
+
+/// Ops close the change that lets another caller in, and the version that the
+/// same file asks for comes all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_that_ops_decline_keeps_no_version_out() {
+    let mut way = Way::of(1, 2, 2).await;
+    let older = way.placed().await;
+    way.commit(file(NEXT, 2).replace("helpdesk/web", "helpdesk/chat"));
+    way.tick().await;
+    let open = way.world.open().await;
+    let [change] = &open[..] else {
+        panic!("one change: {open:#?}");
+    };
+    assert!(
+        change.title.starts_with("Follow the callers"),
+        "{change:#?}"
+    );
+    way.world.keeper.host.close(&change.change).unwrap();
+    way.until(100, |m| m.tried().is_some()).await;
+    way.until(100, |m| m.versions.len() == 1).await;
+    let after = way.placed().await;
+    assert_eq!(after.versions[0].source.to_string(), NEXT);
+    assert_eq!(after.callers, older.callers);
+    let says = way.tick().await;
+    assert!(says.contains("was closed without a merge"), "{says}");
+}
+
+/// The file names the GPU of the version that serves with fewer than it holds,
+/// and another beside it. The gate would refuse that, so the status says what
+/// the file lacks, and nothing is opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_lets_less_than_what_serves_holds_opens_nothing() {
+    let mut way = Way::of(2, 2, 2).await;
+    let older = way.placed().await;
+    way.commit(file(NEXT, 1).replace("nvidia-h100-80gb: 1", "nvidia-h100-80gb: 1, nvidia-l4: 2"));
+    for _ in 0..3 {
+        way.starts_again();
+        way.tick().await;
+    }
+    assert_eq!(way.placed().await, older);
+    assert!(way.opened.is_empty(), "{:#?}", way.opened);
+    insta::assert_snapshot!(way.told("none"));
+}
+
+/// The team lowers its file while a version is tried, and while the callers
+/// move: no change is opened that the gate refuses, and the status says what
+/// goes on once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_lowered_midway_is_followed() {
+    let mut way = Way::of(2, 4, 4).await;
+    let older = way.placed().await;
+    way.commit(file(NEXT, 4));
+    way.until(100, |m| m.tried().is_some()).await;
+    let newer = way.tried().await.unwrap();
+    way.said.clear();
+    way.opened.clear();
+    way.commit(file(NEXT, 3));
+    for _ in 0..3 {
+        way.starts_again();
+        way.tick().await;
+    }
+    assert_eq!(way.placed().await, older);
+    way.commit(file(NEXT, 4));
+    way.until(100, |m| m.versions.len() == 2 && m.tried().is_none())
+        .await;
+    way.commit(file(NEXT, 3));
+    way.opened.clear();
+    for _ in 0..3 {
+        way.starts_again();
+        way.tick().await;
+    }
+    assert_eq!(way.placed().await.versions[1].replicas, 1);
+    assert!(way.opened.is_empty(), "{:#?}", way.opened);
+    let says = way.said.last().unwrap().clone();
+    way.commit(file(NEXT, 4));
+    way.until(100, |m| m.versions.len() == 1).await;
+    way.said = vec![says];
+    insta::assert_snapshot!(way.told(&newer.id));
+}
+
+/// Ops give the team less while a version is tried. Its accepted file has the
+/// GPUs of both already, so the callers move all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_charter_that_is_cut_midway_holds_no_switch_up() {
+    let mut way = Way::of(2, 4, 4).await;
+    way.commit(file(NEXT, 4));
+    way.until(100, |m| {
+        m.tried().is_some_and(|v| v.phase == ModelPhase::Proving)
+    })
+    .await;
+    way.world
+        .charters("nvidia-h100-80gb: 4", "nvidia-h100-80gb: 3")
+        .await;
+    way.until(100, |m| m.versions.len() == 1).await;
+    let after = way.placed().await;
+    assert_eq!(
+        (
+            after.versions[0].source.to_string(),
+            after.versions[0].replicas
+        ),
+        (NEXT.to_owned(), 2)
+    );
 }

@@ -1,0 +1,7 @@
+---
+source: crates/tenir-keeper/tests/beside/mod.rs
+expression: "way.told(\"none\")"
+---
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for another version by now. That one runs beside the one that serves until it has taken over, and both together need 2 `nvidia-h100-80gb`, of which the file lets the model hold 1: growth raises `nvidia-h100-80gb` to 2 under `allocation.gpus` in `workloads/growth/answers/workload.yaml`, for that time at least
+
+# Pull requests

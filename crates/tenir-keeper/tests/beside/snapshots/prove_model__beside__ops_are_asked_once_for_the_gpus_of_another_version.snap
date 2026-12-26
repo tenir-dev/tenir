@@ -2,9 +2,9 @@
 source: crates/tenir-keeper/tests/beside/mod.rs
 expression: way.told(&newer.id)
 ---
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for another version by now, and the share of growth has no 1 `nvidia-h100-80gb` free to try it beside the one that serves. Tenir asks ops for them in #2
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for another version by now, and the share of growth does not have 1 `nvidia-h100-80gb` free to try it beside the one that serves. Tenir asks ops for more in #2
 
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for another version by now, and the share of growth has no 1 `nvidia-h100-80gb` free to try it beside the one that serves. Ops say with `tenir decide gpus-growth-answers-<newer>-1 <option>` whether they give it more meanwhile, `allocate`, or it waits, `wait`
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for another version by now, and the share of growth does not have 1 `nvidia-h100-80gb` free to try it beside the one that serves. Ops say with `tenir decide gpus-growth-answers-<newer>-1 <option>` whether they give it more meanwhile, `allocate`, or it waits, `wait`
 
 growth asks for another version of answers, which is tried beside the one that serves. Until that one goes it needs 1 `nvidia-h100-80gb` more, and 0 of the 1 `nvidia-h100-80gb` in the share of growth are free. May growth have more for that time?
 
@@ -14,9 +14,9 @@ wait: Wait until the share has room. Version <older> serves on, and the new one 
 
 Version <older> of answers serves on as it is, and the new one waits.
 
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for another version by now, and the share of growth has no 1 `nvidia-h100-80gb` free to try it beside the one that serves. As they decided, ops raise `nvidia-h100-80gb` of growth to 2 in `charter/lab.yaml` for as long as both run, and growth raises `nvidia-h100-80gb` to 2 under `allocation.gpus` in `workloads/growth/answers/workload.yaml`
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for another version by now, and the share of growth does not have 1 `nvidia-h100-80gb` free to try it beside the one that serves. As they decided, ops raise `nvidia-h100-80gb` of growth to 2 in `charter/lab.yaml` for as long as both run, and growth raises `nvidia-h100-80gb` to 2 under `allocation.gpus` in `workloads/growth/answers/workload.yaml`
 
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for another version by now. That one runs beside the one that serves until it has taken over, which needs 1 `nvidia-h100-80gb` more, and the file lets the model hold 1: growth raises `nvidia-h100-80gb` to 2 under `allocation.gpus` in `workloads/growth/answers/workload.yaml`, for that time at least
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for another version by now. That one runs beside the one that serves until it has taken over, and both together need 2 `nvidia-h100-80gb`, of which the file lets the model hold 1: growth raises `nvidia-h100-80gb` to 2 under `allocation.gpus` in `workloads/growth/answers/workload.yaml`, for that time at least
 
 serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its file asks for another version by now. Tenir places that beside the one that serves in #3
 

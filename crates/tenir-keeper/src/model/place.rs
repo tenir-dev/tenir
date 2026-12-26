@@ -43,7 +43,7 @@ use tenir_record::model::{
 };
 use tenir_record::platform::{Phase, Platform};
 use tenir_record::snapshot::WorkloadDir;
-use tenir_record::values::{Date, Quantity, WorkloadRef};
+use tenir_record::values::{Date, WorkloadRef};
 use tenir_record::workload::Workload;
 use tenir_record::{ChangelogEntry, Decision, Id, Name, RecordPath, Snapshot};
 
@@ -465,8 +465,8 @@ impl Step {
             Self::AsksTeam => "asks its team what to do about it".to_owned(),
             Self::TakesBack => "takes its question back".to_owned(),
             Self::Tries => "places that beside the one that serves".to_owned(),
-            Self::Drops => "takes the one away that is tried beside it".to_owned(),
-            Self::AsksForGpus => "asks ops for them".to_owned(),
+            Self::Drops => "takes away the version that was tried until now".to_owned(),
+            Self::AsksForGpus => "asks ops for more".to_owned(),
             Self::Forgets => "takes its question about it back".to_owned(),
             Self::Moves(SwitchStep::Opens | SwitchStep::Shifts) => {
                 "sends it more of the calls".to_owned()
@@ -1221,7 +1221,8 @@ where
         // The same settings are the same version, which stays where it is.
         let same = was.and_then(|was| was.versions.iter().find(|v| v.id == version.id));
         let version = same.cloned().unwrap_or(version);
-        let volume = volume(charter, &version, was);
+        let volume = charter.volume_for(was, std::slice::from_ref(&version));
+        let volume = volume.map(|volume| volume.size);
         PlacedModel::of(workload, &dir.workload, vec![version], volume).map_err(Stops::Until)
     }
 
@@ -2013,35 +2014,6 @@ impl Leads {
             files,
         }
     }
-}
-
-/// The size of the volume of the model's files. One that is there never gets
-/// smaller, and gets larger only with a version that may not fit into it.
-fn volume(
-    charter: &Charter,
-    version: &ModelVersion,
-    was: Option<&PlacedModel>,
-) -> Option<Quantity> {
-    let given = charter.volume_size([version])?;
-    let Some(had) = was.and_then(|was| was.volume_size.clone()) else {
-        return Some(given);
-    };
-    // As the gate counts it: the files take no more than the memory of the
-    // GPUs that they run on.
-    let gpu = charter.gpus.get(&version.gpu.kind);
-    let needs = gpu.map_or(0, |gpu| {
-        gpu.memory
-            .whole_mi()
-            .saturating_mul(version.gpu.count.into())
-    });
-    let is_there = was.is_some_and(|was| was.versions.iter().any(|v| v.source == version.source));
-    Some(
-        if is_there || needs <= had.whole_mi() || given.whole_mi() <= had.whole_mi() {
-            had
-        } else {
-            given
-        },
-    )
 }
 
 /// What the pull request that places a model says.

@@ -8,7 +8,7 @@ serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. 
 
 serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer>: it is not proven. What went wrong: Tenir could not measure it, which is its own trouble and not the model's: the load generator was held up. Tenir takes its server down and asks its team in #4
 
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Tenir could not measure the new version <newer> of answers, so its version <older> serves on. That is Tenir's own trouble and not the version's, and ops look at it: the load generator was held up. To keep the version that serves as it is, take the change of `workloads/growth/answers/workload.yaml` back. Or growth answers with `tenir decide proof-growth-answers-<newer>-1 retry`, which tries it again as it is, or `tenir decide proof-growth-answers-<newer>-1 leave`
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Tenir could not measure the new version <newer> of answers, so its version <older> serves on. That is Tenir's own trouble and not the version's: the load generator was held up. growth asks ops to look at it. To keep the version that serves as it is, take the change of `workloads/growth/answers/workload.yaml` back. Or growth answers with `tenir decide proof-growth-answers-<newer>-1 retry`, which tries it again as it is, or `tenir decide proof-growth-answers-<newer>-1 leave`
 
 # Pull requests
 Try version <newer> of growth/answers on lab

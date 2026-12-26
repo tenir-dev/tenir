@@ -818,8 +818,28 @@ async fn a_change_of_an_accepted_model_has_a_card() {
                 .replace("name: search", "name: find"),
         ),
     ];
-    for (case, file) in cases {
-        let desk = Desk::new(CHARTER, Fake::qwen());
+    // Another version is tried beside the one that serves, for that file.
+    let tried = PLATFORM.to_owned()
+        + "      - id: 393dd8ea
+        source: hf://Qwen/Qwen3-8B:1111111111111111111111111111111111111111
+        gpu: { type: nvidia-h100-80gb, count: 1 }
+        maxModelLen: 131072
+        router: blind
+        replicas: 1
+        weight: 0
+        phase: proving
+";
+    let alone = cases.map(|(case, file)| (case, PLATFORM.to_owned(), file));
+    let more = SERVES.replace(one, "nvidia-h100-80gb: 3");
+    let nothing_new = [
+        ("more GPUs, and nothing else", PLATFORM.to_owned(), more),
+        ("what serves again, while another is tried", tried, two),
+    ];
+    for (case, platform, file) in alone.into_iter().chain(nothing_new) {
+        let mut record = files(CHARTER);
+        let at = "platform/lab/platform.yaml".to_owned();
+        record.insert(at, Some(platform.into_bytes()));
+        let desk = Desk::on(&record, Fake::qwen());
         let revision = "9c925d64d72725edaf899c6cb9c377fd0709d9c5";
         let small = fixture("qwen3.6-27b-fp8", "Qwen/Qwen3-8B", revision);
         desk.fake.set("Qwen/Qwen3-8B", small);

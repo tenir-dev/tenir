@@ -34,7 +34,7 @@ use tenir_record::model::{
 };
 use tenir_record::platform::Platform;
 use tenir_record::snapshot::WorkloadDir;
-use tenir_record::values::{ModelSource, WorkloadRef};
+use tenir_record::values::{ModelSource, Quantity, WorkloadRef};
 use tenir_record::workload::Workload;
 use tenir_record::{Id, Name, Snapshot, Version};
 
@@ -148,6 +148,12 @@ pub(super) fn meanwhile(
             proves_nothing: false,
         };
     };
+    let tried = model.tried();
+    // Callers that are on their way to a newer version get there first.
+    let (serves, moves) = match &model.versions[..] {
+        [_, newer] if tried.is_none() => (newer, newer.id != serves.id),
+        _ => (serves, false),
+    };
     let mut asks = file.clone();
     if let Some(asks) = &mut asks.model {
         asks.name = Some(model.served_name.clone());
@@ -155,50 +161,72 @@ pub(super) fn meanwhile(
     }
     let mut lines =
         vec!["what serves now serves on: its files, its server and its answers".to_owned()];
+    if moves {
+        lines.push(format!(
+            "its callers are moving to version {}, and this change does not stop that",
+            serves.id
+        ));
+    }
     if of.name.as_ref() != Some(&model.served_name) {
         lines.push(format!(
             "calls still have to name it {}: that name does not change while it serves",
             model.served_name
         ));
     }
-    if !asks_for_another(model, serves, &asks) {
-        lines.push("only who may call it changes, and nothing has to be proven for that".into());
-        return Meanwhile {
-            lines,
-            proves_nothing: true,
-        };
-    }
+    let another = asks_for_another(model, serves, &asks);
     let next = settings(&of.source, choice);
-    if next.id == serves.id {
-        lines.push(
+    if !another || next.id == serves.id {
+        lines.push(if another {
             "its settings stay the same, and Tenir does not prove other classes or promises on what serves yet: its callers are promised what they were"
-                .to_owned(),
-        );
+                .to_owned()
+        } else if of.callers == model.callers {
+            "it asks for nothing more than what serves has, so nothing has to be proven".to_owned()
+        } else {
+            "only who may call it changes, and nothing has to be proven for that".to_owned()
+        });
+        lines.extend(tried.map(|tried| {
+            format!(
+                "version {}, which is tried beside it, is taken away: this file no longer asks for it",
+                tried.id
+            )
+        }));
         return Meanwhile {
             lines,
             proves_nothing: true,
         };
     }
-    let needs = next.gpu.count.saturating_mul(serves.replicas.max(1));
-    lines.push(format!(
-        "the new version is tried beside it, on {needs} {} more until it has taken over",
-        next.gpu.kind
-    ));
+    let goes_on = |tried: &&ModelVersion| {
+        let view = model.only(&tried.id);
+        view.is_some_and(|view| as_accepted(&view, &asks))
+    };
+    if let Some(tried) = tried.filter(goes_on) {
+        lines.push(format!(
+            "version {}, which is tried beside it, is what this file asks for, and goes on being tried",
+            tried.id
+        ));
+    } else {
+        let needs = next.gpu.count.saturating_mul(copies_of(model));
+        lines.push(format!(
+            "the new version is tried beside it, on {needs} {} more until it has taken over",
+            next.gpu.kind
+        ));
+        lines.extend(tried.map(|tried| {
+            format!(
+                "version {}, which is tried beside it now, is taken away for that",
+                tried.id
+            )
+        }));
+    }
     lines.push(
         "the callers move to it once it kept every promise above; if it misses one, it goes, and what serves stays"
             .to_owned(),
     );
-    let there = if serves.gpu.kind == next.gpu.kind {
-        serves.gpu.count.saturating_mul(serves.replicas)
-    } else {
-        0
-    };
-    let both = there + needs;
-    let may = of.gpus.get(&next.gpu.kind).copied().unwrap_or(0);
-    if both > may {
+    let mut both = model.clone();
+    both.versions = vec![serves.clone(), next];
+    if let Some(beyond) = beyond_the_file(model, &with_all_copies(both), &asks) {
         lines.push(format!(
-            "this file lets it hold {may} {}, and both need {both}: raise allocation.gpus, or it waits",
-            next.gpu.kind
+            "this file lets it hold {} {}, and both need {}: raise allocation.gpus, or it waits",
+            beyond.may, beyond.kind, beyond.holds
         ));
     }
     Meanwhile {
@@ -219,8 +247,7 @@ pub(super) fn leaves_it_out(id: &str) -> Result<DecisionOption, String> {
     option(
         id,
         "Leave the new version out.",
-        "The version that serves goes on as it is, with less than the model's file asks for."
-            .to_owned(),
+        "The version that serves goes on as it is, whatever the model's file asks for.".to_owned(),
     )
 }
 
@@ -330,17 +357,83 @@ fn moving(older: &ModelVersion, newer: &ModelVersion) -> String {
     )
 }
 
+/// What a model holds of a type of GPU with two versions, and its file does not
+/// let it.
+struct Beyond {
+    kind: Name,
+    holds: u32,
+    may: u32,
+}
+
+impl Beyond {
+    /// What the team of `model` does about it.
+    fn raises(&self, model: &PlacedModel) -> String {
+        format!(
+            "{} raises `{}` to {} under `allocation.gpus` in `workloads/{}/workload.yaml`",
+            model.team,
+            self.kind,
+            self.holds,
+            model.workload()
+        )
+    }
+}
+
+/// The GPUs of the type that `model` holds.
+fn held_by(model: &PlacedModel, kind: &Name) -> u32 {
+    let of = model.versions.iter().filter(|v| v.gpu.kind == *kind);
+    of.map(|v| v.gpu.count.saturating_mul(v.replicas)).sum()
+}
+
+/// The copies that the version of `model` runs on by which it is judged, and
+/// that a newer one grows to.
+fn copies_of(model: &PlacedModel) -> u32 {
+    model.answering().map_or(1, |v| v.replicas.max(1))
+}
+
+/// `model` once its newest version has as many copies as the one before it.
+fn with_all_copies(mut model: PlacedModel) -> PlacedModel {
+    let copies = copies_of(&model);
+    if let [_, newer] = &mut model.versions[..] {
+        newer.replicas = copies;
+    }
+    model
+}
+
+/// What `next` holds, and `file` does not let it, as the gate counts it. A type
+/// that the file names no more stays for a version that serves on it.
+fn beyond_the_file(before: &PlacedModel, next: &PlacedModel, file: &Workload) -> Option<Beyond> {
+    let may = &file.model.as_ref()?.gpus;
+    let served = |v: &ModelVersion| {
+        let mut before = before.versions.iter();
+        before.any(|b| b.id == v.id && b.phase == ModelPhase::Serving)
+    };
+    let runs = || next.versions.iter().filter(|v| v.replicas > 0);
+    runs().map(|v| &v.gpu.kind).find_map(|kind| {
+        let holds = held_by(next, kind);
+        let is_let = match may.get(kind) {
+            Some(may) => holds <= *may,
+            None => {
+                holds <= held_by(before, kind) && runs().filter(|v| v.gpu.kind == *kind).all(served)
+            }
+        };
+        (!is_let).then(|| Beyond {
+            kind: kind.clone(),
+            holds,
+            may: may.get(kind).copied().unwrap_or(0),
+        })
+    })
+}
+
 /// The GPUs that a version needs beside the one that serves, and does not get.
 struct Lacks {
     needs: u32,
     /// What the team's models hold of them now.
     held: u32,
     share: u32,
-    /// Whether the team's own file keeps it from them, and not the share.
-    is_the_file: bool,
-    /// What the model holds with both, by which its file is.
-    both: u32,
-    may: u32,
+    /// Whether the team's share has none for it.
+    is_full: bool,
+    /// What the team's own file keeps from the model with both.
+    beyond: Option<Beyond>,
 }
 
 impl Lacks {
@@ -353,20 +446,18 @@ impl Lacks {
         asked: &Asked<'_>,
     ) -> String {
         let (team, kind) = (&model.team, &version.gpu.kind);
-        let needs = gpus(self.needs, version);
-        let raises = format!(
-            "{team} raises `{kind}` to {} under `allocation.gpus` in `workloads/{}/workload.yaml`",
-            self.both,
-            model.workload()
-        );
-        if self.is_the_file {
+        if let Some(beyond) = self.beyond.as_ref().filter(|_| !self.is_full) {
             return format!(
-                "{ASKS}. That one runs beside the one that serves until it has taken over, which needs {needs} more, and the file lets the model hold {}: {raises}, for that time at least",
-                self.may
+                "{ASKS}. That one runs beside the one that serves until it has taken over, and both together need {} `{}`, of which the file lets the model hold {}: {}, for that time at least",
+                beyond.holds,
+                beyond.kind,
+                beyond.may,
+                beyond.raises(model)
             );
         }
+        let needs = gpus(self.needs, version);
         let has = format!(
-            "{ASKS}, and the share of {team} has no {needs} free to try it beside the one that serves"
+            "{ASKS}, and the share of {team} does not have {needs} free to try it beside the one that serves"
         );
         match asked {
             Asked::Not(_) => has,
@@ -374,14 +465,12 @@ impl Lacks {
                 "{has}. Ops say with `tenir decide {id} <option>` whether they give it more meanwhile, `{ALLOCATE}`, or it waits, `{WAIT}`"
             ),
             Asked::Answered(true) => {
-                let too = if self.both > self.may {
-                    format!(", and {raises}")
-                } else {
-                    String::new()
-                };
+                let too = self.beyond.as_ref();
+                let too = too.map(|beyond| format!(", and {}", beyond.raises(model)));
                 format!(
-                    "{has}. As they decided, ops raise `{kind}` of {team} to {} in `charter/{cluster}.yaml` for as long as both run{too}",
-                    self.held + self.needs
+                    "{has}. As they decided, ops raise `{kind}` of {team} to {} in `charter/{cluster}.yaml` for as long as both run{}",
+                    self.held + self.needs,
+                    too.unwrap_or_default()
                 )
             }
             Asked::Answered(false) => {
@@ -389,6 +478,16 @@ impl Lacks {
             }
         }
     }
+}
+
+/// What the status says where the files of `model` with another version may not
+/// fit into the volume that the charter gives it.
+fn no_volume(cluster: &Name, model: &PlacedModel, size: &Quantity, needs: &Quantity) -> String {
+    format!(
+        "{ASKS}, and the files of both versions may take {needs}, more than the {size} that the charter gives the model's volume: {} names fewer or smaller GPUs under `allocation.gpus` in `workloads/{}/workload.yaml`, or ops raise `gpus` in `charter/{cluster}.yaml` where its nodes have more",
+        model.team,
+        model.workload()
+    )
 }
 
 /// What the status says while the file asks for the settings that serve, with
@@ -404,32 +503,27 @@ fn gpus(count: u32, version: &ModelVersion) -> String {
     format!("{count} `{}`", version.gpu.kind)
 }
 
-/// Why `version` has no GPUs beside the one that serves, as `file` and the
-/// charter have it. It needs them for as many copies as that one runs: it is
-/// proven on one, and grows to all before the other goes.
+/// Why `next`, which has `version` beside the one that serves, does not get
+/// the GPUs for that by `file` and the charter. It needs them for as many
+/// copies as that one runs: it is proven on one, and grows to all before the
+/// other goes.
 fn lacks(
     from: &From<'_>,
     model: &PlacedModel,
+    next: &PlacedModel,
     version: &ModelVersion,
     file: &Workload,
 ) -> Option<Lacks> {
     let kind = &version.gpu.kind;
-    let copies = model.answering()?.replicas.max(1);
-    let needs = version.gpu.count.saturating_mul(copies);
-    let of = |v: &ModelVersion| {
-        let there = v.gpu.kind == *kind;
-        u32::from(there) * v.gpu.count.saturating_mul(v.replicas)
-    };
+    let next = with_all_copies(next.clone());
+    let needs = version.gpu.count.saturating_mul(copies_of(&next));
     // One that is tried now gives its GPUs up for this one.
-    let tried =
-        |m: &PlacedModel, v: &ModelVersion| m.workload() == model.workload() && v.phase.on_trial();
-    let hold = |m: &PlacedModel| -> u32 {
-        let versions = m.versions.iter().filter(|v| !tried(m, v));
-        versions.map(of).sum()
-    };
+    let before = held_by(&next, kind).saturating_sub(needs);
     let team = &model.team;
-    let models = from.platform.models.iter().filter(|m| m.team == *team);
-    let held: u32 = models.map(hold).sum();
+    let others = from.platform.models.iter().filter(|m| m.team == *team);
+    let others = others.filter(|m| m.name != model.name);
+    let others: u32 = others.map(|m| held_by(m, kind)).sum();
+    let held = others + before;
     let share = from.charter.team_allocation(team);
     let share = share.and_then(|s| s.gpus.get(kind)).copied().unwrap_or(0);
     // Ops approved files that take more than the share, where there are any.
@@ -437,16 +531,14 @@ fn lacks(
     let files = files.filter(|(w, dir)| w.team == *team && is_accepted(dir));
     let files = files.filter_map(|(_, dir)| dir.workload.model.as_ref()?.gpus.get(kind));
     let files: u32 = files.sum();
-    let may = file.model.as_ref().and_then(|m| m.gpus.get(kind));
-    let (may, both) = (may.copied().unwrap_or(0), hold(model) + needs);
     let is_full = held + needs > share.max(files);
-    (is_full || both > may).then_some(Lacks {
+    let beyond = beyond_the_file(model, &next, file);
+    (is_full || beyond.is_some()).then_some(Lacks {
         needs,
         held,
         share,
-        is_the_file: !is_full,
-        both,
-        may,
+        is_full,
+        beyond,
     })
 }
 
@@ -638,7 +730,16 @@ where
                 return;
             };
             if !asks_for_another(model, serves, &asks.workload) {
-                self.drops(from, model, tried, seen);
+                self.drops(from, model, tried, NO_LONGER.to_owned(), seen);
+            } else if let Some(beyond) =
+                beyond_the_file(model, &with_all_copies(model.clone()), &asks.workload)
+                    .filter(|_| as_accepted(&view, &asks.workload))
+            {
+                let why = format!(
+                    "Its file lets it hold {} `{}` by now, and with the new version it needs {}",
+                    beyond.may, beyond.kind, beyond.holds
+                );
+                self.drops(from, model, tried, why, seen);
             } else if as_accepted(&view, &asks.workload) {
                 let says = if tried.phase == ModelPhase::Fetching {
                     self.fetching_says(from, &view, tried, files, fetches, seen)
@@ -659,7 +760,8 @@ where
                 self.tries_next(from, model, serves, asks, left, seen).await;
             }
         } else if let [older, newer] = &model.versions[..] {
-            self.moves_callers(from, model, older, newer, seen).await;
+            self.moves_callers(from, model, older, newer, &asks.workload, seen)
+                .await;
         } else if asks_for_another(model, serves, &asks.workload) {
             self.tries_next(from, model, serves, asks, left, seen).await;
         } else {
@@ -708,9 +810,15 @@ where
         seen.leads.push(lead);
     }
 
-    /// Takes the version `tried` away, which the model's file does not ask for
-    /// any more.
-    fn drops(&self, from: &From<'_>, model: &PlacedModel, tried: &ModelVersion, seen: &mut Seen) {
+    /// Takes the version `tried` away, because of `why`.
+    fn drops(
+        &self,
+        from: &From<'_>,
+        model: &PlacedModel,
+        tried: &ModelVersion,
+        why: String,
+        seen: &mut Seen,
+    ) {
         let Some(rest) = model.without_tried() else {
             return;
         };
@@ -719,12 +827,13 @@ where
             model,
             format!("{TRY}{workload}-{}-away", tried.id),
             Step::Drops,
-            NO_LONGER.to_owned(),
+            why,
             Self::with_entry(from.platform, rest),
         );
         lead.title = format!("Take version {} of {workload} off {cluster}", tried.id);
         lead.body = format!(
-            "The file of `{workload}` no longer asks for version {}, which was tried beside the one that serves. This takes it away. The version that serves stays as it is.",
+            "{}. This takes version {} of `{workload}` away, which was tried beside the one that serves. The version that serves stays as it is.",
+            lead.why.as_deref().unwrap_or(NO_LONGER),
             tried.id
         );
         lead.decisions = forgotten(
@@ -732,7 +841,7 @@ where
             cluster,
             &workload,
             None,
-            "The model's file no longer asks for this version.",
+            "The version that this is about is not tried any more.",
         );
         self.leads_to(lead, seen);
     }
@@ -799,7 +908,10 @@ where
             }
             Err(Stops::Until(why)) => {
                 let says = format!("{ASKS}, and Tenir cannot try it on {cluster}: {why}");
-                seen.says(workload, says);
+                match model.tried() {
+                    Some(tried) => self.drops(from, model, tried, says, seen),
+                    None => seen.says(workload, says),
+                }
                 return;
             }
         };
@@ -809,7 +921,7 @@ where
         let tried = model.tried();
         if version.id == serves.id {
             if let Some(tried) = tried {
-                self.drops(from, model, tried, seen);
+                self.drops(from, model, tried, NO_LONGER.to_owned(), seen);
                 return;
             }
             let why = "The model's file asks for the settings of the version that serves.";
@@ -829,36 +941,50 @@ where
             stopped: true,
             ..entry.clone()
         };
-        if tried.is_none_or(|tried| tried.id != version.id) {
-            let image = self.server_image();
-            let stays = declined(record, cluster, &alone, file, &image);
-            let lacks = lacks(from, model, &version, file);
-            if let Some(tried) = tried.filter(|_| stays.is_some() || lacks.is_some()) {
-                self.drops(from, model, tried, seen);
-                return;
-            }
-            if let Some(says) = stays {
-                seen.says(workload, says);
-                return;
-            }
-            if let Some(lacks) = lacks {
-                self.has_no_room(from, model, &version, &lacks, seen);
-                return;
-            }
-            // The last one with these settings may still be on its way out.
-            if let Err(then) = self.is_gone(on, &alone, &version).await {
-                seen.on_its_way.get_or_insert_with(|| workload.clone());
-                lead.next = Next::Later;
-                seen.says(workload, lead.waits(cluster, &then));
-                seen.leads.push(lead);
-                return;
-            }
+        // A version keeps the classes that it came with.
+        if let Some(tried) = tried.filter(|tried| tried.id == version.id) {
+            let why = "Its file holds the new version to other classes or promises by now";
+            self.drops(from, model, tried, why.to_owned(), seen);
+            return;
         }
         version.classes = (entry.classes != model.classes).then(|| entry.classes.clone());
         let mut next = model.clone();
         next.versions.retain(|v| !v.phase.on_trial());
         next.versions.push(version.clone());
-        next.volume_size.clone_from(&entry.volume_size);
+        let volume = charter.volume_for(Some(model), &next.versions);
+        let small = volume.as_ref().and_then(|volume| {
+            let needs = volume.lacks()?;
+            Some(no_volume(cluster, model, &volume.size, needs))
+        });
+        next.volume_size = volume.map(|volume| volume.size);
+        let lacks = lacks(from, model, &next, &version, file);
+        let stays = declined(record, cluster, &alone, file, &self.server_image()).or(small);
+        if let Some(tried) = tried {
+            let why = stays.clone().or_else(|| {
+                let lacks = lacks.as_ref()?;
+                Some(lacks.says(cluster, model, &version, &Asked::Not(0)))
+            });
+            if let Some(why) = why {
+                self.drops(from, model, tried, why, seen);
+                return;
+            }
+        }
+        if let Some(says) = stays {
+            seen.says(workload, says);
+            return;
+        }
+        if let Some(lacks) = lacks {
+            self.has_no_room(from, model, &version, &lacks, seen);
+            return;
+        }
+        // The last one with these settings may still be on its way out.
+        if let Err(then) = self.is_gone(on, &alone, &version).await {
+            seen.on_its_way.get_or_insert_with(|| workload.clone());
+            lead.next = Next::Later;
+            seen.says(workload, lead.waits(cluster, &then));
+            seen.leads.push(lead);
+            return;
+        }
         lead.title = format!("Try version {} of {workload} on {cluster}", version.id);
         lead.body = tried_words(model, serves, &version, &next);
         lead.next = Self::with_entry(platform, next);
@@ -886,7 +1012,7 @@ where
         let asked = asked_for(from.record, cluster, &workload, version);
         let says = lacks.says(cluster, model, version, &asked);
         let number = match asked {
-            _ if lacks.is_the_file => {
+            _ if !lacks.is_full => {
                 let why = "The team's share has room for the new version.";
                 self.forgets(from, model, why, seen);
                 seen.says(workload, says);
@@ -934,6 +1060,7 @@ where
         model: &PlacedModel,
         older: &ModelVersion,
         newer: &ModelVersion,
+        file: &Workload,
         seen: &mut Seen,
     ) {
         let Some((step, entry)) = model.next_step() else {
@@ -948,10 +1075,18 @@ where
             is.clone(),
             Next::Later,
         );
-        let waits = if step == SwitchStep::Ends {
-            self.ends_its_answers(from, &workload, older).await
-        } else {
-            self.lacks_copies(from, model, newer).await
+        let beyond = beyond_the_file(model, &entry, file).filter(|_| step == SwitchStep::Grows);
+        let waits = match step {
+            // The older one is not taken away while no other is up.
+            SwitchStep::Ends => match self.ends_its_answers(from, &workload, older).await {
+                Some(then) => Some(then),
+                None => self.lacks_copies(from, model, newer).await,
+            },
+            _ => match (self.lacks_copies(from, model, newer).await, beyond) {
+                (Some(then), _) => Some(then),
+                (None, Some(beyond)) => Some(format!("once {}", beyond.raises(model))),
+                (None, None) => self.knows_the_last_step(from, &workload).await,
+            },
         };
         if let Some(then) = waits {
             seen.on_its_way.get_or_insert_with(|| workload.clone());
@@ -1024,30 +1159,33 @@ where
         })
     }
 
-    /// What `newer` waits for before it can take more calls: its copies.
+    /// What more calls wait for until the door sends by the weights of the step
+    /// before.
+    async fn knows_the_last_step(&self, from: &From<'_>, workload: &WorkloadRef) -> Option<String> {
+        let why = self.door_lags(from).await?;
+        let takes = self.door_takes(workload, &why);
+        Some(format!(
+            "once every pod of the door in front of models knows of the last step. {takes}"
+        ))
+    }
+
+    /// The copies of `newer` that are not ready, which the next step waits for.
     async fn lacks_copies(
         &self,
         from: &From<'_>,
         model: &PlacedModel,
         newer: &ModelVersion,
     ) -> Option<String> {
-        const ONCE: &str = "once all of its copies are ready";
+        let once = format!("once all copies of version {} are ready", newer.id);
         let name = version_name(model, newer);
         let shown = match from.on.server(&model.team, &name, newer.replicas).await {
-            Ok(Server::Ready) => {
-                // Until then, the door sends by the weights of the step before.
-                let why = self.door_lags(from).await?;
-                let takes = self.door_takes(&model.workload(), &why);
-                return Some(format!(
-                    "once every pod of the door in front of models knows of the last step. {takes}"
-                ));
-            }
+            Ok(Server::Ready) => return None,
             Ok(Server::Starting(shown)) => shown,
             Ok(Server::Refused(why)) | Err(why) => {
                 let workload = model.workload();
                 self.say_once(format!("the server of {workload} could not be read: {why}"));
                 return Some(format!(
-                    "{ONCE}. The cluster does not say so now, and Tenir asks again by itself"
+                    "{once}. The cluster does not say so now, and Tenir asks again by itself"
                 ));
             }
         };
@@ -1061,11 +1199,11 @@ where
             now: jiff::Timestamp::now(),
         };
         Some(match of.read() {
-            At::Gone => ONCE.to_owned(),
-            At::Goes(says) | At::Failing(says) => format!("{ONCE}: {says}"),
+            At::Gone => once,
+            At::Goes(says) | At::Failing(says) => format!("{once}: {says}"),
             At::Fails(fails) => {
                 let ops = fails.ops.map(|ops| format!(". Ops {ops}"));
-                format!("{ONCE}: {}{}", fails.why, ops.unwrap_or_default())
+                format!("{once}: {}{}", fails.why, ops.unwrap_or_default())
             }
         })
     }
@@ -1097,9 +1235,13 @@ fn tried_words(
     }
     let changes = changes.join(", ");
     let comes = match (&version.phase, &next.volume_size) {
-        (ModelPhase::Fetching, Some(size)) => format!(
-            "Its files are fetched first, into the model's volume of {size}, and it holds no GPU before they are there."
-        ),
+        (ModelPhase::Fetching, Some(size)) => {
+            let grows = model.volume_size.as_ref().is_some_and(|had| had != size);
+            let grows = if grows { ", which grows to that" } else { "" };
+            format!(
+                "Its files are fetched first, into the model's volume of {size}{grows}, and it holds no GPU before they are there."
+            )
+        }
         _ => "Its server holds the GPUs from the start.".to_owned(),
     };
     format!(
@@ -1132,22 +1274,26 @@ pub(super) fn sayings(cluster: &Name, model: &PlacedModel) -> Vec<(&'static str,
     };
     let tried = model.tried().unwrap();
     let id = Id::new("gpus-support-support-assistant-1").unwrap();
-    let lacks = |is_the_file| Lacks {
+    let lacks = |is_full| Lacks {
         needs: 1,
         held: 2,
         share: 2,
-        is_the_file,
-        both: 2,
-        may: 1,
+        is_full,
+        beyond: Some(Beyond {
+            kind: tried.gpu.kind.clone(),
+            holds: 2,
+            may: 1,
+        }),
     };
-    let room =
-        |is_the_file, asked: Asked<'_>| lacks(is_the_file).says(cluster, model, tried, &asked);
-    let mut no_room = all(lead(Step::AsksForGpus, &room(false, Asked::Not(0))));
+    let room = |is_full, asked: Asked<'_>| lacks(is_full).says(cluster, model, tried, &asked);
+    let mut no_room = all(lead(Step::AsksForGpus, &room(true, Asked::Not(0))));
+    let mi = Quantity::of_mi;
     no_room.extend([
-        room(false, Asked::Open(&id)),
-        room(false, Asked::Answered(true)),
-        room(false, Asked::Answered(false)),
-        room(true, Asked::Not(0)),
+        room(true, Asked::Open(&id)),
+        room(true, Asked::Answered(true)),
+        room(true, Asked::Answered(false)),
+        room(false, Asked::Not(0)),
+        no_volume(cluster, model, &mi(96 * 1024), &mi(144 * 1024)),
     ]);
 
     let mut moves = Vec::new();

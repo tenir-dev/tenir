@@ -223,9 +223,9 @@ promise: Promise its callers less. Tenir does not prove another promise for a ve
 
 unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat has missed its promise since 12:00 UTC: too few of its calls got the first token in time; documents got what it is promised in the hour until 14:50 UTC. support declares the model again under another name, with a promise that it can keep, as it decided on 2026-12-24
 
-gpus: Run it on larger GPUs. support names a larger one than `nvidia-h100-80gb` in `workloads/support/support-assistant/workload.yaml`, once ops have given it one in `charter/lab.yaml` where it has none. Tenir proves the model on that beside this version, and its callers move there by themselves once it keeps the promise.
+gpus: Run it on larger GPUs. support names a larger one instead of `nvidia-h100-80gb` in `workloads/support/support-assistant/workload.yaml`, once ops have given it one in `charter/lab.yaml` where it has none. Tenir proves the model on that beside this version, and its callers move there by themselves once it keeps the promise.
 
-unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat has missed its promise since 12:00 UTC: too few of its calls got the first token in time; documents got what it is promised in the hour until 14:50 UTC. support names a larger GPU than `nvidia-h100-80gb` in `workloads/support/support-assistant/workload.yaml`, as it decided on 2026-12-24, once ops have given it one in `charter/lab.yaml` where it has none
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat has missed its promise since 12:00 UTC: too few of its calls got the first token in time; documents got what it is promised in the hour until 14:50 UTC. support names a larger GPU instead of `nvidia-h100-80gb` in `workloads/support/support-assistant/workload.yaml`, as it decided on 2026-12-24, once ops have given it one in `charter/lab.yaml` where it has none
 
 leave: Leave it as it is. Its callers go on getting less than they are promised. Tenir asks again in 30 days if it is still so.
 
@@ -272,28 +272,30 @@ Its file asks for another version by now. #12, which places that beside the one 
 
 ## There is no room for that
 
-unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat and documents got what they are promised in the hour until 14:50 UTC. Its file asks for another version by now, and the share of support has no 1 `nvidia-h100-80gb` free to try it beside the one that serves. Tenir asks ops for them
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat and documents got what they are promised in the hour until 14:50 UTC. Its file asks for another version by now, and the share of support does not have 1 `nvidia-h100-80gb` free to try it beside the one that serves. Tenir asks ops for more
 
-Its file asks for another version by now, and the share of support has no 1 `nvidia-h100-80gb` free to try it beside the one that serves. Tenir asks ops for them in #12
+Its file asks for another version by now, and the share of support does not have 1 `nvidia-h100-80gb` free to try it beside the one that serves. Tenir asks ops for more in #12
 
-Its file asks for another version by now, and the share of support has no 1 `nvidia-h100-80gb` free to try it beside the one that serves. #12, which asks ops for them, was closed without a merge. Tenir goes on once someone opens it again
+Its file asks for another version by now, and the share of support does not have 1 `nvidia-h100-80gb` free to try it beside the one that serves. #12, which asks ops for more, was closed without a merge. Tenir goes on once someone opens it again
 
-Its file asks for another version by now, and the share of support has no 1 `nvidia-h100-80gb` free to try it beside the one that serves. Ops say with `tenir decide gpus-support-support-assistant-1 <option>` whether they give it more meanwhile, `allocate`, or it waits, `wait`
+Its file asks for another version by now, and the share of support does not have 1 `nvidia-h100-80gb` free to try it beside the one that serves. Ops say with `tenir decide gpus-support-support-assistant-1 <option>` whether they give it more meanwhile, `allocate`, or it waits, `wait`
 
-Its file asks for another version by now, and the share of support has no 1 `nvidia-h100-80gb` free to try it beside the one that serves. As they decided, ops raise `nvidia-h100-80gb` of support to 3 in `charter/lab.yaml` for as long as both run, and support raises `nvidia-h100-80gb` to 2 under `allocation.gpus` in `workloads/support/support-assistant/workload.yaml`
+Its file asks for another version by now, and the share of support does not have 1 `nvidia-h100-80gb` free to try it beside the one that serves. As they decided, ops raise `nvidia-h100-80gb` of support to 3 in `charter/lab.yaml` for as long as both run, and support raises `nvidia-h100-80gb` to 2 under `allocation.gpus` in `workloads/support/support-assistant/workload.yaml`
 
-Its file asks for another version by now, and the share of support has no 1 `nvidia-h100-80gb` free to try it beside the one that serves. It waits for room there, as ops decided
+Its file asks for another version by now, and the share of support does not have 1 `nvidia-h100-80gb` free to try it beside the one that serves. It waits for room there, as ops decided
 
-Its file asks for another version by now. That one runs beside the one that serves until it has taken over, which needs 1 `nvidia-h100-80gb` more, and the file lets the model hold 1: support raises `nvidia-h100-80gb` to 2 under `allocation.gpus` in `workloads/support/support-assistant/workload.yaml`, for that time at least
+Its file asks for another version by now. That one runs beside the one that serves until it has taken over, and both together need 2 `nvidia-h100-80gb`, of which the file lets the model hold 1: support raises `nvidia-h100-80gb` to 2 under `allocation.gpus` in `workloads/support/support-assistant/workload.yaml`, for that time at least
+
+Its file asks for another version by now, and the files of both versions may take 144Gi, more than the 96Gi that the charter gives the model's volume: support names fewer or smaller GPUs under `allocation.gpus` in `workloads/support/support-assistant/workload.yaml`, or ops raise `gpus` in `charter/lab.yaml` where its nodes have more
 
 
 ## Its file changes again
 
-unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat and documents got what they are promised in the hour until 14:50 UTC. Its file no longer asks for the new version. Tenir takes the one away that is tried beside it
+unmet: serves its callers on lab at `https://door.tenir-models.svc/support/support-assistant/v1`. chat and documents got what they are promised in the hour until 14:50 UTC. Its file no longer asks for the new version. Tenir takes away the version that was tried until now
 
-Its file no longer asks for the new version. Tenir takes the one away that is tried beside it in #12
+Its file no longer asks for the new version. Tenir takes away the version that was tried until now in #12
 
-Its file no longer asks for the new version. #12, which takes the one away that is tried beside it, was closed without a merge. Tenir goes on once someone opens it again
+Its file no longer asks for the new version. #12, which takes away the version that was tried until now, was closed without a merge. Tenir goes on once someone opens it again
 
 Its file no longer asks for the new version. Tenir takes its question about it back
 
@@ -333,15 +335,15 @@ Its new version f49be14f: it is not proven, and Tenir takes its server down and 
 
 Its new version f49be14f: it can never be proven, and Tenir takes its server down and asks its team in #12
 
-Tenir could not measure the new version f49be14f of support-assistant, so its version fa78ff25 serves on. That is Tenir's own trouble and not the version's, and ops look at it: the load generator was held up. To keep the version that serves as it is, take the change of `workloads/support/support-assistant/workload.yaml` back.
+Tenir could not measure the new version f49be14f of support-assistant, so its version fa78ff25 serves on. That is Tenir's own trouble and not the version's: the load generator was held up. support asks ops to look at it. To keep the version that serves as it is, take the change of `workloads/support/support-assistant/workload.yaml` back.
 
 retry: Try it beside the one that serves again, once ops have looked at that. It takes 1 `nvidia-h100-80gb` again for as long as that takes, and ends the same way while the cause is there.
 
-leave: Leave the new version out. The version that serves goes on as it is, with less than the model's file asks for.
+leave: Leave the new version out. The version that serves goes on as it is, whatever the model's file asks for.
 
 Version fa78ff25 of support-assistant serves on as it is, and the new one holds no GPU.
 
-Tenir could not measure the new version f49be14f of support-assistant, so its version fa78ff25 serves on. That is Tenir's own trouble and not the version's, and ops look at it: the load generator was held up. To keep the version that serves as it is, take the change of `workloads/support/support-assistant/workload.yaml` back. Or support answers with `tenir decide proof-support-support-assistant-f49be14f-1 retry`, which tries it again as it is, or `tenir decide proof-support-support-assistant-f49be14f-1 leave`
+Tenir could not measure the new version f49be14f of support-assistant, so its version fa78ff25 serves on. That is Tenir's own trouble and not the version's: the load generator was held up. support asks ops to look at it. To keep the version that serves as it is, take the change of `workloads/support/support-assistant/workload.yaml` back. Or support answers with `tenir decide proof-support-support-assistant-f49be14f-1 retry`, which tries it again as it is, or `tenir decide proof-support-support-assistant-f49be14f-1 leave`
 
 Its new version f49be14f is left out, as support decided. Tenir tries it again once support changes the source, the classes or the GPUs in `workloads/support/support-assistant/workload.yaml`, or once someone removes `decisions/proof-support-support-assistant-f49be14f-1.yaml`
 
