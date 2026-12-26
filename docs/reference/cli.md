@@ -410,6 +410,9 @@ It writes four files: `charter/<cluster>.yaml`, the gate's workflow `.github/wor
 | Flag | Meaning |
 | --- | --- |
 | `--cluster <CLUSTER>` | The cluster the charter is for. |
+| `--for <WHAT>` | What the cluster is for: `tasks`, the default, or `models`, as [`tenir onboard`](#a-cluster-for-models) says. For models, with `--from-preflight`, the charter's `gpus` and `checkpoints` come from the nodes in the report; without it, they are examples to fill in. While this release serves no model, `models` writes nothing and says so. |
+| `--gpu-nodes <KEY=VALUE>` | The label of the nodes with GPUs, such as `cloud.google.com/gke-accelerator=nvidia-l4`, where none is there yet. It goes with `--gpu-memory`, `--gpus-per-node`, `--cpu-per-gpu` and `--memory-per-gpu`, such as `23034Mi`, `1`, `6` and `19Gi` for one L4, and the five stand for what the nodes say. |
+| `--gpu-memory <[TYPE=]SIZE>` | The memory of one GPU as `nvidia-smi --query-gpu=memory.total --format=csv` shows it on the node, not as the GPU is sold. Needed too where a node does not report it. Name each type where there are several, such as `nvidia-l4=23034Mi`. |
 | `--ops <LOGIN>` | The login of someone in the ops crew. Repeat it for each. A bot cannot be ops. |
 | `--bot <BOT>` | The login that Tenir's pull requests come from: the `tenir` GitHub App's bot. Default: `tenir[bot]`. |
 | `--from-preflight <FILE>` | A report of `tenir preflight --json`, to fill in what the charter must reuse. |
@@ -525,6 +528,7 @@ Besides its flags, it reads these from its environment, which the manifests of `
 | Flag | Meaning |
 | --- | --- |
 | `--tick <TICK>` | How often the keeper looks at the record, in seconds. Env: `TENIR_TICK_SECONDS`. Default: `30`. |
+| `--model-hold <MODEL_HOLD>` | How long the version before of a model stays up without callers once another one answers every call, in seconds. A test run may shorten it, and the entry of the switch in the changelog says so then. Env: `TENIR_MODEL_HOLD_SECONDS`. Default: `7200`. |
 | `--listen <LISTEN>` | Where the endpoints listen. Env: `TENIR_LISTEN`. Default: `0.0.0.0:8080`. |
 | `--engine-listen <ENGINE_LISTEN>` | Where the engine jobs' endpoints listen, apart from the others: an engine Job's pod may reach this port of the keeper and no other. Env: `TENIR_ENGINE_LISTEN`. Default: `0.0.0.0:8081`. |
 | `--workdir <WORKDIR>` | Where the keeper keeps its working copy of the record. Env: `TENIR_WORKDIR`. Default: `/var/lib/tenir/record`. |
@@ -638,12 +642,15 @@ Its exit status says to an agent what comes next: 0 when done, 1 when something 
 | Flag | Meaning |
 | --- | --- |
 | `--cluster <CLUSTER>` | The cluster's name in the record. Default: the one onboarding that has steps left on this machine, else the current cluster, else `tenir`. A cluster that Tenir was taken off is not picked on a machine that has onboarded another: name it to put Tenir back. `tenir onboard down` needs it on a machine that has onboarded several. |
+| `--for <WHAT>` | What the cluster is for: `tasks` or [`models`](#a-cluster-for-models). Default: the one chosen before, or `tasks`. At a prompt, and without `--yes`, `tenir onboard` asks once where the cluster has nodes with GPUs. |
+| `--gpu-nodes <KEY=VALUE>` | The label of the nodes with GPUs, such as `cloud.google.com/gke-accelerator=nvidia-l4`, where none is there yet. It goes with `--gpu-memory`, `--gpus-per-node`, `--cpu-per-gpu` and `--memory-per-gpu`, such as `23034Mi`, `1`, `6` and `19Gi` for one L4, and the five stand for what the nodes say. |
+| `--gpu-memory <[TYPE=]SIZE>` | The memory of one GPU as `nvidia-smi --query-gpu=memory.total --format=csv` shows it on the node, not as the GPU is sold. Needed too where a node does not report it. Name each type where there are several, such as `nvidia-l4=23034Mi`. |
 | `--context <CONTEXT>` | The context of your kubeconfig that Tenir is installed through: any cluster you may install on, such as a GKE cluster, k3s, or kind on your laptop. Tenir creates no cluster. Default: the one chosen before, or the kubeconfig's current context. |
 | `--kubeconfig <FILE>` | The kubeconfig that holds the context. Default: `$KUBECONFIG`, or `~/.kube/config`, as kubectl reads them. |
 | `--owner <OWNER>` | The record's owner: your GitHub account or an organisation you own. Default: the first of them whose plan has rulesets on private repositories, your account first. |
 | `--record <OWNER/NAME>` | The record repository on GitHub, which onboarding makes: its name, or its owner and its name. Default: `tenir-record`. |
 | `--team <TEAM>` | The first team, which the sample task is for. Default: `growth`. |
-| `--registry <REGISTRY>` | The registry path Tenir pushes the images it builds to, the teams' wrapped images and the sample's, such as `registry.example.com/acme/agents`: one you run or rent, which the cluster's pods can reach. The charter names it in `registry.wraps`. Default: the one chosen before. |
+| `--registry <REGISTRY>` | The registry path Tenir pushes the images it builds to, the teams' wrapped images and the sample's, such as `registry.example.com/acme/agents`: one you run or rent, which the cluster's pods can reach. The charter names it in `registry.wraps`. A cluster [for models](#a-cluster-for-models) needs one only beside `--mirror`. Default: the one chosen before. |
 | `--mirror <PATH>` | A registry path that every pack image is pulled from, under the digest the release pins, such as `registry.example.com/acme/mirror`. You copy the images in, with `tenir copy-images --to` if you like; the step `images` checks that they are there. The charter names it in `registry.mirror`. Without it, each image is pulled from where the release pins it. Default: the one chosen before. |
 | `--push-secret <NAME>` | The Secret you made in `tenir-system`, of type `kubernetes.io/dockerconfigjson`, that the keeper's Jobs push to the registry with. Tenir checks that it is there and never reads it. Default: the one chosen before, or `tenir-registry-push`. |
 | `--read-secret <NAME>` | A Secret of the same kind that the keeper reads the registry with. Without it, the push Secret. Default: the one chosen before. |
@@ -672,6 +679,24 @@ tenir onboard --yes --approve build,placement
 tenir onboard down
 tenir onboard guide
 ```
+
+### A cluster for models
+
+This release serves no model yet, so `--for models` says so and changes nothing. Once models are ready, it goes like this:
+
+```bash
+tenir onboard --for models --context <context>
+```
+
+It takes the same steps up to `context`, with nothing of tasks: no snapshot store, no node credentials for sandbox images, no volume for Agent Substrate's database and no sample. It asks for no registry either, since Tenir pushes nothing for a model. To pull every image from a mirror, give `--mirror`, with `--registry` beside it: the step `images` then waits for the images that models need, and for none of tasks. Tenir builds what models run on when the first model is accepted.
+
+- **The GPUs come from the nodes.** The charter's `gpus` gets each type by its label, the memory that the node reports, how many a node has, and the CPU and memory that go with each one, after what the system's pods hold there. Every node that takes a model's pod counts, also one with fewer GPUs than the largest. The others are named, with why. Where no other node takes pods, Tenir's own keep their room beside the GPUs, and onboarding says when that leaves less memory than Tenir counts on for a model's server. The same checks as [`tenir preflight`](#tenir-preflight) judge it before anything is written.
+- **You are asked only for what no node says:** the memory of a GPU, where a node does not report it, with a command that reads it, or the nodes themselves, where there are none yet. Without a prompt, or with `--yes`, the run waits and names the flags. Give a flag again to correct what it said.
+- **The first team gets the GPUs that are there now.** Change `allocations.<team>.gpus` in the charter to give it fewer.
+- **Models' files are kept on the cluster** where a StorageClass has volumes that many nodes can mount: the charter names it in `checkpoints.storageClass`. Without one, each server downloads its model itself, while it holds its GPUs.
+- **It ends with what Tenir could not check,** how to check each, and the line that declares a first model, an open one that fits the GPUs found. After it, the team says on the model's card who calls it and how much, and ops approves what models run on.
+
+To run tasks on the cluster later, open a pull request that adds `{ type: task, sandbox: gvisor }` to the charter's `mayRun`, a `draft` to its `allocations`, its `snapshotStorage` and its `registry`, and raises the team's own `cpu`, `memory` and `atOnce`, which start at the least.
 
 ## `tenir pin`
 
@@ -721,7 +746,7 @@ It then checks what the charter says of the GPUs, for each type under `gpus`:
 
 | Requirement | Met when |
 | --- | --- |
-| `<type>/gpu-nodes` | A node has the labels in `nodes`, reports at least `perNode` of `nvidia.com/gpu`, and takes a model's pod, which tolerates the taint `nvidia.com/gpu` alone. A node that shares its GPUs by time-sharing, MPS or MIG is not counted: a model needs whole ones. A node that is not ready yet is `unknown`. So is a type without any node, since a node pool may add one on demand; the GPU nodes that no type describes are then named, with the labels that would select them. |
+| `<type>/gpu-nodes` | A node has the labels in `nodes`, reports at least `perNode` of `nvidia.com/gpu`, and takes a model's pod, which tolerates the taint `nvidia.com/gpu` alone. A node with fewer GPUs is for servers that ask for no more. A node that shares its GPUs by time-sharing, MPS or MIG is not counted: a model needs whole ones. A node that is not ready yet is `unknown`. So is a type without any node, since a node pool may add one on demand; the GPU nodes that no type describes are then named, with the labels that would select them. |
 | `<type>/gpu-room` | One of the nodes counted has the CPU and memory that go with its GPUs, after what its system pods request. |
 | `<type>/gpu-memory` | `memory` is no more than the nodes report in the label `nvidia.com/gpu.memory`. An L4, sold as 24 GB, has about 22.5 GiB. |
 | `<type>/gpu-driver` | CUDA 13.0 runs there: NVIDIA's driver is 580.65.06 or newer, and the GPU is not older than compute capability 7.5. |

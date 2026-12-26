@@ -631,3 +631,36 @@ fn init_names_the_database_volume_when_asked() {
         assert!(stderr.contains(why), "{args:?}: {stderr}");
     }
 }
+
+/// While this release serves no model, a charter for models is not written.
+#[test]
+fn a_charter_for_models_is_refused_until_they_are_served() {
+    if tenir_charter::models::SERVED {
+        return;
+    }
+    let repo = tempfile::tempdir().unwrap();
+    let out = init(
+        repo.path(),
+        &["--cluster", "lab", "--ops", "avery", "--for", "models"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let said = String::from_utf8(out.stderr).unwrap();
+    let why = " does not serve models yet, so nothing was changed\n";
+    assert!(said.ends_with(why), "{said}");
+    assert_eq!(tree(repo.path()), BTreeMap::new());
+}
+
+/// `--for tasks` is what `init` does without it.
+#[test]
+fn a_charter_for_tasks_is_the_one_without_the_flag() {
+    let [plain, named] = [&[][..], &["--for", "tasks"]].map(|flag| {
+        let repo = tempfile::tempdir().unwrap();
+        let out = init(
+            repo.path(),
+            &[&["--cluster", "lab", "--ops", "avery"], flag].concat(),
+        );
+        assert!(out.status.success());
+        tree(repo.path())
+    });
+    assert_eq!(plain, named);
+}

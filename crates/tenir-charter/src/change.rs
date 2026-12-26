@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tenir_record::agent::Caller;
 use tenir_record::layout::{PathError, RecordPath, RelPath};
-use tenir_record::model::{FormerCaller, PlacedModel, RetiredModel};
+use tenir_record::model::{FormerCaller, PlacedModel, RetiredModel, Step};
 use tenir_record::platform::{Component, Phase, Placed, PlacedAgent, Platform};
 use tenir_record::snapshot::{Snapshot, WorkloadDir};
 use tenir_record::values::WorkloadRef;
@@ -266,6 +266,26 @@ pub enum Change {
         version: String,
     },
 
+    /// Every caller of a placed model goes back to the version that answered
+    /// them before a newer one came, which is still there. Nothing else of
+    /// the entry changes, and nothing else of the record beside it: it does
+    /// not wait behind the changes that are open. Tenir's own, as the change
+    /// that let the callers in to that version was.
+    ModelTakenBack {
+        cluster: Name,
+        workload: WorkloadRef,
+        version: String,
+    },
+
+    /// The version that the callers of a placed model were taken back from
+    /// goes, which answers none any more, and nothing else of the entry
+    /// changes. Tenir's own.
+    ModelVersionDropped {
+        cluster: Name,
+        workload: WorkloadRef,
+        version: String,
+    },
+
     /// The note of a model that was retired came, went or changed. Tenir's
     /// own: nobody can call a model by it. [`crate::placement::placements`]
     /// holds one that comes to the entry that goes.
@@ -476,6 +496,22 @@ impl fmt::Display for Change {
             } => write!(
                 f,
                 "model {workload} changes how many copies of its version {version} run on {cluster}"
+            ),
+            Change::ModelTakenBack {
+                cluster,
+                workload,
+                version,
+            } => write!(
+                f,
+                "model {workload} takes its callers back to its version {version} on {cluster}"
+            ),
+            Change::ModelVersionDropped {
+                cluster,
+                workload,
+                version,
+            } => write!(
+                f,
+                "model {workload} drops its version {version} on {cluster}"
             ),
             Change::RetiredModelNoted {
                 cluster,
@@ -862,26 +898,39 @@ fn platform_changes(
             (Some(_), None) => out.push(Change::WorkloadUnplaced { cluster, workload }),
             (Some(before), Some(after)) if before != after => {
                 let fetched = crate::model::fetched(before, after);
-                let opened = crate::model::opened(before, after).map(|id| (id, true));
+                let back = crate::model::taken_back(before, after);
+                let opened = crate::model::opened(before, after).map(|id| (id, Step::Opens));
                 let moved = opened.or_else(|| crate::model::moved_on(before, after));
                 let copied = crate::model::copied(before, after);
-                out.push(match (fetched, moved) {
-                    (Some(version), _) => Change::ModelFetched {
+                out.push(match (fetched, back, moved) {
+                    (Some(version), ..) => Change::ModelFetched {
                         cluster,
                         workload,
                         version,
                     },
-                    (None, Some((version, true))) => Change::ModelServes {
+                    (None, Some(version), _) => Change::ModelTakenBack {
                         cluster,
                         workload,
                         version,
                     },
-                    (None, Some((version, false))) => Change::ModelMovesOn {
+                    (None, None, Some((version, Step::Opens))) => Change::ModelServes {
                         cluster,
                         workload,
                         version,
                     },
-                    (None, None) => match copied {
+                    (None, None, Some((version, Step::Clears))) => Change::ModelVersionDropped {
+                        cluster,
+                        workload,
+                        version,
+                    },
+                    (None, None, Some((version, Step::Grows | Step::Shifts | Step::Ends))) => {
+                        Change::ModelMovesOn {
+                            cluster,
+                            workload,
+                            version,
+                        }
+                    }
+                    (None, None, None) => match copied {
                         Some(version) => Change::ModelCopies {
                             cluster,
                             workload,

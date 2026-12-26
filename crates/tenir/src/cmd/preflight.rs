@@ -40,8 +40,9 @@ use tenir_record::charter::{Charter, DRAFT, DatabaseVolume, SnapshotStorage, Wor
 
 use super::exit::OrUnread as _;
 use super::snapshot_storage::SnapshotStorageArgs;
+use gpus::Said;
 
-mod gpus;
+pub(crate) mod gpus;
 
 #[derive(Debug, clap::Args)]
 pub struct Preflight {
@@ -311,6 +312,7 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
         pool: pool.as_ref(),
         needs: needs.as_ref(),
         charter: charter.as_ref(),
+        said: Said::InCharter,
     };
     let observed = match &args.observations {
         Some(file) => {
@@ -405,7 +407,7 @@ pub(crate) fn read_charter(file: &Path) -> anyhow::Result<Charter> {
 /// team's CPU and memory alone. Agents with many small sessions need more
 /// workers than the charter's `atOnce` says. The count is the same as for
 /// tasks; the pool carries only the words.
-fn pool_of(charter: &Charter, needs: &Needs) -> PoolSize {
+pub(crate) fn pool_of(charter: &Charter, needs: &Needs) -> PoolSize {
     if !needs.contains(WORKER_POOL) {
         return PoolSize {
             replicas: 0,
@@ -438,6 +440,8 @@ pub(crate) struct Judging<'a> {
     pub needs: Option<&'a Needs>,
     /// The charter itself, for what it says of the packs that models run on.
     pub charter: Option<&'a Charter>,
+    /// Where the person says what the charter has of GPUs.
+    pub said: Said,
 }
 
 impl Judging<'_> {
@@ -464,7 +468,9 @@ async fn observe(
         (None, Some(context)) => Reader::from_default_kubeconfig(Some(context)).await?,
         (None, None) => Reader::infer().await?,
     };
-    let mut observed = collected(&reader, registry, storage, models).await?;
+    // A report without a charter is what a charter for models is drafted from.
+    let nodes = models || super::for_models::served();
+    let mut observed = collected(&reader, registry, storage, nodes).await?;
     if models {
         observed.for_models = Some(for_models(&reader).await?);
     }
@@ -494,6 +500,50 @@ pub(crate) async fn collect(
     storage: Option<&SnapshotStorage>,
 ) -> anyhow::Result<Observed> {
     collected(reader, registry, storage, false).await
+}
+
+/// The same for a cluster for models: what a model asks of the nodes, and what
+/// the cluster has of what models run on.
+pub(crate) async fn collect_for_models(
+    reader: &Reader,
+    registry: Option<&RegistryAsk>,
+) -> anyhow::Result<Observed> {
+    let mut observed = collected(reader, registry, None, true).await?;
+    observed.for_models = Some(for_models(reader).await?);
+    Ok(observed)
+}
+
+/// The same for a cluster whose purpose is not known yet, with its GPU nodes.
+pub(crate) async fn collect_with_gpus(
+    reader: &Reader,
+    registry: Option<&RegistryAsk>,
+    storage: Option<&SnapshotStorage>,
+) -> anyhow::Result<Observed> {
+    collected(reader, registry, storage, true).await
+}
+
+/// What a charter for models needs, whether this build serves them or not:
+/// onboarding asks that once, before it reads anything.
+pub(crate) fn needs_of_models(charter: &Charter) -> Needs {
+    needs_of(charter, |kinds| {
+        Needs::by(tenir_packs::needs::as_if_models_were_served, kinds)
+    })
+}
+
+/// What preflight judges a cluster for models with.
+pub(crate) fn judging_models<'a>(
+    charter: &'a Charter,
+    needs: &'a Needs,
+    pool: &'a PoolSize,
+    said: Said,
+) -> Judging<'a> {
+    Judging {
+        volume: None,
+        pool: Some(pool),
+        needs: Some(needs),
+        charter: Some(charter),
+        said,
+    }
 }
 
 /// The same, with what a model asks of the nodes where `models` are allowed.
@@ -593,6 +643,9 @@ pub(crate) struct Judged {
     pub not_met_reasons: Vec<String>,
     /// Each requirement that preflight could not check, as `<pack>/<id>`.
     pub not_checked: Vec<String>,
+    /// The same, each with why.
+    #[serde(skip)]
+    pub not_checked_reasons: Vec<String>,
     /// Agent Substrate runs on the cluster already, so the volume of its
     /// database is made, and no size of it is left to choose.
     #[serde(skip)]
@@ -726,6 +779,12 @@ pub(crate) fn judge(observed: Observed, judging: Judging<'_>) -> anyhow::Result<
             .map(|f| format!("{}/{}: {}", f.pack, f.id, f.reason))
             .collect(),
         not_checked: not_checked(&report.findings),
+        not_checked_reasons: report
+            .findings
+            .iter()
+            .filter(|f| f.status == Status::Unknown)
+            .map(|f| format!("{}/{}: {}", f.pack, f.id, f.reason))
+            .collect(),
         database_runs: runs(&report.platform).any(|name| name == "agent-substrate"),
         missing_secrets,
     })
@@ -740,6 +799,9 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
     let models = judging
         .models()
         .then(|| for_models_judged(index, &observed, judging));
+    // Models push no image and pull none that a registry of the person's has to
+    // hold, so where only they run, a registry is judged once it is named.
+    let no_registry = models.is_some() && observed.registry.is_none();
     let left_out = match &models {
         // KEDA comes later, and its line says so: what it needs is not judged
         // for the first model.
@@ -766,7 +828,7 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
                 parameters.get(pack.name.as_str()).unwrap_or(&none),
             )
             .into_iter()
-            .filter(move |finding| needed || registry(&finding.id))
+            .filter(move |finding| needed || !no_registry && registry(&finding.id))
         })
         .collect();
     let installed: Vec<&Installed> = observed
@@ -805,7 +867,7 @@ fn report(index: &Index, observed: Observed, judging: Judging<'_>) -> Report {
     let models = models.map(|mut models| {
         findings.append(&mut models.findings);
         if let Some(charter) = judging.charter {
-            findings.extend(gpus::judged(charter, &observed.collection));
+            findings.extend(gpus::judged(charter, &observed.collection, judging.said));
         }
         let line = models_line(whole, &models, &findings, judging);
         match keda_line(whole, &observed, &observations) {
@@ -1129,7 +1191,7 @@ fn keda_line(index: &Index, observed: &Observed, observations: &Observations) ->
 }
 
 /// `a, b and c`.
-fn and(items: &[String]) -> String {
+pub(crate) fn and(items: &[String]) -> String {
     match items {
         [] => String::new(),
         [one] => one.clone(),

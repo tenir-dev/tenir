@@ -198,6 +198,7 @@ fn shown(
         version,
         looked,
         is_as_asked,
+        is_held: false,
         questions: promise::questions(&record, &lab, model, version),
         proof: Some("support/support-assistant@fa78ff25 keeps what support/support-assistant promises to the classes chat and documents, alone at its lowest load".to_owned()),
         of_its_file,

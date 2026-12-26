@@ -259,6 +259,18 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// end the answers that it had begun, from when the door sends it no new
     /// call: as long as the door itself waits for them.
     pub ends_answers_within: std::time::Duration,
+    /// How long that version is held in all, once another one answers every
+    /// call: until then the callers can go back to it.
+    pub holds_for: std::time::Duration,
+    /// How long in all a version of a model that has just taken over may answer
+    /// nobody before its callers go back.
+    pub comes_back_within: std::time::Duration,
+    /// How long it may lack a copy while the callers move to it, before they go
+    /// back: as long as a server's first start has.
+    pub copy_comes_within: std::time::Duration,
+    /// How often this keeper ticks, which is what it knows of the time between
+    /// two looks.
+    pub ticks_every: std::time::Duration,
     /// How long a change of the door waits on Agent Substrate's router to
     /// list exactly the identities the record renders: past it, the door's
     /// change fails and a decision asks ops (`router_failed`).
@@ -529,6 +541,10 @@ impl<H, S> Keeper<H, S> {
             ends_answers_within: std::time::Duration::from_secs(
                 tenir_packs::render::model_door::STOP_MOST_SECONDS,
             ),
+            holds_for: model::held::HOLDS_FOR,
+            comes_back_within: model::held::COMES_BACK_WITHIN,
+            copy_comes_within: model::held::COPY_COMES_WITHIN,
+            ticks_every: std::time::Duration::from_secs(30),
             router_within: ROUTER_WITHIN,
             router_since: Mutex::new(BTreeMap::new()),
             drivers_within: DRIVERS_WITHIN,
@@ -714,6 +730,10 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             proof_first_pause: self.proof_first_pause,
             proof_pause_cap: self.proof_pause_cap,
             ends_answers_within: self.ends_answers_within,
+            holds_for: self.holds_for,
+            comes_back_within: self.comes_back_within,
+            copy_comes_within: self.copy_comes_within,
+            ticks_every: self.ticks_every,
             checker,
             inputs,
             ax: self.ax,
@@ -3313,10 +3333,11 @@ where
     async fn decide(&self) -> Result<Status, Error> {
         let mut look = None;
         let status = Box::pin(self.decide_with(&mut look)).await?;
-        if let Some(look) = look {
-            Box::pin(self.models_wait(look, &status)).await;
-        }
-        Ok(status)
+        let done = match look {
+            Some(look) => Box::pin(self.models_wait(look, &status)).await,
+            None => None,
+        };
+        Ok(done.unwrap_or(status))
     }
 
     /// The tick's one step. `look` is what the models are looked at with
@@ -3906,6 +3927,7 @@ where
                 self.host
                     .rebuild_change(&found.change, &found.head, change)
                     .await?;
+                self.say_approvals_went(&found).await;
                 return Ok(Some(Status::Rebuilt {
                     change: found.change.number,
                     title,
@@ -4495,6 +4517,7 @@ where
                     self.host
                         .rebuild_change(&found.change, &found.head, change)
                         .await?;
+                    self.say_approvals_went(&found).await;
                     return Ok(Status::Rebuilt {
                         change: found.change.number,
                         title: t.title,

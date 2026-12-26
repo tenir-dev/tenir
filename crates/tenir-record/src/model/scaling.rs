@@ -12,7 +12,8 @@
 //!   runs as many as it may. Two run at least, so that a node that is lost
 //!   does not leave the model without one. While the callers move to a new
 //!   version, both run as many as the calls need, and fewer than two where only
-//!   that fits ([`fit_both`]).
+//!   that fits ([`fit_both`]). While the one before is held after that, it keeps
+//!   its copies, and the new one has all other GPUs ([`due`]).
 //! - **When one more comes** ([`calls_per_copy`]). The proof that let the
 //!   callers in sent each class alone at a load that rose, and measured how many
 //!   calls one copy had at a time under the highest load at which the class kept
@@ -103,6 +104,27 @@ pub struct Room {
 }
 
 impl Room {
+    /// The copies of `version`, which answers every call, while `before` is held
+    /// beside it without callers: no fewer than those with which it took over,
+    /// and as many as the GPUs give that `before` does not hold. No other
+    /// version is tried meanwhile, so none are kept for that.
+    fn beside(self, version: &ModelVersion, before: &ModelVersion) -> Copies {
+        let least = before.replicas.max(1);
+        let held = if before.gpu.kind == version.gpu.kind {
+            before.gpu.count.saturating_mul(before.replicas)
+        } else {
+            0
+        };
+        let left = |all: u32| all.saturating_sub(held) / version.gpu.count.max(1);
+        let kept = left(self.kept).max(least);
+        let free = left(self.free).clamp(least, kept);
+        Copies {
+            least,
+            most: version.replicas.clamp(free, kept),
+            keeps_one_free: false,
+        }
+    }
+
     /// The copies of `per_copy` GPUs each that a model runs in it, which may run
     /// `had` now. None where not one fits.
     pub fn copies(self, per_copy: u32, had: u32) -> Option<Copies> {
@@ -164,6 +186,22 @@ pub fn room(
     Room {
         free: left(all + comes),
         kept: left(serves),
+    }
+}
+
+/// The copies of `version` of `model`, which answers every call, that are due by
+/// what the record says. None where not one fits.
+pub fn due(
+    record: &Snapshot,
+    cluster: &Name,
+    charter: &Charter,
+    model: &PlacedModel,
+    version: &ModelVersion,
+) -> Option<Copies> {
+    let room = room(record, cluster, charter, model, version);
+    match model.held_before(version) {
+        Some(before) => Some(room.beside(version, before)),
+        None => room.copies(version.gpu.count, version.replicas),
     }
 }
 
@@ -321,17 +359,30 @@ impl PlacedModel {
         self.fixed_at(serves).as_ref() == Some(next)
     }
 
-    /// The version that serves while no other one does, on trial or not. While
-    /// the callers move, both numbers are the steps' to change.
-    pub fn serves_alone(&self) -> Option<&ModelVersion> {
+    /// The version that answers every call, and whose copies can follow them. The
+    /// one before it may still be held. Not so while the callers move: both
+    /// numbers are the steps' to change then. Nor once they were taken back,
+    /// until the version that they came from is gone.
+    pub fn answers_all(&self) -> Option<&ModelVersion> {
         let mut stand = self.versions.iter().filter(|v| !v.phase.on_trial());
-        self.answering().filter(|v| stand.all(|s| s.id == v.id))
+        let last = stand.next_back()?;
+        let is = last.phase == ModelPhase::Serving
+            && last.weight == 100
+            && stand.all(|v| v.phase == ModelPhase::Leaving);
+        is.then_some(last)
+    }
+
+    /// The version that is held beside `version`, which took its callers over.
+    pub fn held_before(&self, version: &ModelVersion) -> Option<&ModelVersion> {
+        let is_it = self.answers_all().is_some_and(|v| v.id == version.id);
+        let before = self.versions.first().filter(|_| is_it);
+        before.filter(|v| v.phase == ModelPhase::Leaving)
     }
 
     /// The version whose copies are all that is another in `next`: how many
     /// there are, or by what they follow the callers.
     pub fn copies_changed(&self, next: &Self) -> Option<&ModelVersion> {
-        let serves = self.serves_alone()?;
+        let serves = self.answers_all()?;
         let mut same = next.clone();
         same.scaling.clone_from(&self.scaling);
         let mut versions = same.versions.iter_mut();
@@ -345,9 +396,7 @@ impl PlacedModel {
             return;
         };
         let field = format!("{field}.scaling");
-        let serves = self.answering().filter(|v| v.weight == 100);
-        let others = self.versions.iter().filter(|v| !v.phase.on_trial());
-        let Some(serves) = serves.filter(|_| others.count() == 1) else {
+        let Some(serves) = self.answers_all() else {
             errors.push(
                 field,
                 "is there, and no version answers every call: the copies of a model follow its callers while one version serves them all, and their number is fixed before the callers move to another",
@@ -423,6 +472,33 @@ mod tests {
             let same = Room { free: n, kept: n };
             assert_eq!(same.copies(2, 7), copies(2, n), "{n}");
         }
+    }
+
+    /// While the version before is held, the new one has every GPU that this one
+    /// does not hold, and never fewer copies than it took over with.
+    #[test]
+    fn the_new_version_has_what_the_one_that_is_held_leaves() {
+        let of = |per_copy: u32, replicas: u32| -> ModelVersion {
+            serde_json::from_value(serde_json::json!({
+                "id": "00000001", "source": "hf://acme/one:9c925d64d72725edaf899c6cb9c377fd0709d9c5",
+                "gpu": { "type": "l4", "count": per_copy }, "maxModelLen": 4096,
+                "router": "blind", "replicas": replicas, "weight": 100, "phase": "serving",
+            }))
+            .unwrap()
+        };
+        let copies = |free, kept, version: &ModelVersion, before: &ModelVersion| {
+            let copies = Room { free, kept }.beside(version, before);
+            (copies.least, copies.most)
+        };
+        assert_eq!(copies(3, 3, &of(1, 1), &of(1, 1)), (1, 2));
+        assert_eq!(copies(5, 5, &of(1, 2), &of(1, 2)), (2, 3));
+        assert_eq!(copies(4, 4, &of(1, 2), &of(1, 2)), (2, 2));
+        assert_eq!(copies(9, 9, &of(2, 2), &of(1, 2)), (2, 3));
+        // Another model tries a version meanwhile: no copy goes, and none comes.
+        assert_eq!(copies(5, 6, &of(1, 4), &of(1, 2)), (2, 4));
+        assert_eq!(copies(5, 6, &of(1, 2), &of(1, 2)), (2, 3));
+        // A share that shrank leaves those with which it took over.
+        assert_eq!(copies(1, 1, &of(1, 4), &of(1, 2)), (2, 2));
     }
 
     #[test]

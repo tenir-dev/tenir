@@ -18,6 +18,10 @@ struct Lab {
     /// How many copies the callers need, and whether Prometheus knows it.
     needs: u32,
     knows: bool,
+    /// The version before a switch is held for as long as Tenir does.
+    holds: bool,
+    /// KEDA is slow to let go of the version that the callers left.
+    lets_go_late: bool,
     stopped: Option<Stopped>,
     /// Every pair of numbers that main had, with whether KEDA counts.
     numbers: Vec<(Vec<u32>, bool)>,
@@ -31,13 +35,15 @@ impl Lab {
     /// `answers` serves, its proof measured what a copy holds, and its file and
     /// its team's share have `gpus`.
     async fn of(gpus: u32) -> Self {
-        let mut way = Way::proven(Some(HELD), None, 1, gpus, gpus).await;
+        let mut way = Way::proven(Some(HELD), 1, gpus, gpus).await;
         // The numbers of the version that serves are what changes here.
         way.older = ("no-such-version".to_owned(), Files::new());
         Self {
             way,
             needs: 1,
             knows: true,
+            holds: false,
+            lets_go_late: false,
             stopped: None,
             numbers: Vec::new(),
         }
@@ -51,6 +57,8 @@ impl Lab {
             way,
             needs: 1,
             knows: true,
+            holds: false,
+            lets_go_late: false,
             stopped: None,
             numbers: Vec::new(),
         }
@@ -73,9 +81,11 @@ impl Lab {
         let main = self.way.world.main().await;
         let mut next = BTreeMap::new();
         for model in &main.platforms[&lab()].models {
-            // The callers of two versions are never KEDA's to count.
+            // The callers of two versions are never KEDA's to count: neither
+            // while they move nor once they went back.
             let both = model.versions.iter().filter(|v| !v.phase.on_trial());
-            let both = both.count() > 1;
+            let both = both.count() > 1 && model.answers_all().is_none();
+            let both = both && !self.lets_go_late;
             for version in &model.versions {
                 if version.phase == ModelPhase::Fetching || model.stopped {
                     continue;
@@ -94,12 +104,13 @@ impl Lab {
                     Some(_) if self.stopped.is_some() => runs,
                     Some(scaling) => self.needs.clamp(scaling.least, version.replicas),
                     // Until what scales it is gone, it is still KEDA's.
-                    None if had.scaler.is_some() => runs,
+                    None if had.scaler.is_some() && !self.lets_go_late => runs,
                     None => version.replicas,
                 };
                 let scaler = scales.map(|_| Scaler {
                     stopped: self.stopped.clone(),
                 });
+                let scaler = scaler.or(had.scaler.filter(|_| self.lets_go_late));
                 let copies = Copies {
                     asked: Some(asked),
                     ready: asked,
@@ -138,7 +149,11 @@ impl Lab {
     async fn ticks(&mut self, n: usize) -> String {
         let mut says = String::new();
         for _ in 0..n {
-            self.way.starts_again();
+            if self.holds {
+                self.way.starts_again_with_a_hold();
+            } else {
+                self.way.starts_again();
+            }
             says = self.tick().await;
         }
         says
@@ -273,9 +288,11 @@ async fn a_model_without_room_has_a_number_that_stays_and_no_keda() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_proof_without_that_number_scales_nothing() {
     let mut lab = Lab {
-        way: Way::proven(None, None, 1, 4, 4).await,
+        way: Way::proven(None, 1, 4, 4).await,
         needs: 3,
         knows: true,
+        holds: false,
+        lets_go_late: false,
         stopped: None,
         numbers: Vec::new(),
     };
@@ -412,6 +429,87 @@ async fn a_new_version_takes_over_with_as_many_copies_as_the_calls_need() {
         lab.ticks(1).await;
         assert_eq!(lab.numbers, numbers, "with {gpus} GPUs");
     }
+}
+
+/// The version before is held for two hours. It keeps the copies with which it
+/// carried the callers, and the new one follows them on the GPUs that this
+/// leaves. A way back waits for nothing that scales the new one, and once the
+/// older one is alone it has the usual numbers again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_that_took_over_follows_its_callers_while_the_other_is_held() {
+    let mut lab = Lab::following(5).await;
+    lab.needs = 2;
+    lab.holds = true;
+    lab.way.commit(file(NEXT, 5));
+    lab.until("it follows in the hold", |m| {
+        m.versions[0].phase == ModelPhase::Leaving && m.scaling.is_some()
+    })
+    .await;
+    let placed = lab.way.placed().await;
+    let scaling = placed.scaling.as_ref().unwrap();
+    assert_eq!((scaling.least, scaling.calls_per_copy), (2, CALLS));
+    lab.needs = 3;
+    let says = lab.ticks(3).await;
+    assert!(
+        says.contains("3 copies serve now, between 2 and 3, as its callers need them"),
+        "{says}"
+    );
+    let numbers = [
+        (vec![4], true),
+        (vec![4, 1], true),
+        (vec![2, 1], false),
+        (vec![2, 2], false),
+        (vec![2, 3], true),
+    ];
+    assert_eq!(lab.numbers, numbers);
+
+    // The team wants the older one again, and KEDA does not let go.
+    lab.lets_go_late = true;
+    lab.numbers.clear();
+    lab.way.commit(file(SHOP, 5));
+    lab.until("they are back", |m| {
+        m.versions[0].phase == ModelPhase::Serving
+    })
+    .await;
+    let placed = lab.way.placed().await;
+    assert_eq!(placed.scaling, None);
+    let copies: Vec<u32> = placed.versions.iter().map(|v| v.replicas).collect();
+    assert_eq!(copies, [2, 2], "the one that leaves needs no more");
+    let back = "Send the callers of growth/answers on lab back to its version";
+    let opened = &lab.way.opened;
+    assert!(opened.iter().any(|t| t.starts_with(back)), "{opened:#?}");
+    lab.until("the older one follows them again", |m| {
+        m.versions.len() == 1 && m.scaling.is_some()
+    })
+    .await;
+    assert_eq!(lab.way.placed().await.versions[0].replicas, 4);
+}
+
+/// Where nothing scales a model, the new one has all of those GPUs in the hold:
+/// with room for three, two copies, though one carried the callers over.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_count_the_new_version_has_every_gpu_in_the_hold() {
+    let mut lab = Lab::of(3).await;
+    lab.ticks(6).await;
+    lab.numbers.clear();
+    lab.holds = true;
+    lab.way.commit(file(NEXT, 3));
+    lab.until("it has two", |m| {
+        m.versions[0].phase == ModelPhase::Leaving && m.versions[1].replicas == 2
+    })
+    .await;
+    lab.ticks(3).await;
+    assert!(!lab.has_keda().await, "nobody needs it for two hours");
+    let numbers = [vec![2], vec![2, 1], vec![1, 1], vec![1, 2]];
+    let numbers = numbers.map(|copies| (copies, false));
+    assert_eq!(lab.numbers, numbers);
+    // The hold is over.
+    lab.holds = false;
+    lab.until("the older one went", |m| m.versions.len() == 1)
+        .await;
+    lab.ticks(3).await;
+    assert_eq!(lab.way.placed().await.versions[0].replicas, 2);
+    assert!(lab.way.world.open().await.is_empty());
 }
 
 /// With room for three, two copies of both do not fit. While the calls need two,

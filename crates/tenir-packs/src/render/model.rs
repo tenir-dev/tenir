@@ -75,8 +75,8 @@ pub const FETCH_CPU_M: u64 = 1_000;
 pub const FETCH_MEMORY_MI: u64 = 4_096;
 
 /// What a version's router asks for, and the most memory it may use.
-const ROUTER_CPU_M: u64 = 500;
-const ROUTER_MEMORY_MI: u64 = 1_024;
+pub const ROUTER_CPU_M: u64 = 500;
+pub const ROUTER_MEMORY_MI: u64 = 1_024;
 const ROUTER_LIMIT_MI: u64 = 4_096;
 /// The most routers that run at once for each GPU of a team: a version has
 /// one GPU at least and one router, and a change of the router starts the

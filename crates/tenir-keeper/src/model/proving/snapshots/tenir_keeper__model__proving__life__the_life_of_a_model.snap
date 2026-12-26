@@ -362,11 +362,11 @@ Its new version f49be14f passed its proof, and answers 50 of 100 calls by now. W
 
 Its new version f49be14f passed its proof, and answers 50 of 100 calls by now. What the callers get is told of version fa78ff25, until the new one answers all. #12, which sends it more of the calls, was closed without a merge. Tenir goes on once someone opens it again
 
-Its version f49be14f answers every new call, and version fa78ff25 ends those that it had begun. Tenir takes the older one away
+Its version f49be14f answers every new call. Version fa78ff25 stays up beside it without callers, so that they can go back, and still holds 2 `nvidia-h100-80gb`. Tenir takes the older one away
 
-Its version f49be14f answers every new call, and version fa78ff25 ends those that it had begun. Tenir takes the older one away in #12
+Its version f49be14f answers every new call. Version fa78ff25 stays up beside it without callers, so that they can go back, and still holds 2 `nvidia-h100-80gb`. Tenir takes the older one away in #12
 
-Its version f49be14f answers every new call, and version fa78ff25 ends those that it had begun. #12, which takes the older one away, was closed without a merge. Tenir goes on once someone opens it again
+Its version f49be14f answers every new call. Version fa78ff25 stays up beside it without callers, so that they can go back, and still holds 2 `nvidia-h100-80gb`. #12, which takes the older one away, was closed without a merge. Tenir goes on once someone opens it again
 
 
 ## It is retired

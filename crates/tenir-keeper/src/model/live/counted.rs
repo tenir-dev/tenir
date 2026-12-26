@@ -172,10 +172,22 @@ impl Page {
         if gone.is_some_and(|by| by <= from) {
             return None;
         }
-        let within = |read: &usize| self.reads[*read] > from && self.reads[read - 1] < to;
-        if gone.is_some() || self.born || self.again.iter().any(within) {
+        if gone.is_some() || self.born || self.restarted(from, to) {
             return Some(Stood::No);
         }
+        Some(self.was_read(from, to, looks))
+    }
+
+    /// Whether it started again between `from` and `to`.
+    pub fn restarted(&self, from: i64, to: i64) -> bool {
+        let within = |read: &usize| self.reads[*read] > from && self.reads[read - 1] < to;
+        self.again.iter().any(within)
+    }
+
+    /// Whether the numbers of it between `from` and `to` surely are of one
+    /// process.
+    pub fn was_read(&self, from: i64, to: i64, looks: &Looks) -> Stood {
+        let within = |read: &usize| self.reads[*read] > from && self.reads[read - 1] < to;
         // So long is no single look that failed.
         let long = 3 * looks.every(self);
         let near = |read: Option<&i64>, at: i64| read.is_some_and(|read| (read - at).abs() <= long);
@@ -184,20 +196,11 @@ impl Page {
             self.reads[read] - self.reads[read - 1] <= long || self.had_counted(read - 1)
         };
         let all = (1..self.reads.len()).filter(within).all(same);
-        Some(if began && near(self.reads.last(), to) && all {
+        if began && near(self.reads.last(), to) && all {
             Stood::Yes
         } else {
             Stood::Unknown
-        })
-    }
-
-    /// Whether it came or went between `from` and `to` without starting again, as
-    /// a copy does whose version follows its callers.
-    pub fn moved(&self, from: i64, to: i64, looks: &Looks) -> bool {
-        let gone = looks.gone_by(self);
-        let within = |read: &usize| self.reads[*read] > from && self.reads[read - 1] < to;
-        let again = self.again.iter().any(within);
-        !again && (self.born || gone.is_some_and(|by| by > from))
+        }
     }
 
     /// Whether a counter of it was above zero at a read.

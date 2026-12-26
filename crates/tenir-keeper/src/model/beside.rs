@@ -17,10 +17,13 @@
 //!    next is the record's to say ([`PlacedModel::next_step`]), and whether the
 //!    cluster is ready for it is said here. A file that changes meanwhile
 //!    waits until all of them are there.
+//! 5. The older version is held for a while after that, and the callers go back
+//!    to it where the new one does worse ([`super::held`]).
 //!
 //! All of it is worked out on each tick from the record and the cluster. The
-//! keeper's memory has one thing alone: since when the older version gets no
-//! new call. One that starts again waits for that time once more.
+//! keeper's memory has two things alone: since when a version gets no new call,
+//! and since when one that has callers answers nobody. One that starts again
+//! waits for those times once more.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -40,6 +43,7 @@ use tenir_record::{Id, Name, Snapshot, Version};
 
 use super::declared::is_accepted;
 use super::fetching::Files;
+use super::held::{After, frees, holds};
 use super::on_cluster::Server;
 use super::place::{ASK, Leads, Next, Seen, Step, Stops, as_accepted, short};
 use super::proving::{
@@ -121,6 +125,16 @@ pub(super) fn settings(source: &ModelSource, choice: &Choice) -> ModelVersion {
     version
 }
 
+/// `version` as it was when it was tried, which is with one copy. How many run
+/// counts in what a proof is of, and one that callers came to has more: whether
+/// its team was asked about it is found by what was tried.
+pub(super) fn as_it_was_tried(version: &ModelVersion) -> ModelVersion {
+    ModelVersion {
+        replicas: 1,
+        ..version.clone()
+    }
+}
+
 /// What the card of a change to an accepted model says of the time until it
 /// is there.
 #[derive(Debug, Default)]
@@ -149,24 +163,48 @@ pub(super) fn meanwhile(
         };
     };
     let tried = model.tried();
-    // Callers that are on their way to a newer version get there first.
-    let (serves, moves) = match &model.versions[..] {
-        [_, newer] if tried.is_none() => (newer, newer.id != serves.id),
-        _ => (serves, false),
-    };
     let mut asks = file.clone();
     if let Some(asks) = &mut asks.model {
         asks.name = Some(model.served_name.clone());
         asks.callers.clone_from(&model.callers);
     }
+    let mut serves = serves.clone();
     let mut lines =
         vec!["what serves now serves on: its files, its server and its answers".to_owned()];
-    if moves {
-        lines.push(format!(
-            "its callers are moving to version {}, and this change does not stop that",
-            serves.id
-        ));
+    match &model.versions[..] {
+        // The callers can still go back to the one before.
+        [older, newer]
+            if model.taken_back().is_some() && !asks_for_another(model, older, &asks) =>
+        {
+            return Meanwhile {
+                lines: vec![format!(
+                    "this file asks for version {} again, which is still there: every call goes back to it, version {} goes, and nothing has to be proven",
+                    older.id, newer.id
+                )],
+                proves_nothing: true,
+            };
+        }
+        // Callers that are on their way to a newer version get there first, and
+        // it has as many copies as the one before it by then.
+        [older, newer] if older.phase == ModelPhase::Serving && newer.phase == older.phase => {
+            serves = newer.clone();
+            serves.replicas = serves.replicas.max(older.replicas);
+            lines.push(format!(
+                "its callers are moving to version {}, and this change does not stop that",
+                newer.id
+            ));
+        }
+        [older, newer] if older.phase == ModelPhase::Leaving => lines.push(format!(
+            "version {} is still up without callers, so that they can go back from version {}, and a new version waits until it is gone",
+            older.id, newer.id
+        )),
+        [older, newer] if newer.phase == ModelPhase::Leaving => lines.push(format!(
+            "its callers went back to version {}, and a new version waits until version {} is gone",
+            older.id, newer.id
+        )),
+        _ => {}
     }
+    let serves = &serves;
     if of.name.as_ref() != Some(&model.served_name) {
         lines.push(format!(
             "calls still have to name it {}: that name does not change while it serves",
@@ -239,11 +277,18 @@ pub(super) fn meanwhile(
     }
 }
 
-/// Whether `file` asks for more than `version` of `model`, which serves, has.
-fn asks_for_another(model: &PlacedModel, version: &ModelVersion, file: &Workload) -> bool {
-    model
-        .only(&version.id)
-        .is_some_and(|only| !as_accepted(&only, file))
+/// Whether `file` asks for more than `version` of `model` has, which serves or
+/// did so before.
+pub(super) fn asks_for_another(
+    model: &PlacedModel,
+    version: &ModelVersion,
+    file: &Workload,
+) -> bool {
+    model.only(&version.id).is_some_and(|mut only| {
+        let serves = |version: &mut ModelVersion| version.phase = ModelPhase::Serving;
+        only.versions.iter_mut().for_each(serves);
+        !as_accepted(&only, file)
+    })
 }
 
 /// The option of a team that gives a version up that was tried.
@@ -277,7 +322,7 @@ pub(super) fn moves_words(model: &PlacedModel, id: &str) -> String {
     let older = versions.find(|v| v.id != id);
     match older {
         Some(older) if newer >= 100 => format!(
-            "This sends every new call to version {id}. Version {} ends the answers that it has begun, and goes after that.",
+            "This sends every new call to version {id}. Version {} ends the answers that it has begun. It stays up for a while without callers, so that they can go back, and goes after that.",
             older.id
         ),
         Some(older) => format!(
@@ -286,6 +331,13 @@ pub(super) fn moves_words(model: &PlacedModel, id: &str) -> String {
         ),
         None => String::new(),
     }
+}
+
+/// `why`, a sentence of the status, as it goes on after another.
+pub(super) fn goes_on_with(why: &str) -> String {
+    let mut letters = why.chars();
+    let first = letters.next().map(|first| first.to_ascii_lowercase());
+    first.into_iter().chain(letters).collect()
 }
 
 /// The questions about the promises of version `older` that are over in the
@@ -347,17 +399,36 @@ pub(super) fn by_the_record(record: &Snapshot, model: &PlacedModel) -> Option<St
         .then(|| "Its file has changed since, and Tenir looks at what that takes".to_owned())
 }
 
-/// How far the callers are on their way from `older` to `newer`.
+/// How far the callers are on their way from `older` to `newer`, or back.
 fn moving(older: &ModelVersion, newer: &ModelVersion) -> String {
     if older.phase == ModelPhase::Leaving {
         return format!(
-            "Its version {} answers every new call, and version {} ends those that it had begun",
-            newer.id, older.id
+            "Its version {} answers every new call. Version {} stays up beside it without callers, so that they can go back, and still holds {}",
+            newer.id,
+            older.id,
+            holds(older)
+        );
+    }
+    if newer.phase == ModelPhase::Leaving {
+        return format!(
+            "Its version {} answers every new call again, and version {} ends those that it had begun",
+            older.id, newer.id
         );
     }
     format!(
         "Its new version {} passed its proof, and answers {} of 100 calls by now. What the callers get is told of version {}, until the new one answers all",
         newer.id, newer.weight, older.id
+    )
+}
+
+/// The same while `older` is held and `lacks` something, so that the callers
+/// cannot go back to it.
+fn not_up(older: &ModelVersion, newer: &ModelVersion, lacks: &str) -> String {
+    format!(
+        "Its version {} answers every new call. Version {} is held beside it without callers, and still holds {}. They cannot go back to it before all of it is up again: {lacks}",
+        newer.id,
+        older.id,
+        holds(older)
     )
 }
 
@@ -759,7 +830,7 @@ where
 
     /// A lead about the next version of `model`, for which the status says
     /// `why` first.
-    fn next_lead(
+    pub(super) fn next_lead(
         &self,
         model: &PlacedModel,
         branch: String,
@@ -791,7 +862,7 @@ where
     }
 
     /// Has the model lead to `lead`, and the status say so.
-    fn leads_to(&self, lead: Leads, seen: &mut Seen) {
+    pub(super) fn leads_to(&self, lead: Leads, seen: &mut Seen) {
         seen.on_its_way.get_or_insert_with(|| lead.workload.clone());
         seen.says(lead.workload.clone(), lead.now(&self.cluster, None));
         seen.leads.push(lead);
@@ -1054,30 +1125,65 @@ where
             return;
         };
         let (workload, cluster) = (model.workload(), &self.cluster);
-        let is = moving(older, newer);
         let mut lead = self.next_lead(
             model,
             format!("{SWITCH}{workload}-{}-{}", newer.id, short(&entry)),
             Step::Moves(step),
-            is.clone(),
+            moving(older, newer),
             Next::Later,
         );
+        // The version that answers no new call has its own time for the others.
+        let ends = match step {
+            SwitchStep::Ends => self.ends_its_answers(from, model, older).await,
+            SwitchStep::Clears => self.ends_its_answers(from, model, newer).await,
+            SwitchStep::Opens | SwitchStep::Grows | SwitchStep::Shifts => None,
+        };
+        if step != SwitchStep::Clears {
+            let after = self.after_the_switch(from, model, older, newer, file, seen);
+            match after.await {
+                After::GoesBack => return,
+                After::GoesOn(None) => {}
+                After::GoesOn(Some(why)) => {
+                    lead.why = Some(format!("{}. {why}", moving(older, newer)));
+                }
+                After::IsOver(entry) => lead.entry = entry.map(|entry| *entry),
+                After::IsDown(says) => {
+                    seen.on_its_way.get_or_insert_with(|| workload.clone());
+                    seen.says(workload, says);
+                    seen.leads.push(lead);
+                    return;
+                }
+                // The switch is over for the callers, and nobody has to wait.
+                After::Holds { then, lacks } => {
+                    if let Some(lacks) = lacks {
+                        lead.why = Some(not_up(older, newer, &lacks));
+                    }
+                    seen.says(workload, lead.waits(cluster, &then));
+                    seen.leads.push(lead);
+                    return;
+                }
+            }
+        }
         let beyond = beyond_the_file(model, &entry, file).filter(|_| step == SwitchStep::Grows);
         let waits = match step {
-            // The older one is not taken away while no other is up.
-            SwitchStep::Ends => match self.ends_its_answers(from, &workload, older).await {
-                Some(then) => Some(then),
-                None => self.lacks_copies(from, model, newer).await,
-            },
+            SwitchStep::Ends | SwitchStep::Clears => ends,
             _ => match (self.lacks_copies(from, model, newer).await, beyond) {
                 (Some(then), _) => Some(then),
                 (None, Some(beyond)) => Some(format!("once {}", beyond.raises(model))),
                 (None, None) => self.knows_the_last_step(from, &workload).await,
             },
         };
+        // Why the callers went back, and what its team does about that.
+        let mut tried = model.clone();
+        tried.versions = vec![as_it_was_tried(newer)];
+        let view = tried.only(&newer.id).filter(|_| step == SwitchStep::Clears);
+        let asked =
+            view.and_then(|view| declined(from.record, cluster, &view, file, &self.server_image()));
         if let Some(then) = waits {
             seen.on_its_way.get_or_insert_with(|| workload.clone());
-            seen.says(workload, lead.waits(cluster, &then));
+            let says = lead.waits(cluster, &then);
+            let asked = asked.map_or_else(String::new, |asked| format!(". {asked}"));
+            seen.says(workload, format!("{says}{asked}"));
             seen.leads.push(lead);
             return;
         }
@@ -1112,8 +1218,19 @@ where
             SwitchStep::Ends => (
                 format!("Take version {} of {workload} off {cluster}", older.id),
                 format!(
-                    "Version {} answers every call of `{workload}`, and version {} has had the time to end the answers that it had begun. This takes that one away, and its GPUs are free.",
-                    newer.id, older.id
+                    "Version {} answers every call of `{workload}`, and version {} was held beside it without callers until now. This takes that one away, and {}. The entry of the switch in the changelog has its steps, and what the calls told meanwhile.",
+                    newer.id,
+                    older.id,
+                    frees(older)
+                ),
+            ),
+            SwitchStep::Clears => (
+                format!("Take version {} of {workload} off {cluster}", newer.id),
+                format!(
+                    "Every call of `{workload}` is back at version {}, and version {} has had the time to end the answers that it had begun. This takes that one away, and {}.",
+                    older.id,
+                    newer.id,
+                    frees(newer)
                 ),
             ),
         };
@@ -1127,10 +1244,12 @@ where
     async fn ends_its_answers(
         &self,
         from: &From<'_>,
-        workload: &WorkloadRef,
+        model: &PlacedModel,
         older: &ModelVersion,
     ) -> Option<String> {
-        if !self.placing.is_left(workload, &older.id) {
+        let workload = &model.workload();
+        let version = short(&self.since_its_proof(from, model, older));
+        if !self.placing.is_left(workload, &version) {
             if let Some(why) = self.models_door_lags(from.platform).await {
                 let takes = self.door_takes(workload, &why);
                 return Some(format!(
@@ -1139,7 +1258,7 @@ where
             }
             self.placing.door_has_come(workload);
         }
-        let since = self.placing.leaves(workload, &older.id);
+        let since = self.placing.leaves(workload, &version);
         (since < self.ends_answers_within).then(|| {
             let minutes = self.ends_answers_within.as_secs().div_ceil(60);
             format!("{minutes} minutes after the door sent it the last one")
@@ -1237,8 +1356,12 @@ fn tried_words(
     )
 }
 
+#[cfg(test)]
+use super::held::Back;
+
 /// What the status can say of the next version of `model`, which is tried
-/// beside the one that serves: before it is, and while the callers move.
+/// beside the one that serves: before it is, while the callers move, and when
+/// they go back.
 #[cfg(test)]
 pub(super) fn sayings(cluster: &Name, model: &PlacedModel) -> Vec<(&'static str, Vec<String>)> {
     let lead = |step, why: &str| Leads {
@@ -1283,7 +1406,7 @@ pub(super) fn sayings(cluster: &Name, model: &PlacedModel) -> Vec<(&'static str,
         no_volume(cluster, model, &mi(96 * 1024), &mi(144 * 1024)),
     ]);
 
-    let mut moves = Vec::new();
+    let (mut moves, mut back) = (Vec::new(), Vec::new());
     let mut at = model.clone();
     at.versions[0].replicas = 2;
     let newer = at.versions.last_mut().unwrap();
@@ -1292,8 +1415,17 @@ pub(super) fn sayings(cluster: &Name, model: &PlacedModel) -> Vec<(&'static str,
         if let [older, newer] = &at.versions[..]
             && step != SwitchStep::Opens
         {
-            let lead = lead(Step::Moves(step), &moving(older, newer));
-            moves.extend(all(lead));
+            moves.extend(all(lead(Step::Moves(step), &moving(older, newer))));
+        }
+        if let (Some(gone), SwitchStep::Ends) = (at.taken_back(), step)
+            && let [older, newer] = &gone.versions[..]
+        {
+            let down = "has answered nobody for 5 minutes: its server is not on the cluster";
+            for why in [Back::File, Back::Again, Back::Down(down.to_owned())] {
+                back.extend(all(lead(Step::SendsBack, &why.says(&older.id, &newer.id))));
+            }
+            let clears = Step::Moves(SwitchStep::Clears);
+            back.extend(all(lead(clears, &moving(older, newer))));
         }
         at = next;
     }
@@ -1312,5 +1444,6 @@ pub(super) fn sayings(cluster: &Name, model: &PlacedModel) -> Vec<(&'static str,
                 .collect(),
         ),
         ("Its callers move to the new version", moves),
+        ("Its callers go back", back),
     ]
 }

@@ -20,8 +20,12 @@
 //!    needed than fit twice. They move only once nothing scales the older one on
 //!    the cluster any more. From there on both numbers are the steps' to change
 //!    (`super::beside`).
-//! 3. Once the newer one alone serves, its copies follow its callers by its own
-//!    proof.
+//! 3. Once the newer one answers every call, its copies follow its callers by its
+//!    own proof. While the older one is held beside it (`super::held`), that is
+//!    from the number with which it took over up to what the older one leaves,
+//!    which keeps its own. Where KEDA cannot do that, the newer one runs on all
+//!    of those. A way back waits for none of it.
+//! 4. Once it serves alone, it has the usual numbers again.
 //!
 //! A model that leaves goes the same way: its number is fixed, and it goes once
 //! what scaled it is gone. KEDA lets that go only while it watches the team's
@@ -224,6 +228,8 @@ struct Due {
     keeps_one_free: bool,
     /// What the proof measured that one copy holds.
     held: Option<Held>,
+    /// The version before is held beside it.
+    is_beside: bool,
 }
 
 impl Due {
@@ -234,13 +240,13 @@ impl Due {
         model: &PlacedModel,
         version: &ModelVersion,
     ) -> Option<Self> {
-        let room = scaling::room(from.record, cluster, from.charter, model, version);
-        let copies = room.copies(version.gpu.count, version.replicas)?;
+        let copies = scaling::due(from.record, cluster, from.charter, model, version)?;
         Some(Self {
             least: copies.least,
             most: copies.most,
             keeps_one_free: copies.keeps_one_free,
             held: scaling::measured(from.record, cluster, model, version),
+            is_beside: model.held_before(version).is_some(),
         })
     }
 
@@ -258,6 +264,8 @@ impl Due {
         let calls = calls.filter(|_| self.can_follow() && (keda || had.is_some()));
         version.replicas = match calls {
             Some(_) => self.most,
+            // For two hours nothing else needs those GPUs, and its callers may.
+            None if self.is_beside => self.most,
             None => version.replicas.clamp(self.least, self.most),
         };
         next.scaling = calls.map(|calls_per_copy| ModelScaling {
@@ -268,7 +276,9 @@ impl Due {
     }
 
     fn keeps(&self) -> &'static str {
-        if self.keeps_one_free {
+        if self.is_beside {
+            "the version before it has its GPUs until it goes"
+        } else if self.keeps_one_free {
             "the GPUs of one copy more stay free, to try a new version"
         } else {
             "no GPU is kept free to try a new version, since its file and its team's share leave none"
@@ -361,12 +371,11 @@ where
         seen: &mut Seen,
     ) {
         for model in &from.platform.models {
-            let Some(version) = model.answering() else {
+            // While the callers move, both numbers are the steps' to change.
+            let Some(version) = model.answers_all() else {
                 continue;
             };
-            // While the callers move, both numbers are the steps' to change.
-            let one = model.versions.iter().filter(|v| !v.phase.on_trial());
-            if one.count() == 1 && is_accepted(&model.workload()) {
+            if is_accepted(&model.workload()) {
                 self.counts(from, model, version, seen).await;
             }
         }
@@ -400,6 +409,12 @@ where
         // A version on trial is made for the numbers that are there, unless the
         // callers stay with the one that serves.
         let stays = model.tried().is_none() || seen.callers_stay.contains(&workload);
+        // Nor does a change of its copies come before one that ends a switch.
+        let moves = seen.leads.iter().any(|lead| {
+            let is = matches!(lead.step, Step::SendsBack | Step::Moves(_));
+            is && lead.workload == workload && lead.next.is_now()
+        });
+        let stays = stays && !moves;
         let entry = due.entry(model, &version.id, keda);
         let entry = entry.filter(|entry| stays && entry != model);
         let most = |model: &PlacedModel| model.answering().map(|v| v.replicas);
@@ -454,7 +469,7 @@ where
         );
         if let Some(entry) = entry {
             self.sets(from, model, version, &due, entry, (line, go), seen);
-        } else if let Some(is_due) = self.is_written_otherwise(from, model) {
+        } else if let Some(is_due) = self.is_written_otherwise(from, model).filter(|_| !moves) {
             let does = if is_due {
                 Does::WritesAgain
             } else {
@@ -1007,7 +1022,7 @@ fn says(
             return None;
         }
         let now = now(there).unwrap_or_else(|| serve(most));
-        if beside.changes {
+        if beside.changes || due.is_beside {
             return Some(now);
         }
         if beside.tried && most < due.least {

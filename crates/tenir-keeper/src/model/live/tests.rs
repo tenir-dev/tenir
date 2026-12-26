@@ -1584,3 +1584,56 @@ fn a_miss_counts_only_when_the_server_stood() {
         .collect();
     assert_eq!(judged(of(&fails, &part(BEFORE, half))), unknown);
 }
+
+/// A copy that is added, as in a switch or by what scales the model, and one
+/// that is taken: neither says anything against the others. One that another
+/// takes the place of was lost, and so was one that nobody took.
+#[test]
+fn a_copy_that_comes_or_goes_was_not_lost() {
+    let copy = |pod: &str, from: i64, to: i64| {
+        let counts = calls(from, to, 0.0, 5.0);
+        let none: Vec<_> = counts.iter().map(|(at, _)| (*at, 0.0)).collect();
+        server(pod, &up(from, to), &none, &counts)
+    };
+    let stood = |least: usize, copies: &[(&str, i64, i64)]| {
+        let mut asked = asked();
+        asked.versions[0].copies = least;
+        let servers = copies
+            .iter()
+            .flat_map(|(pod, from, to)| copy(pod, *from, *to));
+        let answers = Answers {
+            routers: router(ROUTER, up(BEFORE, NOW), &in_the_hour(1_000.0), "1.0"),
+            door: door(BEFORE, 1_000.0),
+            servers: servers.collect(),
+        };
+        let seen = read(&asked, answers, &time(NOW)).unwrap();
+        (seen.stood, seen.moved)
+    };
+    let at = |minute: i64| START + minute * MINUTE;
+    let (a, b) = (("server-a", BEFORE, NOW), ("server-b", BEFORE, NOW));
+    assert_eq!(stood(1, &[a]), (Stood::Yes, false));
+    assert_eq!(
+        stood(1, &[a, ("server-c", at(20), NOW)]),
+        (Stood::Yes, true)
+    );
+    assert_eq!(
+        stood(2, &[a, ("server-c", at(20), NOW)]),
+        (Stood::Yes, true)
+    );
+    let taken = ("server-c", BEFORE, at(30));
+    assert_eq!(stood(1, &[a, taken]), (Stood::Yes, true));
+    assert_eq!(stood(2, &[a, b, taken]), (Stood::Yes, true));
+    // It came, and went once fewer were enough: that takes ten minutes at least.
+    let both = ("server-c", at(15), at(40));
+    assert_eq!(stood(2, &[a, b, both]), (Stood::Yes, true));
+    // Fewer are left than there are to be.
+    assert_eq!(stood(2, &[a, taken]).0, Stood::No);
+    // Another one came for it, while it ended its answers or right after.
+    for came in [22, 32] {
+        let another = ("server-d", at(came), NOW);
+        assert_eq!(stood(1, &[a, taken, another]).0, Stood::No, "{came}");
+    }
+    // One that comes long after was called by the callers.
+    let later = ("server-d", at(50), NOW);
+    assert_eq!(stood(1, &[a, taken, later]), (Stood::Yes, true));
+}

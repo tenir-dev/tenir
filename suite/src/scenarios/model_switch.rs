@@ -16,14 +16,21 @@
 //!    and sent all calls. After each step the scenario holds the record to the
 //!    copies that are ready, and the answers to the record. The keeper stops
 //!    and starts again in the middle.
-//! 3. [`older_stays`]: the old version answers nobody new, and stays up for
-//!    those that it had begun to answer, and a time after its last call. The
-//!    keeper stops and starts again here too.
-//! 4. [`older_goes`]: its server and its GPUs go. Its files stay on the model's
+//! 3. [`older_stays`]: the old version answers nobody new. It ends the answers
+//!    that it had begun and stays up with its GPUs for the whole hold, while
+//!    Tenir judges the new one by what its callers get. The keeper stops and
+//!    starts again here too, and goes on with the same hold.
+//! 4. [`older_goes`]: the hold is over, and the changelog says what it told.
+//!    The old version's server and its GPUs go. Its files stay on the model's
 //!    volume until the next fetch, which removes them first: the volume has one
 //!    size either way, and a team that goes back fetches nothing. The second
 //!    act sees such a fetch, which removes the files of the version that
 //!    missed and touches none of the one that serves.
+//! 5. [`goes_back`]: the file asks for the first checkpoint again. It passes its
+//!    proof and gets every call, and then its simulated server becomes slow
+//!    while the version before it is held. Tenir sees that in the callers' own
+//!    calls, sends every one of them back, takes the slow version away and asks
+//!    the team.
 //!
 //! **What has to be true all the time** is one thing: each request is answered
 //! whole. The caller asks from shells in its own pod, writes each request down
@@ -43,20 +50,18 @@
 //!   scenario starts. No keeper runs until it serves. So nothing proved it.
 //! - Every server is the simulated one of `model-first`. It is slow for the
 //!   checkpoint [`SLOW`] alone (`suite/cluster/models-engine/vllm`): the three
-//!   checkpoints are real, small and open, and come from Hugging Face.
-//! - Tenir takes the old version away ten minutes after its last call. Here it
-//!   is [`ENDS_WITHIN`], which the keeper has a setting for
-//!   ([`tenir_keeper::Keeper::ends_answers_within`]).
+//!   checkpoints are real, small and open, and come from Hugging Face. In the
+//!   last act the scenario tells the simulator of a running server to become as
+//!   slow ([`World::becomes_slow`]), which cuts no answer.
+//! - Tenir holds the old version for two hours after the last step of a switch.
+//!   Here it is [`HOLD`], which the keeper has a setting for
+//!   ([`tenir_keeper::Keeper::holds_for`]), and the changelog says so. A version
+//!   that the callers left for good has ten minutes to end its answers, and
+//!   here [`ENDS_WITHIN`] ([`tenir_keeper::Keeper::ends_answers_within`]).
 //! - A GPU asks for less of the node's processors than in the other scenarios
 //!   ([`PER_GPU`]), so that three servers and a proof fit on it.
 //! - The Git host, the gate, the keeper's process and ops are as in
 //!   `model-first`.
-//!
-//! **What comes later goes into one place.** Once an old version stays for a
-//! longer time, up and without callers, [`older_stays`] is where that is held:
-//! it is the only act that knows how long, and what comes before and after it
-//! does not. A new version that is taken back in that time is one more act,
-//! between [`older_stays`] and [`older_goes`], in place of the latter.
 //!
 //! As `model-first`, it needs a checkout that `suite/cluster/models-on.sh` has
 //! changed, and the internet.
@@ -78,7 +83,9 @@ use tenir_packs::render::model::checkpoint_folder;
 use tenir_packs::render::model_door::{self, version_name};
 use tenir_packs::render::model_fetch::{Fetch, fetch_job};
 use tenir_record::Snapshot;
-use tenir_record::changelog::StepResult;
+use tenir_record::changelog::{
+    ChangelogEntry, CheckResult, Outcome, Step as ChangelogStep, StepResult,
+};
 use tenir_record::model::{ModelGpu, ModelPhase, ModelVersion, PlacedModel, Router};
 use tenir_record::values::{ModelSource, WorkloadRef};
 
@@ -115,6 +122,14 @@ const SLOW: &str =
 const SLOW_FIRST: f64 = 3_000.0;
 const PASSES: &str =
     "hf://HuggingFaceTB/SmolLM2-135M-Instruct:12fd25f77366fa6b3b4b768ec3050bf629380bac";
+/// Tells the simulator, from inside its own pod, to give the first token of
+/// each answer that it begins from now on after `$1`. Prints what it answers.
+const BECOMES_SLOW: &str = r#"set -e
+exec 3<> /dev/tcp/127.0.0.1/8000
+body="{\"latencies\":{\"time-to-first-token\":\"$1\"}}"
+printf 'POST /admin/config HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "${#body}" "$body" >&3
+timeout 10 cat <&3
+"#;
 /// The first digits of the hash of the weights of the two that may answer, as
 /// Hugging Face lists it for `model.safetensors` at these commits.
 const WEIGHTS: [(&str, &str); 2] = [(SERVES, "c1464c9ebccc"), (PASSES, "5af571cbf074")];
@@ -134,9 +149,15 @@ const GPUS: u32 = 4;
 const SHARE: (&str, &str) = ("gpus: { simulated: 2 }", "gpus: { simulated: 4 }");
 const PER_GPU: (&str, &str) = ("cpuPerGpu: 250m", "cpuPerGpu: 100m");
 
-/// How long after its last call Tenir takes the old version away. No answer
+/// How long a version has to end its answers once the callers left it. No answer
 /// takes longer than half of it here.
 const ENDS_WITHIN: Duration = Duration::from_secs(120);
+
+/// How long the old version is held once the new one answers every call. The
+/// first [`ENDS_WITHIN`] of it are not judged, and the rest is judged in two
+/// parts of three minutes. Tenir takes a hundred calls to judge one, and the
+/// caller has about 240 in that time, or 150 from a server that is slow.
+const HOLD: Duration = Duration::from_secs(8 * 60);
 
 /// How many answers a step is judged by, where both versions get calls and
 /// where one gets all. The caller has about 80 a minute. By 160 answers a door
@@ -164,17 +185,18 @@ const ASKS: &str = "The new version * of answers misses what it promises, so its
 const KEEPS: &str =
     "Its new version *: it keeps what it promises, and Tenir opens it to its callers in #*";
 const SHARES: &str = "Its new version * passed its proof, and answers * of 100 calls by now. What the callers get is told of version *, until the new one answers all. *";
-const LEAVES: &str = "Its version * answers every new call, and version * ends those that it had begun. Tenir takes the older one away * minutes after the door sent it the last one";
+const HOLDS: &str = "Its version * answers every new call. Version * stays up beside it without callers, so that they can go back, and still holds *. Tenir takes the older one away at *, and sends the calls back to it before that if version * does worse";
+const WORSE: &str = "Its new version * does not keep what version * kept. chat is promised its times for * of its calls. With version *, * of its * calls got the first token within 1s, and * got the next ones within 50ms each, from *. With version *, * of its * calls got the first token within 1s, and * got the next ones within 50ms each, from *. Tenir sends every call back to the version before in #*";
+const RETURNED: &str = "Its version * answers every new call again, and version * ends those that it had begun. Tenir takes the newer one away *";
+const ASKS_AFTER: &str = "The new version * of answers passed its proof, and then did not keep with the callers on it what the version before it kept, so they are back at version *. chat is promised its times for *`tenir decide proof-*-1 retry`, which tries it again as it is, or `tenir decide proof-*-1 leave`";
 
 /// What every sentence of a switch has one of.
 const OF_A_SWITCH: [&str; 3] = ["new version ", "another version ", "Its version "];
 
-/// What nobody may read while the model serves.
-const NEVER: [&str; 3] = [
-    "nobody gets an answer now",
-    " missed its promise",
-    " missed their promise",
-];
+/// What nobody may read while the model serves, and what nobody may before its
+/// server became slow.
+const NEVER: [&str; 1] = ["nobody gets an answer now"];
+const NOT_YET: [&str; 2] = [" missed its promise", " missed their promise"];
 
 /// The rows of the card of a change to the model that serves, whole.
 const ON_THE_CARD: [&str; 5] = [
@@ -296,6 +318,14 @@ fn steps(older: &str, newer: &str) -> [Vec<String>; 6] {
     ]
 }
 
+/// What the platform has once the callers of `newer` are back at `older`, and
+/// once `newer` is gone, as [`versions_of`] has it.
+fn steps_back(older: &str, newer: &str) -> [Vec<String>; 2] {
+    let serves = format!("{older} of {COPIES} copies with 100 of 100 calls, Serving");
+    let leaves = format!("{newer} of {COPIES} copies with 0 of 100 calls, Leaving");
+    [vec![serves.clone(), leaves], vec![serves]]
+}
+
 /// Of 100 calls, how many the ready copies of the newer version may get, where
 /// each copy takes what one of the older version does.
 fn carried(ready: usize, older: u32) -> u32 {
@@ -303,16 +333,20 @@ fn carried(ready: usize, older: u32) -> u32 {
     (100 * ready.min(older) / older.max(1)).min(100)
 }
 
-/// How many copies of the newer version have to be ready when Tenir opens a pull
-/// request of this title for `model`: all that it has by then, for each step of
-/// the callers and for the last one. None for any other pull request.
-fn waits_for(title: &str, model: &PlacedModel) -> Option<u32> {
+/// The version of `model` of which all copies have to be ready when Tenir opens
+/// a pull request of this title: the newer one, with all that it has by then,
+/// for each step of the callers and for the last one, and the older one for the
+/// way back. None for any other pull request.
+fn waits_for<'a>(title: &str, model: &'a PlacedModel) -> Option<&'a ModelVersion> {
     let [older, newer] = &model.versions[..] else {
         return None;
     };
+    if title == titles_back(&older.id, &newer.id)[0] {
+        return Some(older);
+    }
     let titles = titles(&older.id, &newer.id);
     let of_the_callers = titles[2..].iter().any(|of| of == title);
-    of_the_callers.then_some(newer.replicas)
+    of_the_callers.then_some(newer)
 }
 
 /// What the platform may have of the model: two versions at most, with all of
@@ -368,6 +402,25 @@ fn unread<'a>(sentences: &[&'a str], read: &[String]) -> Vec<&'a str> {
 fn first_token(said: &str) -> Option<f64> {
     let (_, after) = said.split_once("first token after ")?;
     after.split_once(',')?.0.parse().ok()
+}
+
+/// Until when a line of the status says that the old version is held.
+fn held_until(line: &str) -> Option<&str> {
+    let (_, after) = line.split_once("Tenir takes the older one away at ")?;
+    Some(after.split_once(" UTC")?.0)
+}
+
+/// What a step of a changelog entry came to, and its checks.
+fn step_of<'a>(entry: &'a ChangelogEntry, id: &str) -> anyhow::Result<&'a ChangelogStep> {
+    let mut steps = entry.steps.iter();
+    steps
+        .find(|step| step.id.as_str() == id)
+        .with_context(|| format!("the entry has no step {id}: {entry:#?}"))
+}
+
+/// How many checks of a step have this result.
+fn checks(step: &ChangelogStep, result: CheckResult) -> usize {
+    step.checks.iter().filter(|c| c.result == result).count()
 }
 
 /// The record's files of one version of the model.
@@ -431,8 +484,10 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     let outcome = async {
         misses(&mut world, &older).await?;
         let newer = takes_over(&mut world, &older).await?;
-        let left_at = older_stays(&mut world, &older, &newer).await?;
-        older_goes(&mut world, &older, &newer, left_at).await
+        older_stays(&mut world, &older, &newer).await?;
+        older_goes(&mut world, &older, &newer).await?;
+        // From here on the version that took over is the one that serves.
+        goes_back(&mut world, &newer).await
     }
     .await;
     if let Err(e) = outcome {
@@ -444,7 +499,7 @@ async fn scenario(cluster: &Cluster, trace: &Trace, load: &Load) -> anyhow::Resu
     trace.part("what the caller had");
     let tally = world.asking.end().await?;
     trace.say(format!(
-        "CHECKED: from before the file changed until the old version had gone, {} requests were sent, {} were answered whole, {} were cut and {} were answered by nobody",
+        "CHECKED: from before the file changed first until the callers were back and the slow version had gone, {} requests were sent, {} were answered whole, {} were cut and {} were answered by nobody",
         tally.sent, tally.whole(), tally.cut(), tally.lost()
     ));
     load.told(trace, "the whole scenario", Duration::ZERO);
@@ -706,31 +761,25 @@ async fn takes_over(world: &mut World<'_>, older: &ModelVersion) -> anyhow::Resu
     Ok(newer)
 }
 
-/// Act 3. The old version is asked nothing new, and stays until the answers
-/// that it had begun are over and [`ENDS_WITHIN`] after its last call. Gives
-/// back when that call was, by the node's clock.
+/// Act 3. The old version is asked nothing new, ends the answers that it had
+/// begun, and stays up with its GPUs until the hold is over, [`HOLD`] after the
+/// last step. This act alone knows how long that is.
 ///
 /// It fails for a product that stops a server while it still answers, that
-/// sends it calls after the record has none for it, or that takes it away too
-/// early, also when its keeper starts again meanwhile: since when the old
-/// version gets no call is all that a keeper remembers of a switch. This is the act that a longer hold of the old version goes into: it
-/// alone says how long the old version stays, and what is true of it meanwhile.
+/// sends it calls after the record has none for it, that takes it away or lets a
+/// copy of it go before its time, or whose keeper begins the hold anew when it
+/// starts again.
 async fn older_stays(
     world: &mut World<'_>,
     older: &ModelVersion,
     newer: &ModelVersion,
-) -> anyhow::Result<f64> {
+) -> anyhow::Result<()> {
     let trace = world.trace;
-    trace.part("the old version ends its answers");
+    trace.part("the old version stays up without callers");
     trace.step("7-older-stays");
-    world.says_so(LEAVES, STEP).await?;
-    let minutes = ENDS_WITHIN.as_secs().div_ceil(60);
-    let within = format!(" away {minutes} minutes after ");
-    ensure!(
-        world.read.last().is_some_and(|line| line.contains(&within)),
-        "the status is to say that the old version goes{within}its last call: {:?}",
-        world.read.last()
-    );
+    let since = world.moved;
+    world.says_so(HOLDS, STEP).await?;
+    let until = world.held_until()?;
     world.reads()?;
     world.shared(older, newer).await?;
     let name = world.name_of(older)?;
@@ -747,46 +796,89 @@ async fn older_stays(
     trace.say(format!(
         "CHECKED: when the door sent the old version its last call, {under_way} of its answers were under way, that one among them, and all came whole, the last {later:.1} s later"
     ));
-    let copies = model::copies_ready(world.cluster, &world.namespace, &name)?;
+    world.starts_again("while the old version is held").await?;
+    world.says_so(HOLDS, STEP).await?;
+    let again = world.held_until()?;
     ensure!(
-        copies == COPIES as usize,
-        "{copies} copies of the old version are ready while it ends its answers, and it has {COPIES}"
+        again == until,
+        "the old version was to be held until {until} UTC, and the keeper that started again holds it until {again} UTC"
     );
-    world
-        .starts_again("while the old version has its time to end its answers")
-        .await?;
-    world.says_so(LEAVES, STEP).await?;
-    Ok(last)
+
+    trace.part("the old version stays up until the hold is over");
+    let steps = steps(&older.id, &newer.id);
+    while world.versions == steps[4] {
+        let copies = model::copies_ready(world.cluster, &world.namespace, &name)?;
+        ensure!(
+            copies == COPIES as usize,
+            "{copies} copies of the old version are ready {} s into the hold, and it has {COPIES}",
+            since.elapsed().as_secs()
+        );
+        ensure!(
+            since.elapsed() < HOLD + STEP,
+            "the old version is still there {} s after the last step; {}",
+            since.elapsed().as_secs(),
+            world.saw()
+        );
+        world.tick().await?;
+    }
+    let held = world.moved.duration_since(since);
+    ensure!(
+        world.versions == steps[5],
+        "after the hold the platform was to have {:?}, and has {:?}",
+        steps[5],
+        world.versions
+    );
+    // Each step was seen by the tick that made it, which takes a moment.
+    ensure!(
+        held + Duration::from_secs(15) >= HOLD,
+        "Tenir took the old version away {} s after the last step, and is to hold it for {} s",
+        held.as_secs(),
+        HOLD.as_secs()
+    );
+    let asked = world.asking.journal().last_asked_of(&name);
+    ensure!(
+        asked == Some(last),
+        "the old version was called while it was held: at {asked:?} s, and its last call was at {last} s"
+    );
+    trace.say(format!(
+        "CHECKED: the old version stayed up for {} s after the last step, with {COPIES} copies ready and without a call, also when the keeper started again",
+        held.as_secs()
+    ));
+    Ok(())
 }
 
-/// Act 4. The old version goes, with its server and its GPUs, and nothing but
-/// its history names it.
+/// Act 4. The hold is over: the changelog says that the new version kept its
+/// promises in it, and the old version goes, with its server and its GPUs.
+/// Nothing but its history names it.
 ///
-/// It fails for a product that leaves a server, an object or a GPU behind, or
-/// that takes something of the new version with them.
+/// It fails for a product that leaves a server, an object or a GPU behind, that
+/// takes something of the new version with them, or that ends a hold in which it
+/// judged nothing.
 async fn older_goes(
     world: &mut World<'_>,
     older: &ModelVersion,
     newer: &ModelVersion,
-    last: f64,
 ) -> anyhow::Result<()> {
     let trace = world.trace;
     trace.part("the old version goes");
     trace.step("8-older-goes");
-    world
-        .moves_to(&steps(&older.id, &newer.id)[5], ENDS_WITHIN + STEP)
-        .await?;
-    let after = world.asking.now()? - last;
-    // The keeper's clock and the door's may differ by a look.
-    let least = ENDS_WITHIN.as_secs_f64() - 10.0;
+    let id = format!("switch-{TEAM}-{MODEL}-{}-1", newer.id);
+    let entry = world.entry(&world.record()?, &id)?;
+    let hold = step_of(&entry, "hold")?;
+    let (passed, failed) = (
+        checks(hold, CheckResult::Passed),
+        checks(hold, CheckResult::Failed),
+    );
     ensure!(
-        after >= least,
-        "Tenir took the old version away {after:.0} s after its last call, and is to wait {} s",
-        ENDS_WITHIN.as_secs()
+        entry.outcome == Some(Outcome::Done)
+            && hold.result == Some(StepResult::Passed)
+            && passed > 0
+            && failed == 0,
+        "the changelog is to say that the new version kept its promises in the hold, in one part of it at least: {hold:#?}"
     );
     trace.say(format!(
-        "CHECKED: Tenir took the old version away {after:.0} s after it was last asked, and waits at least {} s",
-        ENDS_WITHIN.as_secs()
+        "CHECKED: the changelog has the hold, with {passed} of its {} parts judged and kept",
+        hold.checks.len()
     ));
     world.gone(older, "the old version").await?;
     world.settles().await?;
@@ -831,6 +923,104 @@ async fn older_goes(
     Ok(())
 }
 
+/// Act 5. The file asks for the first checkpoint again, beside `older`, the
+/// version that took over from it. It passes its proof and gets every call, and
+/// then its server becomes slow while `older` is held: the callers go back.
+///
+/// It fails for a product that does not see that in the callers' own calls,
+/// that sends them back before every copy of `older` is ready, that cuts an
+/// answer on the way, that leaves the slow version or its GPUs behind, or that
+/// tries it again without being told.
+async fn goes_back(world: &mut World<'_>, older: &ModelVersion) -> anyhow::Result<()> {
+    let trace = world.trace;
+    trace.part("a version that becomes slow: its card");
+    trace.step("9-goes-back");
+    let (read, opened) = (world.read.len(), world.opened.len());
+    world.opens = false;
+    world.asks_for("slow-later", SERVES).await?;
+
+    trace.part("a version that becomes slow: proven, and given every call");
+    let newer = world.is_tried(older).await?;
+    let steps = steps(&older.id, &newer.id);
+    world.is_proven(&newer, &steps[..2]).await?;
+    world.opens = true;
+    for step in &steps[2..5] {
+        world.moves_to(step, PROOF).await?;
+    }
+    world.says_so(HOLDS, STEP).await?;
+
+    trace.part("a version that becomes slow: the callers go back");
+    world.becomes_slow(&newer)?;
+    let back = steps_back(&older.id, &newer.id);
+    world.moves_to(&back[0], HOLD + STEP).await?;
+    let id = format!("switch-{TEAM}-{MODEL}-{}-1", newer.id);
+    let entry = world.entry(&world.record()?, &id)?;
+    let hold = step_of(&entry, "hold")?;
+    ensure!(
+        entry.outcome == Some(Outcome::Undone)
+            && hold.result == Some(StepResult::Undone)
+            && checks(hold, CheckResult::Failed) > 0
+            && entry.reason.contains(" does not keep what version "),
+        "the changelog is to say that the switch was undone since the new version did worse: {entry:#?}"
+    );
+    world.shared(older, &newer).await?;
+    world.reads()?;
+
+    trace.part("a version that becomes slow: what is left");
+    let left = world.moved;
+    world.moves_to(&back[1], ENDS_WITHIN + STEP).await?;
+    let ended = world.moved.duration_since(left);
+    ensure!(
+        ended + Duration::from_secs(15) >= ENDS_WITHIN,
+        "Tenir took the slow version away {} s after the callers left it, and it is to have {} s to end its answers",
+        ended.as_secs(),
+        ENDS_WITHIN.as_secs()
+    );
+    world.gone(&newer, "the version that became slow").await?;
+    world.says_so(ASKS_AFTER, STEP).await?;
+    world.settles().await?;
+    // It is not tried again by itself.
+    for _ in 0..5 {
+        world.tick().await?;
+    }
+    let gpus = gpus_held(&all_pods(world.cluster)?);
+    ensure!(
+        world.versions == back[1] && gpus == u64::from(COPIES),
+        "the version before is to serve alone on {COPIES} GPUs, and {gpus} are held by {:?}",
+        world.versions
+    );
+    let asked = world.decisions(&world.record()?);
+    let open: Vec<_> = asked.iter().filter(|(_, d)| d.is_open()).collect();
+    let [(id, decision)] = &open[..] else {
+        bail!("one question was to be open, and there are {open:#?}");
+    };
+    trace.say(format!("THE QUESTION {id}, to {}:", decision.owner));
+    trace.say(&decision.question);
+    let options: Vec<String> = decision.options.iter().map(|o| o.id.to_string()).collect();
+    ensure!(
+        id.contains(&newer.id)
+            && decision.owner.to_string() == format!("team {TEAM}")
+            && options == ["retry", "leave"],
+        "the question is not the team's to answer with retry or leave: {decision:#?}"
+    );
+    let wanted = titles(&older.id, &newer.id)[..5].to_vec();
+    let wanted = [wanted, titles_back(&older.id, &newer.id).to_vec()].concat();
+    let had = world.opened[opened..].iter();
+    let had: Vec<&String> = had
+        .filter(|title| title.contains(&newer.id) || title.contains(&older.id))
+        .collect();
+    ensure!(
+        had == wanted.iter().collect::<Vec<_>>(),
+        "Tenir was to open {wanted:#?}, and opened {had:#?}"
+    );
+    let wanted = [
+        PLACES, STARTS, PROVES, KEEPS, SHARES, HOLDS, WORSE, RETURNED, ASKS_AFTER,
+    ];
+    world.were_read(&wanted, read);
+    trace.say("CHECKED: every call went back to the version before once the new one became slow, which is gone, and the team was asked once");
+    Ok(())
+}
+
 /// The pull requests of a switch, in their order.
 fn titles(older: &str, newer: &str) -> [String; 6] {
     let of = format!("{TEAM}/{MODEL}");
@@ -841,6 +1031,15 @@ fn titles(older: &str, newer: &str) -> [String; 6] {
         format!("Give version {newer} of {of} on lab one copy more"),
         format!("Send more calls of {of} on lab to its version {newer}"),
         format!("Take version {older} of {of} off lab"),
+    ]
+}
+
+/// The pull requests by which the callers go back, in their order.
+fn titles_back(older: &str, newer: &str) -> [String; 2] {
+    let of = format!("{TEAM}/{MODEL}");
+    [
+        format!("Send the callers of {of} on lab back to its version {older}"),
+        format!("Take version {newer} of {of} off lab"),
     ]
 }
 
@@ -937,10 +1136,14 @@ struct World<'c> {
     says: Option<String>,
     /// The new version may have calls from now on.
     opens: bool,
+    /// The server of the new version was made slow, and callers may read so.
+    slow: bool,
     /// The titles of the pull requests that the keeper opened.
     opened: Vec<String>,
     /// The versions, as the platform had them after the last tick.
     versions: Vec<String>,
+    /// When they changed the last time.
+    moved: Instant,
     /// What was not as it should be and stopped nothing: said at the end.
     faults: Vec<String>,
 }
@@ -964,10 +1167,13 @@ impl<'c> World<'c> {
         let usual = keeper.ends_answers_within;
         keeper.ends_answers_within = ENDS_WITHIN;
         trace.say(format!(
-            "SHORTENED: this keeper takes an old version away {} s after its last call, and not {} s",
+            "SHORTENED: this keeper holds an old version for {} s after the last step, and not {} s, and gives one that the callers left {} s to end its answers, and not {} s",
+            HOLD.as_secs(),
+            keeper.holds_for.as_secs(),
             ENDS_WITHIN.as_secs(),
             usual.as_secs()
         ));
+        keeper.holds_for = HOLD;
         let shared = shared_with(&keeper);
         let url = endpoints(shared.clone(), runs(reader, &writer)).await?;
         let mut world = World {
@@ -987,8 +1193,10 @@ impl<'c> World<'c> {
             read: Vec::new(),
             says: None,
             opens: false,
+            slow: false,
             opened: Vec::new(),
             versions: Vec::new(),
+            moved: Instant::now(),
             faults: Vec::new(),
         };
         world.versions = versions_of(&world.placed()?);
@@ -1006,6 +1214,7 @@ impl<'c> World<'c> {
             &self.refusals,
         )?;
         self.keeper.ends_answers_within = ENDS_WITHIN;
+        self.keeper.holds_for = HOLD;
         self.says = None;
         self.shared = shared_with(&self.keeper);
         self.url = endpoints(self.shared.clone(), runs(self.reader, &self.writer)).await?;
@@ -1108,7 +1317,8 @@ impl<'c> World<'c> {
             && self.read.last() != Some(&line)
         {
             self.trace.say(format!("STATUS, {state}: {line}"));
-            let wrong = NEVER.iter().find(|words| line.contains(*words));
+            let not_yet = NOT_YET.iter().filter(|_| !self.slow);
+            let wrong = NEVER.iter().chain(not_yet).find(|w| line.contains(**w));
             ensure!(
                 wrong.is_none() && !is_forbidden(&line),
                 "the model serves all the time, and the team reads: {line}"
@@ -1133,6 +1343,9 @@ impl<'c> World<'c> {
         self.trace
             .say(format!("THE PLATFORM: {}", versions.join("; ")));
         self.versions = versions;
+        self.moved = Instant::now();
+        let names = model.versions.iter().map(|v| version_name(&model, v));
+        self.asking.only_these(&names.collect::<Vec<_>>());
         let newer = model.versions.get(1).filter(|v| v.weight > 0);
         let ready = match newer {
             Some(newer) => {
@@ -1153,10 +1366,10 @@ impl<'c> World<'c> {
     /// `before`: the copies that this step waits for are ready
     /// ([`waits_for`]). Later they would be for a keeper that never looks.
     fn had_its_copies(&self, title: &str, before: &PlacedModel) -> anyhow::Result<()> {
-        let (Some(copies), Some(newer)) = (waits_for(title, before), before.versions.get(1)) else {
+        let Some(version) = waits_for(title, before) else {
             return Ok(());
         };
-        let name = version_name(before, newer);
+        let (name, copies) = (version_name(before, version), version.replicas);
         let ready = model::copies_ready(self.cluster, &self.namespace, &name)?;
         ensure!(
             ready >= copies as usize,
@@ -1226,6 +1439,44 @@ impl<'c> World<'c> {
                 self.read.last().map_or("nothing", String::as_str)
             );
         }
+    }
+
+    /// Until when the old version is held, as the status says.
+    fn held_until(&self) -> anyhow::Result<String> {
+        let line = self.says.as_deref().unwrap_or_default();
+        let until = held_until(line);
+        let until = until.with_context(|| format!("it does not say until when: {line}"))?;
+        Ok(until.to_owned())
+    }
+
+    /// Has the simulated server of a version give its first token as late as
+    /// that of [`SLOW`] from now on. What it has begun to answer goes on.
+    fn becomes_slow(&mut self, version: &ModelVersion) -> anyhow::Result<()> {
+        let name = self.name_of(version)?;
+        let selector = model::of_the_server(&name);
+        let of = ["-n", &self.namespace, "get", "pods", "-l", &selector];
+        let pods = self.cluster.kubectl(&[&of[..], &["-o", "name"]].concat())?;
+        let late = format!("{}s", SLOW_FIRST / 1_000.0);
+        for pod in pods.lines() {
+            let exec = ["-n", &self.namespace, "exec", pod, "-c", "main", "--"];
+            let said = self
+                .cluster
+                .kubectl(&[&exec[..], &["bash", "-c", BECOMES_SLOW, "bash", &late]].concat())?;
+            ensure!(
+                said.starts_with("HTTP/1.1 200 "),
+                "the simulated server of {pod} did not take its new times: {said}"
+            );
+        }
+        let pods = pods.lines().count();
+        ensure!(
+            pods == COPIES as usize,
+            "{pods} servers of {name} became slow, and it has {COPIES}"
+        );
+        self.slow = true;
+        self.trace.say(format!(
+            "SIMULATED: from now on the {pods} servers of {name} give their first token after {late}"
+        ));
+        Ok(())
     }
 
     /// Notes which of these sentences nobody could read, of those that were
@@ -1537,11 +1788,7 @@ impl<'c> World<'c> {
     }
 
     /// An entry of the changelog, printed as it is written.
-    fn entry(
-        &self,
-        record: &Snapshot,
-        id: &str,
-    ) -> anyhow::Result<tenir_record::changelog::ChangelogEntry> {
+    fn entry(&self, record: &Snapshot, id: &str) -> anyhow::Result<ChangelogEntry> {
         let path = format!("changelog/{}/{id}.yaml", lab());
         let text = record.files.get(&path);
         let text = String::from_utf8_lossy(text.with_context(|| format!("main has no {path}"))?);
@@ -1610,6 +1857,9 @@ mod tests {
     const TOOK_OVER: &str = include_str!(
         "../../../crates/tenir-keeper/tests/beside/snapshots/prove_model__beside__another_version_takes_over_from_the_one_that_serves.snap"
     );
+    const WENT_BACK: &str = include_str!(
+        "../../../crates/tenir-keeper/tests/beside/snapshots/prove_model__beside__held__a_class_that_does_worse_sends_the_callers_back.snap"
+    );
     const CARDS: &str = include_str!(
         "../../../crates/tenir-keeper/src/model/tests/snapshots/tenir_keeper__model__tests__declared__a_change_of_an_accepted_model.snap"
     );
@@ -1631,9 +1881,16 @@ mod tests {
         assert_eq!(unread(&miss, &lines(A_MISS)), none);
         let switch = [PLACES, STARTS, PROVES, KEEPS, SHARES];
         assert_eq!(unread(&switch, &lines(BY_STEPS)), none);
-        assert_eq!(unread(&[PROVES, KEEPS, LEAVES], &lines(TOOK_OVER)), none);
+        assert_eq!(unread(&[PROVES, KEEPS, HOLDS], &lines(TOOK_OVER)), none);
+        let back = [HOLDS, WORSE, RETURNED, ASKS_AFTER];
+        assert_eq!(unread(&back, &lines(WENT_BACK)), none);
+        for line in lines(TOOK_OVER).iter().chain(&lines(WENT_BACK)) {
+            let holds = says(HOLDS, line);
+            assert_eq!(held_until(line), holds.then_some("<time>"), "{line}");
+        }
         for line in lines(BY_STEPS).iter().chain(&lines(TOOK_OVER)) {
-            assert!(!NEVER.iter().any(|words| line.contains(words)), "{line}");
+            let mut never = NEVER.iter().chain(&NOT_YET);
+            assert!(!never.any(|words| line.contains(words)), "{line}");
             let of_it = OF_A_SWITCH.iter().any(|words| line.contains(words));
             let is_status = line.starts_with("serves its callers");
             let is_over = line.ends_with("and does so by itself");
@@ -1667,6 +1924,11 @@ mod tests {
         let said = BY_STEPS.replace("growth/answers", &format!("{TEAM}/{MODEL}"));
         let mut opened = said.lines();
         for title in titles("<older>", "<newer>") {
+            assert!(opened.any(|line| line == title), "{title}");
+        }
+        let said = WENT_BACK.replace("growth/answers", &format!("{TEAM}/{MODEL}"));
+        let mut opened = said.lines();
+        for title in titles_back("<older>", "<newer>") {
             assert!(opened.any(|line| line == title), "{title}");
         }
     }
@@ -1721,8 +1983,8 @@ mod tests {
             assert_eq!(versions_of(&next), *step);
             // It is made once every copy of the newer version is ready.
             let title = &titles(&older, &newer)[made.len() + 2];
-            let copies = model.versions[1].replicas;
-            assert_eq!(waits_for(title, &model), Some(copies), "{title}");
+            let waits = waits_for(title, &model);
+            assert_eq!(waits, Some(&model.versions[1]), "{title}");
             // And only once its proof passed, and with the copies it needs.
             let has = next.versions.get(1).map_or(0, |v| v.replicas as usize);
             assert!(may_be(&next, has, true).is_ok(), "{step:?}");
@@ -1734,6 +1996,27 @@ mod tests {
         }
         assert_eq!(made, [Step::Opens, Step::Grows, Step::Shifts, Step::Ends]);
         assert!(model.next_step().is_none());
+    }
+
+    /// So are those by which the callers go back, and the first waits for every
+    /// copy of the version that they go back to.
+    #[test]
+    fn the_steps_back_are_the_products() {
+        let (_, model) = serving();
+        let mut model = tried(&model, PASSES);
+        model.versions[1].phase = ModelPhase::Proving;
+        while model.versions[0].phase == ModelPhase::Serving {
+            model = model.next_step().expect("a step").1;
+        }
+        let (older, newer) = (model.versions[0].id.clone(), model.versions[1].id.clone());
+        let (steps, titles) = (steps_back(&older, &newer), titles_back(&older, &newer));
+        assert_eq!(waits_for(&titles[0], &model), Some(&model.versions[0]));
+        let back = model.taken_back().expect("the way back");
+        assert_eq!(versions_of(&back), steps[0]);
+        assert!(may_be(&back, 0, true).is_ok());
+        assert_eq!(waits_for(&titles[1], &back), None);
+        let (what, last) = back.next_step().expect("a step");
+        assert_eq!((what, versions_of(&last)), (Step::Clears, steps[1].clone()));
     }
 
     /// A version that is tried gets no call, and what is opened for it before

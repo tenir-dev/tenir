@@ -597,6 +597,24 @@ pub struct Slo {
     pub goodput: Percent,
 }
 
+impl Slo {
+    /// The looser of the two in each of the three: who misses it misses both.
+    pub fn looser(&self, other: &Self) -> Self {
+        let longer = |a: &Latency, b: &Latency| if b.micros() > a.micros() { b } else { a }.clone();
+        let (a, b) = (&self.goodput, &other.goodput);
+        Self {
+            ttft: longer(&self.ttft, &other.ttft),
+            tpot: longer(&self.tpot, &other.tpot),
+            goodput: if b.hundredths() < a.hundredths() {
+                b
+            } else {
+                a
+            }
+            .clone(),
+        }
+    }
+}
+
 /// What the calls of a class are promised. It has all three.
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(
@@ -710,6 +728,19 @@ impl JsonSchema for PlacedClass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_misses_the_looser_of_two_promises_misses_both() {
+        let slo = |ttft, tpot, goodput| Slo {
+            ttft: Latency::parse(ttft).unwrap(),
+            tpot: Latency::parse(tpot).unwrap(),
+            goodput: Percent::parse(goodput).unwrap(),
+        };
+        let (a, b) = (slo("1s", "50ms", "99%"), slo("900ms", "60ms", "95%"));
+        assert_eq!(a.looser(&b), slo("1s", "60ms", "95%"));
+        assert_eq!(b.looser(&a), a.looser(&b));
+        assert_eq!(a.looser(&a), a);
+    }
 
     #[test]
     fn a_length_is_a_number_or_a_range_and_keeps_its_form() {
