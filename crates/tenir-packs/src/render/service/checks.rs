@@ -22,7 +22,7 @@ use tenir_record::service::{
 };
 use tenir_record::values::{Duration, WorkloadRef};
 
-use super::{Of, TEAM_LABEL, VERSION_LABEL, address, candidate_name, runs, version_name};
+use super::{Of, TEAM_LABEL, VERSION_LABEL, address, candidate_name, version_name};
 use crate::render::model::{cpu, memory, restricted, restricted_pod};
 use crate::render::service_plan::{PLAN_DIR, PLAN_FILE, Plan, arguments};
 
@@ -62,9 +62,11 @@ pub const ROUNDS_BESIDE: u32 = 5;
 /// watch over the new one is over in time.
 const WATCHED_SECONDS: u64 = 600;
 
-/// The largest file that a ConfigMap takes, with room for the rest of it. The
-/// API server refuses one of more than 1 MiB.
-const PLAN_BYTES_MAX: usize = 1_000_000;
+/// The largest file of a ConfigMap, as JSON writes it inside another text. Argo
+/// CD keeps each object that it applies in an annotation of that object, and
+/// Kubernetes takes 262,144 bytes of annotations: one ConfigMap that is larger
+/// would hold up the sync of every service.
+const PLAN_BYTES_MAX: usize = 200_000;
 
 /// The most that Tenir numbers the proofs of one version up to.
 pub const PROOFS_MAX: u32 = 999;
@@ -86,10 +88,10 @@ pub fn proof_name(service: &PlacedService, version: &ServiceVersion, nth: u32) -
 
 fn plan(promise: &ServicePromise) -> Result<Plan, String> {
     let plan = Plan::of(promise)?;
-    let bytes = plan.text().len();
+    let bytes = json!(plan.text()).to_string().len();
     if bytes > PLAN_BYTES_MAX {
         return Err(format!(
-            "its scenarios are {bytes} characters together, and the cluster takes {PLAN_BYTES_MAX}: make a request's body shorter"
+            "its scenarios take {bytes} bytes together, and {PLAN_BYTES_MAX} is the most: make a request's body shorter"
         ));
     }
     Ok(plan)
@@ -108,10 +110,9 @@ impl Proof {
     /// service's own address, after its team changed what it promises. One
     /// that is held runs a single round before Tenir goes back to it, of what
     /// the schedule sends, since that is what the other one failed. No address
-    /// leads to any other, and one without scenarios or copies has nothing to
-    /// prove.
+    /// leads to any other, and one without scenarios has nothing to prove.
     pub fn of(service: &PlacedService, version: &ServiceVersion) -> Result<Option<Self>, String> {
-        if version.promise.scenarios.is_empty() || !runs(version) {
+        if version.promise.scenarios.is_empty() {
             return Ok(None);
         }
         let plan = plan(&version.promise)?;
@@ -163,6 +164,9 @@ fn job_spec(
                 "automountServiceAccountToken": false,
                 "enableServiceLinks": false,
                 "restartPolicy": "Never",
+                // The Job's, once more: a pod that has one counts in the quota
+                // of the checks, and any other in that of the copies.
+                "activeDeadlineSeconds": deadline_seconds,
                 "securityContext": security,
                 "containers": [{
                     "name": CONTAINER,
@@ -203,11 +207,10 @@ pub fn proof_job(
     }
     let proof = Proof::of(service, version)?.ok_or_else(|| {
         format!(
-            "{} has nothing to prove: it is {}, with {} scenarios{}",
+            "{} has nothing to prove: it is {}, with {} scenarios",
             version_name(service, version),
             version.phase.as_str(),
             version.promise.scenarios.len(),
-            if runs(version) { "" } else { " and no copies" },
         )
     })?;
     serde_json::from_value(json!({
@@ -267,9 +270,7 @@ fn every_seconds(of: &Of<'_>) -> Result<u64, String> {
 pub(super) fn of(of: &Of<'_>, image: &str) -> Result<Vec<Value>, String> {
     let service = of.service;
     let judged = service.versions.iter().filter(|version| {
-        runs(version)
-            && version.phase != ServicePhase::Leaving
-            && !version.promise.scenarios.is_empty()
+        version.phase != ServicePhase::Leaving && !version.promise.scenarios.is_empty()
     });
     let mut plans = BTreeMap::new();
     for version in judged {
@@ -297,7 +298,7 @@ pub(super) fn of(of: &Of<'_>, image: &str) -> Result<Vec<Value>, String> {
             let (plan, _) = plans.get(&config_map(service, &version.promise))?;
             Some((version, plan))
         })
-        .filter(|(version, plan)| runs(version) && plan.round(true).next().is_some());
+        .filter(|(_, plan)| plan.round(true).next().is_some());
     if let Some((version, plan)) = serving {
         let every = every_seconds(of)?;
         let kept = plan.rounds + ROUNDS_BESIDE;

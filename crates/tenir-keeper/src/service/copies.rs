@@ -402,7 +402,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(waits.whom.as_deref(), Some("ops"));
-        assert!(waits.what.contains("exceeded quota"), "{}", waits.what);
+        assert!(waits.what.contains("exceeded quota"));
         // One of another service is none of this one's.
         let mut other = refused;
         other["involvedObject"]["name"] = json!("cart-a49eb7ec-7d9");

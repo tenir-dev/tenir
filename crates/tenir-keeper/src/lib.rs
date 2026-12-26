@@ -3353,8 +3353,9 @@ where
             Some(look) => Box::pin(self.models_wait(look, &status)).await,
             None => None,
         };
+        let status = done.unwrap_or(status);
         Box::pin(self.services_wait(&status)).await;
-        Ok(done.unwrap_or(status))
+        Ok(status)
     }
 
     /// The tick's one step. `look` is what the models are looked at with

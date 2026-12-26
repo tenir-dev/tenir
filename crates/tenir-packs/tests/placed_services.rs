@@ -25,7 +25,7 @@ use tenir_record::platform::Parameter;
 use tenir_record::service::{
     NAME_MAX, PlacedService, Scaling, ServicePhase, ServiceVersion, TEAM_NAME_MAX,
 };
-use tenir_record::values::{AnswerTime, Duration, ImageRef, WorkloadRef};
+use tenir_record::values::{AnswerTime, Duration, ImageRef, Quantity, WorkloadRef};
 use tenir_record::{Charter, Name, Platform, Snapshot};
 
 const SHOP: &str = "tenir-services-shop";
@@ -527,16 +527,88 @@ fn a_copy_reaches_what_lists_it_and_no_other_pod() {
         assert!(!lets(&tree, &live, &other, 443), "{other:?}");
         assert!(!lets(&tree, &live, &other, 8080), "{other:?}");
     }
-    let dns = ("kube-system", json!({ "k8s-app": "kube-dns" }));
-    assert!(lets(&tree, &live, &dns, 53) && !lets(&tree, &live, &dns, 443));
     let open = |name: &str| {
         let policy = object(&tree, "NetworkPolicy", &format!("{name}.reach"));
-        policy.to_string().contains("ipBlock")
+        policy.to_string().contains("0.0.0.0/0")
     };
     assert!(open("checkout") && !open("cart") && !open("search"));
     // The checks reach the services and nothing else.
     let check = object(&tree, "NetworkPolicy", "tenir.checks");
-    assert!(!check.to_string().contains("ipBlock"));
+    assert!(!check.to_string().contains("0.0.0.0/0"));
+}
+
+/// Whether the policies let the pod send to `address`, which is no pod's.
+fn lets_out(tree: &Generated, pod: &Pod<'_>, address: &str, port: u16) -> bool {
+    let number = |ip: &str| u32::from(ip.parse::<std::net::Ipv4Addr>().unwrap());
+    let holds = |cidr: &str| {
+        let (net, bits) = cidr.split_once('/').unwrap();
+        let mask = u32::MAX.checked_shl(32 - bits.parse::<u32>().unwrap());
+        (number(net) ^ number(address)) & mask.unwrap_or(0) == 0
+    };
+    let policies = objects(tree).into_iter().filter(|p| {
+        p["kind"] == "NetworkPolicy"
+            && p["metadata"]["namespace"] == pod.0
+            && selected(&p["spec"]["podSelector"], &pod.1)
+    });
+    let rules = policies.flat_map(|p| p["spec"]["egress"].as_array().cloned().unwrap_or_default());
+    rules.into_iter().any(|rule| {
+        let ports = rule["ports"].as_array();
+        ports.is_none_or(|all| all.iter().any(|p| p["port"] == port))
+            && rule["to"].as_array().unwrap().iter().any(|to| {
+                let block = &to["ipBlock"];
+                let except = block["except"].as_array().into_iter().flatten();
+                block["cidr"].as_str().is_some_and(holds)
+                    && !except.filter_map(Value::as_str).any(holds)
+            })
+    })
+}
+
+/// A copy and a check look up names wherever the cluster answers them: at its
+/// DNS pods, at a cache on each node, or at the cloud's resolver. That opens
+/// port 53 alone, so the metadata service at the same address stays closed.
+#[test]
+fn names_are_looked_up_where_the_cluster_answers_them() {
+    let (tree, live, _) = two_versions(ServicePhase::Proving);
+    let no_host = (SHOP, json!({ "tenir.dev/service": "cart" }));
+    let check = (SHOP, made_by(&object(&tree, "CronJob", "checkout-check")));
+    for pod in [&live, &no_host, &check] {
+        for dns in ["kube-dns", "node-local-dns"] {
+            let dns = ("kube-system", json!({ "k8s-app": dns }));
+            assert!(lets(&tree, pod, &dns, 53), "{pod:?} {dns:?}");
+            assert!(!lets(&tree, pod, &dns, 443) && !lets(&tree, pod, &dns, 80));
+        }
+        assert!(!lets(
+            &tree,
+            pod,
+            &("web", json!({ "k8s-app": "kube-dns" })),
+            53
+        ));
+        for address in ["169.254.20.10", "169.254.169.254"] {
+            assert!(lets_out(&tree, pod, address, 53), "{pod:?} {address}");
+            for port in [80, 443, 988, 8080] {
+                assert!(
+                    !lets_out(&tree, pod, address, port),
+                    "{pod:?} {address}:{port}"
+                );
+            }
+        }
+        // No other server on that port, and no private address.
+        for (address, port) in [
+            ("8.8.8.8", 53),
+            ("10.0.0.1", 53),
+            ("10.0.0.1", 443),
+            ("240.0.0.1", 443),
+            ("198.19.0.1", 443),
+            ("192.0.0.8", 443),
+        ] {
+            assert!(
+                !lets_out(&tree, pod, address, port),
+                "{pod:?} {address}:{port}"
+            );
+        }
+    }
+    assert!(lets_out(&tree, &live, "1.1.1.1", 443));
+    assert!(!lets_out(&tree, &no_host, "1.1.1.1", 443) && !lets_out(&tree, &check, "1.1.1.1", 443));
 }
 
 /// The change that retires a service takes its copies, its addresses and its
@@ -583,27 +655,176 @@ fn a_service_that_leaves_keeps_its_policies_alone() {
     );
 }
 
-/// A version that Tenir took down holds nothing, and its schedule does not go
-/// on asking it.
+/// The version that ends listens on another port and has a host, and the one
+/// that stays has none. Tenir stops the first, which takes its copies away and
+/// nothing else, and drops it once they are gone. So it is for one that was held
+/// and for one that was gone back from.
 #[test]
-fn a_version_that_is_stopped_has_no_copies() {
-    let tree = rendered(|p, _| checkout(p).versions[0].stopped = true);
-    for kind in [
-        "Deployment",
-        "HorizontalPodAutoscaler",
-        "CronJob",
-        "PodDisruptionBudget",
+fn a_version_that_ends_keeps_its_ways_until_its_copies_are_gone() {
+    let state = |ends: ServicePhase, stopped: bool| {
+        rendered(move |p, _| {
+            next(p, ServicePhase::Serving);
+            let [one, other] = checkout(p).versions.as_mut_slice() else {
+                panic!("two versions");
+            };
+            one.phase = ends;
+            one.stopped = stopped;
+            other.port = 9090;
+            other.credentials.clear();
+            other.hosts.clear();
+        })
+    };
+    let gone = rendered(|p, _| {
+        next(p, ServicePhase::Serving);
+        let versions = &mut checkout(p).versions;
+        versions.remove(0);
+        versions[0].port = 9090;
+        versions[0].credentials.clear();
+        versions[0].hosts.clear();
+    });
+    let held = [
+        state(ServicePhase::Held, false),
+        state(ServicePhase::Held, true),
+    ];
+    let left = [
+        state(ServicePhase::Leaving, false),
+        state(ServicePhase::Leaving, true),
+    ];
+    let files = |tree: &Generated| -> BTreeMap<String, String> {
+        let mut files = of_services(tree);
+        files.remove("platform/lab/REBUILD.md");
+        files
+    };
+    let its_copies = "platform/lab/services/shop/checkout/a49eb7ec.yaml";
+    for [runs, stopped] in [&held, &left] {
+        let mut before = files(runs);
+        assert!(before.remove(its_copies).is_some());
+        assert_eq!(files(stopped), before, "only its copies go");
+        let ports = |name: &str| {
+            object(stopped, "NetworkPolicy", name)["spec"]["ingress"][0]["ports"].to_string()
+        };
+        for policy in ["checkout.reach", "checkout.callers"] {
+            assert!(ports(policy).contains("8080") && ports(policy).contains("9090"));
+        }
+    }
+    let mut out = String::new();
+    for (step, before, after) in [
+        ("the held one is stopped", &held[0], &held[1]),
+        ("and dropped", &held[1], &gone),
+        ("one that was gone back from is stopped", &left[0], &left[1]),
+        ("and dropped", &left[1], &gone),
     ] {
-        assert!(
-            !objects(&tree)
-                .iter()
-                .any(|o| { o["kind"] == kind && o["metadata"]["namespace"] == SHOP }),
-            "{kind}"
+        let _ = write!(out, "##### {step}\n{}", what_changes(before, after));
+    }
+    insta::assert_snapshot!(out);
+}
+
+/// Smaller copies come up beside the old ones, which count at their old size
+/// until they have ended: the quota is twice the team's share, which holds
+/// both, and twice what the bounds allow where ops approved more than the share.
+#[test]
+fn a_resize_has_room_for_both_sizes() {
+    let sized = |cpu: &'static str, memory: &'static str| {
+        rendered(move |p, _| {
+            let version = &mut checkout(p).versions[0];
+            version.cpu = Quantity::parse(cpu).unwrap();
+            version.memory = Quantity::parse(memory).unwrap();
+        })
+    };
+    let quota = |tree: &Generated, name: &str| {
+        let spec = object(tree, "ResourceQuota", name)["spec"].clone();
+        (spec["hard"].clone(), spec["scopes"].clone())
+    };
+    // The share is 8 CPU and 12Gi, and six copies are placed.
+    let share = json!({
+        "pods": "12", "requests.cpu": "16", "requests.memory": "24Gi", "limits.memory": "24Gi",
+    });
+    let (large, small) = (sized("1300m", "2Gi"), sized("500m", "512Mi"));
+    for tree in [&large, &small] {
+        assert_eq!(
+            quota(tree, "tenir-services"),
+            (share.clone(), json!(["NotTerminating"]))
         );
     }
-    assert!(find(&tree, "NetworkPolicy", "checkout.reach").is_some());
-    let quota = object(&tree, "ResourceQuota", "tenir-services");
-    assert_eq!(quota["spec"]["hard"]["pods"], "2");
+    // Six copies of 1300m and one more of 500m, for example.
+    insta::assert_snapshot!(what_changes(&large, &small));
+    // 18 CPU and 6Gi, of which ops approved the first beyond the share.
+    assert_eq!(
+        quota(&sized("3", "1Gi"), "tenir-services").0,
+        json!({
+            "pods": "12", "requests.cpu": "36", "requests.memory": "24Gi", "limits.memory": "24Gi",
+        })
+    );
+    // The checks count for themselves: what their pods have, and no copy has,
+    // is a deadline.
+    assert_eq!(
+        quota(&small, "tenir-checks"),
+        (
+            json!({
+                "pods": "2", "requests.cpu": "100m", "requests.memory": "128Mi", "limits.memory": "256Mi",
+            }),
+            json!(["Terminating"])
+        )
+    );
+    let deadline = |object: &Value| {
+        let template = match object["kind"].as_str().unwrap() {
+            "CronJob" => &object["spec"]["jobTemplate"]["spec"]["template"],
+            _ => &object["spec"]["template"],
+        };
+        template["spec"]["activeDeadlineSeconds"].as_u64()
+    };
+    assert_eq!(
+        deadline(&object(&small, "CronJob", "checkout-check")),
+        Some(312)
+    );
+    let copies = objects(&small);
+    let mut copies = copies
+        .iter()
+        .filter(|o| o["kind"] == "Deployment" && o["metadata"]["namespace"] == SHOP);
+    assert!(copies.all(|o| deadline(o).is_none()));
+}
+
+/// Argo CD leaves the count of a version alone where an autoscaler has it, and
+/// nowhere else: the mark comes and goes with the autoscaler.
+#[test]
+fn a_count_is_the_autoscaler_s_where_there_is_one() {
+    let mark = "argocd.argoproj.io/ignore-differences";
+    for fixed in [false, true] {
+        let tree = rendered(move |p, _| {
+            next(p, ServicePhase::Proving);
+            checkout(p).scaling = fixed.then_some(Scaling::Fixed);
+        });
+        let objects = objects(&tree);
+        let named = |kind: &str| -> Vec<&Value> {
+            let of_shop = objects
+                .iter()
+                .filter(|o| o["metadata"]["namespace"] == SHOP);
+            of_shop.filter(|o| o["kind"] == kind).collect()
+        };
+        assert_eq!(named("Deployment").len(), 2);
+        assert_eq!(
+            named("HorizontalPodAutoscaler").len(),
+            if fixed { 0 } else { 2 }
+        );
+        for deployment in named("Deployment") {
+            let marked = &deployment["metadata"]["annotations"][mark];
+            let expected = if fixed {
+                Value::Null
+            } else {
+                json!("jsonPointers:\n- /spec/replicas\n")
+            };
+            assert_eq!(marked, &expected);
+            assert!(deployment["spec"]["template"]["metadata"]["annotations"].is_null());
+        }
+        let ignores =
+            object(&tree, "Application", "tenir-services")["spec"]["ignoreDifferences"].clone();
+        assert_eq!(
+            ignores,
+            json!([{ "group": "apps", "kind": "Deployment", "jqPathExpressions": [
+                format!("select(.metadata.annotations[\"{mark}\"] != null) | .spec.replicas")
+            ] }])
+        );
+    }
 }
 
 /// The rounds of the schedule go on every `checkEvery`, and every 10 minutes
@@ -682,14 +903,22 @@ fn what_cannot_be_rendered_says_what_to_change() {
     );
     let long = refused(&|s| {
         let pay = s.versions[0].promise.scenarios.values_mut().last().unwrap();
-        pay.request.body = Some("x".repeat(1_100_000));
+        pay.request.body = Some("x".repeat(210_000));
     });
     assert!(
         long.starts_with(
-            "platform/lab/platform.yaml: services[0].versions: its scenarios are 1100"
-        ) && long.ends_with("the cluster takes 1000000: make a request's body shorter"),
+            "platform/lab/platform.yaml: services[0].versions: its scenarios take 210"
+        ) && long
+            .ends_with("bytes together, and 200000 is the most: make a request's body shorter"),
         "{long}"
     );
+    // What JSON writes with two characters inside a text counts as that: the
+    // annotation that Argo CD keeps the object in holds it so.
+    let quotes = refused(&|s| {
+        let pay = s.versions[0].promise.scenarios.values_mut().last().unwrap();
+        pay.request.body = Some("\"".repeat(60_000));
+    });
+    assert!(quotes.contains("and 200000 is the most"), "{quotes}");
 }
 
 /// A platform without a service has none of this, whatever its charter says.

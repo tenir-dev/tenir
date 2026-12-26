@@ -15,6 +15,7 @@
 //! ([`rounds`]).
 
 mod asked;
+mod callees;
 pub mod copies;
 pub mod entry;
 pub mod evidence;
@@ -40,7 +41,7 @@ use tenir_record::{Name, Snapshot};
 
 use crate::Keeper;
 use crate::plan::Inputs;
-use crate::state::{WorkloadState, WorkloadView};
+use crate::state::{Views, WorkloadState, WorkloadView};
 use leads::{Remembers, declared_words, gone_words};
 use on_cluster::OnCluster;
 use view::ServiceView;
@@ -157,6 +158,9 @@ pub struct Services {
     unapplied: Mutex<Option<Unapplied>>,
     /// Whether this tick has looked at them.
     looked: AtomicBool,
+    /// The record and the views of the last tick that read them, for one that
+    /// ends before it reads anything, as while the scenarios of a task run.
+    last: Mutex<Option<(Arc<Snapshot>, Views)>>,
 }
 
 impl Services {
@@ -173,6 +177,10 @@ impl Services {
     fn unapplied(&self) -> Option<Unapplied> {
         let why = self.unapplied.lock();
         *why.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn last(&self) -> MutexGuard<'_, Option<(Arc<Snapshot>, Views)>> {
+        self.last.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Argo CD applies services, or does not, and why.

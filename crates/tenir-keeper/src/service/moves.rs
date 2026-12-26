@@ -19,10 +19,10 @@ use tenir_packs::render::door::tenir_image;
 use tenir_record::charter::WorkloadType;
 use tenir_record::platform::Platform;
 use tenir_record::values::WorkloadRef;
-use tenir_record::{RecordPath, Snapshot};
+use tenir_record::{Name, RecordPath, Snapshot};
 
 use super::leads::{Do, Lead, Look, Of, Remembers};
-use super::on_cluster::{OnCluster, Shown};
+use super::on_cluster::OnCluster;
 use super::{Kind, Said, by_the_record};
 use crate::branch::{self, Branch};
 use crate::execute::{self, Checker};
@@ -63,6 +63,14 @@ impl Lead {
     fn after(&self, at: Option<&str>, after: &str) -> String {
         let at = at.map(|at| format!(" in {at}")).unwrap_or_default();
         format!("Tenir {}{at} after {after}", self.does)
+    }
+
+    /// While `number` brings its team another service, which is the first.
+    fn after_the_first(&self, number: u64) -> String {
+        format!(
+            "Tenir {} once #{number}, which brings {} its first service, is merged",
+            self.does, self.workload.team
+        )
     }
 
     fn closed(&self, number: u64) -> String {
@@ -189,7 +197,19 @@ where
         if self.services.on.is_none() || self.services.has_looked() {
             return;
         }
-        let record = self.record.lock().ok().and_then(|last| last.clone());
+        let read = self.record.lock().ok().and_then(|last| last.clone());
+        // A tick that read nothing shows again what the last one saw, with what
+        // the services are at now.
+        let record = match read {
+            Some(record) => Some(record),
+            None => self.services.last().clone().map(|(record, mut views)| {
+                views.moves.clear();
+                if let Ok(mut now) = self.views.lock() {
+                    now.get_or_insert(views);
+                }
+                record
+            }),
+        };
         let Some(record) = record.filter(|record| self.has_services(record)) else {
             return;
         };
@@ -273,22 +293,21 @@ where
             platform,
             image: &image,
             now: on.now(),
+            shown: &shown,
             prefix: &self.branch_prefix,
             scales: &scales,
             taken: &taken,
             open: &heads,
             unapplied: unapplied.as_deref(),
         };
-        let nothing = Ok(Shown::default());
         let mut found = BTreeMap::new();
         for w in &known {
-            let shown = shown.get(&w.team).unwrap_or(&nothing);
             let of = {
                 let mut remembers = self.services.remembers();
                 let remembers = remembers
                     .entry(w.clone())
                     .or_insert_with(|| Remembers::new("", look.now));
-                look.of(w, shown, remembers)
+                look.of(w, remembers)
             };
             let steps = Vec::new();
             found.insert(w.clone(), Found { of, steps });
@@ -394,6 +413,9 @@ where
             }
         };
         let mut waits = None;
+        // The open change that brings each team its first service. Ops are asked
+        // whether the team may have one, and once is enough.
+        let mut first: BTreeMap<Name, u64> = BTreeMap::new();
         for change in open {
             let at = format!("#{}", change.change.number);
             let Some(lead) = leads.iter().find(|l| l.branch == change.change.branch) else {
@@ -407,6 +429,10 @@ where
                 }
                 continue;
             };
+            if lead.is_first {
+                let team = lead.workload.team.clone();
+                first.entry(team).or_insert(change.change.number);
+            }
             let passed = change.gate == Gate::Passed;
             says(
                 lead,
@@ -457,6 +483,7 @@ where
             let waiting = self.waiting(change.clone()).await;
             waits.get_or_insert(waiting);
         }
+        let mut opened = None;
         for lead in &leads {
             if open.iter().any(|c| c.change.branch == lead.branch) {
                 continue;
@@ -473,6 +500,14 @@ where
                     continue;
                 }
             }
+            if let Some(number) = first.get(&lead.workload.team).filter(|_| lead.is_first) {
+                says(lead, lead.after_the_first(*number));
+                continue;
+            }
+            if opened.is_some() {
+                says(lead, lead.now(None));
+                continue;
+            }
             // One that does not render holds up no other.
             let files = match self.files_of_service(record, platform, lead) {
                 Ok(files) => files,
@@ -484,14 +519,18 @@ where
                     continue;
                 }
             };
-            let opened = branch::open(&self.host, lead.change(files)).await?;
-            says(lead, lead.now(Some(&format!("#{}", opened.number))));
-            return Ok(Some(Status::Opened {
-                change: opened.number,
+            let number = branch::open(&self.host, lead.change(files)).await?.number;
+            says(lead, lead.now(Some(&format!("#{number}"))));
+            if lead.is_first {
+                first.insert(lead.workload.team.clone(), number);
+            }
+            // One a tick. The others say what they wait for.
+            opened = Some(Status::Opened {
+                change: number,
                 title: lead.title.clone(),
-            }));
+            });
         }
-        Ok(waits)
+        Ok(opened.or(waits))
     }
 
     /// Whether `change` may be of one of `services`, by its branch.
@@ -547,6 +586,10 @@ where
             self.services
                 .name(&mut views.workloads, record, &self.cluster);
             crate::state::name_gate(&mut views.workloads, &self.gate.words());
+            let read = self.record.lock().ok().and_then(|last| last.clone());
+            if let Some(read) = read {
+                *self.services.last() = Some((read, views.clone()));
+            }
             // Another step of the tick starts its words again from these.
             if let Ok(mut bases) = self.view_bases.lock() {
                 for view in &views.workloads {

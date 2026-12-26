@@ -7,8 +7,9 @@
 //!
 //! 1. An accepted service is placed, with one version that only Tenir's checks
 //!    may call.
-//! 2. Once its copies answer, its scenarios run against it, as many rounds as
-//!    its pass rule looks back over.
+//! 2. Once its copies answer, and the services that it may call are open
+//!    ([`super::callees`]), its scenarios run against it, as many rounds as its
+//!    pass rule looks back over.
 //! 3. A proof that passed opens the version to its callers, in the change that
 //!    records it. One that failed is recorded alone, and the version serves
 //!    nobody. A service without scenarios opens once its copies answer.
@@ -74,6 +75,9 @@ pub(super) struct Look<'a> {
     /// Tenir's own image, which the checks run.
     pub image: &'a str,
     pub now: Timestamp,
+    /// What the namespace of each team with a service on the platform holds,
+    /// or why that could not be read.
+    pub shown: &'a BTreeMap<Name, Result<Shown, String>>,
     /// What the names of Tenir's branches begin with.
     pub prefix: &'a str,
     /// Whether the cluster can scale copies, or why that is not known.
@@ -152,6 +156,8 @@ pub(super) struct Lead {
     pub next: Option<PlacedService>,
     /// The proof that it records.
     pub entry: Option<(Id, ChangelogEntry)>,
+    /// Whether it brings its team the first service, which ops are asked for.
+    pub is_first: bool,
     /// What Tenir is at while the change is on its way: `is placing it on
     /// lab`.
     pub is: String,
@@ -293,6 +299,13 @@ fn listed<T: AsRef<str>>(items: &[T]) -> String {
     }
 }
 
+/// `shop/checkout, which it may call, is open`.
+fn open_words(others: &[&WorkloadRef]) -> String {
+    let names: Vec<String> = others.iter().map(ToString::to_string).collect();
+    let is = if names.len() == 1 { "is" } else { "are" };
+    format!("{}, which it may call, {is} open", listed(&names))
+}
+
 /// `5 rounds of each scenario`, as the proof of a version runs them.
 fn proof_words(version: &ServiceVersion) -> String {
     let rounds = rule(&version.promise).runs;
@@ -328,19 +341,13 @@ fn failed_words(proven: &Proven) -> String {
 
 impl Look<'_> {
     /// What the service `w` leads to, which the record holds as a service or
-    /// the platform still has. `shown` is what the namespace of its team
-    /// holds, or why that could not be read.
-    pub fn of(
-        &self,
-        w: &WorkloadRef,
-        shown: &Result<Shown, String>,
-        remembers: &mut Remembers,
-    ) -> Of {
+    /// the platform still has.
+    pub fn of(&self, w: &WorkloadRef, remembers: &mut Remembers) -> Of {
         let mut services = self.platform.services.iter();
         let placed = services.find(|s| s.workload == *w);
         let dir = self.record.workloads.get(w).filter(|dir| is_service(dir));
         match (placed, dir) {
-            (Some(service), Some(dir)) => self.placed(service, dir, shown, remembers),
+            (Some(service), Some(dir)) => self.placed(service, dir, remembers),
             (Some(_), None) => Of::new(WorkloadState::Retired, self.gone_words()),
             (None, Some(dir)) => self.not_placed(w, dir),
             (None, None) => Of::new(WorkloadState::Retired, "its file is gone from the record"),
@@ -411,6 +418,11 @@ impl Look<'_> {
             title,
             next: Some(entry),
             entry: None,
+            is_first: self
+                .platform
+                .services
+                .iter()
+                .all(|s| s.workload.team != w.team),
             is,
             does,
         }
@@ -538,13 +550,7 @@ impl Look<'_> {
         of
     }
 
-    fn placed(
-        &self,
-        service: &PlacedService,
-        dir: &WorkloadDir,
-        shown: &Result<Shown, String>,
-        remembers: &mut Remembers,
-    ) -> Of {
+    fn placed(&self, service: &PlacedService, dir: &WorkloadDir, remembers: &mut Remembers) -> Of {
         let cluster = self.cluster;
         let serving = |v: &&ServiceVersion| v.phase == ServicePhase::Serving;
         let versions = &service.versions;
@@ -556,7 +562,9 @@ impl Look<'_> {
                 ),
             );
         };
-        let shown = match shown {
+        let nothing = Ok(Shown::default());
+        let shown = self.shown.get(&service.workload.team);
+        let shown = match shown.unwrap_or(&nothing) {
             Ok(shown) => shown,
             Err(why) => {
                 return Of::held(format!(
@@ -611,6 +619,12 @@ impl Look<'_> {
                     "Nothing of its file as it is now reaches {}: {why}",
                     self.cluster
                 ));
+                // Nobody asks for this version any more, so no caller comes in
+                // to it.
+                if !serves {
+                    of.leads.clear();
+                    of.does.retain(|step| !matches!(step, Do::Start { .. }));
+                }
                 return;
             }
         };
@@ -686,6 +700,7 @@ impl Look<'_> {
             body,
             next: Some(entry),
             entry: None,
+            is_first: false,
             is: does.replacen("takes", "is taking", 1),
             does: does.to_owned(),
             workload: w,
@@ -706,13 +721,15 @@ impl Look<'_> {
         let opens = version.phase == ServicePhase::Proving;
         let number = last.as_ref().map_or(0, |last| last.number) + 1;
         // One that passed opens the version in the change that records it, so
-        // one that is over beside a version that serves nobody was for an
-        // earlier stay of it, as is one from before it was placed.
-        if let Some(last) = last
-            && last.promise == digest
-            && (!opens || (!last.passed && last.started >= service.placed_at))
-        {
-            return Ok(Proof::Over(last));
+        // one that is over beside a version that serves nobody has failed, or
+        // was for an earlier stay of it.
+        let over = if opens {
+            self.failed_for_good(service, version)
+        } else {
+            last.filter(|last| last.promise == digest)
+        };
+        if let Some(over) = over {
+            return Ok(Proof::Over(over));
         }
         let id = format!("{}{number}", evidence::stem(w, &version.id));
         let id = Id::new(id).map_err(|e| e.to_string())?;
@@ -871,10 +888,14 @@ impl Look<'_> {
         match &proof {
             Some(Proof::Over(proven)) => {
                 of.busy = false;
+                let team = &service.workload.team;
+                let once = match self.not_open(&service.workload).as_slice() {
+                    [] => String::new(),
+                    others => format!("{}, or once ", open_words(others)),
+                };
                 of.line = format!(
-                    "{on}its scenarios did not pass, so nobody may call it: {}. Tenir runs them again once {} accepts a change of its image, its settings or its scenarios",
-                    failed_words(proven),
-                    service.workload.team
+                    "{on}its scenarios did not pass, so nobody may call it: {}. Tenir runs them again once {once}{team} accepts a change of its image, its settings or its scenarios",
+                    failed_words(proven)
                 );
                 return of;
             }
@@ -916,6 +937,11 @@ impl Look<'_> {
                 of.leads.push(self.opens(service, version, None));
             }
             Some(Proof::Due(number)) => {
+                let others = self.waits_for(&service.workload);
+                if !others.is_empty() {
+                    of.line = format!("{on}its scenarios run once {}", open_words(&others));
+                    return of;
+                }
                 let before = format!("{on}{answers}, and ");
                 match self.starts(service, version, number, &before) {
                     Ok(start) => {
@@ -1044,6 +1070,7 @@ impl Look<'_> {
             ),
             next: Some(next),
             entry,
+            is_first: false,
             is: "is opening it to its callers".to_owned(),
             does: "opens it to its callers".to_owned(),
         }
@@ -1082,6 +1109,7 @@ impl Look<'_> {
             body,
             next: None,
             entry: Some(entry.clone()),
+            is_first: false,
             is: "is writing that into the changelog".to_owned(),
             does: "writes that into the changelog".to_owned(),
         }
@@ -1508,7 +1536,7 @@ fn capital(text: &str) -> String {
     first.unwrap_or_default() + chars.as_str()
 }
 
-fn is_service(dir: &WorkloadDir) -> bool {
+pub(super) fn is_service(dir: &WorkloadDir) -> bool {
     dir.workload.workload_type == WorkloadType::Service
 }
 

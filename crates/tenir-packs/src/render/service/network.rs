@@ -27,17 +27,21 @@ pub const NOTHING: &str = "tenir.nothing";
 /// The policy of the pods that check the services.
 pub const CHECKS: &str = "tenir.checks";
 
-/// The addresses that are not the internet's: private and link-local ranges,
-/// which hold other pods, the nodes, the cluster's API and a cloud's metadata
-/// address. Tenir's own pods that reach the internet stay out of the same
-/// ones.
-const NOT_PUBLIC: [&str; 6] = [
+/// The IPv4 addresses that are not the internet's: private and link-local
+/// ranges, which hold other pods, the nodes, most clusters' API and a cloud's
+/// metadata address, and those that nobody has on the internet and some
+/// networks use inside. No IPv6 address is opened. The API of a cluster that
+/// has a public address is one of the internet's.
+const NOT_PUBLIC: [&str; 9] = [
     "10.0.0.0/8",
     "172.16.0.0/12",
     "192.168.0.0/16",
     "100.64.0.0/10",
     "169.254.0.0/16",
     "127.0.0.0/8",
+    "192.0.0.0/24",
+    "198.18.0.0/15",
+    "240.0.0.0/4",
 ];
 
 fn policy(metadata: &Value, spec: &Value) -> Value {
@@ -49,13 +53,24 @@ fn policy(metadata: &Value, spec: &Value) -> Value {
     })
 }
 
-/// The cluster's name service, and no other server on its port.
+/// Whoever answers name lookups on the cluster, and no other server on their
+/// port: the pods of its DNS, the cache that some clusters run on each node, or
+/// the cloud's own resolver. The last two have link-local addresses, such as
+/// 169.254.20.10 and 169.254.169.254. A cloud's metadata service has the same
+/// one as its resolver, on port 80, which this leaves closed.
 fn dns() -> Value {
     json!({
-        "to": [{
-            "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } },
-            "podSelector": { "matchLabels": { "k8s-app": "kube-dns" } },
-        }],
+        "to": [
+            {
+                "namespaceSelector": namespace_is("kube-system"),
+                "podSelector": { "matchExpressions": [{
+                    "key": "k8s-app",
+                    "operator": "In",
+                    "values": ["kube-dns", "node-local-dns"],
+                }] },
+            },
+            { "ipBlock": { "cidr": "169.254.0.0/16" } },
+        ],
         "ports": [{ "protocol": "UDP", "port": 53 }, { "protocol": "TCP", "port": 53 }],
     })
 }
