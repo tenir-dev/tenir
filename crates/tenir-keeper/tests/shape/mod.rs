@@ -73,9 +73,9 @@ impl Sending {
 
     /// So many ticks that the keeper has looked, and has done what follows.
     async fn goes_on(&self) {
-        for _ in 0..40 {
+        for _ in 0..15 {
             self.serving.view().await;
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
         }
     }
 
@@ -197,7 +197,7 @@ async fn a_shape_that_callers_do_not_send_is_proposed_once() {
     let Gate::Failed { summary } = &same.gate else {
         panic!("{:?}", same.gate)
     };
-    assert!(summary.contains("approval from growth"), "{summary}");
+    assert!(summary.contains("approval from team growth"), "{summary}");
     sending.host().approve(&open.change, "alice").unwrap();
     sending.goes_on().await;
     let merged = sending.host().change(&open.change).await.unwrap();
