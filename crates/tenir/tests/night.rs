@@ -154,12 +154,14 @@ impl GitHub {
 
 async fn run(args: Vec<&str>) -> String {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tenir"));
-    command.args(&args);
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("night");
+    command.args(&args).env("TENIR_HOME", home);
     let out = tokio::task::spawn_blocking(move || command.output().unwrap())
         .await
         .unwrap();
+    // Done, or a pull request that waits on the person who asked.
     assert!(
-        out.status.success(),
+        matches!(out.status.code(), Some(0 | 2)),
         "{args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -334,7 +336,7 @@ async fn one_bad_night_is_told_as_it_is() {
         .await;
     assert!(github.held(), "nobody has merged it");
     insta::assert_snapshot!("night_release", said);
-    github.merge(5);
+    github.merge(4);
     assert!(!github.held());
 
     // The team takes its workload off, once it merges that.
@@ -343,6 +345,6 @@ async fn one_bad_night_is_told_as_it_is() {
         .await;
     assert_eq!(github.main().workloads.len(), 2, "nobody has merged it");
     insta::assert_snapshot!("night_retire", said);
-    github.merge(6);
+    github.merge(5);
     assert_eq!(github.main().workloads.len(), 1);
 }

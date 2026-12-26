@@ -182,6 +182,10 @@ pub struct Chosen {
     pub owner: Option<String>,
     pub repository: String,
     pub cluster: String,
+    /// The command that goes on with this onboarding, which names the cluster
+    /// on a machine that has onboarded another.
+    #[serde(skip)]
+    pub again: String,
     pub team: String,
     /// The context of the person's kubeconfig, or `None` while there is
     /// none to read.
@@ -271,6 +275,9 @@ pub struct Step {
     pub asks: Option<String>,
     /// The command that runs it, or changes the choice.
     pub command: String,
+    /// The command that goes on with this onboarding.
+    #[serde(skip)]
+    pub again: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -338,6 +345,7 @@ pub fn all(findings: &[Finding], chosen: &Chosen, state: Option<&State>) -> Vec<
                 waits_on,
                 asks,
                 command: command(*id, chosen),
+                again: chosen.again.clone(),
             }
         })
         .collect()
@@ -358,16 +366,17 @@ pub fn build(findings: &[Finding], chosen: &Chosen, state: Option<&State>) -> Pl
 }
 
 fn command(id: StepId, chosen: &Chosen) -> String {
-    let flag = |flag: &str, value: &str| format!("tenir onboard {flag} {value}");
+    let again = &chosen.again;
+    let flag = |flag: &str, value: &str| format!("{again} {flag} {value}");
     match id {
         StepId::Owner => flag("--owner", chosen.owner.as_deref().unwrap_or("<owner>")),
-        StepId::Repository => flag("--repository", &chosen.repository),
+        StepId::Repository => flag("--record", &chosen.repository),
         StepId::Cluster => flag(
             "--context",
             chosen.context.as_deref().unwrap_or("<context>"),
         ),
         StepId::Team => flag("--team", &chosen.team),
-        _ => "tenir onboard".to_owned(),
+        _ => again.clone(),
     }
 }
 
@@ -504,6 +513,7 @@ pub(crate) mod tests {
             owner: Some("alice".into()),
             repository: DEFAULT_REPOSITORY.into(),
             cluster: DEFAULT_CLUSTER.into(),
+            again: "tenir onboard".into(),
             team: DEFAULT_TEAM.into(),
             context: Some("lab".into()),
             kubeconfig: None,

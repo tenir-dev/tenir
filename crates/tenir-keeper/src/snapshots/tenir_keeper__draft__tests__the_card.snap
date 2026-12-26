@@ -30,7 +30,7 @@ wrote the notes
 
 The model credential is not injected in the trial: the team's grant comes with the workload.
 
-Accept it with `tenir accept growth/release-notes`: it commits the drafted files to this pull request in your name, then approves and merges it once the gate has passed. Or change the file in this pull request yourself, or close it.
+Accept it with `tenir accept growth/release-notes`: it commits the drafted files to this pull request in your name, then approves and merges it once the gate has passed. If your computer knows several clusters, add `--cluster lab`. Or change the file in this pull request yourself, or close it.
 
 <!-- tenir:declaration drafted -->
 

@@ -31,7 +31,7 @@ fn a_command_s_help_ends_with_an_example() {
     let help = tenir(&["status", "--help"]);
     assert!(
         help.trim_end()
-            .ends_with("Examples:\n  tenir status\n  tenir status growth/notes-agent"),
+            .ends_with("Examples:\n  tenir status\n  tenir status --cluster lab\n  tenir status growth/notes-agent"),
         "{help}"
     );
 }

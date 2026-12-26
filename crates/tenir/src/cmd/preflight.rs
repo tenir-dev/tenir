@@ -38,6 +38,7 @@ use tenir_packs::{Finding, Index, Observations, Pack, Status, evaluate, platform
 use tenir_record::Name;
 use tenir_record::charter::{Charter, DRAFT, DatabaseVolume, SnapshotStorage, WorkloadType};
 
+use super::exit::OrUnread as _;
 use super::snapshot_storage::SnapshotStorageArgs;
 
 mod gpus;
@@ -269,10 +270,15 @@ struct Component {
     ready: usize,
 }
 
-/// Exits with 0 when nothing is not met, 1 when something is, and 2 when the
-/// cluster or the observations cannot be read.
+/// Exits with 0 when nothing is not met, 1 when something is, and 66 when
+/// the cluster or the observations cannot be read.
 pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
-    let charter = args.charter.as_deref().map(read_charter).transpose()?;
+    let charter = args
+        .charter
+        .as_deref()
+        .map(read_charter)
+        .transpose()
+        .or_unread()?;
     let volume = match &charter {
         Some(charter) => charter.database_volume.clone(),
         None => super::init::database_volume(
@@ -309,9 +315,11 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
     let observed = match &args.observations {
         Some(file) => {
             let text = std::fs::read_to_string(file)
-                .with_context(|| format!("reading {}", file.display()))?;
+                .with_context(|| format!("reading {}", file.display()))
+                .or_unread()?;
             serde_json::from_str(&text)
-                .with_context(|| format!("reading observations from {}", file.display()))?
+                .with_context(|| format!("reading observations from {}", file.display()))
+                .or_unread()?
         }
         None => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -322,7 +330,8 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
                 registry.as_ref(),
                 storage.as_ref(),
                 judging.models(),
-            ))?,
+            ))
+            .or_unread()?,
     };
     let index = super::packs()?;
     let report = report(&index, observed, judging);
@@ -332,7 +341,7 @@ pub fn run(args: &Preflight) -> anyhow::Result<ExitCode> {
         print!("{}", text(&report));
     }
     Ok(if report.summary.not_met > 0 {
-        ExitCode::from(1)
+        ExitCode::from(super::exit::FAILED)
     } else {
         ExitCode::SUCCESS
     })

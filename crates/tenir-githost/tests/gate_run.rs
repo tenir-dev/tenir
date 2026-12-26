@@ -174,7 +174,7 @@ async fn accept_stops_with_github_s_words_when_no_run_starts() {
     assert_eq!(
         accepted.unwrap_err().to_string(),
         format!(
-            "pull request #7 cannot be merged: it is approved, and the gate's run never started. GitHub says: \"{LIMIT}\". That is to be put right on GitHub, not in Tenir. Run tenir accept again once the gate has passed"
+            "pull request #7 is not merged yet: it is approved, and the gate's run never started. GitHub says: \"{LIMIT}\". That is to be put right on GitHub, not in Tenir. Run tenir accept again once the gate has passed"
         )
     );
     assert_eq!(
@@ -208,7 +208,7 @@ async fn accept_says_how_to_switch_the_gate_s_workflow_on() {
     let (accepted, _) = accept(&server, Duration::from_secs(60)).await;
     assert_eq!(
         accepted.unwrap_err().to_string(),
-        "pull request #7 cannot be merged: it is approved, and the gate's workflow is switched off on GitHub, so no run starts. To switch it on: gh workflow enable tenir-verify.yml --repo acme/record. Run tenir accept again once the gate has passed"
+        "pull request #7 is not merged yet: it is approved, and the gate's workflow is switched off on GitHub, so no run starts. To switch it on: gh workflow enable tenir-verify.yml --repo acme/record. Run tenir accept again once the gate has passed"
     );
 }
 

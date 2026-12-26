@@ -1,0 +1,264 @@
+---
+source: crates/tenir/tests/clusters.rs
+expression: read
+---
+# One cluster, which an earlier release onboarded.
+
+$ tenir whoami
+Signed in as avery.
+A command that names no cluster goes to lab.
+
+  CLUSTER  RECORD       KEEPER                  SIGNED IN
+  lab      acme/record  http://[address]  as avery
+[0]
+
+$ tenir status
+lab: Tenir 0.9.0, idle at [commit]; 3 ticks, the last at 2026-12-24T09:00:00Z
+
+No components yet.
+
+No workloads yet.
+[0]
+
+# A second one is onboarded.
+
+$ tenir whoami
+Signed in as avery.
+A command that names no cluster goes to lab.
+
+  CLUSTER  RECORD       KEEPER                  SIGNED IN
+  lab      acme/record  http://[address]  as avery
+  prod     acme/prod    http://[address]  no: tenir login --cluster prod
+[0]
+
+$ tenir whoami
+Signed in as avery.
+A command that names no cluster goes to lab.
+
+  CLUSTER  RECORD       KEEPER                  SIGNED IN
+  lab      acme/record  http://[address]  as avery
+  prod     acme/prod    http://[address]  as avery
+[0]
+
+# A bare status, and one of each.
+
+$ tenir status
+lab: Tenir 0.9.0, idle at [commit]; 3 ticks, the last at 2026-12-24T09:00:00Z
+
+No components yet.
+
+No workloads yet.
+[0]
+
+$ tenir status --cluster lab
+lab: Tenir 0.9.0, idle at [commit]; 3 ticks, the last at 2026-12-24T09:00:00Z
+
+No components yet.
+
+No workloads yet.
+[0]
+
+$ tenir status --cluster prod
+prod: Tenir 0.9.0, idle at [commit]; 3 ticks, the last at 2026-12-24T09:00:00Z
+
+No components yet.
+
+No workloads yet.
+[0]
+
+$ tenir status growth/notes --cluster prod
+growth/notes is kept: its latest proof on prod passed
+On prod.
+
+Recent runs
+  It has not run yet.
+
+Open decisions
+  None.
+[0]
+
+$ tenir status --cluster staging
+tenir: this machine does not know the cluster staging: it knows lab and prod
+[1]
+
+# A run on each.
+
+$ tenir run growth/notes
+On lab.
+growth/notes runs as notes-manual-lab; see it with tenir runs growth/notes
+[0]
+
+$ tenir run growth/notes --cluster prod
+On prod.
+growth/notes runs as notes-manual-prod; see it with tenir runs growth/notes --cluster prod
+[0]
+
+$ tenir runs growth/notes
+On lab, growth/notes has not run yet
+[0]
+
+# A declaration and an accept on each.
+
+$ tenir declare ghcr.io/acme/agents/summarizer:1 --team growth
+On lab, in the record acme/record, as avery.
+Declare growth/summarizer is pull request #1: https://github.com/acme/record/pull/1
+[0]
+
+$ tenir accept growth/summarizer
+On lab, in the record acme/record, as avery.
+committed Tenir's draft to pull request #1 in your name
+waiting for the gate's verdict on pull request #1, for 20 minutes at most
+growth/summarizer is accepted: pull request #1 merged
+[0]
+
+$ tenir declare ghcr.io/acme/agents/summarizer:1 --team growth --cluster prod
+On prod, in the record acme/prod, as avery.
+Declare growth/summarizer is pull request #1: https://github.com/acme/prod/pull/1
+[0]
+
+$ tenir accept growth/summarizer --cluster prod
+On prod, in the record acme/prod, as avery.
+committed Tenir's draft to pull request #1 in your name
+waiting for the gate's verdict on pull request #1, for 20 minutes at most
+growth/summarizer is accepted: pull request #1 merged
+[0]
+
+# A hold, asked twice while it waits, then once it is merged.
+
+$ tenir hold --cluster lab
+On lab, in the record acme/record, as avery.
+Tenir is not held on lab yet. To hold it, merge #2: https://github.com/acme/record/pull/2
+Until then Tenir can still change lab. Merge #2 yourself once the gate has passed.
+[2]
+
+$ tenir hold --cluster lab
+On lab, in the record acme/record, as avery.
+tenir: your request to hold lab is already waiting in #2: https://github.com/acme/record/pull/2
+Tenir is not held on lab until it is merged. Merge #2 yourself once the gate has passed.
+[2]
+
+$ tenir hold --cluster lab
+On lab, in the record acme/record, as avery.
+Tenir is held on lab already.
+[0]
+
+# A release of a cluster that is not held.
+
+$ tenir release --cluster prod
+On prod, in the record acme/prod, as avery.
+Tenir is not held on prod, so there is nothing to release.
+[0]
+
+# A pin, then another version of it, then the same once it is merged.
+
+$ tenir pin ax 28c414720e32 --cluster prod --until 2027-01-31
+On prod, in the record acme/prod, as avery.
+ax is not pinned yet. To pin it at 28c414720e32 until 2027-01-31, merge #2: https://github.com/acme/prod/pull/2
+Until then Tenir can still change ax. Merge #2 yourself once the gate has passed.
+[2]
+
+$ tenir pin ax 68877621f9e2 --cluster prod --until 2027-01-31
+On prod, in the record acme/prod, as avery.
+tenir: your pin of ax on prod is already waiting in #2, and it is at 28c414720e32 until 2027-01-31, not at 68877621f9e2 until 2027-01-31: https://github.com/acme/prod/pull/2
+To pin it at 68877621f9e2 until 2027-01-31 instead, close #2 and pin it again.
+[1]
+
+$ tenir pin ax 28c414720e32 --cluster prod --until 2027-01-31
+On prod, in the record acme/prod, as avery.
+ax is pinned at 28c414720e32 until 2027-01-31 already.
+[0]
+
+# A script with last month's flags.
+
+$ TENIR_GITHUB_TOKEN=avery-token tenir release --cluster lab --repo acme/record --as avery
+tenir: --repo is --record now: type --record acme/record from now on. --repo still works.
+On lab, in the record acme/record, as avery.
+Tenir is still held on lab. To release it, merge #3: https://github.com/acme/record/pull/3
+Until then it changes nothing there. Merge #3 yourself once the gate has passed.
+[2]
+
+# Never on a cluster that was not meant.
+
+$ tenir hold --cluster prod --record acme/record
+tenir: the record acme/record holds lab's charter, not prod's
+[1]
+
+$ tenir run growth/notes --cluster prod --keeper http://[address]
+tenir: the keeper at http://[address] keeps lab, not prod: nothing was asked of it
+[1]
+
+$ TENIR_KEEPER=http://[address] tenir status
+prod: Tenir 0.9.0, idle at [commit]; 3 ticks, the last at 2026-12-24T09:00:00Z
+
+No components yet.
+
+No workloads yet.
+[0]
+
+# prod is made the one that a command goes to, and back.
+
+$ tenir use prod
+A command that names no cluster goes to prod now, with the record acme/prod.
+To go back: tenir use lab
+[0]
+
+$ tenir status
+prod: Tenir 0.9.0, idle at [commit]; 3 ticks, the last at 2026-12-24T09:00:00Z
+
+No components yet.
+
+No workloads yet.
+[0]
+
+$ tenir use lab
+A command that names no cluster goes to lab now, with the record acme/record.
+To go back: tenir use prod
+[0]
+
+# Tenir is taken off lab, and a bare command after that.
+
+$ tenir status
+tenir: Tenir was taken off lab on 2026-12-24, so no keeper answers for it. To install it again: tenir onboard --cluster lab
+This machine also knows prod: --cluster prod names it for one command, and tenir use prod for every one that names none.
+[1]
+
+$ tenir whoami
+Signed in as avery.
+A command that names no cluster goes to lab.
+
+  CLUSTER  RECORD       KEEPER                  SIGNED IN
+  lab      acme/record  Tenir was taken off     as avery
+  prod     acme/prod    http://[address]  as avery
+[0]
+
+$ tenir onboard down
+tenir: nothing was removed: this machine has onboarded lab and prod, so say which one Tenir comes off: tenir onboard down --cluster <name>
+[1]
+
+# Signed out of one, then of all.
+
+$ tenir logout --cluster prod
+Signed out of prod.
+[0]
+
+$ tenir whoami
+Signed in as avery.
+A command that names no cluster goes to lab.
+
+  CLUSTER  RECORD       KEEPER                  SIGNED IN
+  lab      acme/record  Tenir was taken off     as avery
+  prod     acme/prod    http://[address]  no: tenir login --cluster prod
+[0]
+
+$ tenir logout
+Signed out.
+[0]
+
+$ tenir whoami
+tenir: you are not signed in for lab: run tenir login --cluster lab
+A command that names no cluster goes to lab.
+
+  CLUSTER  RECORD       KEEPER                  SIGNED IN
+  lab      acme/record  Tenir was taken off     no: tenir login --cluster lab
+  prod     acme/prod    http://[address]  no: tenir login --cluster prod
+[1]

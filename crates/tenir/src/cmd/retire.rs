@@ -12,12 +12,13 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow, bail};
 use tenir_api::leaving::{self, Leaving};
 use tenir_api::said::Said;
 use tenir_record::values::WorkloadRef;
 
-use super::on::On;
+use super::on::Anywhere;
+use super::reach::At;
 
 /// How long the keeper has to answer who still calls a model.
 const PATIENCE: Duration = Duration::from_secs(15);
@@ -26,43 +27,60 @@ const PATIENCE: Duration = Duration::from_secs(15);
 pub struct Retire {
     /// The workload, as <team>/<name>.
     pub workload: String,
-    /// The keeper's address, through a port-forward, for who still calls a
-    /// model. Without it, the keeper that `tenir onboard` keeps beside the
-    /// sign-in, reached through a port-forward of its own, else
+    /// The keeper's address, through a port-forward of yours, for who still
+    /// calls a model. Without it, TENIR_KEEPER, else the cluster's keeper
+    /// through a port-forward of the command's own, else
     /// http://127.0.0.1:8080.
-    #[arg(long, env = "TENIR_KEEPER")]
+    #[arg(long, value_name = "URL")]
     pub keeper: Option<String>,
     #[command(flatten)]
-    pub on: On,
+    pub at: Anywhere,
 }
 
 pub fn run(args: &Retire) -> anyhow::Result<ExitCode> {
     let workload = WorkloadRef::parse(&args.workload).map_err(|e| anyhow!("{e}"))?;
-    let session = args.on.session()?;
-    let record = session.record()?;
-    let change = tenir_api::actions::retire(&record, &session.login, &workload)?;
-    let said = Said::retire(&record, &workload);
+    let session = args.at.session()?;
+    let change = tenir_api::actions::retire(&session.record, &session.login, &workload)?;
+    let said = Said::retire(&session.record, &workload);
     let mut card = Vec::new();
-    if leaving::is_model(&record, &workload) {
-        let asked = session.block_on(asked(args.keeper.as_deref(), &workload));
-        card = leaving::told(&record, &workload, asked.ok());
+    if leaving::is_model(&session.record, &workload) {
+        let asked = session.block_on(asked(args, session.cluster(), &workload));
+        if let Err(why) = &asked {
+            eprintln!("Who still calls {workload} is not known: {why:#}.");
+        }
+        card = leaving::told(&session.record, &workload, asked.ok());
         println!("{}\n", card.join("\n"));
     }
-    let change = leaving::on(change, &card);
-    println!("{}", session.open(change, &said)?);
-    Ok(ExitCode::SUCCESS)
+    session.open(leaving::on(change, &card), &said)
 }
 
-/// The card as the keeper makes it, which reads who still calls the model.
-async fn asked(keeper: Option<&str>, workload: &WorkloadRef) -> anyhow::Result<Vec<String>> {
-    let keeper = super::login::keeper(keeper)?;
+/// The card as the keeper of the record's cluster makes it, which reads who
+/// still calls the model. Another cluster's keeper would count the calls of
+/// another model of that name.
+async fn asked(
+    args: &Retire,
+    cluster: Option<&str>,
+    workload: &WorkloadRef,
+) -> anyhow::Result<Vec<String>> {
+    let at = At {
+        cluster: args.at.cluster.clone(),
+        keeper: args.keeper.clone(),
+    };
+    let meant = at.meant_for(cluster.context("the record has no charter")?)?;
     let ask = async {
         // Open until the answer is read.
-        let reached = super::login::reach(&keeper).await?;
-        let address = reached.address().trim_end_matches('/');
-        let url = format!("{address}/workloads/{workload}/leaving");
-        let answer = reqwest::get(&url).await?.error_for_status()?;
-        anyhow::Ok(answer.json::<Leaving>().await?.card)
+        let keeper = meant.reach().await?;
+        let at = format!("/workloads/{workload}/leaving");
+        let (status, answer) = keeper.ask(reqwest::Method::GET, &at).await?;
+        if !status.is_success() {
+            bail!("the keeper answered {status}");
+        }
+        anyhow::Ok(serde_json::from_value::<Leaving>(answer)?.card)
     };
-    tokio::time::timeout(PATIENCE, ask).await?
+    tokio::time::timeout(PATIENCE, ask).await.map_err(|_| {
+        anyhow!(
+            "the keeper gave no answer in {} seconds",
+            PATIENCE.as_secs()
+        )
+    })?
 }

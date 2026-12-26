@@ -13,6 +13,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, anyhow, bail};
 use tenir_api::actions::{self, DeclaredModel};
+use tenir_api::said::WaitsAlready;
 use tenir_githost::NewChange;
 use tenir_githost::local::LocalHost;
 use tenir_githost::repo::Identity;
@@ -20,7 +21,7 @@ use tenir_record::agent::Caller;
 use tenir_record::values::{Login, ModelSource};
 use tenir_record::{Name, Snapshot};
 
-use super::on::On;
+use super::on::Anywhere;
 
 /// A run's task is named from the workload and a run id, within AX's 63.
 const MAX_NAME: usize = 42;
@@ -66,7 +67,7 @@ pub struct Declare {
     #[arg(long)]
     pub dry_run: bool,
     #[command(flatten)]
-    pub on: On,
+    pub at: Anywhere,
 }
 
 /// Tenir's local Git host at `root`, acting for `login`.
@@ -214,6 +215,15 @@ impl What {
         }
     }
 
+    /// The workload, as `<team>/<name>`.
+    fn workload(&self) -> String {
+        let (team, name) = match self {
+            What::Task { team, name, .. } | What::Agent { team, name, .. } => (team, name),
+            What::Model(model) => (&model.team, &model.name),
+        };
+        format!("{team}/{name}")
+    }
+
     /// The pull request in `login`'s name, when the charter lets them.
     fn declare(&self, record: &Snapshot, login: &Login) -> anyhow::Result<NewChange> {
         match self {
@@ -250,10 +260,30 @@ pub fn run(args: &Declare) -> anyhow::Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let session = args.on.session()?;
-    let change = what.declare(&session.record()?, &session.login)?;
+    let session = args.at.session()?;
+    let change = what.declare(&session.record, &session.login)?;
     let title = change.title.clone();
-    let opened = session.open_only(change)?;
+    let opened = match session.open_only(change) {
+        Ok(opened) => opened,
+        // The same is declared: there is nothing to do again, and it goes on
+        // from where it stands.
+        Err(e) => {
+            let already = e.downcast_ref::<WaitsAlready>().filter(|w| w.same);
+            let Some(already) = already else {
+                return Err(e);
+            };
+            // It names the command that goes on, for the cluster meant.
+            let accept = format!("tenir accept {}", what.workload());
+            let flag = super::known::flag_for(session.cluster());
+            println!(
+                "{}",
+                already
+                    .to_string()
+                    .replace(&accept, &format!("{accept}{flag}"))
+            );
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
     println!("{title} is {opened}");
     Ok(ExitCode::SUCCESS)
 }

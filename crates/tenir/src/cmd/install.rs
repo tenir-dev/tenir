@@ -47,9 +47,15 @@ pub struct Install {
     /// The cluster's name in the record.
     #[arg(long)]
     pub cluster: String,
-    /// The record repository, as the GitOps engine clones it.
-    #[arg(long, required_unless_present = "uninstall")]
-    pub repository: Option<String>,
+    /// The record repository on GitHub, as owner/name; or its address, as
+    /// the GitOps engine clones it, such as `https://github.com/acme/record.git`.
+    #[arg(
+        long,
+        value_name = "OWNER/NAME",
+        alias = "repository",
+        required_unless_present = "uninstall"
+    )]
+    pub record: Option<String>,
     /// The GitOps engine already on the cluster.
     #[arg(long, value_enum, default_value_t = Gitops::None)]
     pub gitops: Gitops,
@@ -95,6 +101,18 @@ pub struct Install {
     /// kubectl reads them.
     #[arg(long, value_name = "FILE", requires = "apply")]
     pub kubeconfig: Option<PathBuf>,
+}
+
+impl Install {
+    /// The record's address, as the GitOps engine clones it: `owner/name` is
+    /// GitHub's, and an address stays as it was given.
+    fn address(&self) -> Option<String> {
+        let given = self.record.as_ref()?;
+        Some(match super::on::repository(given) {
+            Ok(name) if !given.contains("://") => format!("https://github.com/{name}.git"),
+            _ => given.clone(),
+        })
+    }
 }
 
 /// `tenir install`'s flags: [`Install`]'s, which onboarding fills too.
@@ -324,12 +342,12 @@ pub fn uninstall(args: &Install) -> anyhow::Result<String> {
                 "# The Secret Argo CD read the record with, which holds the private key of the\n\
                  # GitHub App: it goes only when it is for this record.\n",
             );
-            if args.repository.is_none() {
+            if args.record.is_none() {
                 step.push_str(
-                    "# Put your record in place of <owner>/<record>, or give --repository.\n",
+                    "# Put your record in place of <owner>/<record>, or give --record.\n",
                 );
             }
-            step.push_str(&removal.command_for(args.repository.as_deref()));
+            step.push_str(&removal.command_for(args.address().as_deref()));
         } else {
             step.push_str(&removal.command());
         }
@@ -403,10 +421,10 @@ pub fn manifests(args: &Install) -> anyhow::Result<String> {
 fn manifests_for(args: &Install, charter: Option<Charter>, models: bool) -> anyhow::Result<String> {
     let cluster =
         Name::new(args.cluster.as_str()).map_err(|e| anyhow::anyhow!("--cluster: {e}"))?;
-    let repository = args
-        .repository
+    let repository = args.address();
+    let repository = repository
         .as_deref()
-        .context("--repository names the record repository")?;
+        .context("--record names the record repository")?;
     let packs = super::packs()?;
     let text = |s: &str| Parameter::Text(s.to_owned());
     let mut tenir = BTreeMap::from([("recordRepository".to_owned(), text(repository))]);
@@ -587,7 +605,7 @@ mod tests {
     fn objects(gitops: Gitops, models: bool) -> Vec<(String, String)> {
         let args = Install {
             cluster: "lab".into(),
-            repository: Some("https://git.example.com/acme/record.git".into()),
+            record: Some("https://git.example.com/acme/record.git".into()),
             gitops,
             image: None,
             registry_endpoint: Vec::new(),

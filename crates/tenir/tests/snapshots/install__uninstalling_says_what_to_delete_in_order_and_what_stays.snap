@@ -12,7 +12,7 @@ kubectl -n argocd delete application tenir-system tenir-apps tenir-serving tenir
 kubectl -n argocd delete appproject tenir-system tenir-apps tenir-serving tenir-models --ignore-not-found
 # The Secret Argo CD read the record with, which holds the private key of the
 # GitHub App: it goes only when it is for this record.
-# Put your record in place of <owner>/<record>, or give --repository.
+# Put your record in place of <owner>/<record>, or give --record.
 if kubectl -n argocd get secret tenir-record-repository --ignore-not-found -o go-template='{{.data.url | base64decode}}' | grep -qixF -e 'https://github.com/<owner>/<record>' -e 'https://github.com/<owner>/<record>.git'; then kubectl -n argocd delete secret tenir-record-repository --ignore-not-found; fi
 kubectl -n argocd delete rolebinding,role tenir-keeper-pin --ignore-not-found
 

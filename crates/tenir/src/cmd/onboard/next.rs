@@ -71,7 +71,7 @@ pub fn judge(step: &Step, findings: &[Finding], state: Option<&State>) -> Next {
         what: format!(
             "your approval, as ops, once its pull request is there: {asks} Approve it on GitHub, or give your word for the command."
         ),
-        then: format!("tenir onboard --approve {which}"),
+        then: format!("{} --approve {which}", step.again),
         fixes: Vec::new(),
     };
     let waits = if !step.waits_on.is_empty() {
@@ -83,7 +83,7 @@ pub fn judge(step: &Step, findings: &[Finding], state: Option<&State>) -> Next {
                 what: f.what.clone(),
                 fix: match (&f.fix, f.fix_by) {
                     (Some(fix), Some(FixBy::Person)) => fix.clone(),
-                    _ => "run tenir onboard discover".to_owned(),
+                    _ => format!("run {} discover", step.again),
                 },
             })
             .collect();
@@ -100,8 +100,8 @@ pub fn judge(step: &Step, findings: &[Finding], state: Option<&State>) -> Next {
         })
     } else {
         match step.id {
-            StepId::Install if !cluster_agreed => Some(word("tenir onboard --yes")),
-            StepId::Record if !github_agreed => Some(word("tenir onboard --yes")),
+            StepId::Install if !cluster_agreed => Some(word(&format!("{} --yes", step.again))),
+            StepId::Record if !github_agreed => Some(word(&format!("{} --yes", step.again))),
             StepId::Build => Some(approval("build")),
             StepId::Placement => Some(approval("placement")),
             _ => None,
@@ -302,6 +302,7 @@ mod tests {
             owner: Some("alice".into()),
             repository: plan::DEFAULT_REPOSITORY.into(),
             cluster: plan::DEFAULT_CLUSTER.into(),
+            again: "tenir onboard".into(),
             team: plan::DEFAULT_TEAM.into(),
             context: None,
             kubeconfig: None,
