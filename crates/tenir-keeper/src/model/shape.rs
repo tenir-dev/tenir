@@ -26,8 +26,8 @@
 //! - One to which somebody else pushed is theirs. It merges once it is approved,
 //!   and is not made again.
 //! - One that was closed, by the team or by Tenir, holds for [`QUIET_DAYS`]: a
-//!   class gets none of the shapes again that it was closed with, nor one that is
-//!   not off those by the margin.
+//!   class gets no other shape while one that it was closed with is not off what
+//!   callers send by the margin.
 //!
 //! Nothing is proposed while the model is not kept or has two versions, a
 //! question about it is open, or something of it is being changed.
@@ -49,15 +49,16 @@ use tenir_record::values::{Timestamp, WorkloadRef};
 use tenir_record::workload::Workload;
 use tenir_record::{Name, RecordPath};
 
+use super::beside::as_it_serves;
 use super::live::Asked;
 use super::live::lengths::{Day, Days, Lengths};
-use super::place::{Seen, accepts};
+use super::place::{Seen, accepts, as_accepted};
 use super::proving::{From, open_since};
 use crate::branch::CLOSED_BY_TENIR;
 use crate::execute::Checker;
 use crate::in_turn::May;
 use crate::{Error, Keeper, RecordSource, Status};
-use told::{Is, are_apart, cuts, is, margin, proposed};
+use told::{Is, are_apart, cuts, is, is_off, margin, proposed};
 use words::{Change, Off};
 
 /// The kind of these changes, which their branches begin with.
@@ -77,8 +78,8 @@ pub(super) struct Sent {
     days: Days,
     /// The shapes that were declined, so that the host is asked once.
     declined: Option<(At, Shapes)>,
-    /// A head that nobody but Tenir pushed.
-    ours: Option<Revision>,
+    /// A head, and whether nobody but Tenir pushed it.
+    ours: Option<(Revision, bool)>,
 }
 
 /// A model that serves, and what its callers sent.
@@ -90,6 +91,8 @@ struct Serves<'a> {
     days: Vec<Day>,
     /// Its team may be asked now.
     may_ask: bool,
+    /// Its file asks for the version that serves, and for no other.
+    is_as_asked: bool,
 }
 
 /// What the numbers lead to.
@@ -134,11 +137,11 @@ fn turn(
     for (class, of) in traffic.iter() {
         match is(class, &of.shape, days) {
             Is::Off(sent) => {
+                let mut declined = declined.iter().filter(|(name, _)| name == class);
+                if declined.any(|(_, declined)| !is_off(declined, &sent, by)) {
+                    continue;
+                }
                 let shape = proposed(&of.shape, &sent, answers(days).as_ref(), by, most);
-                let shape = shape.filter(|shape| {
-                    let mut declined = declined.iter().filter(|(name, _)| name == class);
-                    declined.all(|(_, declined)| are_apart(declined, shape, by))
-                });
                 next.extend(shape.map(|shape| (class.clone(), shape)));
             }
             // What is proposed for it stands until the numbers tell.
@@ -308,6 +311,7 @@ where
             most: version.max_model_len,
             days,
             may_ask: is_kept && !is_changed,
+            is_as_asked: as_accepted(model, &as_it_serves(model, dir).workload),
         })
     }
 
@@ -382,25 +386,28 @@ where
         Ok(declined)
     }
 
-    /// Whether nobody but Tenir pushed the head of `open`.
-    async fn is_ours(&self, model: &Serves<'_>, open: &ChangeStatus) -> Result<bool, Error> {
+    /// Whether nobody but Tenir pushed the head of `open`. Nothing while the host
+    /// cannot say, which it may a little later.
+    async fn is_ours(
+        &self,
+        model: &Serves<'_>,
+        open: &ChangeStatus,
+    ) -> Result<Option<bool>, Error> {
         let sent = self.placing.sent(&model.workload);
-        let known = sent.ours.as_ref() == Some(&open.head);
+        let known = sent.ours.clone();
         self.placing.sends(&model.workload, sent);
-        if known {
-            return Ok(true);
+        if let Some((_, is_ours)) = known.filter(|(head, _)| *head == open.head) {
+            return Ok(Some(is_ours));
         }
-        let pushers = self.host.pushers(&open.change).await?;
-        let is_ours = pushers.is_some_and(|all| {
-            let mut all = all.iter();
-            all.all(|by| by.eq_ignore_ascii_case(&open.author))
-        });
-        if is_ours {
-            let mut sent = self.placing.sent(&model.workload);
-            sent.ours = Some(open.head.clone());
-            self.placing.sends(&model.workload, sent);
-        }
-        Ok(is_ours)
+        let Some(pushers) = self.host.pushers(&open.change).await? else {
+            return Ok(None);
+        };
+        let mut pushers = pushers.iter();
+        let is_ours = pushers.all(|by| by.eq_ignore_ascii_case(&open.author));
+        let mut sent = self.placing.sent(&model.workload);
+        sent.ours = Some((open.head.clone(), is_ours));
+        self.placing.sends(&model.workload, sent);
+        Ok(Some(is_ours))
     }
 
     /// The change that gives `model` the shapes of `next`, or nothing where its
@@ -469,6 +476,10 @@ where
         let Some(change) = self.change_of(from, model, &next, &branch) else {
             return Ok(None);
         };
+        // What is open now may be closed on this very day.
+        let mut sent = self.placing.sent(&model.workload);
+        sent.declined = None;
+        self.placing.sends(&model.workload, sent);
         // One that the list of those that are open does not have yet.
         let last = self.host.find_change(&branch).await?;
         if last.is_some_and(|last| last.state == State::Open) {
@@ -481,10 +492,6 @@ where
         let title = change.title.clone();
         let opened = self.host.open_change(change).await?;
         self.forget_open();
-        // It may be closed on this very day.
-        let mut sent = self.placing.sent(&model.workload);
-        sent.declined = None;
-        self.placing.sends(&model.workload, sent);
         Ok(Some(Status::Opened {
             change: opened.number,
             title,
@@ -500,7 +507,8 @@ where
         open: &ChangeStatus,
     ) -> Result<Option<Status>, Error> {
         let path = path_of(&model.workload);
-        let is_ours = self.is_ours(model, open).await?;
+        let pushed = self.is_ours(model, open).await?;
+        let is_ours = pushed == Some(true);
         let shapes = self.shapes_of(from.head, &open.head, &path).await?;
         if is_ours && shapes.is_empty() {
             // It cannot be read now.
@@ -566,13 +574,25 @@ where
             };
             fits = self.fits(from.record, from.head, open, &files).await?;
             if !fits && !is_ours {
+                let who = match pushed {
+                    Some(_) => "does not write over what somebody else pushed there",
+                    None => "could not see who pushed there, so it writes over nothing",
+                };
                 self.say_once(format!(
-                    "#{} was judged on another main or conflicts with it, and Tenir does not write over what somebody else pushed there: bring main into it",
+                    "#{} was judged on another main or conflicts with it, and Tenir {who}: bring main into it",
                     open.change.number
                 ));
             }
         }
-        if *may == May::Move && open.gate == Gate::Passed && fits {
+        let passed = open.gate == Gate::Passed;
+        if passed && !model.is_as_asked {
+            // Another shape would have a version tried again that was left out.
+            self.say_once(format!(
+                "#{} waits while the file of {} asks for another version than the one that serves",
+                open.change.number, model.workload
+            ));
+        }
+        if *may == May::Move && passed && fits && model.is_as_asked {
             let revision = self.host.merge(&open.change).await?;
             return Ok(Some(Status::Merged {
                 change: open.change.number,

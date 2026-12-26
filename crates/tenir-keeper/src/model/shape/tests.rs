@@ -50,11 +50,24 @@ fn day(ago: i64, prompts: &[(&str, Lengths)]) -> Day {
         .map(|(class, sent)| (Name::new(*class).unwrap(), Some(*sent)))
         .collect();
     let one = prompts.len() == 1;
+    // Answers have between 311 and 500 tokens.
+    let longest = prompts
+        .iter()
+        .filter_map(|(_, sent)| Some(sent.as_ref()?.longest));
+    let longest = longest.reduce(|one, other| Between {
+        least: one.least.max(other.least),
+        most: one.most.max(other.most),
+    });
+    let longest = longest.map(|of| Between {
+        most: of.most + 500.0,
+        ..of
+    });
     Day {
         from: at(ago + 1),
         to: at(ago),
         estimated: !one,
-        answers: one.then(|| all(400, 310.0)),
+        answers: one.then(|| known(400, (311.0, 500.0), (311.0, 500.0))),
+        longest,
         prompts,
     }
 }
@@ -228,8 +241,8 @@ fn what_is_proposed_of_the_rest() {
     assert_eq!(next(fields, all(200, 2_000.0), answers(900.0, 900.0)), None);
 }
 
-/// By no file that Tenir proposes does a version refuse what the one before it
-/// answered, and the model that serves goes on being what its team accepted.
+/// A proposal makes the longest call of a file shorter only where nobody sent a
+/// longer one, and longer only as far as the version that serves takes it.
 #[test]
 fn no_call_gets_too_long_by_a_proposal() {
     // A team wrote its longest prompt, and half of them are far shorter.
@@ -245,7 +258,7 @@ fn no_call_gets_too_long_by_a_proposal() {
     // few of them are enough.
     let main = traffic(&classes(&[
         ("chat", "prompt: 2000, output: 300"),
-        ("documents", "prompt: 4000-20000, output: 300"),
+        ("documents", "prompt: 4000-20000, output: 900"),
     ]));
     let documents = known(130, (960.0, 1_930.0), (3_850.0, 7_700.0));
     for (longest, is_asked) in [(15_400.0, false), (7_700.0, true)] {
@@ -253,6 +266,21 @@ fn no_call_gets_too_long_by_a_proposal() {
         let of_it = days(&[("chat", chat), ("documents", documents)]);
         let turn = turn(&main, None, &[], &of_it, MOST);
         assert_eq!(turn != Turn::Nothing, is_asked, "{turn:?}");
+    }
+    // Three of 400 prompts are long, or a few of the answers.
+    let few = known(400, (4_001.0, 4_800.0), (4_001.0, 4_800.0));
+    for (file, longest, is_asked) in [
+        ("prompt: 20000, output: 300", 20_500.0, false),
+        ("prompt: 8000, output: 2000", 7_000.0, false),
+        ("prompt: 8000, output: 2000", 5_300.0, true),
+    ] {
+        let mut of_it = days(&[("chat", few)]);
+        of_it[1].longest = Some(exactly(longest));
+        of_it[0].longest = Some(exactly(5_000.0));
+        let turn = |days: &[Day]| turn(&chat(file), None, &[], days, MOST);
+        assert_eq!(turn(&of_it) != Turn::Nothing, is_asked, "{file}");
+        of_it[1].longest = None;
+        assert_eq!(turn(&of_it), Turn::Nothing);
     }
     // A longer call than now is none that the next version refuses instead.
     let sent = known(200, (2_700.0, 5_000.0), (20_001.0, 30_000.0));
@@ -267,9 +295,9 @@ fn no_call_gets_too_long_by_a_proposal() {
 #[test]
 fn what_was_accepted_is_not_asked_about_again() {
     let fields = [
-        "prompt: 2000, sharedPrefix: 1500, output: 300",
-        "prompt: 1000-3000, output: 300",
-        "prompt: 20000-30000, output: 300",
+        "prompt: 2000, sharedPrefix: 1500, output: 900",
+        "prompt: 1000-3000, output: 900",
+        "prompt: 20000-30000, output: 900",
     ];
     let lengths = [
         all(200, 12_345.0),
@@ -353,6 +381,18 @@ fn a_class_that_was_declined_stays_out() {
     // It moved as far again as an estimate has to.
     let moved = Turn::Proposes(vec![chat, code]);
     assert_eq!(turn(&[to("chat", 5_000)]), moved);
+    // The team wrote its own number, on the other side of what is sent, and no
+    // call moved.
+    let main = self::chat("prompt: 20000, output: 900");
+    let sent = known(200, (2_700.0, 5_000.0), (2_700.0, 5_000.0));
+    let same = self::days(&[("chat", sent)]);
+    let turn = |declined: &[_]| super::turn(&main, None, declined, &same, MOST);
+    assert!(matches!(turn(&[]), Turn::Proposes(_)));
+    assert_eq!(turn(&[to("chat", 2_700)]), Turn::Nothing);
+    let main = traffic(&classes(&[
+        ("chat", "prompt: 2000, output: 300"),
+        ("code", "prompt: 2000, output: 300"),
+    ]));
     // Beside an open one it changes nothing.
     let open = [to("code", 5_000)];
     let turn = super::turn(&main, Some(&open), &[to("chat", 9_000)], &days, MOST);
@@ -421,7 +461,7 @@ fn the_text_for_one_class_among_several() {
         ("chat", "prompt: 2000, output: 300"),
         (
             "documents",
-            "prompt: 4000-20000, sharedPrefix: 3000, output: 300",
+            "prompt: 4000-20000, sharedPrefix: 3000, output: 900",
         ),
         ("search", "prompt: 500, output: 20"),
     ]));
@@ -459,6 +499,7 @@ fn model<'a>(traffic: &'a Traffic, days: &[Day]) -> Serves<'a> {
         most: MOST,
         days: days.to_vec(),
         may_ask: true,
+        is_as_asked: true,
     }
 }
 

@@ -168,6 +168,23 @@ fn a_model_with_one_class_has_all_from_its_server() {
     assert!(answers.half.least <= 300.0 && 300.0 <= answers.half.most);
 }
 
+/// One call is enough, of any class, and none is longer than the version takes.
+#[test]
+fn the_longest_call_is_within_the_last_steps() {
+    let of = |classes, sent: &[u32]| {
+        let servers = server("a", (START, END), 7, sent, 1);
+        let day = count(&asked(classes), LONGEST, servers, Vec::new(), END).unwrap();
+        day.longest.map(|of| (of.least, of.most))
+    };
+    let mut sent = vec![900; 400];
+    assert_eq!(of(1, &sent), Some((501.0, 1_500.0)));
+    sent.push(4_000);
+    assert_eq!(of(1, &sent), Some((2_001.0, 5_500.0)));
+    assert_eq!(of(3, &sent), Some((2_001.0, 5_500.0)));
+    sent.push(7_800);
+    assert_eq!(of(1, &sent), Some((5_001.0, f64::from(LONGEST))));
+}
+
 /// What a process counted goes on from nothing in the next one, and a pod that
 /// is gone counted too.
 #[test]
@@ -212,6 +229,7 @@ fn a_day_without_numbers_tells_nothing() {
     for classes in [1, 3] {
         let day = count(&asked(classes), LONGEST, Vec::new(), Vec::new(), END).unwrap();
         assert!(day.prompts.iter().all(|(_, of)| of.is_none()));
+        assert_eq!(day.longest, None);
         // It is read, and has no call.
         let quiet = server("a", (START, END), 70, &[2_000], 0);
         let day = count(&asked(classes), LONGEST, quiet, router(&[]), END).unwrap();

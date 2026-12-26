@@ -100,6 +100,12 @@ pub fn off(said: f64, sent: Between<f64>, by: u32) -> Option<Ordering> {
     }
 }
 
+/// Whether what `shape` says is off `sent` by that.
+pub fn is_off(shape: &Shape, sent: &Lengths, by: u32) -> bool {
+    let mut told = told(shape, sent).into_iter();
+    told.any(|told| off(told.said, told.sent, by).is_some())
+}
+
 /// Whether two shapes say something else of the prompts, by `by` in a hundred.
 pub fn are_apart(one: &Shape, other: &Shape, by: u32) -> bool {
     let (one, other) = (Says::of(one), Says::of(other));
@@ -132,11 +138,8 @@ pub fn is(class: &Name, shape: &Shape, days: &[Day]) -> Is {
         sent.filter(|sent| sent.calls >= ENOUGH)
     });
     let sent: Vec<Lengths> = of_it.take(IN_A_ROW).collect();
-    let is_off = |sent: &Lengths| {
-        let by = days.first().map_or(OFF_BY, margin);
-        let mut told = told(shape, sent).into_iter();
-        told.any(|told| off(told.said, told.sent, by).is_some())
-    };
+    let by = days.first().map_or(OFF_BY, margin);
+    let is_off = |sent: &Lengths| is_off(shape, sent, by);
     match sent.iter().copied().reduce(Lengths::and) {
         Some(all) if sent.len() >= IN_A_ROW => {
             if is_off(&all) {
@@ -228,22 +231,19 @@ pub fn proposed(
     (fits && to.prompt != shape.prompt).then_some(to)
 }
 
-/// Whether a version that is placed by a file with the shapes `next` in place of
-/// `now` would refuse calls that it takes today: it takes its longest call from
-/// the file. `days` say what callers send, of every class, however few.
+/// Whether the shapes `next` in place of `now` make the longest call of the file
+/// shorter, and shorter than one that anybody may have sent on `days`: the next
+/// version takes its longest call from the file.
 pub fn cuts(now: &Traffic, next: &[(Name, Shape)], days: &[Day]) -> bool {
-    let becomes = |class: &Name| {
+    let longest = now.iter().map(|(class, now)| {
         let next = next.iter().find(|(name, _)| name == class);
-        let now = now.get(class.as_str()).map(|now| &now.shape);
-        next.map(|(_, shape)| shape).or(now)
-    };
-    let longest = now.iter().filter_map(|(class, _)| becomes(class));
-    let longest = longest.map(Shape::longest_call).max();
-    let before = now.iter().map(|(_, now)| now.shape.longest_call()).max();
-    let sent = days.iter().flat_map(|day| &day.prompts);
-    let sent = sent.filter_map(|(class, sent)| {
-        let prompt = whole(sent.as_ref()?.longest.most.ceil());
-        Some(u128::from(prompt) + u128::from(becomes(class)?.output))
+        next.map_or(&now.shape, |(_, next)| next).longest_call()
     });
-    longest < before && longest < sent.max()
+    let longest = longest.max().unwrap_or_default();
+    let before = now.iter().map(|(_, now)| now.shape.longest_call()).max();
+    let has_room = |day: &Day| {
+        let sent = day.longest.map(|sent| whole(sent.most.ceil()));
+        sent.is_some_and(|sent| u128::from(sent) <= longest)
+    };
+    Some(longest) < before && !days.iter().all(has_room)
 }

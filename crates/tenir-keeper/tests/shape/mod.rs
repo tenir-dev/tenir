@@ -10,6 +10,9 @@ use tenir_keeper::branch::CLOSED_BY_TENIR;
 
 const TITLE: &str = "Set the shape of growth/answers to what its callers send";
 const DAY: i64 = 24;
+/// The GPUs that the file lets the model hold, for one version and for two.
+const ONE: &str = "nvidia-h100-80gb: 1";
+const TWO: &str = "nvidia-h100-80gb: 2";
 /// The priorities of the two classes.
 const CHAT_IS: i32 = 100;
 const BATCH_IS: i32 = -10;
@@ -149,6 +152,22 @@ impl Sending {
         assert!(file.contains(was));
         let file = file.replace(was, is);
         self.serving.world.commit(&text(MODEL, file), "Our own");
+    }
+
+    /// The model runs on one copy, so that its share has room for another
+    /// version, and its file asks for one.
+    async fn asks_for_another(&self) {
+        let world = &self.serving.world;
+        let mut record = world.main().await;
+        let mut platform = record.platforms.remove(&lab()).unwrap();
+        platform.models[0].versions[0].replicas = 1;
+        let files = platform_files(&record, &lab(), &packs(), &platform).unwrap();
+        world.commit(&files, "One copy");
+        let other = SHOP.replace(SHOP.rsplit(':').next().unwrap(), &"1".repeat(40));
+        let file = self.file().await;
+        assert!(file.contains(SHOP) && file.contains(ONE));
+        let next = file.replace(SHOP, &other).replace(ONE, TWO);
+        world.commit(&text(MODEL, next), "Another version");
     }
 
     /// Why Tenir closed it, in the last thing said there.
@@ -390,24 +409,14 @@ async fn a_shape_that_the_team_writes_is_its_answer() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_with_two_versions_is_asked_nothing() {
     let mut sending = Sending::new(9_100).await;
-    sending.serving.world.on.has().fetches = Some(Vec::new());
     let before = sending.file().await;
-    let other = SHOP.replace(SHOP.rsplit(':').next().unwrap(), &"1".repeat(40));
-    let one = "nvidia-h100-80gb: 1";
-    assert!(before.contains(SHOP) && before.contains(one));
-    let next = before.replace(SHOP, &other);
-    let next = next.replace(one, "nvidia-h100-80gb: 2");
-    let world = &sending.serving.world;
-    // On one copy, its share has room for another version.
-    let mut record = world.main().await;
-    let mut platform = record.platforms.remove(&lab()).unwrap();
-    platform.models[0].versions[0].replicas = 1;
+    let serves = sending.serving.world.placed("answers").await.unwrap();
     // Its server alone is there, so another one does not come up.
-    let serves = format!("answers-{}", platform.models[0].versions[0].id);
-    world.on.has().applied = Some(vec![serves]);
-    let files = platform_files(&record, &lab(), &packs(), &platform).unwrap();
-    world.commit(&files, "One copy");
-    world.commit(&text(MODEL, next), "Another version");
+    let serves = format!("answers-{}", serves.versions[0].id);
+    let on = &sending.serving.world.on;
+    on.has().applied = Some(vec![serves]);
+    on.has().fetches = Some(Vec::new());
+    sending.asks_for_another().await;
     sending.goes_on().await;
     let says = sending.serving.view().await.because;
     let placed = sending.serving.world.placed("answers").await.unwrap();
@@ -424,6 +433,30 @@ async fn a_model_with_two_versions_is_asked_nothing() {
     let placed = sending.serving.world.placed("answers").await.unwrap();
     assert_eq!(placed.versions.len(), 1);
     assert_eq!(sending.is_open().await.title, TITLE);
+}
+
+/// An approved shape waits while the file asks for another version, since that
+/// one would be tried again for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_shape_waits_for_another_version() {
+    let sending = Sending::new(9_100).await;
+    sending.goes_on().await;
+    let open = sending.is_open().await;
+    let before = sending.file().await;
+    // The last server of that version never goes, so it is not placed.
+    sending.asks_for_another().await;
+    sending.goes_on().await;
+    sending.host().approve(&open.change, "alice").unwrap();
+    sending.goes_on().await;
+    let waits = sending.is_open().await;
+    assert_eq!(waits.change, open.change);
+    assert_eq!(waits.gate, Gate::Passed);
+
+    let world = &sending.serving.world;
+    world.commit(&text(MODEL, before), "The one that serves");
+    sending.goes_on().await;
+    let merged = sending.host().change(&open.change).await.unwrap();
+    assert_eq!(merged.state, State::Merged, "{merged:#?}");
 }
 
 /// Nothing is proposed on what cannot be told, and nothing about a model that

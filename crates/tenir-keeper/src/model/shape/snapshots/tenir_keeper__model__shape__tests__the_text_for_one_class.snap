@@ -10,13 +10,13 @@ The prompts of the 9,815 calls that `growth/answers` got on 2026-12-24 and 2026-
 | --- | --- | --- |
 | Half of the prompts have at most | 2,000 tokens | 8,100 to 10,000 tokens |
 | 99 in 100 prompts have at most | 2,000 tokens | 10,000 to 20,000 tokens |
-| Half of the answers have at most | 200 tokens | 310 tokens |
+| Half of the answers have at most | 200 tokens | 310 to 500 tokens |
 
 This changes `workloads/growth/answers/workload.yaml`:
 
 - `traffic.chat.shape`: `prompt: 2000` becomes `prompt: 8100`, `output: 200` becomes `output: 310`
 
-**What accepting does.** Only the file changes: the model serves on as it is, and its next proof sends these calls. By this file the next version takes calls of up to 8,410 tokens, prompt and answer together, and the one that serves takes 32,768. Callers send longer ones too.
+**What accepting does.** Only the file changes: the model serves on as it is, and its next proof sends these calls. By this file the next version takes calls of up to 9,216 tokens, prompt and answer together, and the one that serves takes 32,768. The next version refuses the longer calls that callers send, unless somebody writes a longer number into the file.
 
 Somebody in growth approves this pull request, and Tenir merges it. If you close it, Tenir does not ask again for 30 days, unless the calls move by 30% again.
 

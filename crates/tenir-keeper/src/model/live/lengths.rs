@@ -77,6 +77,10 @@ pub struct Day {
     pub estimated: bool,
     /// The answers of a model with one class.
     pub answers: Option<Lengths>,
+    /// How long the longest call was, prompt and answer together, of all
+    /// classes. The servers count the two apart, so at most it is the longest
+    /// prompt with the longest answer.
+    pub longest: Option<Between<f64>>,
 }
 
 /// How many of some calls were how long.
@@ -174,6 +178,12 @@ impl Histogram {
         }
     }
 
+    /// The last step that has one of them.
+    fn last(&self) -> Option<Between<f64>> {
+        let mut steps = self.steps.iter().rev();
+        steps.find(|(_, calls)| *calls > 0).map(|(step, _)| *step)
+    }
+
     fn mean(&self) -> f64 {
         self.sum / float(self.calls)
     }
@@ -239,15 +249,22 @@ fn count(
     let is = |name: &'static str| move |series: &Series| series.name() == name;
     let most = f64::from(longest);
     let all = servers.histogram(is(queries::PROMPTS), is(queries::PROMPTS_SUM), most);
+    let answers = servers.histogram(is(queries::LENGTHS), is(queries::LENGTHS_SUM), most);
+    let last = |of: &Option<Histogram>| of.as_ref().and_then(Histogram::last);
     let mut day = Day {
         from: time(start),
         to: time(end),
         prompts: Vec::new(),
         estimated: false,
         answers: None,
+        longest: last(&all)
+            .zip(last(&answers))
+            .map(|(prompt, answer)| Between {
+                least: prompt.least.max(answer.least),
+                most: (prompt.most + answer.most).min(most),
+            }),
     };
     if let [(class, ..)] = asked.classes.as_slice() {
-        let answers = servers.histogram(is(queries::LENGTHS), is(queries::LENGTHS_SUM), most);
         day.answers = answers.map(|answers| answers.lengths(1.0, most));
         day.prompts = vec![(class.clone(), all.map(|all| all.lengths(1.0, most)))];
         return Ok(day);

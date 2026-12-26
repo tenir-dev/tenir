@@ -9,6 +9,7 @@ use tenir_record::Name;
 use tenir_record::traffic::{Shape, Tokens, Traffic};
 use tenir_record::values::WorkloadRef;
 
+use super::super::inspect::LENGTH_STEP;
 use super::super::live::Between;
 use super::super::live::lengths::{Day, Lengths};
 use super::super::refusal::grouped;
@@ -174,13 +175,15 @@ pub fn body(
         format!("- `traffic.{class}.shape`: {changes}\n")
     });
 
-    // The longest call of the file as it is proposed.
+    // The longest call of the file as it is proposed, and of a version by it.
     let longest = traffic.iter().map(|(class, now)| {
         let next = next.iter().find(|of| of.off.class == class);
         let shape = next.map_or(&now.shape, |of| of.next);
         shape.longest_call()
     });
-    let longest = u64::try_from(longest.max().unwrap_or_default()).unwrap_or(u64::MAX);
+    let longest = u32::try_from(longest.max().unwrap_or_default()).unwrap_or(most);
+    let takes = u64::from(longest).next_multiple_of(LENGTH_STEP);
+    let takes = u32::try_from(takes).unwrap_or(most).min(most);
     let mut limits = Vec::new();
     if next
         .iter()
@@ -191,10 +194,12 @@ pub fn body(
             grouped(most.into())
         ));
     }
-    #[allow(clippy::cast_precision_loss)]
-    let is_longer = |of: &Change<'_>| of.off.sent.longest.least > longest as f64;
-    if next.iter().any(is_longer) {
-        limits.push("Callers send longer ones too.".to_owned());
+    let mut longest = of.iter().filter_map(|day| day.longest);
+    if longest.any(|sent| sent.least > takes.into()) {
+        limits.push(
+            "The next version refuses the longer calls that callers send, unless somebody writes a longer number into the file."
+                .to_owned(),
+        );
     }
     if next
         .iter()
@@ -211,7 +216,7 @@ pub fn body(
         "{found} A proof sends what the file says, so it should say what callers send.\n\n| | By the file | Sent |\n| --- | --- | --- |\n{}\nThis changes `{path}`:\n\n{}\n**What accepting does.** Only the file changes: the model serves on as it is, and its next proof sends these calls. By this file the next version takes calls of up to {} tokens, prompt and answer together, and the one that serves takes {}.{}\n\nSomebody in {} approves this pull request, and Tenir merges it. If you close it, Tenir does not ask again for {QUIET_DAYS} days, unless the calls move by {by}% again.",
         rows.collect::<String>(),
         changes.collect::<String>(),
-        grouped(longest),
+        grouped(takes.into()),
         grouped(most.into()),
         limits.collect::<String>(),
         workload.team,
