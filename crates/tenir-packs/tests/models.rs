@@ -21,13 +21,16 @@ const ANNOTATIONS: usize = 262_144;
 /// What etcd takes in one request by default.
 const REQUEST: usize = 1_572_864;
 
+/// The files of a record, by path.
+type Files = BTreeMap<String, Vec<u8>>;
+
 fn packs() -> Index {
     Index::builtin().expect("the packs in packs/ load")
 }
 
 /// The platform with both packs, its platform file and charter as `edit`
 /// leaves them.
-fn rendered(edit: impl Fn(&mut BTreeMap<String, Vec<u8>>)) -> Generated {
+fn rendered(edit: impl Fn(&mut Files)) -> Generated {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/packs/models");
     let (record, errors) = Snapshot::from_dir(&dir).expect("readable");
     assert!(errors.is_empty(), "{errors:#?}");
@@ -39,7 +42,7 @@ fn rendered(edit: impl Fn(&mut BTreeMap<String, Vec<u8>>)) -> Generated {
         .unwrap_or_else(|e| panic!("{e:#?}"))
 }
 
-fn platform(files: &mut BTreeMap<String, Vec<u8>>, edit: impl Fn(&str) -> String) {
+fn platform(files: &mut Files, edit: impl Fn(&str) -> String) {
     let file = files
         .get_mut("platform/lab/platform.yaml")
         .expect("a platform");
@@ -672,7 +675,7 @@ fn the_door_in_front_of_models() {
 
 /// The same platform, where the task growth/triage names the model that lists
 /// it, and support/support-assistant has dropped the task growth/nightly.
-fn called_by_a_task(files: &mut BTreeMap<String, Vec<u8>>) {
+fn called_by_a_task(files: &mut Files) {
     platform(files, |text| {
         let image = |digit: &str| format!("ghcr.io/acme/triage@sha256:{}", digit.repeat(64));
         // What tasks run on, as fixtures/packs/workloads has it.
@@ -791,7 +794,7 @@ fn the_door_s_second_name_is_only_as_tenir_renders_it() {
     assert_eq!(mount["mountPath"], model_door::WORKLOADS_DIR);
 
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/packs/models");
-    let wrong = |edit: &dyn Fn(&mut BTreeMap<String, Vec<u8>>)| -> Vec<String> {
+    let wrong = |edit: &dyn Fn(&mut Files)| -> Vec<String> {
         let (record, _) = Snapshot::from_dir(&dir).unwrap();
         let mut files = record.files.clone();
         called_by_a_task(&mut files);

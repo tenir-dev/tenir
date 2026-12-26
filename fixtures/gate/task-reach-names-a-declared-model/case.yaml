@@ -5,5 +5,5 @@ author: alice
 approvals: [bob]
 passes: false
 expect:
-  - { change: "workload growth/answers declared", outcome: allowed }
+  - { change: "workload growth/answers declared", outcome: refused, why: "not ready to accept" }
   - { change: "workload growth/answers-eval changed: reach.models", outcome: refused, why: "it may reach model growth/answers, which is only declared" }
