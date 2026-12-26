@@ -1,0 +1,8 @@
+# The new version comes beside the one that serves, which makes room for it.
+base: services-asked
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "workload shop/checkout replaced on lab: atMost, version 736c1c0e", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }

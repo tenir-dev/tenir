@@ -1,0 +1,8 @@
+# The same of an agent.
+base: services
+servicesServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/stock declared", outcome: refused, why: "serve.callers lists growth/digest-bot, which is an agent, and calling a service from an agent is not built: take it out of serve.callers" }

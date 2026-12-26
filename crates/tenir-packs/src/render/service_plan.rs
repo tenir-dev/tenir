@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tenir_record::Name;
 use tenir_record::agent::UrlPath;
 use tenir_record::scenario::{Check, During, Method};
-use tenir_record::service::ServicePromise;
+use tenir_record::service::{ServicePromise, longest_millis};
 use tenir_record::workload::PassRule;
 
 /// The command that runs a service's checks.
@@ -24,10 +24,9 @@ pub const COMMAND: &str = "service-proof";
 pub const PLAN_DIR: &str = "/plan";
 pub const PLAN_FILE: &str = "plan.json";
 
-/// How long one request may take beyond the answer it waits for, to be sent
-/// and judged. The record counts the same when it asks whether a round can be
-/// over before the next one starts.
-pub const BESIDE_THE_ANSWER_MS: u64 = 1_000;
+/// Counted in the record, which asks by it whether the checks fit in the time
+/// they have.
+pub use tenir_record::service::BESIDE_THE_ANSWER_MS;
 
 /// How long a check looks for the service's address before it says that it
 /// could not try.
@@ -136,7 +135,7 @@ impl Plan {
 
     /// The longest that one request may take, with its judgment.
     pub fn request_ms(&self) -> u64 {
-        self.answer_within_ms.saturating_add(BESIDE_THE_ANSWER_MS)
+        longest_millis(1, self.answer_within_ms)
     }
 
     /// The longest that `rounds` rounds may take, in seconds, from the start
@@ -145,8 +144,7 @@ impl Plan {
         let requests = u64::try_from(self.round(cadence).count())
             .unwrap_or(u64::MAX)
             .saturating_mul(u64::from(rounds));
-        self.request_ms()
-            .saturating_mul(requests)
+        longest_millis(requests, self.answer_within_ms)
             .div_ceil(1_000)
             .saturating_add(ADDRESS_WITHIN_SECONDS)
     }

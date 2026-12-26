@@ -1,0 +1,10 @@
+# So does a model. The charter of this cluster allows no services either.
+base: models-accepted
+modelsServed: true
+servicesServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload growth/answers changed: serve", outcome: refused, why: "serve.callers lists growth/portal, which is a service, and calling a model from a service is not built: take it out of serve.callers" }
+  - { change: "workload growth/portal declared", outcome: refused, why: "the charter of lab does not allow services" }

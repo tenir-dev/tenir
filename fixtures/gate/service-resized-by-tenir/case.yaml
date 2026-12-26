@@ -1,0 +1,9 @@
+# Tenir gives a copy more memory inside the share, in the file and on the platform together.
+base: services
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "workload shop/checkout changed: allocation.memory", outcome: allowed, class: workload-same-version, why: "the charter lets Tenir resize shop/checkout inside its allocation alone" }
+  - { change: "workload shop/checkout replaced on lab: memory", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }

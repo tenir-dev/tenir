@@ -1,0 +1,11 @@
+# The team lowered atOnce to three, and Tenir has not followed. It does not raise the bounds meanwhile.
+base: services-held
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "lets version 736c1c0e of shop/checkout have 5 copies, and its accepted file allows 3 at once: lower atMost to 3"
+expect:
+  - { change: "service shop/checkout noted on lab: atMost", outcome: allowed, why: "Tenir's own notes in platform.yaml" }
+  - { change: "workload shop/checkout changed: allocation.atOnce", outcome: needs, from: [team shop] }

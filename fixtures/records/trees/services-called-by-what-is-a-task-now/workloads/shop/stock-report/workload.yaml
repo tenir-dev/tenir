@@ -1,0 +1,7 @@
+kind: Workload
+version: v1alpha1
+type: task
+team: shop
+image: ghcr.io/acme/shop/stock-report@sha256:7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d7c7c1d1d
+run: { schedule: "0 8 * * 1-5", finishWithin: 10m }
+allocation: { cpu: "1", memory: 1Gi, atOnce: 1 }

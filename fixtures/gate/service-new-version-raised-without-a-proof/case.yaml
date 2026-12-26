@@ -1,0 +1,10 @@
+# Without a proof it does not.
+base: services-beside
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "lets the callers of shop/checkout in to version 736c1c0e, with no proof of it"
+expect:
+  - { change: "service shop/checkout raises its version 736c1c0e on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }

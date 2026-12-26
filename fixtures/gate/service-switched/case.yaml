@@ -1,0 +1,8 @@
+# The address leads to the new version, and the one before it is held.
+base: services-raised
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "service shop/checkout serves with its version 736c1c0e on lab", outcome: allowed, why: "Tenir's own notes in platform.yaml" }

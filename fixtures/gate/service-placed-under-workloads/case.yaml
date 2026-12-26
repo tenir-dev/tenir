@@ -1,0 +1,10 @@
+# Nor a service as a task.
+base: services
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: false
+errors:
+  - "places shop/cart under workloads, and its file is a service's: a service is placed under services"
+expect:
+  - { change: "workload shop/cart placed on lab, with its new team", outcome: needs, from: [ops] }

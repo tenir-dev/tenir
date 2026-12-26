@@ -1,0 +1,8 @@
+# The second service of the team comes as its file has it, and only the checks call it.
+base: services
+servicesServed: true
+author: tenir[bot]
+approvals: []
+passes: true
+expect:
+  - { change: "workload shop/cart placed on lab", outcome: allowed, class: workload-same-version, why: "authority.workload-same-version is alone" }

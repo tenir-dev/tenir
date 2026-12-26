@@ -19,9 +19,11 @@ images:
 # has a third, tenir-serving, which takes platform/<cluster>/serving/ with the
 # kinds those packs bring, in their namespaces. One with KServe has a fourth,
 # tenir-models, which takes platform/<cluster>/models/ with the kinds a model is
-# served with, in the models' namespaces only. Every application syncs only what
-# is out of sync, so that a Job is created again only when its own manifest
-# changes.
+# served with, in the models' namespaces only. One whose charter allows services
+# has a fifth, tenir-services, which takes platform/<cluster>/services/ with the
+# kinds a service runs by, in the namespaces of the teams' services only. Every
+# application syncs only what is out of sync, so that a Job is created again only
+# when its own manifest changes.
 #
 # Argo CD v3.6.1 judges the health of an LLMInferenceService itself
 # (resource_customizations/serving.kserve.io/LLMInferenceService), so the pack
@@ -47,6 +49,15 @@ parameters:
     change: { class: platform-patch, undo: revert }
   - name: pollingJitter
     default: 10s
+    change: { class: platform-patch, undo: revert }
+  # Whether the charter allows services, so that Argo CD has their project and
+  # their application before the first one is placed. The keeper sets it with the
+  # install, or by a change of its own once the charter allows them, and takes it
+  # back when the charter no longer does and none is placed. It is no reach of its
+  # own: ops gave that with the charter.
+  - name: services
+    from: charter.mayRun
+    default: ""
     change: { class: platform-patch, undo: revert }
 moves:
   patch: { class: platform-patch, undo: revert }

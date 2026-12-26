@@ -1,0 +1,8 @@
+# A complete service. Another service of the team may call it, and one of a team that the charter gives, which the record does not hold yet.
+base: services
+servicesServed: true
+author: alice
+approvals: []
+passes: true
+expect:
+  - { change: "workload shop/stock declared", outcome: allowed, class: workload-new-version, why: "alice is the author" }

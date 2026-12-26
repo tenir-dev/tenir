@@ -1,0 +1,8 @@
+# A namespace that the charter does not let call shop's services goes to ops.
+base: services
+servicesServed: true
+author: alice
+approvals: []
+passes: false
+expect:
+  - { change: "workload shop/stock declared", outcome: needs, from: [ops], why: "callers beyond what the charter lets call shop's services: namespace:warehouse; authority.reach is ask" }

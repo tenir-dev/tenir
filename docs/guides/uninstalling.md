@@ -64,8 +64,8 @@ Run the commands in order, with `kubectl` pointed at the cluster and an identity
 
 ```bash
 # 1. Argo CD stops applying the record.
-kubectl -n argocd delete application tenir-system tenir-apps tenir-serving tenir-models --ignore-not-found
-kubectl -n argocd delete appproject tenir-system tenir-apps tenir-serving tenir-models --ignore-not-found
+kubectl -n argocd delete application tenir-system tenir-apps tenir-serving tenir-models tenir-services --ignore-not-found
+kubectl -n argocd delete appproject tenir-system tenir-apps tenir-serving tenir-models tenir-services --ignore-not-found
 if kubectl -n argocd get secret tenir-record-repository --ignore-not-found -o go-template='{{.data.url | base64decode}}' | grep -qixF -e 'https://github.com/<owner>/<record>' -e 'https://github.com/<owner>/<record>.git'; then kubectl -n argocd delete secret tenir-record-repository --ignore-not-found; fi
 kubectl -n argocd delete rolebinding,role tenir-keeper-pin --ignore-not-found
 
@@ -76,7 +76,7 @@ kubectl delete clusterrolebinding,clusterrole tenir-reader --ignore-not-found
 
 What each step deletes:
 
-1. **Argo CD's applications for the record**, `tenir-system` and `tenir-apps`, and their projects. A platform with what models run on has `tenir-serving` too, and one that can serve a model `tenir-models`. Argo CD then stops applying the record. The applications carry no finalizer, so deleting them leaves the objects they applied as they are. This step comes first: while Argo CD applies the record, it would put the keeper back. The command that starts with `if` deletes the Secret `tenir-record-repository`, which Argo CD read the record with and which holds the private key of Tenir's GitHub App. It does so only when the Secret's address is your record's: a Secret of that name for another repository stays. The last command deletes the Role and the RoleBinding `tenir-keeper-pin`, which let the keeper patch those applications.
+1. **Argo CD's applications for the record**, `tenir-system` and `tenir-apps`, and their projects. A platform with what models run on has `tenir-serving` too, and one that can serve a model `tenir-models`. One whose charter allows services has `tenir-services`. Argo CD then stops applying the record. The applications carry no finalizer, so deleting them leaves the objects they applied as they are. This step comes first: while Argo CD applies the record, it would put the keeper back. The command that starts with `if` deletes the Secret `tenir-record-repository`, which Argo CD read the record with and which holds the private key of Tenir's GitHub App. It does so only when the Secret's address is your record's: a Secret of that name for another repository stays. The last command deletes the Role and the RoleBinding `tenir-keeper-pin`, which let the keeper patch those applications.
 2. **The keeper**: its namespace, `tenir-system`, with its Deployment, settings, Secrets and accounts. Then its cluster-wide reader, `tenir-reader`. The Secrets that you made in `tenir-system`, such as the registry's, go with that namespace, whether you run these commands or `tenir onboard down`: make them again before you put Tenir back. The copies of the pull Secret that you made in `tenir-door` and in each team's runs namespace for agents are in other namespaces and stay.
 
 ## What stays
@@ -103,6 +103,13 @@ What each step deletes:
   ```bash
   kubectl -n tenir-models-<team> delete rolebinding,role tenir-keeper-fetch
   kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy tenir-keeper-fetch-<team>
+  ```
+
+- **The services' parts, where a team has a service placed.** No release of Tenir runs a service yet. On a platform that has them, these stay in each `tenir-services-<team>`: every service's copies and what scales them, its addresses, its network policies, and the CronJob `<name>-check`, which goes on checking it. The services keep answering their callers, and nobody reads what the checks find. The keeper's right to start a proof there stays too, the Role `tenir-keeper-services` and its RoleBinding, with the cluster-wide ValidatingAdmissionPolicy and binding `tenir-keeper-services-<team>` that hold it to those proofs. Remove the right first, and the policy after it:
+
+  ```bash
+  kubectl -n tenir-services-<team> delete rolebinding,role tenir-keeper-services
+  kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy tenir-keeper-services-<team>
   ```
 
 - **One cluster-wide grant.** The ClusterRoleBinding `tenir-agent-substrate-installer` binds `cluster-admin` to the service account `agent-substrate-installer` in the namespace `tenir-install`. Agent Substrate's install and upgrade Jobs run under it, and it does not go when they end. Delete it, and the `tenir-install` namespace, once nothing will install or upgrade Agent Substrate again:
@@ -163,7 +170,7 @@ This empties the cluster of everything Tenir brought. **It deletes data for good
 | The volume claim `data-prometheus-0` in `tenir-prometheus`, 10Gi, where the platform has KServe | 15 days of the numbers that models are judged by | The namespace `tenir-prometheus` |
 | The volume claims `<model>-checkpoints` in each `tenir-models-<team>`, where the charter names `checkpoints.storageClass` | The files of the team's models, which can be fetched again as long as their source has them | The team's namespace |
 | The Secrets in `cert-manager`, where Tenir installed it | The private keys of every `ClusterIssuer`, yours too | The namespace `cert-manager` |
-| The Secrets in each `tenir-runs-<team>` | The team's credentials, which you made there | The team's namespace |
+| The Secrets in each `tenir-runs-<team>` and `tenir-services-<team>` | The team's credentials, which you made there | The team's namespace |
 | `/var/lib/ate` on each node | Agent Substrate's cache of images, and its working files | The node itself |
 | Your snapshot bucket | What the agents' sessions kept. Without the database, nothing finds its way in it | Nothing here. You delete it |
 | Your registry | The images Tenir built and pushed | Nothing here. You delete them |
@@ -193,12 +200,12 @@ Check which cluster `kubectl` points at, with `kubectl config current-context`: 
    kubectl -n tenir-models-<team> patch scaledobjects.keda.sh <name> --type merge -p '{"metadata":{"finalizers":null}}'
    ```
 
-2. The agents' door, and each team's namespaces, with its schedules, runs, models and credentials:
+2. The agents' door, and each team's namespaces, with its schedules, runs, models, services and credentials:
 
    ```bash
    kubectl delete namespace tenir-door --ignore-not-found
    kubectl delete namespace -l app.kubernetes.io/managed-by=tenir,tenir.dev/team
-   for policy in $(kubectl get validatingadmissionpolicybinding,validatingadmissionpolicy -o name | grep -E '/tenir-keeper-(trial|fetch)-'); do kubectl delete "$policy"; done
+   for policy in $(kubectl get validatingadmissionpolicybinding,validatingadmissionpolicy -o name | grep -E '/tenir-keeper-(trial|fetch|proof|services)-'); do kubectl delete "$policy"; done
    ```
 
 3. What serves models, only if there is a namespace `kserve` that Tenir made: no release of Tenir makes one yet. First the models' door and Prometheus, with its numbers. Then see whether anyone still has a model on KServe:
@@ -334,7 +341,7 @@ On GitHub, delete the two apps, Tenir's and `tenir-verify`, in your account's or
 
 The record says what the platform was. `platform/<cluster>/REBUILD.md` in it says what an empty cluster needs, then lists the `kubectl` commands that build the same components on it, at the same versions, without Tenir. Argo CD is one of them: once you make the Secret that lets it read the record, as `REBUILD.md` shows, it brings back the teams' namespaces and their scheduled tasks.
 
-It does not bring back what was never in Git: the databases, the sessions, the runs' history and the Secrets. Make the Secrets again yourself: the snapshot store's in `ate-system` before Agent Substrate, and each team's credentials in its `tenir-runs-<team>`.
+It does not bring back what was never in Git: the databases, the sessions, the runs' history and the Secrets. Make the Secrets again yourself: the snapshot store's in `ate-system` before Agent Substrate, and each team's credentials in its `tenir-runs-<team>` and `tenir-services-<team>`.
 
 ## What stops
 

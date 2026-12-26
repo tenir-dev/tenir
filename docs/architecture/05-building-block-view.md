@@ -139,7 +139,7 @@ The diagram and the list below it are generated from the workspace's manifests, 
 ```mermaid
 flowchart TB
   accTitle: The crates
-  accDescr: Generated from the workspace's manifests. tenir depends on tenir-console, tenir-keeper, tenir-sessions and tenir-slack. tenir-api depends on tenir-githost and tenir-packs. tenir-charter depends on tenir-record. tenir-cluster depends on tenir-record. tenir-console depends on tenir-api and tenir-chat. tenir-engine depends on tenir-chat and tenir-secrets. tenir-githost depends on tenir-record. tenir-keeper depends on tenir-api, tenir-ax, tenir-cluster, tenir-engine, tenir-oci and tenir-substrate. tenir-packs depends on tenir-charter. tenir-sessions depends on tenir-cluster and tenir-substrate. tenir-slack depends on tenir-api and tenir-chat. tenir-suite depends on tenir-keeper and tenir-sessions.
+  accDescr: Generated from the workspace's manifests. tenir depends on tenir-console, tenir-keeper, tenir-sessions and tenir-slack. tenir-api depends on tenir-githost and tenir-packs. tenir-charter depends on tenir-record and tenir-secrets. tenir-cluster depends on tenir-record. tenir-console depends on tenir-api and tenir-chat. tenir-engine depends on tenir-chat and tenir-secrets. tenir-githost depends on tenir-record. tenir-keeper depends on tenir-api, tenir-ax, tenir-cluster, tenir-engine, tenir-oci and tenir-substrate. tenir-packs depends on tenir-charter. tenir-sessions depends on tenir-cluster and tenir-substrate. tenir-slack depends on tenir-api and tenir-chat. tenir-suite depends on tenir-keeper and tenir-sessions.
 
   tenir[[tenir]]
   tenir_api[tenir-api]
@@ -167,6 +167,7 @@ flowchart TB
   tenir_api --> tenir_githost
   tenir_api --> tenir_packs
   tenir_charter --> tenir_record
+  tenir_charter --> tenir_secrets
   tenir_cluster --> tenir_record
   tenir_console --> tenir_api
   tenir_console --> tenir_chat
@@ -195,7 +196,7 @@ Every direct dependency between the workspace's crates, the ones the diagram lea
 | `tenir` | `tenir-api`, `tenir-ax`, `tenir-charter`, `tenir-chat`, `tenir-cluster`, `tenir-console`, `tenir-engine`, `tenir-githost`, `tenir-keeper`, `tenir-oci`, `tenir-packs`, `tenir-record`, `tenir-secrets`, `tenir-sessions`, `tenir-slack`, `tenir-substrate` |
 | `tenir-api` | `tenir-charter`, `tenir-githost`, `tenir-packs`, `tenir-record` |
 | `tenir-ax` | No other crate of the workspace |
-| `tenir-charter` | `tenir-record` |
+| `tenir-charter` | `tenir-record`, `tenir-secrets` |
 | `tenir-chat` | No other crate of the workspace |
 | `tenir-cluster` | `tenir-record` |
 | `tenir-console` | `tenir-api`, `tenir-chat`, `tenir-githost`, `tenir-record` |
