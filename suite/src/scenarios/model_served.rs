@@ -310,6 +310,7 @@ fn placed(files: &Files, phase: ModelPhase, weight: u32) -> anyhow::Result<Place
         cpu_tier: None,
         kv_cache: None,
         mtp: None,
+        classes: None,
         replicas: 1,
         weight,
         phase,

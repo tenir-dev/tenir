@@ -18,7 +18,7 @@
 //!    it to its callers or stops it (`super::proving`).
 //! 5. A file that asks for another version of a model that serves has it tried
 //!    beside the one that does, and the callers move to it once it is proven
-//!    ([`super::beside`]).
+//!    (`super::beside`).
 //! 6. A model that the record no longer accepts leaves, once no fetch of it
 //!    is on the cluster. A note of it stays, for its callers to read.
 //!
