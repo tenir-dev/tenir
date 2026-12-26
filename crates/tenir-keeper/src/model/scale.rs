@@ -26,7 +26,7 @@
 //! namespace, which would hang for ever otherwise.
 //!
 //! When KEDA gets no number, the copies stay as they are. The status says so, and
-//! when it lasts for [`LASTS`], ops are asked once.
+//! when it lasts for `LASTS`, ops are asked once.
 //!
 //! All of it is worked out on each tick from the record and the cluster, and the
 //! keeper's memory has none of it.
