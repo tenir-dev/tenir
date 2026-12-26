@@ -54,14 +54,18 @@ spec:
       ports:
         - { protocol: TCP, port: 8090 }
 {%- endif %}
-    # DNS, for a cluster that gives its pods the API server by name.
+    # DNS, for a cluster that gives its pods the API server by name: the pods of
+    # the cluster's, the cache that some clusters run on each node, or the
+    # cloud's own resolver. The last two have link-local addresses.
     - to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: kube-system
           podSelector:
-            matchLabels:
-              k8s-app: kube-dns
+            matchExpressions:
+              - { key: k8s-app, operator: In, values: [kube-dns, node-local-dns] }
+        - ipBlock:
+            cidr: 169.254.0.0/16
       ports:
         - { protocol: UDP, port: 53 }
         - { protocol: TCP, port: 53 }
