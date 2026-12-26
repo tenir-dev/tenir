@@ -127,6 +127,17 @@ pub struct ChangeStatus {
     pub merged_at: Option<Timestamp>,
 }
 
+/// A pull request that was closed without a merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Declined {
+    pub change: ChangeRef,
+    /// The login that opened it.
+    pub author: String,
+    /// Its last head. The host's copy on disk has it, though the branch may be
+    /// gone or have another pull request by now.
+    pub head: Revision,
+}
+
 /// The files that a pull request changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Changed {
@@ -291,6 +302,25 @@ pub trait GitHost {
         &self,
         branch: &str,
     ) -> impl Future<Output = Result<Option<ChangeStatus>, Error>> + Send;
+    /// The pull requests from `branch` that were closed without a merge since
+    /// then. A host that cannot tell knows of none.
+    fn declined_since(
+        &self,
+        branch: &str,
+        since: &Timestamp,
+    ) -> impl Future<Output = Result<Vec<Declined>, Error>> + Send {
+        let _ = (branch, since);
+        async { Ok(Vec::new()) }
+    }
+    /// The logins that pushed to the branch of an open pull request, who opened
+    /// it too. `None` when the host cannot say.
+    fn pushers(
+        &self,
+        change: &ChangeRef,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, Error>> + Send {
+        let _ = change;
+        async { Ok(None) }
+    }
     /// Whether the host has `branch`, with a pull request or without.
     fn has_branch(&self, branch: &str) -> impl Future<Output = Result<bool, Error>> + Send;
     /// Deletes `branch` on the host.

@@ -51,6 +51,7 @@ use tenir_record::{Decision, Name, Snapshot};
 
 mod beside;
 mod numbers;
+mod shape;
 
 use numbers::Numbers;
 

@@ -21,7 +21,8 @@
 //! `last_words` once it ended, and `stopped` takes one down that does not
 //! come up and asks its team. [`proof`] is what says
 //! whether a version keeps the model's promises, and [`live`] what says
-//! whether its callers get them.
+//! whether its callers get them. `shape` holds the calls that its team
+//! described against those that come, and proposes others.
 
 mod beside;
 pub mod blanks;
@@ -48,6 +49,7 @@ mod reading;
 pub mod reads;
 pub mod refusal;
 mod server;
+mod shape;
 pub mod size;
 pub mod source;
 mod stopped;

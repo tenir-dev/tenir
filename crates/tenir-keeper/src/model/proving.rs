@@ -85,7 +85,7 @@ pub(super) use asked::{
     withdrawn_of, withdrawn_of_promises, withdrawn_of_proofs,
 };
 use asked::{Hours, about_hours, misses, spends, withdrawn};
-pub(super) use kept::got;
+pub(super) use kept::{got, open_since};
 use parts::{At, Of, parts};
 use week::Room;
 

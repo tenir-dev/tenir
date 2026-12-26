@@ -198,6 +198,7 @@ The door, which counts the answers by their status. The router does not count an
   - and `up`, which Prometheus writes itself.
 
   Tenir says which one of a router's is missing, or that a server's lengths are, when nothing that happened explains it. It cannot say so of the others. A router that refused nothing, and a door that saw no answer cut and sent no call past a router, do not show those numbers either.
+- **Keep these too** for [the calls that a team described](#the-calls-that-a-team-described). Without them Tenir proposes no other shape, and nothing else changes: `vllm:request_prompt_tokens_bucket`, `vllm:request_prompt_tokens_sum` and `vllm:request_generation_tokens_sum` of a server, and `llm_d_epp_request_size_bytes_bucket` and `llm_d_epp_request_size_bytes_sum` of a router.
 - **Keep the labels** `namespace`, `version` and `pod` that these jobs write, the router's own `model_name`, `priority`, `streaming`, `error_code` and `le`, the server's `le` and `finished_reason`, and the door's `envoy_route`, `envoy_cluster_name`, `envoy_http_conn_manager_prefix` and `envoy_response_code_class`.
 - **It has to let the keeper in.** The keeper asks `/api/v1/query` at the address in the charter, from the pods with the label `app.kubernetes.io/name: tenir-keeper` in the keeper's namespace. A NetworkPolicy around that Prometheus has to name them. The keeper has no sign-in to give, and over HTTPS it trusts only the public authorities that its image has.
 - **Keep `follow_redirects: false`.** A model server that may reach nothing itself could otherwise send what it holds anywhere, through Prometheus.
@@ -245,6 +246,20 @@ A class is judged on the last hour, by its streamed calls, in the versions that 
 - **When Tenir cannot see, it says so,** with since when and why: Prometheus does not answer, it has read no router of a version for five minutes, it does not keep a number that is needed, or its answer makes no sense. That is no verdict, and never too little traffic.
 - **A call that the door sends past a router which does not answer** is in no class's numbers. The door counts these for all models together. When so many could turn "kept", the promise is not called kept, and Tenir says how many there were at most.
 - **What the door refuses itself** is in no class's numbers, since no router hears of it: a token that it cannot check, or a door that is short of memory. Tenir knows how many calls that were for the whole door, all models together, with those that a router refused. It holds back a verdict only while a router was not read.
+
+#### The calls that a team described
+
+A proof sends a model the calls that its file describes under `traffic.<class>.shape`, and a team can only guess those before anybody calls. Once a model serves, Tenir holds its shapes against what its callers send, by the last two full days in UTC.
+
+- **When it speaks.** Prometheus counts lengths in steps, so Tenir knows each one between two bounds. A number of the file is wrong when both bounds are 30% or more off it on both days, over at least 100 calls of the class a day. A single `prompt` is held against half of the prompts, and a range against the shortest and the longest ones. Tenir says nothing while the model is not kept, has two versions or an open question, or is being changed.
+- **What it does.** It opens one pull request for the model, which changes the wrong numbers in `shape` in the team's file and nothing else. Each becomes the bound that is nearer to the file, so a number stays a number and a range stays a range. `output` changes by the same rule, in a model with one class. `sharedPrefix` gets shorter only to fit in a shorter prompt. The model's card has a line about the class that differs most.
+- **What accepting does.** The file changes. The model that serves goes on as it is, with no new version and no new proof, and its next proof sends such calls. The next version takes its longest call from the file, and the pull request says how long that is.
+- **What it leaves to the team.** A proposal makes the longest call of the file shorter only when it still has room for the longest prompt and the longest answer that anybody sent on those days. Else only the card says that the calls differ. So it is with a conversation, since nobody counts whether its prompt or its turns are wrong.
+- **Who decides.** A member of the team approves it, and Tenir merges it. Tenir writes it anew when the numbers move by the same margin, and closes it when they no longer ask for it, or when the team changes that shape itself. Whoever closes it, Tenir proposes nothing for that class for 30 days, unless what callers send moves that far from what was proposed. It does not merge one while the file asks for another version than the one that serves. It never writes over what somebody else pushed there.
+- **What is an estimate.** A model with one class has its lengths from the server, in tokens. Of one class among several, the router knows the size of the calls in bytes, and Tenir turns that into tokens by what a byte came to over all calls of that day. That differs from class to class, so there a number has to be off by 60%. Nobody counts how long the answers of such a class are.
+- **What nobody counts.** A call that is longer than the version takes is refused, and is in none of these numbers. Where they reach that length, the pull request says so.
+
+It reads lengths and counts, and nothing of what a call says or who sent it.
 
 ### What a model is in the cluster
 
