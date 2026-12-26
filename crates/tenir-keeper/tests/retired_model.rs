@@ -620,7 +620,7 @@ async fn the_status_says_who_gets_in_until_the_callers_change() {
     let world = World::of(&record(true, Vec::new()));
     let served = world.platform().await.models[0].served_name.clone();
     let told = format!(
-        "serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1` from a pod and at `https://workloads.tenir-models.svc/growth/answers/v1` from a task or an agent. Tenir has not looked yet at what they get, and does so by itself. Its file now lets in pod:elsewhere/web, and no longer pod:helpdesk/web, which the door still admits until the change is merged; it also asks for another name by now, and calls still have to name it `{served}`: this build of Tenir proves no new version beside one that serves, so the model serves as before, and growth takes that back or declares the model again under another name. "
+        "serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1` from a pod and at `https://workloads.tenir-models.svc/growth/answers/v1` from a task or an agent that names it under reach.models. Tenir has not looked yet at what they get, and does so by itself. Its file now lets in pod:elsewhere/web, and no longer pod:helpdesk/web, which the door still admits until the change is merged; it also asks for another name by now, and calls still have to name it `{served}`: this build of Tenir proves no new version beside one that serves, so the model serves as before, and growth takes that back or declares the model again under another name. "
     );
     world.slow(true);
     world

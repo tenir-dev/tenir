@@ -1154,7 +1154,9 @@ where
             .cloned()
             .collect();
         if let Some(theirs) = model_door::workloads_address(&new, &workload) {
-            body.push_str(&format!("\n\nA task or an agent calls it at `{theirs}`."));
+            body.push_str(&format!(
+                "\n\nA task or an agent that names it under `reach.models` calls it at `{theirs}`."
+            ));
             for needs in to_be_named(record, &workload, &new) {
                 body.push_str(&format!("\n\n{needs}."));
             }

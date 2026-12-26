@@ -184,7 +184,10 @@ spec:
 {%- if modelDoor.workloads %}
 ---
 # The door's second name, for tasks and agents: the same pods and port, and so
-# the same checks and callers.
+# the same checks and callers. The signer names in a pod's certificate the
+# Services that select the pod by then, so a pod that came before this one would
+# not have the name in it for a day. Argo CD applies a Service before a
+# Deployment of the same wave, wherever the two stand in this file.
 apiVersion: v1
 kind: Service
 metadata:

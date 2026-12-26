@@ -1154,7 +1154,7 @@
           ]
         },
         "models": {
-          "description": "Models of this platform that this workload may call, as `team/name`.\n`model` is something else: the credential of a model outside. Each\nmodel lists this workload under its `serve.callers`. A task's runs and\nan agent's sessions call one at\n`https://workloads.tenir-models.svc/<team>/<name>/v1`, with an\n`Authorization` header of any value, in whose place the egress gateway\nputs a token for the calling run or session. A workload that a model\nno longer lists is answered 403, in words that name it. A trial run\ndoes not call the models its workload names, as it calls no agent.",
+          "description": "Models of this platform that this workload may call, as `team/name`.\n`model` is something else: the credential of a model outside. Each\nmodel lists this workload under its `serve.callers`, and that list\ndecides who may call it: a workload that names one model reaches the\ndoor of them all, and any other that lists it answers it too. Name it\nhere all the same, since a workload's proof waits for the models that it\nnames. A task's runs and an agent's sessions call one at\n`https://workloads.tenir-models.svc/<team>/<name>/v1`, with an\n`Authorization` header of any value, in whose place the egress gateway\nputs a token for the calling run or session. A workload that a model\nno longer lists is answered 403, in words that name it. A trial run\ndoes not call the models its workload names, as it calls no agent.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/WorkloadRef"

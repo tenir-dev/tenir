@@ -764,8 +764,11 @@ pub struct WorkloadReach {
     pub agents: Vec<WorkloadRef>,
     /// Models of this platform that this workload may call, as `team/name`.
     /// `model` is something else: the credential of a model outside. Each
-    /// model lists this workload under its `serve.callers`. A task's runs and
-    /// an agent's sessions call one at
+    /// model lists this workload under its `serve.callers`, and that list
+    /// decides who may call it: a workload that names one model reaches the
+    /// door of them all, and any other that lists it answers it too. Name it
+    /// here all the same, since a workload's proof waits for the models that it
+    /// names. A task's runs and an agent's sessions call one at
     /// `https://workloads.tenir-models.svc/<team>/<name>/v1`, with an
     /// `Authorization` header of any value, in whose place the egress gateway
     /// puts a token for the calling run or session. A workload that a model
@@ -1280,7 +1283,7 @@ fn not_a_model(errors: &mut Errors, document: &Value, kind: WorkloadType) {
     if document.get("model").is_some() {
         errors.push(
             "model",
-            format!("only a workload of type model has it: write type: model to serve a model, or name the credential of the one that this {kind} calls under reach.model"),
+            format!("only a workload of type model has it: write type: model to serve a model. One of this platform that this {kind} calls goes under reach.models, as team/name, and the credential of one outside under reach.model"),
         );
     }
     if document.get("traffic").is_some() {

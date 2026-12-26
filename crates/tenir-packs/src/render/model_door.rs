@@ -350,6 +350,10 @@ pub fn address(model: &WorkloadRef) -> String {
     format!("https://{HOST}/{model}/v1")
 }
 
+/// Whose address [`workloads_address`] is, after it. The door has that name only
+/// while a task or an agent on the platform names a model.
+pub const WHOSE_WORKLOADS: &str = "from a task or an agent that names it under reach.models";
+
 /// Where a task or an agent calls `model`, if one is among its `callers`.
 /// Whoever is told [`address`] is told this too, so that nobody has to find out
 /// which of the two is theirs.
@@ -2158,6 +2162,10 @@ mod tests {
             "models: [support/assistant]",
             ""
         ))));
+        let next = format!(
+            ", next: {{ workload: growth/triage, image: \"{IMAGE}\", original: \"{IMAGE}\", command: [/a], finishWithin: 5m, allocation: {{ cpu: 1, memory: 1Gi, atOnce: 1 }}, reach: {{ models: [support/assistant] }} }}"
+        );
+        assert!(workloads_call(&platform(&task("", &next))));
         let agent = |reach: &str| {
             format!(
                 "agents:\n  - {{ workload: growth/notes, image: \"{IMAGE}\", serve: {{ callers: [\"pod:apps/web\"] }}, allocation: {{ cpu: 1, memory: 1Gi, atOnce: 1 }}, reach: {{ {reach} }} }}\n"

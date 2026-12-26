@@ -43,6 +43,7 @@ pub mod model;
 pub mod notify;
 pub mod plan;
 pub mod proving;
+pub mod reaches;
 pub mod repair;
 pub mod run;
 pub mod runs;
@@ -381,6 +382,9 @@ pub struct Keeper<H, S, G = NoEngine, C = NoChecks> {
     /// were added: the placing step of the same tick names its agents again
     /// on these ([`state::rename_agent_waits`]).
     view_bases: Mutex<BTreeMap<String, String>>,
+    /// What the proofs of the tasks and agents that call a model wait for
+    /// ([`reaches`]).
+    reaches: reaches::Reaches,
     /// Tells the crews when a decision opens or a promise becomes unmet.
     pub notifier: Option<Arc<notify::Notifier>>,
     /// Words drafts, explanations and decisions, and proposes patches; every
@@ -571,6 +575,7 @@ impl<H, S> Keeper<H, S> {
             likely: Mutex::new(BTreeMap::new()),
             agents_said: Mutex::new(BTreeMap::new()),
             view_bases: Mutex::new(BTreeMap::new()),
+            reaches: reaches::Reaches::default(),
             notifier: None,
             engine: Arc::new(tenir_engine::NoEngine),
             releases: None,
@@ -719,6 +724,7 @@ impl<H, S, G, C> Keeper<H, S, G, C> {
             likely: self.likely,
             agents_said: self.agents_said,
             view_bases: self.view_bases,
+            reaches: self.reaches,
             notifier: self.notifier,
             engine: self.engine,
             releases: self.releases,
@@ -1525,12 +1531,14 @@ where
             let mut found = found;
             found.notes.extend(labelled.notes);
             let words = self.draft_words(&workload, &found).await;
+            let calls = draft::models_called(&with_draft, &completed);
             let body = draft::card(&draft::Card {
                 workload: &workload,
                 completed: &completed,
                 found: &found,
                 charter,
                 needs_ops: &needs_ops,
+                calls: &calls,
                 scenarios: &scenarios,
                 words: words.as_deref(),
                 drafted: &drafted,
@@ -1656,6 +1664,7 @@ where
                 .map(|n| draft::shown_within(n, draft::NOTE_CHARS_MAX)),
         );
         let words = self.draft_words(workload, &found).await;
+        let calls = draft::models_called(&with_draft, &agent.completed);
         Ok(draft::agent_card(
             &draft::Card {
                 workload,
@@ -1663,6 +1672,7 @@ where
                 found: &found,
                 charter,
                 needs_ops: &needs_ops,
+                calls: &calls,
                 scenarios: &scenarios,
                 words: words.as_deref(),
                 drafted: &drafted,
@@ -3186,6 +3196,7 @@ where
         if let Ok(said) = self.agents_said.lock() {
             state::name_agent_waits(&mut workloads, &said);
         }
+        state::name_agent_waits(&mut workloads, &self.reaches.tasks());
         // No approval moves a change that the gate does not judge.
         let judged: Vec<_> = waiting
             .into_iter()
@@ -3308,6 +3319,7 @@ where
         self.forget_open();
         self.closed.forget();
         let head = self.host.head().await?;
+        self.reaches.begins(&head);
         // A commit on main that did not pass the gate never reaches the
         // cluster: the keeper judges it first, and Tenir moves nothing on
         // while main holds one.
@@ -3688,14 +3700,9 @@ where
                                 .await?;
                         }
                         if let Ok(mut agents) = self.agents_said.lock() {
-                            if let Ok(mut views) = self.views.lock()
-                                && let Some(views) = views.as_mut()
-                                && let Ok(bases) = self.view_bases.lock()
-                            {
-                                state::rename_agent_waits(&mut views.workloads, &bases, &said);
-                            }
                             *agents = said;
                         }
+                        self.name_waits();
                         // A placement that waits for the door is no change:
                         // the proof's change goes before it.
                         proof_change.or(placing).or(serving)
@@ -3709,6 +3716,7 @@ where
                 {
                     return Ok(placing.unwrap_or(Status::Idle { revision: head.0 }));
                 }
+                let held = self.tasks_wait_for_models(&record, &platform).await?;
                 if let Some(scenarios) = &self.scenarios
                     && checks::scenario::pending(&record, &self.cluster, &platform)
                 {
@@ -3747,6 +3755,7 @@ where
                         &self.host,
                         scenarios,
                         &self.proofs,
+                        &held,
                         &record,
                         &self.cluster,
                         &platform,
@@ -3772,6 +3781,7 @@ where
                 }
                 Ok(placing
                     .or(agent_going)
+                    .or(self.reaches.waits())
                     .or(models)
                     .unwrap_or(Status::Idle { revision: head.0 }))
             }
@@ -4160,6 +4170,7 @@ where
         ax_changed: bool,
         waiting: Status,
     ) -> Result<Status, Error> {
+        let held = self.tasks_wait_for_models(record, platform).await?;
         if let Some(scenarios) = &self.scenarios
             && !ax_changed
             && checks::scenario::pending(record, &self.cluster, platform)
@@ -4178,6 +4189,7 @@ where
                     &self.host,
                     scenarios,
                     &self.proofs,
+                    &held,
                     record,
                     &self.cluster,
                     platform,

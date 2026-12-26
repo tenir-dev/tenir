@@ -2,10 +2,10 @@
 source: crates/tenir-keeper/src/model/tests/declared/answers.rs
 expression: "format!(\"{said}\\n\\nstatus: {status}\")"
 ---
-Its card would be 72,970 characters, and the Git host takes at most 65,536 in a comment: make the workload file shorter, starting with its longest lines, `# long long long long long long long long long lon…` (70002 characters), `# Declared with tenir declare. Tenir reads the mod…` (105 characters), `    slo: { ttft: 1s, tpot: 50ms, goodput: 99% }` (47 characters).
+Its card would be 73,003 characters, and the Git host takes at most 65,536 in a comment: make the workload file shorter, starting with its longest lines, `# long long long long long long long long long lon…` (70002 characters), `# Declared with tenir declare. Tenir reads the mod…` (105 characters), `    slo: { ttft: 1s, tpot: 50ms, goodput: 99% }` (47 characters).
 
 Change the file in this pull request, and Tenir looks again.
 
 <!-- tenir:model cannot -->
 
-status: Tenir cannot serve it as #1 declares it: its card would be 72,970 characters, and the Git host takes at most 65,536 in a comment: make the workload file shorter, starting with its longest lines, `# long long long long long long long long long lon…` (70002 characters), `# Declared with tenir declare. Tenir reads the mod…` (105 characters), `    slo: { ttft: 1s, tpot: 50ms, goodput: 99% }` (47 characters)
+status: Tenir cannot serve it as #1 declares it: its card would be 73,003 characters, and the Git host takes at most 65,536 in a comment: make the workload file shorter, starting with its longest lines, `# long long long long long long long long long lon…` (70002 characters), `# Declared with tenir declare. Tenir reads the mod…` (105 characters), `    slo: { ttft: 1s, tpot: 50ms, goodput: 99% }` (47 characters)

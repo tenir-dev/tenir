@@ -117,7 +117,7 @@ pub fn card(record: &Snapshot, workload: &WorkloadRef, calls: &Calls) -> Vec<Str
     let theirs = entry.and_then(|e| model_door::workloads_address(&e.callers, workload));
     if let Some(theirs) = theirs {
         lines.push(format!(
-            "What goes for a task or an agent: the address by which they call it, {theirs}."
+            "What goes for a task or an agent that names it under reach.models: the address by which they call it, {theirs}."
         ));
     }
     lines.extend([

@@ -27,7 +27,7 @@ Packs ship inside the Tenir release: the `tenir` binary carries them, and one re
 | `argo-cd` | release `v3.6.1` | Argo CD, for a cluster that has no GitOps engine. Upstream's manifest as it is, with its images pinned. |
 | `cert-manager` | release `v1.21.4` | [cert-manager](https://github.com/cert-manager/cert-manager), for a cluster that has none: the certificate of KServe's webhook comes from it. Upstream's manifest as it is, with its images pinned. |
 | `kserve` | release `v0.21.0` | [KServe](https://github.com/kserve/kserve)'s controller for language models (`LLMInferenceService`), its kinds, and the one preset that a model without a router needs. The files are what upstream's published charts render, with its images pinned. |
-| `model-door` | release `v1.38.9` | The door of every model, `https://door.tenir-models.svc` for pods and `https://workloads.tenir-models.svc` for tasks and agents: [Envoy](https://github.com/envoyproxy/envoy) as its project releases it, two pods in `tenir-models`, on two nodes where two can take them, each with the key relay of the agents' door beside it. Its certificate comes from cert-manager. [What it does with a request](#the-door-in-front-of-models) is below. |
+| `model-door` | release `v1.38.9` | The door of every model, `https://door.tenir-models.svc` for pods and `https://workloads.tenir-models.svc` for tasks and agents: [Envoy](https://github.com/envoyproxy/envoy) as its project releases it, two pods in `tenir-models`, on two nodes where two can take them, each with the key relay of the agents' door beside it. Its certificate for the first name comes from cert-manager, and the one for the second from Agent Substrate's signer. [What it does with a request](#the-door-in-front-of-models) is below. |
 | `prometheus` | release `v3.17.0` | [Prometheus](https://github.com/prometheus/prometheus), for a cluster that has none: the numbers that a model is judged by. One pod, with 15 days on a 10Gi volume of the cluster's default StorageClass. It reads [the models and their door](#the-numbers-a-model-is-judged-by), and nothing else on the cluster. |
 | `tenir` | release `v0.9.0`, this release | The keeper itself, its rights, and what the engine's jobs may reach. It renders no Secret, so a sync never overwrites one that ops created. |
 
@@ -78,6 +78,7 @@ For each request the door:
 6. calls the pod. When the connection fails, it tries another one, for a request of up to 1 MiB.
 
 A version that is being proven has only the path `/<team>/<model>@<id>/v1`, which admits the service account `tenir-proof` of `tenir-models-<team>`.
+
 Without an answer of the model, a caller reads one sentence with the next step, in the form of an OpenAI error (`{"error": {"message", "type", "param", "code"}}`):
 
 | Status | `code` | When |
@@ -91,7 +92,7 @@ Without an answer of the model, a caller reads one sentence with the next step, 
 | 400, 403 | `request_refused` | the door or the model's router cannot take a request of this form. The sentence says why |
 | 429 | `model_full` | the model has no room for the request. It refuses batch work first |
 | 503 | `no_pod_ready` | no pod of the model can take the request |
-| 503 | `door_overloaded`, `tokens_not_checked` | the door is short of memory, or cannot read the cluster's signing keys |
+| 503 | `door_overloaded`, `tokens_not_checked` | the door is short of memory, or cannot read the signing keys: the cluster's for a pod, Agent Substrate's for a task or an agent |
 | 504 | `no_answer_in_time` | nothing came for ten minutes |
 
 An error of the model's own server passes as it is, and a streamed answer that breaks is cut, not rewritten. The door logs one line for each request, with the model, the class, the caller, the status, the pod and the times, and never a prompt, an answer or a path.
@@ -105,13 +106,35 @@ Two lines in two files, and one pull request may hold both:
 1. In the model's file, list the caller under `serve.callers`: `callers: [growth/triage]`. The model must be accepted already, or its callers are not settled and the gate refuses the second line.
 2. In the caller's file, name the model under `reach.models`: `reach: { models: [support/support-assistant] }`. The gate refuses it while the model does not list the caller, and says whose file needs which line. This is not `reach.model`, which names the credential of a model outside.
 
+The model's list decides who may call it. The second line opens the way to the door, which every model shares, so a task or an agent that names one model can also call any other that lists it. Name each model it calls all the same: its proof waits only for the models that its file names.
+
 A caller of another team that the charter's `callers` does not name for the model's team goes to ops, from both sides. A task that names a model has a name of at most 33 characters, as one that names an agent.
 
 A run or a session then calls `https://workloads.tenir-models.svc/<team>/<model>/v1`. Nothing tells the image this address: set it in the image or its command, as the base URL of its OpenAI client. The request needs an `Authorization` header of any value, so give the client any API key: the egress gateway puts a token for that run or session in its place, made for this door alone and good for 15 minutes. The image needs no certificate of the door's. It trusts the egress gateway already, as for every other host it calls. The gateway cuts an answer that sends nothing for five minutes, so ask for a long one as a stream.
 
+The call names two things more: as `model`, the name under `model.name` in the model's file, or the model's own name where the file has none, and in the header `Tenir-Class` one of the classes under its `traffic`. The card of the task or the agent gives both. With the OpenAI client for Python:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://workloads.tenir-models.svc/support/support-assistant/v1",
+    api_key="any",
+    default_headers={"Tenir-Class": "chat"},
+)
+answer = client.chat.completions.create(
+    model="support-assistant",
+    messages=[{"role": "user", "content": "Which plan has single sign-on?"}],
+)
+```
+
+The scenarios of a task or an agent run only once the models it names can answer them: each one serves and lists it, and every pod of the door has its routes and answers at `workloads.tenir-models.svc`. Until then `tenir status` says what its proof waits for, and whose file has to change where the wait does not end by itself.
+
 A caller that the model does not list reads `caller_not_allowed`, with its name as a team writes it, `growth/triage`. A trial run calls no model.
 
 This address is the same door, with the same pods, checks, sentences and callers, and a pod that calls it gets the same answers. It has a second name because the egress gateway trusts only the certificates of the public web and those that Agent Substrate gives the cluster's Services, and Envoy shows one certificate for one name. The Service `workloads`, its certificate, Agent Substrate's keys and the rule that lets the egress gateway in are there only while a task or an agent on the cluster names a model. The first one to name a model, and the last one to stop, roll the door's pods.
+
+While that second name is there, a pod of the door starts only once Agent Substrate's signer has given it the certificate, and Kubernetes has no optional form of it. Pods that run go on while the signer is down. But one that is lost then, as with its node, is not replaced until the signer is back, and that holds for the calls of pods too. A certificate is good for a day, and Agent Substrate's gateway takes none that is over, so a signer that stays down for longer stops the calls of tasks and agents.
 
 ### The numbers a model is judged by
 

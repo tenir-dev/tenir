@@ -677,6 +677,15 @@ fn listed(items: &[&str], last: &str) -> String {
     }
 }
 
+/// What a call of a model names, in the words of a card: `served` is what it
+/// sends as `model`.
+pub(crate) fn sends(served: &Name, classes: &[&str]) -> String {
+    format!(
+        "the model name {served} and the header Tenir-Class: {}",
+        listed(classes, "or")
+    )
+}
+
 /// `50ms` as `50 ms`.
 fn spaced(time: &str) -> String {
     let unit = time
@@ -702,9 +711,11 @@ fn caller(caller: &Caller) -> String {
     }
 }
 
-/// Whose file needs which line before each task and agent among `callers` can
-/// call `model`: the caller names the model as the model names the caller, and
-/// the gate takes the caller's line once the model's is in the record.
+/// What the file of each task and agent among `callers` still has to say about
+/// `model`. One that names no model has no way to the door, so it calls none
+/// before its file does. One that names another has that way already, and the
+/// model's own list alone decides whether the door answers it: its file should
+/// say so too, since its proof waits for the models that its file names.
 pub fn to_be_named(record: &Snapshot, model: &WorkloadRef, callers: &[Caller]) -> Vec<String> {
     let names = |w: &WorkloadRef| {
         let file = record.workloads.get(w);
@@ -714,12 +725,23 @@ pub fn to_be_named(record: &Snapshot, model: &WorkloadRef, callers: &[Caller]) -
         Caller::Workload(w) if !names(w) => Some(w),
         _ => None,
     });
+    let calls_another = |w: &WorkloadRef| {
+        let file = record.workloads.get(w);
+        file.is_some_and(|dir| !dir.workload.reach.models.is_empty())
+    };
     missing
         .map(|w| {
-            format!(
-                "{w} calls it once workloads/{w}/workload.yaml has {model} under reach.models, which team {} adds",
-                w.team
-            )
+            if calls_another(w) {
+                format!(
+                    "{w} can call it as soon as it serves, since its file names another model and the callers of {model} decide here; team {} adds {model} under reach.models in workloads/{w}/workload.yaml too, so that its proof waits for {model}",
+                    w.team
+                )
+            } else {
+                format!(
+                    "{w} calls it once workloads/{w}/workload.yaml has {model} under reach.models, which team {} adds",
+                    w.team
+                )
+            }
         })
         .collect()
 }
@@ -946,12 +968,9 @@ impl Card<'_> {
         let mut called_at = vec![model_door::address(self.workload)];
         if let Some(theirs) = model_door::workloads_address(&model.callers, self.workload) {
             called_at[0].push_str(" from a pod");
-            called_at.push(format!("{theirs} from a task or an agent"));
+            called_at.push(format!("{theirs} {}", model_door::WHOSE_WORKLOADS));
         }
-        called_at.push(format!(
-            "with the model name {served} and the header Tenir-Class: {}",
-            listed(&classes, "or")
-        ));
+        called_at.push(format!("with {}", sends(served, &classes)));
         rows.push(("Called at", called_at));
         rows.push((
             "Keeps true",
@@ -1128,6 +1147,16 @@ mod tests {
             to_be_named(&record, &answers, callers),
             [
                 "support/triage calls it once workloads/support/triage/workload.yaml has growth/answers under reach.models, which team support adds"
+            ]
+        );
+
+        // The task names growth/answers, so the door already takes its calls
+        // for another model that lists it.
+        let other = WorkloadRef::parse("growth/drafts").unwrap();
+        assert_eq!(
+            to_be_named(&record, &other, &callers[..1]),
+            [
+                "growth/answers-eval can call it as soon as it serves, since its file names another model and the callers of growth/drafts decide here; team growth adds growth/drafts under reach.models in workloads/growth/answers-eval/workload.yaml too, so that its proof waits for growth/drafts"
             ]
         );
     }
