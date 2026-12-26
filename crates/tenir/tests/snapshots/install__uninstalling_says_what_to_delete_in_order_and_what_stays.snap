@@ -8,8 +8,8 @@ expression: text
 
 # 1. Argo CD stops applying the record. Its applications carry no finalizer,
 #    so the objects they applied stay as they are.
-kubectl -n argocd delete application tenir-system tenir-apps tenir-serving tenir-models --ignore-not-found
-kubectl -n argocd delete appproject tenir-system tenir-apps tenir-serving tenir-models --ignore-not-found
+kubectl -n argocd delete application tenir-system tenir-apps tenir-serving tenir-models tenir-services --ignore-not-found
+kubectl -n argocd delete appproject tenir-system tenir-apps tenir-serving tenir-models tenir-services --ignore-not-found
 # The Secret Argo CD read the record with, which holds the private key of the
 # GitHub App: it goes only when it is for this record.
 # Put your record in place of <owner>/<record>, or give --record.
@@ -42,6 +42,11 @@ kubectl delete clusterrolebinding,clusterrole tenir-reader --ignore-not-found
 #   them in tenir-models; and KServe, and the cert-manager, the Prometheus
 #   and the KEDA that Tenir installed for them. Keep cert-manager: it renews
 #   the door's certificate.
+# - Where a team has a service placed: in tenir-services-<team>, its copies and
+#   what scales them, its addresses, its network policies and the CronJob
+#   <name>-check, which goes on checking it; the keeper's right to prove a
+#   version there (tenir-keeper-services); and, cluster-wide, the guard on
+#   that right. The services keep answering their callers.
 # - Argo CD, in argocd, which Tenir installed because the cluster had none. It no
 #   longer applies the record; remove it as Argo CD's own guide says if nothing
 #   else uses it.

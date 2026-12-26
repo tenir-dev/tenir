@@ -76,8 +76,8 @@ pub struct Install {
     /// registry, the keeper reads with that registry's Secret and Tenir's
     /// service accounts name its pull secret, as the record renders them
     /// afterwards. Tenir writes none of them: make them before the keeper.
-    /// When it allows models, the cluster's own Argo CD also gets the project
-    /// and the application that apply them.
+    /// When it allows models or services, the cluster's own Argo CD also gets
+    /// the project and the application that apply them.
     #[arg(long, value_name = "FILE")]
     pub charter: Option<PathBuf>,
     /// The charter's registry, when onboarding has it before the charter
@@ -264,13 +264,15 @@ pub(crate) fn removals() -> anyhow::Result<Vec<Removal>> {
     let packs = super::packs()?;
     let argo = namespace(&packs, "argo-cd");
     let tenir = namespace(&packs, "tenir");
-    // The one for models is there on a platform that has KServe.
+    // The one for models is there on a platform that has KServe, and the one
+    // for services where the charter allows them.
     let every = || {
         [
             "tenir-system",
             "tenir-apps",
             "tenir-serving",
             "tenir-models",
+            "tenir-services",
         ]
         .map(str::to_owned)
     };
@@ -395,6 +397,11 @@ pub fn uninstall(args: &Install) -> anyhow::Result<String> {
          #   them in tenir-models; and KServe, and the cert-manager, the Prometheus\n\
          #   and the KEDA that Tenir installed for them. Keep cert-manager: it renews\n\
          #   the door's certificate.\n\
+         # - Where a team has a service placed: in tenir-services-<team>, its copies and\n\
+         #   what scales them, its addresses, its network policies and the CronJob\n\
+         #   <name>-check, which goes on checking it; the keeper's right to prove a\n\
+         #   version there (tenir-keeper-services); and, cluster-wide, the guard on\n\
+         #   that right. The services keep answering their callers.\n\
          {argo_stays}\n\
          # - The grants the platform gave the keeper's account, tenir-keeper-egress-log\n\
          #   and the trial access in the worker pool's namespace. They name an account\n\
@@ -414,13 +421,30 @@ pub fn manifests(args: &Install) -> anyhow::Result<String> {
         .as_deref()
         .map(super::preflight::read_charter)
         .transpose()?;
-    let models = charter.as_ref().is_some_and(super::serves_models);
-    manifests_for(args, charter, models)
+    let allowed = Allowed {
+        models: charter.as_ref().is_some_and(super::serves_models),
+        services: charter
+            .as_ref()
+            .is_some_and(tenir_packs::needs::applies_services),
+    };
+    manifests_for(args, charter, allowed)
 }
 
-/// The manifests for `charter`, the one that `args` name, which allows
-/// models when `models` says so.
-fn manifests_for(args: &Install, charter: Option<Charter>, models: bool) -> anyhow::Result<String> {
+/// What a charter allows that Argo CD applies through an application of its
+/// own.
+#[derive(Debug, Clone, Copy, Default)]
+struct Allowed {
+    models: bool,
+    services: bool,
+}
+
+/// The manifests for `charter`, the one that `args` name, which allows what
+/// `allowed` says.
+fn manifests_for(
+    args: &Install,
+    charter: Option<Charter>,
+    allowed: Allowed,
+) -> anyhow::Result<String> {
     let cluster =
         Name::new(args.cluster.as_str()).map_err(|e| anyhow::anyhow!("--cluster: {e}"))?;
     let repository = args.address();
@@ -453,7 +477,12 @@ fn manifests_for(args: &Install, charter: Option<Charter>, models: bool) -> anyh
     // Argo CD's projects and applications reach the cluster either way: on
     // a cluster that has its own Argo CD, they are all of the pack that is
     // applied, and Argo CD itself is left as it is.
-    let argo = BTreeMap::from([("recordRepository".to_owned(), text(repository))]);
+    let mut argo = BTreeMap::from([("recordRepository".to_owned(), text(repository))]);
+    // Tenir's own Argo CD gets the services' two from the record, as it gets
+    // the models'.
+    if allowed.services && args.gitops == Gitops::ArgoCd {
+        argo.insert("services".to_owned(), Parameter::Flag(true));
+    }
     components.push(component(
         "argo-cd",
         &packs,
@@ -464,7 +493,7 @@ fn manifests_for(args: &Install, charter: Option<Charter>, models: bool) -> anyh
     // record, once the cluster can serve a model. One that the cluster had
     // gets them here: with the door in front of models on the platform, the
     // pack renders them. The door itself comes with the record.
-    if models && args.gitops == Gitops::ArgoCd {
+    if allowed.models && args.gitops == Gitops::ArgoCd {
         components.push(component(
             MODEL_DOOR,
             &packs,
@@ -487,6 +516,7 @@ fn manifests_for(args: &Install, charter: Option<Charter>, models: bool) -> anyh
             models: Vec::new(),
             retired_models: Vec::new(),
             former_callers: Vec::new(),
+            services: Vec::new(),
         },
     );
     let registry = args
@@ -519,10 +549,12 @@ fn manifests_for(args: &Install, charter: Option<Charter>, models: bool) -> anyh
             serde_saphyr::from_multiple(text).with_context(|| format!("reading {path}"))?;
         // An Argo CD that Tenir reuses never applies the record's own render
         // of the applications, which would drop the limit once the platform
-        // is built: so it has Argo CD's own retries from the start.
+        // is built: so it has Argo CD's own retries from the start. The
+        // services' own way to try again has no such limit.
         if args.gitops == Gitops::ArgoCd {
             for document in &mut documents {
                 if document["kind"] == "Application"
+                    && document["metadata"]["name"] != "tenir-services"
                     && let Some(policy) = document
                         .pointer_mut("/spec/syncPolicy")
                         .and_then(Value::as_object_mut)
@@ -604,7 +636,16 @@ fn priority(kind: &str) -> u8 {
 mod tests {
     use super::*;
 
-    fn objects(gitops: Gitops, models: bool) -> Vec<(String, String)> {
+    const MODELS: Allowed = Allowed {
+        models: true,
+        services: false,
+    };
+    const SERVICES: Allowed = Allowed {
+        models: false,
+        services: true,
+    };
+
+    fn objects(gitops: Gitops, allowed: Allowed) -> Vec<(String, String)> {
         let args = Install {
             cluster: "lab".into(),
             record: Some("https://git.example.com/acme/record.git".into()),
@@ -619,7 +660,7 @@ mod tests {
             context: None,
             kubeconfig: None,
         };
-        let text = manifests_for(&args, None, models).expect("the manifests");
+        let text = manifests_for(&args, None, allowed).expect("the manifests");
         let documents: Vec<Value> = serde_saphyr::from_multiple(&text).expect("YAML");
         documents
             .iter()
@@ -635,8 +676,8 @@ mod tests {
     /// with the other two: nothing in the record brings it there.
     #[test]
     fn a_reused_argo_cd_gets_the_applications_for_models_when_the_charter_allows_a_model() {
-        let without = objects(Gitops::ArgoCd, false);
-        let with = objects(Gitops::ArgoCd, true);
+        let without = objects(Gitops::ArgoCd, Allowed::default());
+        let with = objects(Gitops::ArgoCd, MODELS);
         let more: Vec<&(String, String)> = with.iter().filter(|o| !without.contains(o)).collect();
         let owned = |kind: &str, name: &str| (kind.to_owned(), name.to_owned());
         assert_eq!(
@@ -651,9 +692,29 @@ mod tests {
         assert_eq!(with.len(), without.len() + 4);
     }
 
-    /// Tenir's own Argo CD gets it from the record, with KServe.
+    #[test]
+    fn a_reused_argo_cd_gets_the_application_for_services_when_the_charter_allows_one() {
+        let without = objects(Gitops::ArgoCd, Allowed::default());
+        let with = objects(Gitops::ArgoCd, SERVICES);
+        let more: Vec<&(String, String)> = with.iter().filter(|o| !without.contains(o)).collect();
+        assert_eq!(
+            more,
+            [
+                &("AppProject".to_owned(), "tenir-services".to_owned()),
+                &("Application".to_owned(), "tenir-services".to_owned()),
+            ]
+        );
+    }
+
+    /// Tenir's own Argo CD gets them from the record: the models' with KServe,
+    /// and the services' with the first build.
     #[test]
     fn tenir_s_own_argo_cd_is_installed_the_same_whatever_the_charter_allows() {
-        assert_eq!(objects(Gitops::None, true), objects(Gitops::None, false));
+        for allowed in [MODELS, SERVICES] {
+            assert_eq!(
+                objects(Gitops::None, allowed),
+                objects(Gitops::None, Allowed::default())
+            );
+        }
     }
 }

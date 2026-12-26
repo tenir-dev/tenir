@@ -1,0 +1,18 @@
+# expect: serve.per | a service has no sessions and no tenants
+# expect: serve.sessions | take out sessions
+# expect: serve.suspendAfter | a service is not suspended
+# expect: serve.resumeWithin | a service is never resumed
+# expect: serve.moveEveryone | goes to its new version at once
+# expect: serve.tenantsFrom | take out tenantsFrom
+kind: Workload
+version: v1alpha1
+type: service
+team: shop
+image: ghcr.io/acme/shop/checkout:1.4
+serve:
+  per: session
+  sessions: { max: 10 }
+  suspendAfter: 10m
+  resumeWithin: 5s
+  moveEveryone: true
+  tenantsFrom: [shop/cart]

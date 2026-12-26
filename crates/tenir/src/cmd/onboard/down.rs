@@ -34,6 +34,7 @@ use super::install::Key;
 use super::plan::{self, StepId};
 use super::state::State;
 use super::{Options, install, print, registry_secrets, resolve, run, waits};
+use crate::cmd::for_models::Purpose;
 use crate::cmd::install::{POD_CERTIFICATES, Part, RECORD_SECRET, UNINSTALLING};
 use crate::cmd::known::Clusters;
 use crate::cmd::registry_secrets as registry;
@@ -56,6 +57,8 @@ const APP_SECRET: &str = "tenir-github-app";
 const RUNS: &str = "tenir-runs-";
 /// How the namespaces of the teams' models begin.
 const MODELS: &str = "tenir-models-";
+/// How the namespaces of the teams' services begin.
+const SERVICES: &str = "tenir-services-";
 /// How many of the workloads not ready are named.
 const NAMED: usize = 4;
 
@@ -113,6 +116,9 @@ struct Facts<'a> {
     /// charter names, and any other, such as Slack's.
     registry: Vec<String>,
     others: Vec<String>,
+    /// What is not on the cluster, and stays: the registry, where one was named
+    /// or tasks need one, and the record.
+    kept: Vec<&'static str>,
     standing: Result<Standing, String>,
     record: Result<Recorded, String>,
     /// Whose the Secret is that Argo CD reads the record with, and the
@@ -157,6 +163,10 @@ pub async fn down(options: &Options) -> anyhow::Result<ExitCode> {
         kubectl: kubectl(kubeconfig.as_deref(), &context),
         namespace,
         registry: registry_secrets(&state).unwrap_or_default(),
+        kept: match state.chosen.registry {
+            None if state.chosen.purpose == Some(Purpose::Models) => vec!["the record"],
+            _ => vec!["the registry", "the record"],
+        },
         others: Vec::new(),
         standing: Err(String::new()),
         record: Ok(Recorded::default()),
@@ -440,6 +450,7 @@ async fn standing(reader: &Reader, namespace: &str) -> Result<Standing, tenir_cl
     };
     let mut there = BTreeSet::new();
     for (kind, metadata, wanted, ready) in workloads {
+        let tenirs = tenir_cluster::for_models::tenirs(&metadata);
         let (Some(within), Some(name)) = (metadata.namespace, metadata.name) else {
             continue;
         };
@@ -449,6 +460,10 @@ async fn standing(reader: &Reader, namespace: &str) -> Result<Standing, tenir_cl
         let Some(part) = part(&within) else {
             continue;
         };
+        // Each of these is often the cluster's own, in the same namespace.
+        if [KEDA, KSERVE, CERT_MANAGER].contains(&part) && !tenirs {
+            continue;
+        }
         there.insert(part);
         if ready < wanted {
             standing.not_ready.push(NotReady {
@@ -457,11 +472,6 @@ async fn standing(reader: &Reader, namespace: &str) -> Result<Standing, tenir_cl
                 namespace: within,
             });
         }
-    }
-    // Without KServe, a cert-manager is the cluster's own.
-    if !there.contains(KSERVE) {
-        there.remove(CERT_MANAGER);
-        standing.not_ready.retain(|n| n.part != CERT_MANAGER);
     }
     standing.parts = PARTS.into_iter().filter(|p| there.contains(p)).collect();
     for task in tasks.items {
@@ -478,8 +488,10 @@ async fn standing(reader: &Reader, namespace: &str) -> Result<Standing, tenir_cl
 const ARGO_CD: &str = "Argo CD";
 const KSERVE: &str = "KServe";
 const CERT_MANAGER: &str = "cert-manager";
+const THE_SERVICES: &str = "the services";
+const KEDA: &str = "KEDA";
 /// The parts of the platform, in the order they are named.
-const PARTS: [&str; 11] = [
+const PARTS: [&str; 13] = [
     "Agent Substrate",
     "AX",
     "the workers",
@@ -489,7 +501,9 @@ const PARTS: [&str; 11] = [
     "the models",
     "the models' door",
     "Prometheus",
+    KEDA,
     CERT_MANAGER,
+    THE_SERVICES,
     ARGO_CD,
 ];
 
@@ -504,10 +518,12 @@ fn part(namespace: &str) -> Option<&'static str> {
         "kserve" => KSERVE,
         "tenir-models" => PARTS[7],
         "tenir-prometheus" => PARTS[8],
+        "keda" => KEDA,
         "cert-manager" => CERT_MANAGER,
         "argocd" => ARGO_CD,
         _ if namespace.starts_with(RUNS) => PARTS[4],
         _ if namespace.starts_with(MODELS) => PARTS[6],
+        _ if namespace.starts_with(SERVICES) => THE_SERVICES,
         _ => return None,
     })
 }
@@ -690,8 +706,11 @@ impl Facts<'_> {
             Ok(Key::Another | Key::Missing) => String::new(),
         };
         format!(
-            "Remove Tenir from {}, through the context {}? The keeper goes, with its namespace {}{with}.{key} What it built, the registry and the record stay.",
-            self.cluster, self.context, self.namespace
+            "Remove Tenir from {}, through the context {}? The keeper goes, with its namespace {}{with}.{key} {} stay.",
+            self.cluster,
+            self.context,
+            self.namespace,
+            self.with_kept(&["What it built"])
         )
     }
 
@@ -746,32 +765,38 @@ impl Facts<'_> {
         text
     }
 
+    fn with_kept(&self, what: &[&str]) -> String {
+        let kept = self.kept.iter().copied();
+        all(&what.iter().copied().chain(kept).collect::<Vec<_>>())
+    }
+
     fn stays(&self) -> String {
         let standing = match &self.standing {
             Ok(standing) => standing,
             Err(why) => {
                 return format!(
-                    "what Tenir built, the registry and the record. Whether what it built is ready could not be read: {why}."
+                    "{}. Whether what it built is ready could not be read: {why}.",
+                    self.with_kept(&["what Tenir built"])
                 );
             }
         };
         let platform = self.platform();
         if platform.is_empty() {
-            let argo_cd = if standing.parts.contains(&ARGO_CD) {
-                "Argo CD, "
-            } else {
-                ""
-            };
             return format!(
-                "{argo_cd}the registry and the record. Nothing of the platform is on {}.",
+                "{}. Nothing of the platform is on {}.",
+                self.with_kept(&standing.parts),
                 self.cluster
             );
         }
         let ready = standing.not_ready.is_empty();
         let mut text = format!(
-            "{}{}. The registry and the record stay too.",
+            "{}{}. {} too.",
             all(&standing.parts),
-            if ready { ", all ready" } else { "" }
+            if ready { ", all ready" } else { "" },
+            match self.kept.as_slice() {
+                [_] => "The record stays",
+                _ => "The registry and the record stay",
+            }
         );
         if !ready {
             text.push(' ');

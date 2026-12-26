@@ -225,7 +225,7 @@ where
                 gets.card.extend(words::card(&off, last));
             }
         }
-        if acted || matches!(may, May::Look(_)) {
+        if acted || matches!(may, May::Look(_) | May::TakeBack(_)) {
             return Ok(None);
         }
         let of_these = format!("{}{SHAPE}{}/", self.branch_prefix, self.cluster);

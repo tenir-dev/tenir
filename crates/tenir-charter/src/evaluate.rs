@@ -94,22 +94,10 @@ pub fn verdict_of_steps(
     steps: &[Step<'_>],
     packs: &dyn PackIndex,
 ) -> Report {
-    // A head that asks for a model is refused, before anything else is said
-    // of it, until something serves one.
-    let not_ready = crate::models::refusals(head.snapshot);
-    let errors: Vec<RecordError> = not_ready.iter().chain(head.errors).cloned().collect();
-    let head = Revision {
-        errors: &errors,
-        ..head
-    };
-    judged(base, head, request, steps, packs)
+    judged(base, head, request, steps, packs, &[])
 }
 
-/// The verdict that [`verdict`] will give once something serves a model: all
-/// of it but the one refusal of [`crate::models`]. It is for the tests of
-/// the rules about models alone. No command, no setting and no field of the
-/// record leads here, and `tenir verify` runs the same cases and refuses
-/// every one of them.
+/// [`verdict_as_if_served`], for models alone.
 #[doc(hidden)]
 pub fn verdict_as_if_models_were_served(
     base: Revision<'_>,
@@ -117,7 +105,24 @@ pub fn verdict_as_if_models_were_served(
     request: Request<'_>,
     packs: &dyn PackIndex,
 ) -> Report {
-    judged(base, head, request, &[], packs)
+    verdict_as_if_served(base, head, request, packs, &[WorkloadType::Model])
+}
+
+/// The verdict that [`verdict`] will give once something runs the types in
+/// `served`: all of it but the refusals of [`crate::models`] for a model and
+/// of [`crate::services`] for a service. It is for the tests of the rules
+/// about these types alone. No command, no setting and no field of the record
+/// leads here, and `tenir verify` runs the same cases and refuses every one
+/// of them.
+#[doc(hidden)]
+pub fn verdict_as_if_served(
+    base: Revision<'_>,
+    head: Revision<'_>,
+    request: Request<'_>,
+    packs: &dyn PackIndex,
+    served: &[WorkloadType],
+) -> Report {
+    judged(base, head, request, &[], packs, served)
 }
 
 fn judged(
@@ -126,19 +131,38 @@ fn judged(
     request: Request<'_>,
     steps: &[Step<'_>],
     packs: &dyn PackIndex,
+    served: &[WorkloadType],
 ) -> Report {
+    let changes = classify(&changes(base.snapshot, head.snapshot), packs);
+    // A head that asks for a type that nothing runs yet is refused, before
+    // anything else is said of it.
+    let mut errors = Vec::new();
+    if !served.contains(&WorkloadType::Model) {
+        errors.extend(crate::models::refusals(head.snapshot));
+    }
+    if !served.contains(&WorkloadType::Service) {
+        errors.extend(crate::services::refusals(head.snapshot));
+    }
+    errors.extend(head.errors.iter().cloned());
+    let head = Revision {
+        errors: &errors,
+        ..head
+    };
     let judge = Judge {
         base: base.snapshot,
         head: head.snapshot,
+        changes: &changes,
+        steps,
+        step: steps.last(),
         request,
     };
-    let verdicts: Vec<Verdict> = classify(&changes(base.snapshot, head.snapshot), packs)
+    let verdicts: Vec<Verdict> = changes
         .iter()
         .map(|c| Verdict {
             change: c.change.to_string(),
             class: c.class,
             undo: c.undo,
-            outcome: judge.judge_steps(c, steps),
+            outcome: judge.judge_steps(c),
         })
         .collect();
     // What the head's markers are, which needs the packs: a marker at its
@@ -196,12 +220,56 @@ struct Need {
 struct Judge<'a> {
     base: &'a Snapshot,
     head: &'a Snapshot,
+    /// All that differs between the two.
+    changes: &'a [Classified],
+    /// The commits that made it, where more than one may have, and the one of
+    /// them that `request` is about.
+    steps: &'a [Step<'a>],
+    step: Option<&'a Step<'a>>,
     request: Request<'a>,
 }
 
 impl Judge<'_> {
-    /// The outcome of a change that `steps` made: see [`verdict_of_steps`].
-    fn judge_steps(&self, c: &Classified, steps: &[Step<'_>]) -> Outcome {
+    /// What the pull request changes beside `back`, the change that takes the
+    /// callers of a model back. Tenir merges that one while others wait, so
+    /// it holds only what tells of it: the model's changelog entry, the questions
+    /// about it that it opens or withdraws, and the generated files. What another
+    /// commit brought to main is judged for itself, and is not held against it.
+    fn beside_the_way_back(&self, back: &Change) -> Vec<String> {
+        let Change::ModelTakenBack {
+            cluster, workload, ..
+        } = back
+        else {
+            return Vec::new();
+        };
+        let tells = |c: &Change| match c {
+            Change::ChangelogAdded { cluster: of, entry } => {
+                let entry = self.head.changelog.get(&(of.clone(), entry.clone()));
+                of == cluster && entry.is_some_and(|e| e.workloads == [workload.clone()])
+            }
+            Change::DecisionOpened { id } | Change::DecisionWithdrawn { id } => {
+                let asked = self.head.decisions.get(id);
+                asked.is_some_and(|d| d.cluster == *cluster && d.about.as_ref() == Some(workload))
+            }
+            Change::Generated { .. } => true,
+            _ => false,
+        };
+        let others = self.changes.iter().filter(|c| c.change != *back);
+        others
+            .filter(|c| !tells(&c.change) && self.is_of_its_step(c))
+            .map(|c| c.change.to_string())
+            .collect()
+    }
+
+    /// Whether the commit that is judged made `c`, or nobody knows which did.
+    fn is_of_its_step(&self, c: &Classified) -> bool {
+        let made = |step: &Step<'_>| step.paths.iter().any(|path| c.is_at(path));
+        self.step.is_none_or(made) || !self.steps.iter().any(made)
+    }
+
+    /// The outcome of a change that the steps made: see [`verdict_of_steps`].
+    fn judge_steps(&self, c: &Classified) -> Outcome {
+        let steps = self.steps;
         let made_by: Vec<&Step<'_>> = steps
             .iter()
             .filter(|step| step.paths.iter().any(|path| c.is_at(path)))
@@ -230,6 +298,7 @@ impl Judge<'_> {
         for step in &made_by {
             let judge = Judge {
                 request: step.request,
+                step: Some(step),
                 ..*self
             };
             match judge.judge(c) {
@@ -276,6 +345,9 @@ impl Judge<'_> {
             let judge = Judge {
                 base: &base,
                 head: &head,
+                changes: &[],
+                steps: &[],
+                step: None,
                 request: step.request,
             };
             let may = changes(&base, &head).into_iter().all(|change| {
@@ -338,6 +410,16 @@ impl Judge<'_> {
                 refused(
                     "the caller was not dropped yet on the day that its note gives: with that day, the note would stay longer than the 30 days it is for",
                 )
+            }
+            Subject::PlatformNote { .. }
+                if self.tenirs()
+                    && matches!(&c.change, Change::ModelTakenBack { .. })
+                    && !self.beside_the_way_back(&c.change).is_empty() =>
+            {
+                refused(format!(
+                    "the change that takes the callers of a model back holds nothing but what tells of it, since it does not wait behind the changes that are open, and this one has more: {}",
+                    self.beside_the_way_back(&c.change).join("; ")
+                ))
             }
             Subject::PlatformNote { .. } if self.tenirs() => {
                 allowed("Tenir's own notes in platform.yaml")
@@ -647,9 +729,13 @@ impl Judge<'_> {
                 team = w.team
             ));
         }
-        let reserved = callers_of(workload).iter().find_map(|c| match c {
+        // What calls a service is a service's pod, which is in no atespace.
+        let mut callers = callers_of(workload)
+            .iter()
+            .filter(|_| kind != WorkloadType::Service);
+        let reserved = callers.find_map(|c| match c {
             Caller::Workload(r) => tenir_atespace(r.team.as_str()).map(|holds| (r, holds)),
-            Caller::Pod { .. } => None,
+            Caller::Pod { .. } | Caller::Namespace(_) => None,
         });
         if let Some((caller, holds)) = reserved {
             let team = &caller.team;
@@ -697,7 +783,10 @@ impl Judge<'_> {
         );
         let outside = match kind {
             WorkloadType::Agent if brings_image => image_outside_registry(workload, charter),
-            WorkloadType::Agent | WorkloadType::Task | WorkloadType::Model => None,
+            WorkloadType::Agent
+            | WorkloadType::Task
+            | WorkloadType::Model
+            | WorkloadType::Service => None,
         };
         if let Some(why) = outside {
             return refused(why);
@@ -875,7 +964,10 @@ impl Judge<'_> {
                     w.name.as_str().len()
                 ));
             }
-            WorkloadType::Agent | WorkloadType::Task | WorkloadType::Model => {}
+            WorkloadType::Agent
+            | WorkloadType::Task
+            | WorkloadType::Model
+            | WorkloadType::Service => {}
         }
         if let Some(why) = self.agent_reach(w, workload, resize) {
             return Some(why);
@@ -1309,10 +1401,11 @@ impl Judge<'_> {
 
 /// Who may call the workload: the callers of an agent or of a model.
 fn callers_of(workload: &Workload) -> &[Caller] {
-    match (&workload.model, &workload.serve) {
-        (Some(model), _) => &model.callers,
-        (None, Some(serve)) => &serve.callers,
-        (None, None) => &[],
+    match (&workload.model, &workload.service, &workload.serve) {
+        (Some(model), _, _) => &model.callers,
+        (None, Some(service), _) => &service.serve.callers,
+        (None, None, Some(serve)) => &serve.callers,
+        (None, None, None) => &[],
     }
 }
 
@@ -1421,7 +1514,7 @@ fn beyond_charter(
                 let unit = match workload.workload_type {
                     WorkloadType::Task => "runs",
                     WorkloadType::Agent => "sessions",
-                    WorkloadType::Model => "copies",
+                    WorkloadType::Model | WorkloadType::Service => "copies",
                 };
                 let runs = u128::from(a.at_once);
                 if a.cpu.millis() * runs > share.cpu.millis()
@@ -1843,6 +1936,9 @@ mod tests {
             let judge = Judge {
                 base: &record,
                 head: &record,
+                changes: &[],
+                steps: &[],
+                step: None,
                 request: Request {
                     actor: "carol",
                     pushers: None,

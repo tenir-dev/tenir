@@ -101,6 +101,9 @@ pub(crate) fn misplaced(charter: &Charter, head: &Snapshot, dir: &WorkloadDir) -
                 WorkloadType::Model => return Some(format!(
                     "scenario {name} has {task} put its questions to the model, and {task} is a model: name a task, which ends with 0 when the answers are good"
                 )),
+                WorkloadType::Service => return Some(format!(
+                    "scenario {name} has {task} put its questions to the model, and {task} is a service: name a task, which ends with 0 when the answers are good"
+                )),
                 WorkloadType::Task
                     if named.workload.completeness(named.scenarios.len())
                         == Completeness::Declared =>
@@ -980,11 +983,18 @@ pub(crate) fn opened(was: &PlacedModel, entry: &PlacedModel) -> Option<String> {
     (version.phase == ModelPhase::Proving && opening(was) == *entry).then(|| version.id.clone())
 }
 
-/// The newer version that a change moves the callers on to, and does nothing
-/// else. True for the step that lets the first of them in, with its proof.
-pub(crate) fn moved_on(was: &PlacedModel, entry: &PlacedModel) -> Option<(String, bool)> {
+/// The newer version that a change moves the callers on to, or takes away
+/// after they were taken back from it, and does nothing else, with the step
+/// that the change is.
+pub(crate) fn moved_on(was: &PlacedModel, entry: &PlacedModel) -> Option<(String, Step)> {
     let step = step(was, entry)?;
-    Some((was.versions.last()?.id.clone(), step == Step::Opens))
+    Some((was.versions.last()?.id.clone(), step))
+}
+
+/// The older version that a change gives every caller back to, and does
+/// nothing else: it answered them all before the newer one came.
+pub(crate) fn taken_back(was: &PlacedModel, entry: &PlacedModel) -> Option<String> {
+    (was.taken_back().as_ref() == Some(entry)).then(|| was.versions[0].id.clone())
 }
 
 /// The version whose move from `fetching` to `proving` is the whole change
@@ -1083,6 +1093,7 @@ fn entry_faults(
         WorkloadType::Model => None,
         WorkloadType::Task => Some("a task's: a task is placed under workloads"),
         WorkloadType::Agent => Some("an agent's: an agent is placed under agents"),
+        WorkloadType::Service => Some("a service's: a service is placed under services"),
     };
     if let Some(list) = list {
         return vec![format!("places {w} under models, and its file is {list}")];
@@ -1100,6 +1111,9 @@ fn entry_faults(
         // there is nothing to hold to the accepted file, which may still
         // ask for the version that failed.
         Some(was) if was.without_tried().as_ref() == Some(entry) => return Vec::new(),
+        // So do the callers that are taken back to the version that answered
+        // them before: it has its proof, and nothing more runs.
+        Some(was) if taken_back(was, entry).is_some() => return Vec::new(),
         // So does a step of the callers to a newer version. The file may ask
         // for the next one by then, which waits until they are all there.
         Some(was) if step(was, entry).is_some() => {
@@ -1218,8 +1232,8 @@ fn holds_no_more(was: &PlacedModel, entry: &PlacedModel) -> bool {
 }
 
 /// The step that the change is, when it moves the callers one step on to a
-/// newer version, or takes away the older one after the last, and does
-/// nothing else.
+/// newer version, or takes away the one that answers none of them any more,
+/// and does nothing else.
 fn step(was: &PlacedModel, entry: &PlacedModel) -> Option<Step> {
     let (step, next) = was.next_step()?;
     (next == *entry).then_some(step)
@@ -1276,6 +1290,10 @@ fn step_to_come(was: &PlacedModel) -> String {
         Step::Shifts => format!("{rule}. The next one sets the weights {}", weights()),
         Step::Ends => format!(
             "{rule}. The next one takes version {} away, which is leaving",
+            was.versions[0].id
+        ),
+        Step::Clears => format!(
+            "{rule}, and those of this one were taken back to version {}. The next change takes version {id} away, which is leaving",
             was.versions[0].id
         ),
     }
@@ -1589,7 +1607,9 @@ fn move_faults(
     };
     let at = |v: &ModelVersion| was.versions.iter().position(|b| same_version(b, v));
     let stay: Vec<usize> = entry.versions.iter().filter_map(at).collect();
-    let in_order = entry.versions.is_sorted_by_key(came) && stay.is_sorted();
+    // A version whose callers were taken back leaves, and stays where it was.
+    let sorted = entry.versions.is_sorted_by_key(came) || same_versions(was, entry);
+    let in_order = sorted && stay.is_sorted();
     if faults.is_empty() && !in_order {
         faults.push(format!(
             "lists the versions of {w} in another order than they came: the one that leaves is first, then the one that serves, then the one that is tried"
@@ -4153,6 +4173,53 @@ mod tests {
         }
         use Step::{Ends, Grows, Opens, Shifts};
         assert_eq!(told, [Opens, Grows, Shifts, Grows, Shifts, Ends]);
+    }
+
+    /// From any step the callers go back in one change that needs no proof,
+    /// whatever the file asks for by then. The version that they come from
+    /// leaves after that, and the entry can change meanwhile.
+    #[test]
+    fn the_callers_go_back_from_any_step() {
+        let mut base = tree("models-beside");
+        entry(&mut base).versions[0].replicas = 2;
+        accepted(&mut base).traffic = traffic(BATCH, "");
+        assert_eq!(entry(&mut base).taken_back(), None);
+        // One copy, the other one, and the last of the calls.
+        for _ in 0..3 {
+            let (_, next) = entry(&mut base).next_step().unwrap();
+            *entry(&mut base) = next;
+            let mut head = base.clone();
+            *entry(&mut head) = entry(&mut base).taken_back().unwrap();
+            assert_eq!(faults(&base, &head), Vec::<String>::new());
+            let (was, back) = (entry(&mut base).clone(), entry(&mut head).clone());
+            assert_eq!(taken_back(&was, &back).as_deref(), Some("5e4673b0"));
+            assert_eq!(moved_on(&was, &back), None);
+            // Nothing else goes with it: the change is another one then.
+            let mut more = head.clone();
+            entry(&mut more).callers.pop();
+            assert!(!faults(&base, &more).is_empty());
+            // A caller goes while the newer version ends its answers.
+            let mut drops = head.clone();
+            entry(&mut drops).callers.pop();
+            accepted(&mut drops).callers.pop();
+            assert_eq!(faults(&head, &drops), Vec::<String>::new());
+            // The version that serves does not go in its place.
+            let mut wrong = head.clone();
+            entry(&mut wrong).versions.remove(0);
+            let said = faults(&head, &wrong).join("\n");
+            assert!(
+                said.contains("were taken back to version 5e4673b0. The next change takes version 34942485 away"),
+                "{said}"
+            );
+            let mut cleared = head.clone();
+            entry(&mut cleared).versions.pop();
+            assert_eq!(faults(&head, &cleared), Vec::<String>::new());
+            let was = entry(&mut head).clone();
+            assert_eq!(
+                moved_on(&was, entry(&mut cleared)),
+                Some(("34942485".to_owned(), Step::Clears))
+            );
+        }
     }
 
     /// The one that takes over is the last of the two.

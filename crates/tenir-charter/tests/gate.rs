@@ -6,11 +6,11 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
-use tenir_charter::evaluate::verdict_as_if_models_were_served;
-use tenir_charter::{Outcome, Report, Request, Revision, verdict};
+use tenir_charter::evaluate::{verdict_as_if_models_were_served, verdict_as_if_served};
+use tenir_charter::{Outcome, Report, Request, Revision, Step, verdict_of_steps};
 use tenir_packs::Index;
 use tenir_packs::render::ArgoCd;
-use tenir_record::charter::{Authority, AuthorityClass};
+use tenir_record::charter::{Authority, AuthorityClass, WorkloadType};
 use tenir_record::{Name, RecordError, Snapshot};
 
 #[derive(Deserialize)]
@@ -44,6 +44,9 @@ struct Case {
     /// served one, which only a test can ask for.
     #[serde(default, rename = "modelsServed")]
     models_served: bool,
+    /// The same of a service. A case may say both.
+    #[serde(default, rename = "servicesServed")]
+    services_served: bool,
 }
 
 fn judged_at() -> String {
@@ -114,12 +117,14 @@ fn run(name: &str) -> (Case, Report) {
         !(case.pushers_unknown && case.pushed.is_some()),
         "{name}: pushed and pushersUnknown"
     );
-    let judge = if case.models_served {
-        verdict_as_if_models_were_served
-    } else {
-        verdict
-    };
-    let report = judge(
+    let served: Vec<WorkloadType> = [
+        (case.models_served, WorkloadType::Model),
+        (case.services_served, WorkloadType::Service),
+    ]
+    .into_iter()
+    .filter_map(|(served, kind)| served.then_some(kind))
+    .collect();
+    let report = verdict_as_if_served(
         Revision {
             snapshot: &base,
             errors: &base_errors,
@@ -137,6 +142,7 @@ fn run(name: &str) -> (Case, Report) {
                 .unwrap_or_else(|e| panic!("{name}/case.yaml: now: {e}")),
         },
         &packs,
+        &served,
     );
     (case, report)
 }
@@ -707,4 +713,113 @@ fn a_charter_answers_for_the_models_only_when_it_is_the_only_one() {
         placed[0].contains("gpus no longer describes nvidia-h100-80gb, which its version 5e4673b0 runs on. Ops can keep what the charter says there"),
         "{placed:#?}"
     );
+}
+
+/// What the gate says of each change that main gained by these commits, each
+/// by whom and with the files that it left: `refused: ` and why, `needs`, or
+/// `allowed`, by the change.
+fn on_main(commits: &[(&str, &[(&str, String)])]) -> BTreeMap<String, String> {
+    let files = common::read_tree(&common::fixtures().join("records/trees/models-leaving"));
+    let mut after = files.clone();
+    let mut paths = Vec::new();
+    for (_, changed) in commits {
+        paths.push(changed.iter().map(|(path, _)| (*path).to_owned()).collect());
+        let changed = changed.iter().cloned();
+        after.extend(changed.map(|(path, text)| (path.to_owned(), text.into_bytes())));
+    }
+    let (base, head) = (Snapshot::from_files(files), Snapshot::from_files(after));
+    assert!(base.1.is_empty() && head.1.is_empty(), "{:#?}", head.1);
+    let by: Vec<[String; 1]> = commits.iter().map(|(by, _)| [(*by).to_owned()]).collect();
+    let decisions = BTreeMap::new();
+    let requests = by.iter().map(|by| Request {
+        actor: &by[0],
+        pushers: Some(by),
+        approvals: &[],
+        rendered: true,
+        now: tenir_record::values::Timestamp::parse(&judged_at()).unwrap(),
+    });
+    let requests: Vec<Request<'_>> = requests.collect();
+    let paths: Vec<BTreeSet<String>> = paths;
+    let steps = requests.iter().zip(&paths).map(|(request, paths)| Step {
+        request: *request,
+        paths,
+        decisions: &decisions,
+    });
+    let steps: Vec<Step<'_>> = steps.collect();
+    let revision = |snapshot| Revision {
+        snapshot,
+        errors: &[],
+    };
+    let packs = Index::builtin().expect("the packs in packs/ load");
+    let last = *requests.last().unwrap();
+    // This build refuses every model, which is an error of the head and no
+    // word about a change.
+    let report = verdict_of_steps(revision(&base.0), revision(&head.0), last, &steps, &packs);
+    let said = report.verdicts.into_iter().map(|v| {
+        let outcome = match v.outcome {
+            Outcome::Allowed { .. } => "allowed".to_owned(),
+            Outcome::Needs { .. } => "needs".to_owned(),
+            Outcome::Refused { why } => format!("refused: {why}"),
+        };
+        (v.change, outcome)
+    });
+    said.collect()
+}
+
+/// Main gains the way back and what somebody else brought before the keeper
+/// looks once: each is judged for itself, in whichever order they came. What
+/// the way back brings beside itself is held against it all the same, and it
+/// carries nothing through that was refused.
+#[test]
+fn the_way_back_is_held_to_its_own_commit_on_main() {
+    const TENIR: &str = "tenir[bot]";
+    const FILE: &str = "workloads/growth/answers/workload.yaml";
+    const PLATFORM: &str = "platform/lab/platform.yaml";
+    const BACK: &str = "model growth/answers takes its callers back to its version 5e4673b0 on lab";
+    let root = common::fixtures();
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+    let file = read(&format!("records/trees/models-leaving/{FILE}"));
+    assert!(file.contains("goodput: 99%"));
+    let theirs = [(FILE, file.replace("goodput: 99%", "goodput: 98%"))];
+    let back = |case: &str| read(&format!("gate/{case}/head/{PLATFORM}"));
+    let alone = [(PLATFORM, back("model-takes-its-callers-back"))];
+    let moves = "model-takes-its-callers-back-and-moves-the-release";
+    let refused = "refused: the change that takes the callers of a model back holds nothing but";
+
+    for commits in [
+        [("alice", &theirs[..]), (TENIR, &alone[..])],
+        [(TENIR, &alone[..]), ("alice", &theirs[..])],
+    ] {
+        let said = on_main(&commits);
+        assert_eq!(said.len(), 2, "{said:#?}");
+        assert!(said.values().all(|said| said == "allowed"), "{said:#?}");
+    }
+
+    // It brings another release, or a change of the file, in its own commit.
+    let with_file = [alone[0].clone(), theirs[0].clone()];
+    for more in [&[(PLATFORM, back(moves))][..], &with_file[..]] {
+        for commits in [
+            &[("alice", &theirs[..]), (TENIR, more)][..],
+            &[(TENIR, more), ("alice", &theirs[..])][..],
+            &[(TENIR, more)][..],
+        ] {
+            let said = on_main(commits);
+            // Where a person's commit is the last, main is refused in the words
+            // for that person, who may not write the platform's file.
+            let last_is_tenirs = commits.last().is_some_and(|(by, _)| *by == TENIR);
+            let why = if last_is_tenirs { refused } else { "refused: " };
+            assert!(said[BACK].starts_with(why), "{said:#?}");
+        }
+    }
+
+    // Nobody lets in what mallory wrote, before the way back or after it.
+    for commits in [
+        [("mallory", &theirs[..]), (TENIR, &alone[..])],
+        [(TENIR, &alone[..]), ("mallory", &theirs[..])],
+    ] {
+        let mut said = on_main(&commits);
+        assert_eq!(said.remove(BACK).as_deref(), Some("allowed"), "{said:#?}");
+        let theirs: Vec<&String> = said.values().collect();
+        assert!(theirs.len() == 1 && theirs[0] != "allowed", "{said:#?}");
+    }
 }

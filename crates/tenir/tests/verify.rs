@@ -34,6 +34,9 @@ struct Case {
     /// it judges each change the same, and refuses the head all the same.
     #[serde(default, rename = "modelsServed")]
     models_served: bool,
+    /// The same of a service.
+    #[serde(default, rename = "servicesServed")]
+    services_served: bool,
 }
 
 #[derive(Deserialize)]
@@ -183,10 +186,14 @@ fn the_gate_matrix_holds_through_the_command() {
         let text =
             std::fs::read_to_string(fixtures().join("gate").join(&name).join("case.yaml")).unwrap();
         let mut case: Case = serde_saphyr::from_str(&text).unwrap();
-        if case.models_served {
-            case.passes = false;
-            case.errors
-                .push(tenir_charter::models::NOT_READY.to_owned());
+        for (served, not_ready) in [
+            (case.models_served, tenir_charter::models::NOT_READY),
+            (case.services_served, tenir_charter::services::NOT_READY),
+        ] {
+            if served {
+                case.passes = false;
+                case.errors.push(not_ready.to_owned());
+            }
         }
         let repo = repository(&name, &case);
         // The matrix judges verdicts; the wraps' registry check has tests of

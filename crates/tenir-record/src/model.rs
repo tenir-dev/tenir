@@ -66,7 +66,7 @@ use crate::name::Name;
 use crate::parse::Errors;
 use crate::traffic::{PlacedClass, check_classes};
 use crate::values::{Date, ModelSource, Quantity, WorkloadRef};
-use crate::workload::{Workload, callers_once};
+use crate::workload::{Workload, callers_once, no_namespaces};
 
 mod switch;
 
@@ -107,7 +107,7 @@ pub const SHARED_MI: u64 = 1_024;
 ///
 /// What the server reads of the model's files is no part of it: the kernel
 /// takes that memory back when the tier fills it.
-const ENGINE_MI: u64 = 16 * 1_024;
+pub const ENGINE_MI: u64 = 16 * 1_024;
 const WORKER_MI: u64 = 4 * 1_024;
 const MAPPED: u64 = 512;
 
@@ -248,6 +248,7 @@ impl RetiredModel {
 
     pub(crate) fn validate(&self, errors: &mut Errors, field: &str) {
         callers_once(errors, &format!("{field}.callers"), &self.callers);
+        no_namespaces(errors, &format!("{field}.callers"), &self.callers);
     }
 }
 
@@ -397,7 +398,9 @@ pub enum ModelPhase {
     Proving,
     /// It answers the model's callers.
     Serving,
-    /// Another version took over: it ends the answers it began.
+    /// Another version answers every call: this one ends the answers that it
+    /// began. The version that was there before is still up for a while then,
+    /// so that the callers can go back to it.
     Leaving,
 }
 
@@ -560,6 +563,7 @@ impl PlacedModel {
             );
         }
         callers_once(errors, &format!("{field}.callers"), &self.callers);
+        no_namespaces(errors, &format!("{field}.callers"), &self.callers);
         check_classes(
             errors,
             &format!("{field}.classes"),
@@ -641,9 +645,11 @@ impl PlacedModel {
             classes.iter().map(|c| (&c.name, &c.promise)),
             |i, _| format!("{field}[{i}].name"),
         );
+        // The last of two takes over from the one before it, and goes when
+        // its callers were taken back: that one serves them again.
         let last = self.versions.last().is_some_and(|v| v.id == version.id);
         let two = self.versions.len() > 1 && self.answers();
-        if !two || last == (version.phase == ModelPhase::Leaving) {
+        if !two || !(last || version.phase == ModelPhase::Leaving) {
             errors.push(
                 field,
                 "only the version that is to take over from another has classes of its own, or the one that leaves: those of any other are the model's",

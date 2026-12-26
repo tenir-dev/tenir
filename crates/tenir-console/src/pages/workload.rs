@@ -84,7 +84,8 @@ pub struct Runs {
     pub rows: Vec<RunRow>,
     /// Why the runs could not be read.
     pub unread: Option<String>,
-    /// A model serves, and never runs: the page has no such part.
+    /// A model serves, and never runs: the page has no such part. So it is
+    /// with a service.
     pub of_a_model: bool,
 }
 
@@ -183,8 +184,8 @@ pub fn card(
     match workload.workload_type {
         WorkloadType::Agent => return agent_card(workload, scenarios),
         WorkloadType::Task => {}
-        // The gate accepts no model yet, so there is no card to show.
-        WorkloadType::Model => return (Vec::new(), Vec::new()),
+        // The gate accepts neither yet, so there is no card to show.
+        WorkloadType::Model | WorkloadType::Service => return (Vec::new(), Vec::new()),
     }
     let when = workload
         .run
@@ -410,7 +411,7 @@ fn run_rows(workload: &str, runs: &[Run]) -> Vec<RunRow> {
 /// for each of their states.
 pub fn runs_part(facts: &Facts<'_>, workload: &str, runs: &Result<Vec<Run>, KeeperError>) -> Runs {
     let kind = facts.file(workload).map(|dir| dir.workload.workload_type);
-    if kind == Some(WorkloadType::Model) {
+    if matches!(kind, Some(WorkloadType::Model | WorkloadType::Service)) {
         return Runs {
             of_a_model: true,
             ..Runs::default()

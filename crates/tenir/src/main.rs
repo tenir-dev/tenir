@@ -131,7 +131,7 @@ enum Command {
     #[command(
         after_help = "Examples:\n  tenir onboard discover --context lab --registry registry.example.com/acme/agents\n  tenir onboard --context lab --registry registry.example.com/acme/agents --snapshot-setting storage.snapshotLocation=s3://acme-snapshots/ --snapshot-secret snapshot-keys\n  tenir onboard\n\nThe last one goes on from the step after the last one done, with what you chose before."
     )]
-    Onboard(cmd::onboard::Onboard),
+    Onboard(Box<cmd::onboard::Onboard>),
     /// Keep a component at a version, in your name; ops only.
     #[command(
         after_help = "Example:\n  tenir pin ax 28c414720e32 --cluster lab --until 2027-01-31"
@@ -236,6 +236,10 @@ enum Command {
     /// keeper's Job in the namespace of the team's models.
     #[command(hide = true)]
     ModelProof(cmd::model_proof::ModelProof),
+    /// Check a version of a service with its scenarios; run by a Job in the
+    /// namespace of the team's services.
+    #[command(hide = true)]
+    ServiceProof(cmd::service_proof::ServiceProof),
     /// Restart a Deployment for a reason; run by the Job that follows a
     /// change of the credential provider's policy.
     #[command(hide = true)]
@@ -316,6 +320,7 @@ fn main() -> ExitCode {
         Some(Command::AgentProof(args)) => cmd::agent_proof::run(&args),
         Some(Command::ModelFetch(args)) => cmd::model_fetch::run(&args),
         Some(Command::ModelProof(args)) => cmd::model_proof::run(&args),
+        Some(Command::ServiceProof(args)) => cmd::service_proof::run(&args),
         Some(Command::RestartDeployment(args)) => cmd::restart::run(&args),
         Some(Command::EngineJob(args)) => cmd::engine_job::run(&args),
     };

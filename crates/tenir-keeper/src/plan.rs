@@ -505,7 +505,7 @@ fn plan_by(
         wanted.push((
             ARGO_CD,
             "The cluster has no GitOps engine.",
-            BTreeMap::from([("recordRepository".into(), text(&inputs.record_repository))]),
+            argo_cd(charter, platform, inputs),
         ));
     }
     let (with_ax, with_door) = (needs.contains(AX), needs.contains(DOOR));
@@ -706,6 +706,10 @@ fn plan_by(
         };
         let name = Name::new(component_name(pack_name)).expect("a valid name");
         let existing = platform.and_then(|p| p.component(name.as_str()));
+        // And Argo CD whether the charter allows services.
+        let compare = compare
+            || parameters.contains_key(ARGO_CD_SERVICES)
+            || existing.is_some_and(|c| c.parameters.contains_key(ARGO_CD_SERVICES));
         let version = pack.pin.version().to_owned();
         let pin = pin_of(charter, pack_name, inputs);
         let (phase, steps): (Phase, Vec<&tenir_packs::model::Step>) = match existing {
@@ -892,6 +896,28 @@ fn plan_by(
         held,
         no_model: models.no_model,
     }
+}
+
+/// The parameter of the pack `argo-cd` that brings the project and the
+/// application of services.
+const ARGO_CD_SERVICES: &str = "services";
+
+/// Argo CD's parameters. It has the application of services from when the
+/// charter allows them, and keeps it while one is placed: without it, nothing
+/// would take the last one off the cluster.
+fn argo_cd(
+    charter: &Charter,
+    platform: Option<&tenir_record::Platform>,
+    inputs: &Inputs,
+) -> BTreeMap<String, Parameter> {
+    let mut parameters = BTreeMap::from([(
+        "recordRepository".to_owned(),
+        Parameter::Text(inputs.record_repository.clone()),
+    )]);
+    if needs::applies_services(charter) || platform.is_some_and(|p| !p.services.is_empty()) {
+        parameters.insert(ARGO_CD_SERVICES.to_owned(), Parameter::Flag(true));
+    }
+    parameters
 }
 
 /// What the plan does with the door's issuer.
@@ -1100,6 +1126,7 @@ fn compared(pack: &str, agents: bool) -> &'static [&'static str] {
         "worker-pool" => &["preStopSeconds", "size", "workerCpu", "workerMemory"],
         "door" | "model-door" => &[DOOR_ISSUER],
         PROMETHEUS => &[KEDA_NAMESPACE],
+        ARGO_CD => &[ARGO_CD_SERVICES],
         _ => &[],
     }
 }
@@ -1441,6 +1468,10 @@ pub(crate) fn settings_words(settings: &Settings, agents: bool) -> Vec<String> {
                     "Tenir's Prometheus answers the operator of the cluster's KEDA, in namespace {namespace}, which scales the models by its numbers. Its network policy lets in that operator and the keeper, and nobody else."
                 ),
                 _ => "Tenir's Prometheus no longer answers the operator of the cluster's KEDA, which scales no model any more. Its network policy lets in the keeper alone.".to_owned(),
+            }),
+            ARGO_CD_SERVICES => lines.push(match &change.to {
+                Some(_) => "Argo CD gets a project and an application of their own for services, `tenir-services`, since the charter allows services. It may create Deployments, Services, autoscalers, disruption budgets, network policies, CronJobs and ConfigMaps, only in the namespaces `tenir-services-<team>`, from `services/` in the record. Nothing runs there before a service is placed.".to_owned(),
+                None => "The project and the application `tenir-services` go, since the charter no longer allows services and none is placed.".to_owned(),
             }),
             _ => pool = true,
         }
@@ -1948,6 +1979,7 @@ fn empty_platform(cluster: &Name, packs: &Index) -> tenir_record::Platform {
         models: Vec::new(),
         retired_models: Vec::new(),
         former_callers: Vec::new(),
+        services: Vec::new(),
     }
 }
 
@@ -2093,7 +2125,7 @@ mod tests {
     fn agents_need_nothing(kind: WorkloadType) -> &'static [&'static str] {
         match kind {
             WorkloadType::Task => needs::of(kind),
-            WorkloadType::Agent | WorkloadType::Model => &[],
+            WorkloadType::Agent | WorkloadType::Model | WorkloadType::Service => &[],
         }
     }
 

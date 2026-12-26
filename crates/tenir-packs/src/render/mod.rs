@@ -13,6 +13,8 @@ pub mod model_fetch;
 pub mod model_proof;
 mod patch;
 mod rebuild;
+pub mod service;
+pub mod service_plan;
 pub mod session_driver;
 mod system;
 mod waiting;
@@ -173,6 +175,9 @@ pub fn renders_from(pack: &str, entry: &str, parameter: &str) -> bool {
     match (pack, parameter) {
         ("door", door::ISSUER_PARAMETER) => door::ISSUER_RENDERS.contains(&entry),
         (model_door::PACK, door::ISSUER_PARAMETER) => model_door::ISSUER_RENDERS.contains(&entry),
+        (crate::needs::ARGO_CD, system::SERVICES_PARAMETER) => {
+            system::SERVICES_RENDERS.contains(&entry)
+        }
         _ => false,
     }
 }
@@ -188,9 +193,10 @@ pub fn render(
     render_with(record, record, cluster, packs, marks)
 }
 
-/// As `render`, with the files an upgrade has not reached yet, and those of
-/// the components that wait for their own, kept as `committed` has them: the
-/// record a change is judged against.
+/// As `render`, with the files an upgrade has not reached yet, those of the
+/// components that wait for their own, and the policies of a service that
+/// leaves, kept as `committed` has them: the record a change is judged
+/// against.
 pub fn render_with(
     record: &Snapshot,
     committed: &Snapshot,
@@ -269,19 +275,22 @@ fn rendered(
     let workloads = workload::render(cluster, platform, charter, packs, marks);
     let model_door = model_door::render(cluster, &charted.model_door, marks);
     let models = model::render(cluster, platform, charter, mirror, packs, marks);
-    let mut tree = match (system, workloads, model_door, models) {
-        (Ok(mut tree), Ok(workloads), Ok(model_door), Ok(models)) => {
+    let services = service::render(cluster, platform, charter, packs, marks, &kept);
+    let mut tree = match (system, workloads, model_door, models, services) {
+        (Ok(mut tree), Ok(workloads), Ok(model_door), Ok(models), Ok(services)) => {
             tree.files.extend(workloads.files);
             tree.files.extend(model_door.files);
             tree.files.extend(models.files);
+            tree.files.extend(services.files);
             tree
         }
-        (system, workloads, model_door, models) => {
+        (system, workloads, model_door, models, services) => {
             return Err([
                 system.err(),
                 workloads.err(),
                 model_door.err(),
                 models.err(),
+                services.err(),
             ]
             .into_iter()
             .flatten()

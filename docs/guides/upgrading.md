@@ -319,7 +319,7 @@ From the release that places agents, `platform/<cluster>/platform.yaml` lists th
 
 ## A charter that names anything for models
 
-This release serves no model yet, and its charter can already hold what models need. `tenir init` writes none of it.
+This release serves no model yet, and its charter can already hold what models need. `tenir init` and `tenir onboard` write it only with `--for models`, which this release refuses.
 
 - **Release 0.9.0 cannot read such a charter.** It refuses any of these: the classes `model-climb` and `model-expose` under `authority`, `gpus`, `checkpoints`, `gpus` or `proofs` in an allocation, `mustReuse.prometheus`, and a `mayRun` entry of type `model`.
 - **Its keeper stops on the record,** as on any record it cannot read, and its gate fails every pull request.

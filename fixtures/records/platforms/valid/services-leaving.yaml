@@ -1,0 +1,11 @@
+# A service that was retired: its copies are gone, and its network policies stay for one change more.
+kind: Platform
+version: v1alpha1
+cluster: lab
+release: 0.10.0
+services:
+  - workload: shop/checkout
+    callers: [shop/cart, "namespace:web"]
+    atOnce: 6
+    leaving: true
+    placedAt: 2026-12-26T14:00:00Z

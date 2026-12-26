@@ -14,7 +14,7 @@ serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. 
 
 serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> passed its proof, and answers 33 of 100 calls by now. What the callers get is told of version <older>, until the new one answers all. Tenir gives it one copy more in #5
 
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> passed its proof, and answers 33 of 100 calls by now. What the callers get is told of version <older>, until the new one answers all. Tenir sends it more of the calls once all copies of version <newer> are ready: its server is starting
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> passed its proof, and answers 33 of 100 calls by now. What the callers get is told of version <older>, until the new one answers all. Tenir sends it more of the calls once all copies of version <newer> are ready: its server is starting. It waits: its last copy is still stopping, and the next one starts after it. Nobody has to do anything
 
 serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> passed its proof, and answers 33 of 100 calls by now. What the callers get is told of version <older>, until the new one answers all. Tenir sends it more of the calls in #6
 
@@ -22,7 +22,7 @@ serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. 
 
 serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its new version <newer> passed its proof, and answers 66 of 100 calls by now. What the callers get is told of version <older>, until the new one answers all. Tenir sends it more of the calls in #8
 
-serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its version <newer> answers every new call, and version <older> ends those that it had begun. Tenir takes the older one away in #9
+serves its callers on lab at `https://door.tenir-models.svc/growth/answers/v1`. Tenir has not looked yet at what they get, and does so by itself. Its version <newer> answers every new call. Version <older> stays up beside it without callers, so that they can go back, and still holds 3 `nvidia-h100-80gb`. Tenir takes the older one away in #9
 
 # Pull requests
 Try version <newer> of growth/answers on lab

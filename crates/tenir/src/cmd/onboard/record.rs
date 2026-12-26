@@ -19,10 +19,13 @@ use serde_json::json;
 use tenir_cluster::Reader;
 use tenir_packs::Needs;
 use tenir_packs::sizing::{self, PoolSize};
-use tenir_record::charter::{Allocation, DatabaseVolume, ImageCredentialProvider, WorkloadType};
+use tenir_record::charter::{
+    Allocation, Charter, DatabaseVolume, ImageCredentialProvider, WorkloadType,
+};
 
 use super::gh::GitHub;
 use super::plan;
+use crate::cmd::for_models::{self, Models};
 use crate::cmd::init::{self, Init};
 use crate::cmd::preflight;
 use tenir_record::charter::SnapshotSettings;
@@ -72,7 +75,8 @@ pub struct Inputs<'a> {
     pub kubeconfig: Option<&'a Path>,
     /// The registry Tenir pushes wrapped images to, and the mirror and
     /// Secrets that go with it, which the charter names.
-    pub registry: &'a preflight::RegistryAsk,
+    /// `None` on a cluster for models where none is named.
+    pub registry: Option<&'a preflight::RegistryAsk>,
     /// Agent Substrate's storage settings for snapshots, which preflight
     /// judges and the charter passes on.
     pub snapshot: Option<&'a SnapshotSettings>,
@@ -81,6 +85,8 @@ pub struct Inputs<'a> {
     /// The volume of Agent Substrate's database, which preflight judges
     /// and the charter names.
     pub database_volume: Option<&'a DatabaseVolume>,
+    /// What the charter says of a cluster for models; `None` for tasks.
+    pub models: Option<&'a Models>,
     /// The folder beside the state where the step keeps preflight's report.
     pub keep: &'a Path,
     /// Keeps in the state, at once, the repository the step just made, so
@@ -130,6 +136,8 @@ pub struct Named<'a> {
     pub snapshot: Option<&'a SnapshotSettings>,
     pub provider: Option<&'a ImageCredentialProvider>,
     pub volume: Option<&'a DatabaseVolume>,
+    /// The cluster's GPUs and the models' files, on a cluster for models.
+    pub models: Option<&'a Models>,
 }
 
 /// The record's files: `tenir init`'s from preflight's report, with the
@@ -149,6 +157,7 @@ pub fn files(
         snapshot,
         provider,
         volume,
+        models,
     } = named;
     let args = Init {
         dir: ".".into(),
@@ -162,6 +171,10 @@ pub fn files(
     for (path, content) in &mut files {
         if path.starts_with("charter/") {
             let charter = charter_for(content, login, team)?;
+            if let Some(models) = models {
+                *content = for_models::charter(&charter, Some(models), Some(team))?;
+                continue;
+            }
             let charter = init::charter_with_storage(&charter, snapshot)?;
             let charter = init::charter_with_provider(&charter, provider)?;
             *content = init::charter_with_database_volume(&charter, volume)?;
@@ -217,6 +230,27 @@ pub async fn holds_only_the_initial_commit(
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .eq([title, description(cluster)]))
+}
+
+/// Why a charter that GitHub holds is not the one of this run, with what to do:
+/// it allows no workload of the kind that the cluster is set up for. One that
+/// this release cannot read is left to the gate.
+fn of_the_other_purpose(file: &serde_json::Value, models: bool) -> Option<&'static str> {
+    let content: String = file["content"].as_str()?.split_whitespace().collect();
+    let text = base64::engine::general_purpose::STANDARD
+        .decode(content)
+        .ok()?;
+    let text = String::from_utf8(text).ok()?;
+    let charter = tenir_record::parse::from_yaml::<Charter>(&text).ok()?;
+    let is_model = |kind: WorkloadType| kind == WorkloadType::Model;
+    let fits = charter.may_run.iter().any(|m| is_model(m.kind) == models);
+    if fits || charter.may_run.is_empty() {
+        None
+    } else if models {
+        Some("for tasks: run again with --for tasks, or choose another name with --record")
+    } else {
+        Some("for models: run again with --for models, or choose another name with --record")
+    }
 }
 
 /// The repository, made or found, with its first commit. `slot` holds what
@@ -317,6 +351,9 @@ pub async fn make(
         ))
         .await?;
     if charter.status == 200 {
+        if let Some(why) = of_the_other_purpose(&charter.body, inputs.models.is_some()) {
+            anyhow::bail!("{full} holds a charter of {} {why}", inputs.cluster);
+        }
         if let Some(made) = slot.as_mut() {
             made.commit = Some(head.clone());
         }
@@ -346,16 +383,30 @@ pub async fn make(
         .snapshot
         .cloned()
         .map(tenir_record::charter::SnapshotStorage::Settings);
-    let observed = preflight::collect(&reader, Some(inputs.registry), storage.as_ref()).await?;
-    let report = preflight::report_json(
-        observed,
-        preflight::Judging {
-            volume: inputs.database_volume,
-            pool: Some(&worker_pool()),
-            needs: Some(&needs()),
-            charter: None,
-        },
-    )?;
+    let report = match inputs.models {
+        Some(models) => {
+            let observed = preflight::collect_for_models(&reader, inputs.registry).await?;
+            let charter = models.judged_by(inputs.cluster, inputs.team)?;
+            let needs = preflight::needs_of_models(&charter);
+            let pool = preflight::pool_of(&charter, &needs);
+            preflight::report_json(
+                observed,
+                preflight::judging_models(&charter, &needs, &pool, Default::default()),
+            )?
+        }
+        None => {
+            let observed = preflight::collect(&reader, inputs.registry, storage.as_ref()).await?;
+            preflight::report_json(
+                observed,
+                preflight::Judging {
+                    volume: inputs.database_volume,
+                    pool: Some(&worker_pool()),
+                    needs: Some(&needs()),
+                    ..preflight::Judging::default()
+                },
+            )?
+        }
+    };
     // The keys' folder: the apps' keys go there next.
     super::state::private_dir(inputs.keep)?;
     std::fs::write(inputs.keep.join("preflight.json"), &report)?;
@@ -370,6 +421,7 @@ pub async fn make(
             snapshot: inputs.snapshot,
             provider: inputs.image_credential_provider,
             volume: inputs.database_volume,
+            models: inputs.models,
         },
     )?;
     // Where the owner's plan has no environments, the gate's workflow

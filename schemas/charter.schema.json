@@ -25,7 +25,7 @@
       "$ref": "#/$defs/Login"
     },
     "callers": {
-      "description": "Who may be named as a caller of each team's agents and models, besides\nthe team's own tasks and agents. A caller outside it is a change of\nthe class `reach`, which goes to ops.",
+      "description": "Who may be named as a caller of each team's agents, models and\nservices, besides the team's own workloads. A caller outside it is a\nchange of the class `reach`, which goes to ops.",
       "type": "object",
       "additionalProperties": false,
       "patternProperties": {
@@ -153,6 +153,17 @@
         }
       ]
     },
+    "services": {
+      "description": "What the services of every team share. Without it, the nodes pull\ntheir images as they are set up to.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Services"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "slack": {
       "description": "Tenir in Slack. Without it, Tenir is in no channel.",
       "anyOf": [
@@ -199,7 +210,7 @@
       "type": "object",
       "properties": {
         "atOnce": {
-          "description": "How many runs may exist at once.",
+          "description": "How many runs of tasks may exist at once. Nothing else counts here: an\nagent's sessions and a service's copies count by their CPU and memory.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0
@@ -794,7 +805,7 @@
       "pattern": "^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)*$"
     },
     "Sandbox": {
-      "description": "What a workload runs in: `gvisor` for a task and an agent, which are a\nteam's own code, and `none` for a model, whose server runs none of it.",
+      "description": "What a workload runs in: `gvisor` for a task and an agent, which are a\nteam's own code, and `none` for a model and a service. For a model, `none`\nmeans that no code of the team's runs there. For a service it means that\nthe team's code runs there with no sandbox around it.",
       "oneOf": [
         {
           "description": "A gVisor sandbox.",
@@ -802,11 +813,29 @@
           "const": "gvisor"
         },
         {
-          "description": "No sandbox: a plain pod.",
+          "description": "No sandbox: a plain pod. A model's runs none of the team's code, and\na service's runs the team's code.",
           "type": "string",
           "const": "none"
         }
       ]
+    },
+    "Services": {
+      "description": "What the services of every team share.",
+      "type": "object",
+      "properties": {
+        "pullSecret": {
+          "description": "The Secret that pulls the services' images, of type\n`kubernetes.io/dockerconfigjson`, for a registry that asks for a\nsign-in. Ops make it in `tenir-trials`, in the `tenir-services-<team>`\nof each team, and in `tenir-system`, where the keeper reads the\nimages' configurations with it. Without it, the nodes pull as they are\nset up to.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Name"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "Slack": {
       "description": "Tenir in Slack, for a cluster whose team created Tenir's Slack app.",
@@ -940,7 +969,7 @@
       ]
     },
     "WorkloadType": {
-      "description": "The kinds of workload: a task runs to its end, an agent serves HTTP until\nit is retired, and a model answers prompts until it is retired.",
+      "description": "The kinds of workload: a task runs to its end, an agent serves HTTP until\nit is retired, a model answers prompts until it is retired, and a service\nanswers HTTP requests until it is retired.",
       "oneOf": [
         {
           "description": "An image that runs to its end, on a schedule or on demand.",
@@ -956,6 +985,11 @@
           "description": "A model that Tenir serves on the team's GPUs. The team brings no\nimage: it names the model, and Tenir runs it.",
           "type": "string",
           "const": "model"
+        },
+        {
+          "description": "An image that serves HTTP, run as copies of one another: any of them\nanswers any request, and none keeps anything between two.",
+          "type": "string",
+          "const": "service"
         }
       ]
     }

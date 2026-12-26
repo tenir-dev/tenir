@@ -1,0 +1,9 @@
+# The way back is Tenir's: a change made by hand does not use it.
+base: models-leaving
+head: model-takes-its-callers-back
+modelsServed: true
+author: alice
+approvals: [bob]
+passes: false
+expect:
+  - { change: "model growth/answers takes its callers back to its version 5e4673b0 on lab", outcome: refused, why: "Tenir writes platform.yaml" }

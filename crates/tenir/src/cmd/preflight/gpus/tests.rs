@@ -47,7 +47,7 @@ fn l4(change: &[(&str, Value)]) -> Value {
     json!({ "nvidia-l4": l4 })
 }
 
-fn node(name: &str, labels: Value, gpus: u64) -> Value {
+pub(crate) fn node(name: &str, labels: Value, gpus: u64) -> Value {
     json!({
         "name": name,
         "architecture": "amd64",
@@ -69,7 +69,7 @@ fn node(name: &str, labels: Value, gpus: u64) -> Value {
 }
 
 /// A node with one L4, as GPU feature discovery labels it.
-fn l4_node(name: &str) -> Value {
+pub(crate) fn l4_node(name: &str) -> Value {
     node(
         name,
         json!({
@@ -82,17 +82,17 @@ fn l4_node(name: &str) -> Value {
     )
 }
 
-fn cpu_node(name: &str) -> Value {
+pub(crate) fn cpu_node(name: &str) -> Value {
     node(name, json!({ "kubernetes.io/hostname": name }), 0)
 }
 
 /// The same, with one label more or another value of it.
-fn with_label(mut node: Value, key: &str, value: &str) -> Value {
+pub(crate) fn with_label(mut node: Value, key: &str, value: &str) -> Value {
     node["forModels"]["labels"][key] = json!(value);
     node
 }
 
-fn with_taint(mut node: Value, taint: &str) -> Value {
+pub(crate) fn with_taint(mut node: Value, taint: &str) -> Value {
     let taints = node["taints"].as_array_mut().expect("taints");
     taints.push(json!(taint));
     node["schedulable"] = json!(false);
@@ -101,7 +101,7 @@ fn with_taint(mut node: Value, taint: &str) -> Value {
 
 /// What was observed of a cluster with these nodes and DaemonSets, and
 /// nothing on it of what models run on.
-fn cluster(nodes: Vec<Value>, sets: Value) -> Observed {
+pub(crate) fn cluster(nodes: Vec<Value>, sets: Value) -> Observed {
     let recorded = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/preflight/ax-e2e.json");
     let recorded = std::fs::read_to_string(recorded).expect("the observations");
@@ -124,7 +124,7 @@ fn cluster(nodes: Vec<Value>, sets: Value) -> Observed {
     serde_json::from_value(observed).expect("observed")
 }
 
-fn set(name: &str, image: &str) -> Value {
+pub(crate) fn set(name: &str, image: &str) -> Value {
     json!([{ "namespace": "kube-system", "name": name, "images": [image] }])
 }
 
@@ -154,7 +154,7 @@ fn snapshot(name: &str, text: &str) {
 /// One finding, by `<pack>/<id>`, as its status and its reason.
 fn one(charter: &Charter, nodes: Vec<Value>, id: &str) -> (Status, String) {
     let observed = cluster(nodes, json!([]));
-    judged(charter, &observed.collection)
+    judged(charter, &observed.collection, Said::InCharter)
         .into_iter()
         .find(|f| format!("{}/{}", f.pack, f.id) == id)
         .map(|f| (f.status, f.reason))
@@ -165,12 +165,12 @@ fn plain(gpus: Value) -> Charter {
     charter(gpus, json!({}), json!({}))
 }
 
-fn class(name: &str, provisioner: &str) -> Value {
+pub(crate) fn class(name: &str, provisioner: &str) -> Value {
     json!({ "name": name, "provisioner": provisioner, "default": false })
 }
 
 /// `observed` with these StorageClasses beside its default one.
-fn with_classes(mut observed: Observed, classes: Value) -> Observed {
+pub(crate) fn with_classes(mut observed: Observed, classes: Value) -> Observed {
     let more: Vec<StorageClassInfo> = serde_json::from_value(classes).expect("classes");
     if let Reading::Value(all) = &mut observed.collection.storage_classes.reading {
         all.extend(more);
@@ -268,7 +268,7 @@ fn what_older_observations_lack_is_unknown() {
         .expect("a node")
         .remove("forModels");
     let observed = cluster(nodes, Value::Null);
-    let findings = judged(&plain(l4(&[])), &observed.collection);
+    let findings = judged(&plain(l4(&[])), &observed.collection, Said::InCharter);
     let status = |id: &str| {
         let found = findings.iter().filter(|f| f.id.as_str() == id);
         found.map(|f| f.status).collect::<Vec<_>>()
@@ -362,7 +362,7 @@ fn a_node_that_takes_no_model_is_not_counted() {
     );
     // And nothing else is said of it.
     let observed = cluster(vec![held.clone()], json!([]));
-    let ids: Vec<String> = judged(&charter, &observed.collection)
+    let ids: Vec<String> = judged(&charter, &observed.collection, Said::InCharter)
         .iter()
         .map(|f| f.id.to_string())
         .collect();
@@ -510,6 +510,74 @@ fn the_teams_gpus_are_summed_against_the_nodes() {
     assert!(!reason.contains("taken"), "{reason}");
 }
 
+/// A node with fewer GPUs than the largest takes a server that asks for fewer,
+/// so its GPUs count, and so does what is wrong with them.
+#[test]
+fn a_node_with_fewer_gpus_counts_for_smaller_servers() {
+    let charter = charter(
+        l4(&[("perNode", json!(2))]),
+        json!({ "nvidia-l4": 3 }),
+        json!({}),
+    );
+    let mut two = l4_node("gpu-1");
+    two["forModels"]["gpus"] = json!(2);
+    let nodes = |small: Value| vec![two.clone(), small];
+    let of = |small: Value, id: &str| one(&charter, nodes(small), &format!("nvidia-l4/{id}"));
+    let (status, reason) = of(l4_node("gpu-2"), "gpu-nodes");
+    assert_eq!(status, Status::Met);
+    assert!(
+        reason.ends_with("; gpu-2 has 1 GPU, for a server that asks for no more"),
+        "{reason}"
+    );
+    let (_, reason) = of(l4_node("gpu-2"), "gpu-share");
+    assert!(reason.contains("the nodes have 3 now"), "{reason}");
+    let less = with_label(l4_node("gpu-2"), "nvidia.com/gpu.memory", "16000");
+    assert_eq!(of(less, "gpu-memory").0, Status::NotMet);
+    let held = with_taint(l4_node("gpu-2"), "dedicated=ml:NoSchedule");
+    let (_, reason) = of(held, "gpu-nodes");
+    assert!(
+        reason.contains("; not counted: gpu-2 has the taint"),
+        "{reason}"
+    );
+}
+
+/// Before a charter is there, a fix names the flag that says it again.
+#[test]
+fn a_fix_names_the_flag_where_no_charter_is_there() {
+    let gpus = l4(&[
+        ("memory", json!("24Gi")),
+        ("cpuPerGpu", json!("12")),
+        ("memoryPerGpu", json!("64Gi")),
+    ]);
+    let observed = cluster(vec![l4_node("gpu-1")], json!([]));
+    let of = |charter: &Charter| -> Vec<String> {
+        judged(charter, &observed.collection, Said::InFlags)
+            .into_iter()
+            .filter(|f| f.pack.as_str() == "nvidia-l4" && f.status != Status::Met)
+            .map(|f| f.reason)
+            .collect()
+    };
+    let said = of(&plain(gpus));
+    assert!(
+        said[0].ends_with("give --cpu-per-gpu 7310m and --memory-per-gpu 28672Mi at most"),
+        "{said:?}"
+    );
+    assert!(
+        said[1].ends_with("you said 24.0 GiB: give --gpu-memory 23034Mi"),
+        "{said:?}"
+    );
+    let said = of(&plain(l4(&[("perNode", json!(2))])));
+    assert_eq!(
+        said,
+        ["a node has 1 GPU at most, and you said 2: give --gpus-per-node 1"]
+    );
+    let said = of(&plain(l4(&[("nodes", json!({ "pool": "gpu" }))])));
+    assert!(
+        said[0].ends_with(&format!("give --gpu-nodes {L4}=nvidia-l4 for gpu-1")),
+        "{said:?}"
+    );
+}
+
 #[test]
 fn versions_are_compared_number_by_number() {
     for (found, enough) in [
@@ -579,7 +647,7 @@ fn the_driver_is_read_from_every_name_of_its_labels() {
 fn a_network_plugin_is_met_only_where_it_enforces_network_policies() {
     let status = |sets: Value| {
         let observed = cluster(vec![cpu_node("cpu-1")], sets);
-        let findings = judged(&plain(json!({})), &observed.collection);
+        let findings = judged(&plain(json!({})), &observed.collection, Said::InCharter);
         let found = findings.iter().find(|f| f.id.as_str() == "network-policy");
         found.expect("a finding").status
     };
@@ -662,7 +730,7 @@ fn a_storage_class_is_met_only_where_its_volumes_are_known_to_be_shared() {
         classes.extend(others.iter().cloned());
         let charter = charter(json!({}), json!({}), checkpoints("files"));
         let observed = with_classes(cluster(Vec::new(), json!([])), json!(classes));
-        let findings = judged(&charter, &observed.collection);
+        let findings = judged(&charter, &observed.collection, Said::InCharter);
         let found = findings
             .into_iter()
             .find(|f| f.id.as_str() == "storage-class");

@@ -1,0 +1,6 @@
+# expect: during | a service's scenario is one request: write request and check: { answer: { status: 200 } }. No other type's has during
+kind: Scenario
+version: v1alpha1
+goal: Say hello
+during: proof
+check: { exitCode: 0 }

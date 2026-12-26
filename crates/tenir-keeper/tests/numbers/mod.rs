@@ -37,6 +37,19 @@ type Counts = Vec<(u32, u64)>;
 pub struct Says {
     /// The version of the model.
     pub version: String,
+    /// The one before it, beside which it took over: its calls came as they
+    /// were promised.
+    pub before: Option<String>,
+    /// They came as late as those of the new one.
+    pub before_too: bool,
+    /// Half as many came to it.
+    pub fewer_before: bool,
+    /// When its calls were those of its proof, which came late too.
+    pub proof_before: Time,
+    /// The server has so many copies beside its first, which share its calls.
+    pub more_copies: u8,
+    /// The class that is left out is there too, and its calls are answered.
+    pub second: bool,
     /// What time it is, when it is not now.
     pub clock: Option<jiff::Timestamp>,
     /// A tenth of the calls of the class chat has its first token too late.
@@ -89,7 +102,7 @@ fn during(times: &Time, at: jiff::Timestamp) -> bool {
 
 impl Says {
     /// What `series` counts more in the minute until `at` than before it.
-    fn grew(&self, series: &Value, at: jiff::Timestamp) -> f64 {
+    fn grew(&self, series: &Value, at: jiff::Timestamp, before: bool) -> f64 {
         let of = |label: &str| series["metric"][label].as_str().unwrap_or_default();
         let count = |sample: &Value| sample[1].as_str().unwrap().parse::<f64>().unwrap();
         let values = series["values"].as_array().unwrap();
@@ -98,17 +111,23 @@ impl Says {
             return 0.0;
         }
         let mut grew = (count(values.last().unwrap()) - count(&values[0])) * 6.0;
+        let calls = if self.second { 240.0 } else { 200.0 };
         let (name, chat) = (of("__name__"), of("priority") == "100");
         // The routers counted 240 calls, 40 of them of the class that is left
         // out. The door had 20 beside them, of one version by its name.
         grew *= match of("envoy_route") {
             route if route.contains('@') => 0.0,
-            "" if name.starts_with("envoy_") => 200.0 / 260.0,
+            "" if name.starts_with("envoy_") => calls / 260.0,
             "" if !name.starts_with("vllm:") => 1.0,
-            _ => 200.0 / 240.0,
+            _ => calls / 240.0,
         };
         let in_time = of("le").parse::<f64>().is_ok_and(|le| le <= 1.0);
-        if name.contains("ttft") && chat && in_time && during(&self.slow, at) {
+        let late = if before {
+            &self.proof_before
+        } else {
+            &self.slow
+        };
+        if name.contains("ttft") && chat && in_time && during(late, at) {
             grew *= 0.9;
         }
         if name == "llm_d_epp_request_total" && chat && during(&self.left, at) {
@@ -121,17 +140,29 @@ impl Says {
     }
 
     /// The series of `answer` over the hour until `end`, and a little before.
-    fn until(&self, answer: &str, end: jiff::Timestamp) -> Value {
+    fn until(&self, answer: &str, end: jiff::Timestamp, query: &str) -> Value {
+        let before = self.before.as_ref().filter(|id| query.contains(*id));
         let answer = answer
             .replace("tenir-models-support", "tenir-models-growth")
             .replace("support/support-assistant", "growth/answers")
             .replace("support-assistant", "answers")
-            .replace("16079bba", &self.version);
+            .replace("16079bba", before.unwrap_or(&self.version));
         let mut answer: Value = serde_json::from_str(&answer).unwrap();
         let all = answer["data"]["result"].as_array_mut().unwrap();
-        all.retain(|series| series["metric"]["priority"] != REFUSED);
+        all.retain(|series| {
+            let metric = &series["metric"];
+            let refusals = metric["__name__"] == "llm_d_epp_request_error_total";
+            metric["priority"] != REFUSED || (self.second && !refusals)
+        });
         let is_server = |series: &Value| series["metric"]["job"] == "tenir-servers";
         let mut other: Vec<Value> = Vec::new();
+        for n in 0..self.more_copies {
+            let of_it = all.iter().filter(|series| is_server(series)).cloned();
+            other.extend(of_it.map(|mut series| {
+                series["metric"]["pod"] = json!(format!("copy-{n}"));
+                series
+            }));
+        }
         if self.replaced.is_some() {
             other.extend(all.iter().filter(|series| is_server(series)).cloned());
             for series in &mut other {
@@ -167,7 +198,15 @@ impl Says {
                 if restarted(at) {
                     count = 0.0;
                 }
-                count += self.grew(series, at);
+                let grew = self.grew(series, at, before.is_some() && !self.before_too);
+                let fewer = before.is_some() && self.fewer_before;
+                let grew = if fewer { grew / 2.0 } else { grew };
+                let copies = if is_server(series) {
+                    self.more_copies
+                } else {
+                    0
+                };
+                count += grew / f64::from(copies + 1);
                 let value = match level {
                     _ if nonsense => -1.0,
                     true if is_up && is_down(at) => 0.0,
@@ -294,6 +333,6 @@ impl Respond for Numbers {
         } else {
             SERVERS
         };
-        ResponseTemplate::new(200).set_body_json(says.until(answer, end))
+        ResponseTemplate::new(200).set_body_json(says.until(answer, end, &query))
     }
 }
