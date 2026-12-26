@@ -1,0 +1,35 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata: { name: tenir-services, namespace: argocd }
+spec:
+  sourceRepos: ["http://git-server.tenir-suite.svc.cluster.local:23232/record"]
+  destinations:
+    - { server: "https://kubernetes.default.svc", namespace: "tenir-services-*" }
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - { group: "", kind: ConfigMap }
+    - { group: "", kind: Service }
+    - { group: apps, kind: Deployment }
+    - { group: autoscaling, kind: HorizontalPodAutoscaler }
+    - { group: batch, kind: CronJob }
+    - { group: networking.k8s.io, kind: NetworkPolicy }
+    - { group: policy, kind: PodDisruptionBudget }
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata: { name: tenir-services, namespace: argocd }
+spec:
+  project: tenir-services
+  source:
+    repoURL: http://git-server.tenir-suite.svc.cluster.local:23232/record
+    targetRevision: main
+    path: platform/lab
+    directory: { recurse: true, include: "services/**" }
+  destination: { server: "https://kubernetes.default.svc", namespace: tenir-services-shop }
+  ignoreDifferences:
+    - { group: apps, kind: Deployment, jsonPointers: [/spec/replicas] }
+  syncPolicy:
+    automated: { prune: true, selfHeal: true, allowEmpty: true }
+    syncOptions: [ApplyOutOfSyncOnly=true, RespectIgnoreDifferences=true]

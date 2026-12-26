@@ -1,0 +1,12 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: scenario-way-out, namespace: tenir-services-shop }
+spec:
+  podSelector: { matchLabels: { tenir.dev/scenario-of: checkout } }
+  policyTypes: [Egress]
+  egress:
+    - ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+    - to: [{ podSelector: { matchLabels: { tenir.dev/service: checkout } } }]
+      ports: [{ protocol: TCP, port: 8080 }]

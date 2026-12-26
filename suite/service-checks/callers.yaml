@@ -1,0 +1,46 @@
+# Copyright The Tenir Authors
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tenir-services-desk
+  labels: { pod-security.kubernetes.io/enforce: restricted }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: nothing-by-default, namespace: tenir-services-desk }
+spec: { podSelector: {}, policyTypes: [Ingress, Egress] }
+---
+# Everyone in both namespaces may ask names and call checkout, so that only
+# who checkout lets in decides.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: ways-out, namespace: tenir-services-desk }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress: &ways
+    - ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: tenir-services-shop } }
+          podSelector: { matchLabels: { tenir.dev/service: checkout } }
+      ports: [{ protocol: TCP, port: 8080 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: ways-out, namespace: tenir-services-shop }
+spec:
+  podSelector: { matchExpressions: [{ key: tenir.dev/version, operator: DoesNotExist }] }
+  policyTypes: [Egress]
+  egress:
+    - ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: tenir-services-shop } }
+          podSelector: { matchLabels: { tenir.dev/service: checkout } }
+      ports: [{ protocol: TCP, port: 8080 }]
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: plain, namespace: other }
+spec:
+  containers: [{ name: plain, image: "shop:checks", imagePullPolicy: Never, env: [{ name: PORT, value: "8080" }] }]
