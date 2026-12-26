@@ -76,7 +76,7 @@ use crate::parse::{Errors, FieldError, Validate};
 use crate::values::{
     BucketName, ConsoleAddress, Date, Duration, Host, Login, ModelSource, NodePath,
     PrometheusAddress, Quantity, RegistryPath, SlackChannel, StorageClassName, StorageEndpoint,
-    StorageRegion, is_label_key, is_label_value,
+    StorageRegion, is_label_key, is_label_value, is_secret_key,
 };
 
 /// The key under `allocations` that holds the allocation for draft
@@ -1411,7 +1411,7 @@ impl Validate for Charter {
             if !token(&credential.header) {
                 errors.push(format!("{field}.header"), "must be an HTTP header name");
             }
-            if !token(&credential.key.replace('.', "")) {
+            if !is_secret_key(&credential.key) {
                 errors.push(format!("{field}.key"), "must be a Secret key");
             }
             if credential.prefix.chars().any(char::is_control) {

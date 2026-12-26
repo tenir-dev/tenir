@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Copyright The Tenir Authors
 # SPDX-License-Identifier: Apache-2.0
-# Turns services on in this checkout, for the scenarios of services, which go
-# through the gate and the keeper. Tenir ships with services off, and whether it
-# runs them is one line of its code, which no setting, feature or variable
+# Turns services on in this checkout, for the scenarios that take a service
+# through the gate. This lifts the one refusal of every service, and no more:
+# the gate has no rules yet for the list `services` of a platform file, so a
+# service cannot be placed. Tenir ships with services off, and whether it runs
+# them is one line of its code, which no setting, feature or variable
 # reaches. So this changes that line before anything is built, and fails when
 # the line is not the one it knows. Nobody commits the result:
 # `git checkout crates/tenir-charter/src/services.rs` takes it back.

@@ -1050,7 +1050,7 @@
       ]
     },
     "PlacedService": {
-      "description": "A service on the platform: who may call it and how many copies it may have,\nas its accepted file says, and the versions that run. These follow the\nfile while the versions stay. What a version is judged by is the version's\nown, so that a second one is judged by its scenarios while the first keeps\nits own.",
+      "description": "A service on the platform: who may call it and how many copies it may have,\nas its accepted file says, and the versions that run. The size of a copy,\nthe hosts it may call and what it is judged by are each version's own, so\nthat a second one brings its own while the first keeps what it has. They\nfollow the file too, in the version whose id the file still has: none of\nthem makes another version.",
       "type": "object",
       "properties": {
         "atOnce": {
@@ -1373,7 +1373,7 @@
       ]
     },
     "ServicePromise": {
-      "description": "What the rounds of a version are judged by, as it was accepted with it.",
+      "description": "What the rounds of a version are judged by: what the file said when the\nversion came, or says since, if the file still asks for this version.",
       "type": "object",
       "properties": {
         "answerWithin": {
@@ -1574,7 +1574,7 @@
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
     },
     "UrlPath": {
-      "description": "A path on the agent's HTTP server, such as /healthz.",
+      "description": "A path on the workload's HTTP server, such as /healthz.",
       "type": "string",
       "pattern": "^/[!-~]*$"
     },
