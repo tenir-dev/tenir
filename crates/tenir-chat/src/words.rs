@@ -252,6 +252,13 @@ pub fn whose(waits_for: &str) -> String {
         .join("; ")
 }
 
+/// Whether the gate's words ask for an approval of a change of Tenir's that
+/// someone else had a hand in, or may have (`NOT_TENIRS_ALONE` in
+/// `tenir-charter`).
+pub fn is_not_tenirs_alone(said: &str) -> bool {
+    said.contains("the pull request is not Tenir's alone")
+}
+
 /// The one line that says a matter ended. One that closed without its
 /// workload kept says that this does not make it kept.
 pub fn ended(matter: &Matter) -> String {

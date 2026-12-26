@@ -148,7 +148,8 @@ fn open_lines(status: &Status, record: &Snapshot, cluster: &str, crews: &Crews) 
             kind,
         } = item
         {
-            let said = waits_for.to_ascii_lowercase();
+            // Whose approval it is, and not who is named in the reasons.
+            let said = words::whose(waits_for).to_ascii_lowercase();
             let mine = said.contains(&crews.login.to_ascii_lowercase())
                 || (crews.ops && said.contains("from ops"))
                 || crews
@@ -163,6 +164,8 @@ fn open_lines(status: &Status, record: &Snapshot, cluster: &str, crews: &Crews) 
                     about: change_about(waits_for, kind),
                     then: if waits_for == words::THE_VERDICT {
                         "Whether it needs an approval, and whose, the gate says."
+                    } else if words::is_not_tenirs_alone(waits_for) {
+                        "It is not Tenir's alone: its pull request says who else had a hand in it. Until it is approved, Tenir changes nothing it holds."
                     } else {
                         "Until it is approved, Tenir changes nothing it holds."
                     }

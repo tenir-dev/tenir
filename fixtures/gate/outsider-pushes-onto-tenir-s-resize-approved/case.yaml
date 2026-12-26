@@ -1,0 +1,9 @@
+# The same pull request, approved by a member of growth.
+base: lab
+head: resize-alone
+author: tenir[bot]
+pushed: ["tenir[bot]", mallory]
+approvals: [bob]
+passes: true
+expect:
+  - { change: "workload growth/release-notes changed: allocation", outcome: allowed, why: approved by bob }

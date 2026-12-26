@@ -1,0 +1,11 @@
+# Ops may not write platform.yaml or the changelog in a pull request of their
+# own either, so a push of theirs is no approval of what is there.
+base: lab
+head: allowed-alone
+author: tenir[bot]
+pushed: [avery, "tenir[bot]"]
+passes: false
+expect:
+  - { change: "component lab/agent-substrate reconfigured: rolloutTimeout", outcome: needs, from: [ops], class: platform-patch }
+  - { change: generated platform/lab/system/agent-substrate/install.yaml changed, outcome: allowed, why: what its sources render to }
+  - { change: changelog lab/20261121t030000-patch added, outcome: needs, from: [ops] }

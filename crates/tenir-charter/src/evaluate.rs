@@ -27,6 +27,11 @@ use crate::change::{Change, changes};
 use crate::classify::{Classified, PackIndex, Subject, classify};
 use crate::report::{Outcome, Report, Requirement, RevisionError, Verdict};
 
+/// What the gate adds to each approval it asks for in a pull request of
+/// Tenir's that someone else opened or pushed to, before their names, so that
+/// who approves it reads that they approve what others did there too.
+pub const NOT_TENIRS_ALONE: &str = "the pull request is not Tenir's alone";
+
 /// Who made a change, who pushed to it and who approved it, as the Git host
 /// reports them, whether the head's generated files are exactly what its
 /// sources render to (`tenir_packs::render::check`), and the moment the
@@ -39,8 +44,8 @@ pub struct Request<'a> {
     /// Everyone who pushed to it, or `None` when the Git host cannot say, as
     /// for a pull request from a fork. Being the author meets a need only
     /// when the actor and every one of them are in that crew, and they are
-    /// known; when the charter's bot is among them, the change is judged as
-    /// Tenir's.
+    /// known. When the charter's bot is among them, the change is judged as
+    /// Tenir's, and when anyone else may be too, as theirs as well.
     pub pushers: Option<&'a [String]>,
     pub approvals: &'a [String],
     pub rendered: bool,
@@ -155,6 +160,7 @@ fn judged(
         steps,
         step: steps.last(),
         request,
+        as_others: false,
     };
     let verdicts: Vec<Verdict> = changes
         .iter()
@@ -227,6 +233,9 @@ struct Judge<'a> {
     steps: &'a [Step<'a>],
     step: Option<&'a Step<'a>>,
     request: Request<'a>,
+    /// Whether a pull request of Tenir's is judged as if the others who had
+    /// a hand in it had made all of it.
+    as_others: bool,
 }
 
 impl Judge<'_> {
@@ -349,6 +358,7 @@ impl Judge<'_> {
                 steps: &[],
                 step: None,
                 request: step.request,
+                as_others: false,
             };
             let may = changes(&base, &head).into_iter().all(|change| {
                 let change = Classified {
@@ -367,7 +377,56 @@ impl Judge<'_> {
         was.as_ref() == self.head.decisions.get(id)
     }
 
+    /// The outcome of a change that one request made. Who pushed is known,
+    /// and not what each of them changed. So once someone else had a hand in
+    /// a pull request of Tenir's, or may have, a change there passes only
+    /// when it would as Tenir's and as theirs.
     fn judge(&self, c: &Classified) -> Outcome {
+        let as_tenirs = self.judge_as_one(c);
+        // Nobody has a say in what a generated file holds.
+        let is_settled = matches!(as_tenirs, Outcome::Refused { .. })
+            || (self.request.rendered && matches!(c.subject, Subject::Generated { .. }));
+        if !self.tenirs() || is_settled {
+            return as_tenirs;
+        }
+        let who = match self.others() {
+            Some(others) if others.is_empty() => return as_tenirs,
+            Some(others) => others.join(", "),
+            None => "who pushed is not known".to_owned(),
+        };
+        let mut outcome = both(as_tenirs, self.judge_as_theirs(c));
+        if let Outcome::Needs { from } = &mut outcome {
+            for need in from {
+                need.why = format!("{}, and {NOT_TENIRS_ALONE} ({who})", need.why);
+            }
+        }
+        outcome
+    }
+
+    /// The outcome of a change of a pull request of Tenir's, as if the others
+    /// who had a hand in it had made it. What only Tenir may write, nobody
+    /// can have approved as theirs, so ops approve that it is there.
+    fn judge_as_theirs(&self, c: &Classified) -> Outcome {
+        let as_theirs = Judge {
+            as_others: true,
+            ..*self
+        }
+        .judge_as_one(c);
+        let Outcome::Refused { .. } = as_theirs else {
+            return as_theirs;
+        };
+        let why = "only Tenir writes this";
+        let charter = self
+            .cluster_of(&c.subject)
+            .and_then(|cluster| self.base.charters.get(cluster));
+        let ops = match charter {
+            Some(charter) => self.need(Crew::Ops, charter, why),
+            None => self.ops_of_all(why),
+        };
+        self.decide(vec![ops], "")
+    }
+
+    fn judge_as_one(&self, c: &Classified) -> Outcome {
         if self.tenirs()
             && let Some(cluster) = self.held_cluster(&c.subject)
         {
@@ -1312,21 +1371,22 @@ impl Judge<'_> {
         let actor = self.request.actor;
         let member = |login: &str| members.iter().any(|m| m.matches(login));
         if !self.tenirs()
-            && member(actor)
-            && let Some(pushers) = self.request.pushers
-            && pushers.iter().all(|p| member(p))
+            && let Some(others) = self.others()
+            && !others.is_empty()
+            && others.iter().all(|by| member(by))
         {
-            let others: Vec<&str> = pushers
-                .iter()
+            let pushed: Vec<&str> = others
+                .into_iter()
                 .filter(|p| !p.eq_ignore_ascii_case(actor))
-                .map(String::as_str)
                 .collect();
-            return Some(if others.is_empty() {
+            return Some(if self.is_bot(actor) {
+                format!("pushed by {}", pushed.join(", "))
+            } else if pushed.is_empty() {
                 format!("{actor} is the author")
             } else {
                 format!(
                     "{actor} is the author, with pushes by {}",
-                    others.join(", ")
+                    pushed.join(", ")
                 )
             });
         }
@@ -1341,11 +1401,25 @@ impl Judge<'_> {
     /// Whether the change is judged as Tenir's: the charter's bot opened
     /// it, or pushed to it.
     fn tenirs(&self) -> bool {
-        self.is_bot(self.request.actor)
+        let is_tenirs = self.is_bot(self.request.actor)
             || self
                 .request
                 .pushers
-                .is_some_and(|pushers| pushers.iter().any(|p| self.is_bot(p)))
+                .is_some_and(|pushers| pushers.iter().any(|p| self.is_bot(p)));
+        is_tenirs && !self.as_others
+    }
+
+    /// Everyone but the bot who opened the change or pushed to it, when the
+    /// Git host could say who pushed.
+    fn others(&self) -> Option<Vec<&str>> {
+        let pushers = self.request.pushers?.iter().map(String::as_str);
+        let mut others: Vec<&str> = Vec::new();
+        for login in std::iter::once(self.request.actor).chain(pushers) {
+            if !self.is_bot(login) && !others.iter().any(|o| o.eq_ignore_ascii_case(login)) {
+                others.push(login);
+            }
+        }
+        Some(others)
     }
 
     fn is_bot(&self, login: &str) -> bool {
@@ -1375,6 +1449,15 @@ impl Judge<'_> {
                 .find(|c| c.is_held())
                 .map(|c| c.cluster.clone())
         };
+        match self.cluster_of(subject) {
+            Some(cluster) => held(cluster).then(|| cluster.clone()),
+            None if matches!(subject, Subject::Decision { .. }) => None,
+            None => any_held(),
+        }
+    }
+
+    /// The cluster whose part of the record `subject` is, if it is of one.
+    fn cluster_of<'s>(&'s self, subject: &'s Subject) -> Option<&'s Name> {
         match subject {
             Subject::Charter { cluster }
             | Subject::Changelog { cluster }
@@ -1382,19 +1465,36 @@ impl Judge<'_> {
             | Subject::PlatformNote { cluster }
             | Subject::Build { cluster }
             | Subject::Generated { cluster }
-            | Subject::Patch { cluster } => held(cluster).then(|| cluster.clone()),
+            | Subject::Patch { cluster } => Some(cluster),
             Subject::Decision { id } => {
-                let decision = self
-                    .head
-                    .decisions
-                    .get(id)
-                    .or_else(|| self.base.decisions.get(id))?;
-                held(&decision.cluster).then(|| decision.cluster.clone())
+                let decisions = [&self.head.decisions, &self.base.decisions];
+                let decision = decisions.iter().find_map(|of| of.get(id))?;
+                Some(&decision.cluster)
             }
             Subject::Workload { .. }
             | Subject::Gate
             | Subject::Readme
-            | Subject::Outside { .. } => any_held(),
+            | Subject::Outside { .. } => None,
+        }
+    }
+}
+
+/// What a change that has to pass in both of two ways still needs.
+fn both(one: Outcome, other: Outcome) -> Outcome {
+    match (one, other) {
+        (refused @ Outcome::Refused { .. }, _) | (_, refused @ Outcome::Refused { .. }) => refused,
+        (Outcome::Needs { mut from }, Outcome::Needs { from: more }) => {
+            for need in more {
+                if !from.iter().any(|asked| asked.crew == need.crew) {
+                    from.push(need);
+                }
+            }
+            Outcome::Needs { from }
+        }
+        (needs @ Outcome::Needs { .. }, _) | (_, needs @ Outcome::Needs { .. }) => needs,
+        (Outcome::Allowed { why }, Outcome::Allowed { why: also }) => {
+            let same = why == also;
+            allowed(if same { why } else { format!("{why}; {also}") })
         }
     }
 }
@@ -1946,6 +2046,7 @@ mod tests {
                     rendered: false,
                     now: tenir_record::values::Timestamp::parse("2026-11-21T09:00:00Z").unwrap(),
                 },
+                as_others: false,
             };
             // A resize leaves the agents it reaches to their own rules.
             judge.misplaced(&w, &record.workloads[&w], true)

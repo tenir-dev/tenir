@@ -1,0 +1,9 @@
+# mallory opens a pull request from a branch that Tenir alone pushed to. When
+# it comes in is then theirs to say, so growth approves.
+base: lab
+head: resize-alone
+author: mallory
+pushed: ["tenir[bot]"]
+passes: false
+expect:
+  - { change: "workload growth/release-notes changed: allocation", outcome: needs, from: [team growth] }
