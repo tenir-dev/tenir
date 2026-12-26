@@ -38,6 +38,7 @@ pub mod retire;
 pub mod run;
 pub mod run_driver;
 pub mod sample_image;
+pub mod service_proof;
 pub mod session_driver;
 pub mod slack;
 pub mod snapshot_storage;

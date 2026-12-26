@@ -58,26 +58,20 @@ use tenir_record::values::WorkloadRef;
 
 use crate::agent_trial::{Answer, Class, PROBE_SECONDS, reaches};
 use crate::draft::shown_within;
+pub use crate::request_proof::{
+    BODY_BYTES_MAX, LINE_CHARS_MAX, Share, TERMINATION_BYTES_MAX, Verdict, request_words, share,
+    share_lost,
+};
+use crate::request_proof::{Judged, Runs, Wanted, judge_answer, letters_in, verdict_of};
 
 /// The start of the one line the proof's Job prints with what it saw.
 pub const RESULT_PREFIX: &str = "tenir-agent-proof: ";
-
-/// The most bytes of a container's termination message that Kubernetes
-/// keeps, where the proof's Job writes its line.
-pub const TERMINATION_BYTES_MAX: usize = crate::agent_trial::TERMINATION_BYTES_MAX;
 
 /// The most characters of why one run did not pass.
 pub const WHY_CHARS_MAX: usize = 200;
 
 /// The most characters of an answer's body that a reason quotes.
 pub const QUOTED_CHARS_MAX: usize = 80;
-
-/// The most bytes of an answer's body that the Job reads and matches a
-/// scenario's pattern against.
-pub const BODY_BYTES_MAX: usize = 64 << 10;
-
-/// The longest line read as a proof's, in characters.
-pub const LINE_CHARS_MAX: usize = 32 << 10;
 
 /// How long the Job asks for the answer to one request, besides the agent's
 /// own `answerWithin`: the time a fresh session's start may take, as the
@@ -546,25 +540,28 @@ pub fn judge_step(
         |text: &str| shown_within(&tenir_secrets::filter(text.trim()).text, QUOTED_CHARS_MAX);
     match last.class {
         Class::Agent => {
-            if last.status != status {
-                return StepVerdict::Fail(format!(
+            let wanted = Wanted {
+                status,
+                pattern,
+                // The time is how long the Job waits, and no promise.
+                within_ms: None,
+            };
+            match judge_answer(wanted, last.status, body, last.after_ms) {
+                Judged::Passed | Judged::Late => StepVerdict::Pass,
+                Judged::WrongStatus => StepVerdict::Fail(format!(
                     "{request} answered {}, and the scenario wants {status}: {}",
                     last.status,
                     quoted(body)
-                ));
-            }
-            match pattern {
-                None => StepVerdict::Pass,
-                Some(pattern) => match regex::RegexBuilder::new(pattern).multi_line(true).build() {
-                    Ok(re) if re.is_match(body) => StepVerdict::Pass,
-                    Ok(_) => StepVerdict::Fail(format!(
-                        "{request} answered {status}, and its body does not match {pattern:?}: {}",
-                        quoted(body)
-                    )),
-                    Err(e) => StepVerdict::Nothing(format!(
-                        "{request}: the scenario's pattern {pattern:?} does not compile: {e}"
-                    )),
-                },
+                )),
+                Judged::NoMatch => StepVerdict::Fail(format!(
+                    "{request} answered {status}, and its body does not match {:?}: {}",
+                    pattern.unwrap_or_default(),
+                    quoted(body)
+                )),
+                Judged::BadPattern(e) => StepVerdict::Nothing(format!(
+                    "{request}: the scenario's pattern {:?} does not compile: {e}",
+                    pattern.unwrap_or_default()
+                )),
             }
         }
         Class::Crashed => {
@@ -611,18 +608,6 @@ fn not_the_agent_s(class: Class, status: u16) -> String {
     } else {
         format!("{whose} {status}")
     }
-}
-
-/// How the request of a step is said: its method and path.
-pub fn request_words(method: Method, path: &str) -> String {
-    let method = match method {
-        Method::Get => "GET",
-        Method::Post => "POST",
-        Method::Put => "PUT",
-        Method::Patch => "PATCH",
-        Method::Delete => "DELETE",
-    };
-    format!("{method} {}", shown_within(path, 80))
 }
 
 /// What the resume check measured from `answers`, the answers to the
@@ -737,22 +722,9 @@ pub struct ScenarioSeen {
     pub why: Vec<RunWhy>,
 }
 
-impl ScenarioSeen {
-    fn count(&self, letter: char) -> u32 {
-        self.runs.chars().filter(|c| *c == letter).count() as u32
-    }
-
-    pub fn passed(&self) -> u32 {
-        self.count('p')
-    }
-
-    pub fn failed(&self) -> u32 {
-        self.count('f')
-    }
-
-    /// The runs that told nothing.
-    pub fn nothing(&self) -> u32 {
-        self.count('n')
+impl Runs for ScenarioSeen {
+    fn letters(&self) -> &str {
+        &self.runs
     }
 }
 
@@ -792,10 +764,7 @@ pub struct Seen {
 
 /// The line the Job prints.
 pub fn line(seen: &Seen) -> String {
-    format!(
-        "{RESULT_PREFIX}{}",
-        serde_json::to_string(seen).unwrap_or_else(|e| unreachable!("a result is JSON: {e}"))
-    )
+    crate::request_proof::line_of(RESULT_PREFIX, seen)
 }
 
 /// The line the Job writes to its termination message: [`line()`], within
@@ -813,6 +782,7 @@ pub fn line_within(seen: &Seen) -> String {
     }
     let cuts: [fn(&mut Seen); 3] = [
         |seen| {
+            seen.cut = true;
             for s in &mut seen.scenarios {
                 for w in &mut s.why {
                     w.why = shown_within(&w.why, 60);
@@ -833,15 +803,8 @@ pub fn line_within(seen: &Seen) -> String {
             }
         },
     ];
-    if line(&seen).len() <= TERMINATION_BYTES_MAX {
-        return line(&seen);
-    }
-    seen.cut = true;
-    for cut in cuts {
-        cut(&mut seen);
-        if line(&seen).len() <= TERMINATION_BYTES_MAX {
-            return line(&seen);
-        }
+    if let Some(line) = crate::request_proof::fitted(RESULT_PREFIX, &mut seen, &cuts) {
+        return line;
     }
     let runs: usize = seen.scenarios.iter().map(|s| s.runs.len()).sum();
     line(&Seen {
@@ -856,69 +819,29 @@ pub fn line_within(seen: &Seen) -> String {
 /// The Job's last line that reads as its result, from its container's
 /// termination message, or a log; bounded.
 pub fn read(log: &str) -> Option<Seen> {
-    log.lines()
-        .rev()
-        .filter(|l| l.chars().count() <= LINE_CHARS_MAX)
-        .find_map(|l| serde_json::from_str(l.trim().strip_prefix(RESULT_PREFIX)?).ok())
-        .map(|mut seen: Seen| {
-            for s in &mut seen.scenarios {
-                s.runs = s
-                    .runs
-                    .chars()
-                    .filter(|c| matches!(c, 'p' | 'f' | 'n'))
-                    .take(100)
-                    .collect();
-                s.why.truncate(100);
-                for w in &mut s.why {
-                    // What the agent said may reach the record and the
-                    // team: through Tenir's secret filter first.
-                    w.why = tenir_secrets::filter(
-                        &w.why.chars().take(WHY_CHARS_MAX).collect::<String>(),
-                    )
-                    .text;
-                }
+    crate::request_proof::last_line(RESULT_PREFIX, log).map(|mut seen: Seen| {
+        for s in &mut seen.scenarios {
+            s.runs = letters_in(&s.runs);
+            s.why.truncate(100);
+            for w in &mut s.why {
+                // What the agent said may reach the record and the
+                // team: through Tenir's secret filter first.
+                w.why =
+                    tenir_secrets::filter(&w.why.chars().take(WHY_CHARS_MAX).collect::<String>())
+                        .text;
             }
-            if let Some(why) = seen.resume.as_mut().and_then(|r| r.why.as_mut()) {
-                *why = tenir_secrets::filter(why).text;
-            }
-            if let Some(error) = seen.error.as_mut() {
-                *error = tenir_secrets::filter(error).text;
-            }
-            if let Some(end) = seen.end.as_mut() {
-                *end = tenir_secrets::filter(&shown_within(end, WHY_CHARS_MAX)).text;
-            }
-            seen
-        })
-}
-
-/// What a proof comes to.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Verdict {
-    /// Every scenario passed its share, and the resume check did not fail.
-    Kept,
-    /// A scenario failed its share, or the resume check failed: why.
-    Unmet(String),
-    /// The proof decides nothing: too many runs told nothing for a scenario
-    /// to pass or fail its share, or the Job's line could not be read. Why.
-    TellsNothing(String),
-}
-
-/// What one scenario's runs come to, against how many must pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Share {
-    Passed,
-    Failed,
-    /// Neither: with the runs that told nothing, it could still go either
-    /// way.
-    Undecided,
-}
-
-/// Whether a scenario of `runs` runs, `required` of which must pass, can no
-/// longer pass, from the runs `seen` has so far: more of them failed than
-/// the runs it may fail. The proof's Job runs no more of its runs then: the
-/// scenario has failed whatever they would come to.
-pub fn share_lost(seen: &ScenarioSeen, runs: u32, required: u32) -> bool {
-    seen.failed() > runs.saturating_sub(required)
+        }
+        if let Some(why) = seen.resume.as_mut().and_then(|r| r.why.as_mut()) {
+            *why = tenir_secrets::filter(why).text;
+        }
+        if let Some(error) = seen.error.as_mut() {
+            *error = tenir_secrets::filter(error).text;
+        }
+        if let Some(end) = seen.end.as_mut() {
+            *end = tenir_secrets::filter(&shown_within(end, WHY_CHARS_MAX)).text;
+        }
+        seen
+    })
 }
 
 /// The words for a scenario whose runs stopped before all of them ran, once
@@ -929,19 +852,6 @@ pub fn stopped_words(seen: &ScenarioSeen, runs: u32, required: u32) -> String {
         format!(", stopped after {ran} of its {runs} runs once {required} could no longer pass")
     } else {
         String::new()
-    }
-}
-
-/// Whether `seen`'s runs pass `required`: passed when that many passed,
-/// failed when even every run that told nothing could not make up the
-/// share, undecided otherwise.
-pub fn share(seen: &ScenarioSeen, required: u32) -> Share {
-    if seen.passed() >= required {
-        Share::Passed
-    } else if seen.passed() + seen.nothing() < required {
-        Share::Failed
-    } else {
-        Share::Undecided
     }
 }
 
@@ -1006,13 +916,7 @@ pub fn verdict(plan: &Plan, seen: &Seen) -> Verdict {
     if resume_held(seen.resume.as_ref(), plan) == Some(false) {
         failed.push(resume_words(seen.resume.as_ref(), plan));
     }
-    if !failed.is_empty() {
-        return Verdict::Unmet(failed.join("; "));
-    }
-    if !undecided.is_empty() {
-        return Verdict::TellsNothing(undecided.join("; "));
-    }
-    Verdict::Kept
+    verdict_of(&failed, &undecided)
 }
 
 /// What the resume check says.
