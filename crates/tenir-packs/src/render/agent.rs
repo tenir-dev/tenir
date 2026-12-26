@@ -41,7 +41,7 @@ use tenir_record::{Name, Validate};
 pub use tenir_record::agent::template::{SESSION_DIR, TRUST_DIR, TRUST_VOLUME};
 
 use super::workload::{credential_env, rule_hostnames, runs_namespace};
-use super::{door, yaml};
+use super::{door, model_door, yaml};
 
 /// The port an agent serves on: the router sends every request to port 80.
 const PORT: u16 = 80;
@@ -191,6 +191,8 @@ pub fn actor_template(
 /// * `reach.agents`: the door's rule, only when the workload names one:
 ///   no other actor carries a token for the door. The door's names then
 ///   leave the hosts' rule, as the model's host does.
+/// * `reach.models`: the same rule for the door in front of models, with a
+///   token for that door alone.
 ///
 /// A task's tools are not rendered into its egress, and the record has no
 /// tools for an agent, so there is nothing to add for them.
@@ -244,6 +246,7 @@ pub fn egress_rules_with(
         .map(|h| h.as_str())
         .filter(|h| !injected.contains(h))
         .filter(|h| reach.agents.is_empty() || !door::is_door_name(h))
+        .filter(|h| reach.models.is_empty() || !model_door::is_workloads_name(h))
         .collect();
     hosts.sort_unstable();
     hosts.dedup();
@@ -260,6 +263,11 @@ pub fn egress_rules_with(
     if !reach.agents.is_empty() {
         let rule = serde_json::from_value(door::egress_rule())
             .map_err(|e| format!("the door's egress rule: {e}"))?;
+        rules.push(rule);
+    }
+    if !reach.models.is_empty() {
+        let rule = serde_json::from_value(model_door::egress_rule())
+            .map_err(|e| format!("the egress rule of the models' door: {e}"))?;
         rules.push(rule);
     }
     let mut keyed: Vec<(String, EgressRule)> = rules

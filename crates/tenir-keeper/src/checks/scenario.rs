@@ -13,6 +13,7 @@
 //! changelog entry of its own, which Tenir writes alone, one for each
 //! wrapped image.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -492,6 +493,14 @@ impl Proofs {
         *self.under_way.lock().await = None;
     }
 
+    /// Whether the proof kept here is the one of `stem`: it ran, and what it
+    /// found is still to be written.
+    pub(crate) async fn has(&self, stem: &str) -> bool {
+        let held = self.under_way.lock().await;
+        held.as_ref()
+            .is_some_and(|proof| proof.key.split(' ').next() == Some(stem))
+    }
+
     /// The outcomes of the proof of `plans` and when it was started; how it
     /// goes, when it has not ended within the tick's wait. It is kept until
     /// [`Proofs::stop`], so that evidence which could not be written is
@@ -796,9 +805,13 @@ fn versions(platform: &Platform) -> impl Iterator<Item = &Placed> {
         .flat_map(|p| std::iter::once(p).chain(p.next.as_deref()))
 }
 
-/// Whether a placed workload has scenarios and no proof for its image yet.
-pub fn pending(record: &Snapshot, cluster: &Name, platform: &Platform) -> bool {
-    versions(platform).any(|placed| {
+/// Each placed version that has scenarios and no proof for its image yet.
+pub(crate) fn unproven<'p>(
+    record: &'p Snapshot,
+    cluster: &'p Name,
+    platform: &'p Platform,
+) -> impl Iterator<Item = &'p Placed> {
+    versions(platform).filter(move |placed| {
         record
             .workloads
             .get(&placed.workload)
@@ -807,15 +820,28 @@ pub fn pending(record: &Snapshot, cluster: &Name, platform: &Platform) -> bool {
     })
 }
 
+/// Whether a placed workload has scenarios, no proof for its image yet, and
+/// none that is in `held`.
+pub fn pending(
+    record: &Snapshot,
+    cluster: &Name,
+    platform: &Platform,
+    held: &BTreeMap<String, String>,
+) -> bool {
+    unproven(record, cluster, platform).any(|placed| !held.contains_key(&stem(placed)))
+}
+
 /// Proves the first placed workload that has scenarios and no proof for its
 /// image, or moves its proof's change on; nothing when every one is proven.
 /// A proof that takes longer than the tick's wait goes on beside the ticks,
-/// in `proofs`. A proof that a person closed is kept in `closed`.
+/// in `proofs`. One whose stem is in `held` does not start yet, and the others
+/// go on. A proof that a person closed is kept in `closed`.
 #[allow(clippy::too_many_arguments)]
 pub async fn prove<H: GitHost + Sync>(
     host: &H,
     scenarios: &Arc<dyn Scenarios>,
     proofs: &Proofs,
+    held: &BTreeMap<String, String>,
     record: &Snapshot,
     cluster: &Name,
     platform: &Platform,
@@ -825,14 +851,7 @@ pub async fn prove<H: GitHost + Sync>(
     let Some(charter) = record.charters.get(cluster) else {
         return Ok(None);
     };
-    for placed in versions(platform) {
-        let has_scenarios = record
-            .workloads
-            .get(&placed.workload)
-            .is_some_and(|d| !d.scenarios.is_empty());
-        if !has_scenarios || proven(record, cluster, placed) {
-            continue;
-        }
+    for placed in unproven(record, cluster, platform) {
         let branch = branch(branch_prefix, placed);
         match closed.branch(host, &branch).await? {
             // A proof merged before that the record no longer holds, since
@@ -858,6 +877,9 @@ pub async fn prove<H: GitHost + Sync>(
             }
             // What a person closed stays closed.
             crate::branch::Branch::Closed(_) => continue,
+        }
+        if held.contains_key(&stem(placed)) {
+            continue;
         }
         let plans = plans(record, cluster, placed).map_err(Error::Change)?;
         let (outcomes, opened) = match proofs

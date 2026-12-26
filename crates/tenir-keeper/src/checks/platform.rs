@@ -2502,6 +2502,15 @@ impl<P: Probe + Sync> Checker for PlatformChecks<P> {
         )
     }
 
+    async fn rolling(&self, namespace: &str, deployment: &str) -> Option<String> {
+        // No container's arguments are wanted: the roll alone is.
+        match self.probe.deployment_args(namespace, deployment, "").await {
+            Ok(Some(found)) => found.rolling,
+            Ok(None) => Some("it is not there".to_owned()),
+            Err(why) => Some(why),
+        }
+    }
+
     async fn actor_templates(&self, atespace: &str) -> Result<Vec<String>, String> {
         self.probe.actor_templates(atespace).await
     }

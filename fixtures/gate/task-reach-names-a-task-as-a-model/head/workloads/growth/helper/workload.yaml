@@ -1,0 +1,9 @@
+# A task that takes another task for a model.
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agents/answers-eval@sha256:9f2c1b7e4a3d5f6081726354a5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e
+run: { finishWithin: 10m }
+reach: { models: [growth/answers-eval] }
+allocation: { cpu: 100m, memory: 128Mi, atOnce: 1 }

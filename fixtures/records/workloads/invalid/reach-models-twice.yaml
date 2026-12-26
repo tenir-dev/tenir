@@ -1,0 +1,7 @@
+# expect: reach.models[1] | more than once
+kind: Workload
+version: v1alpha1
+type: task
+team: growth
+image: ghcr.io/acme/agents/release-helper:1.0
+reach: { models: [support/support-assistant, support/support-assistant] }

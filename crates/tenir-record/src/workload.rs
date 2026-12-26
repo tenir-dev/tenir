@@ -738,7 +738,8 @@ pub struct Keep {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkloadReach {
-    /// The model credential, by name, out of those the charter gives the team.
+    /// The model credential, by name, out of those the charter gives the team:
+    /// for a model outside. A model of this platform goes under `models`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<Name>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -761,6 +762,20 @@ pub struct WorkloadReach {
     /// door, so what the trial measures does not include the call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<WorkloadRef>,
+    /// Models of this platform that this workload may call, as `team/name`.
+    /// `model` is something else: the credential of a model outside. Each
+    /// model lists this workload under its `serve.callers`, and that list
+    /// decides who may call it: a workload that names one model reaches the
+    /// door of them all, and any other that lists it answers it too. Name it
+    /// here all the same, since a workload's proof waits for the models that it
+    /// names. A task's runs and an agent's sessions call one at
+    /// `https://workloads.tenir-models.svc/<team>/<name>/v1`, with an
+    /// `Authorization` header of any value, in whose place the egress gateway
+    /// puts a token for the calling run or session. A workload that a model
+    /// no longer lists is answered 403, in words that name it. A trial run
+    /// does not call the models its workload names, as it calls no agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<WorkloadRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -781,6 +796,8 @@ pub struct WorkloadAllocation {
 #[serde(rename_all = "lowercase")]
 pub enum AskFirst {
     Image,
+    /// The model credential, and the models of this platform that a workload
+    /// may call.
     Model,
     Tools,
     Hosts,
@@ -1227,6 +1244,7 @@ impl Validate for Workload {
         duplicates(&mut errors, "reach.hosts", &self.reach.hosts);
         duplicates(&mut errors, "reach.repositories", &self.reach.repositories);
         duplicates(&mut errors, "reach.agents", &self.reach.agents);
+        duplicates(&mut errors, "reach.models", &self.reach.models);
         duplicates(&mut errors, "askFirst", &self.ask_first);
         match self.workload_type {
             WorkloadType::Task => self.validate_task(&mut errors),
@@ -1265,7 +1283,7 @@ fn not_a_model(errors: &mut Errors, document: &Value, kind: WorkloadType) {
     if document.get("model").is_some() {
         errors.push(
             "model",
-            format!("only a workload of type model has it: write type: model to serve a model, or name the credential of the one that this {kind} calls under reach.model"),
+            format!("only a workload of type model has it: write type: model to serve a model. One of this platform that this {kind} calls goes under reach.models, as team/name, and the credential of one outside under reach.model"),
         );
     }
     if document.get("traffic").is_some() {
@@ -1281,6 +1299,45 @@ fn not_a_model(errors: &mut Errors, document: &Value, kind: WorkloadType) {
                 "only a model holds GPUs: remove it, since this {kind} has cpu, memory and atOnce"
             ),
         );
+    }
+    models_mixed_up(errors, document);
+}
+
+/// `reach.model`, the credential of a model outside, and `reach.models`, the
+/// models of this platform, written the one for the other.
+fn models_mixed_up(errors: &mut Errors, document: &Value) {
+    let texts = |value: &Value| -> Vec<String> {
+        let one = std::slice::from_ref(value);
+        let items = value.as_array().map_or(one, Vec::as_slice);
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    if let Some(model) = document.pointer("/reach/model") {
+        let named = texts(model);
+        if model.is_array() || named.iter().any(|text| text.contains('/')) {
+            let named = if named.is_empty() {
+                "team/name".to_owned()
+            } else {
+                named.join(", ")
+            };
+            errors.push(
+                "reach.model",
+                format!("names the credential of a model outside, one name with no slash: for a model of this platform write models: [{named}]"),
+            );
+        }
+    }
+    if let Some(models) = document.pointer("/reach/models") {
+        if let Some(name) = texts(models).iter().find(|text| !text.contains('/')) {
+            errors.push(
+                "reach.models",
+                format!("names models of this platform, each as team/name, and {name:?} is not one: for the credential of a model outside write model: {name}"),
+            );
+        } else if let Some(name) = models.as_str() {
+            errors.push("reach.models", format!("is a list: write models: [{name}]"));
+        }
     }
 }
 
@@ -1780,6 +1837,13 @@ mod tests {
             "ghcr.io/acme/agent:1.0",
         );
         assert_eq!(w.reach.agents.len(), 1);
+        // A model outside and one of the platform are two things.
+        let w = workload(
+            "reach: { model: anthropic, models: [support/assistant] }\n",
+            "ghcr.io/acme/agent:1.0",
+        );
+        assert_eq!(w.reach.model.unwrap().as_str(), "anthropic");
+        assert_eq!(w.reach.models[0].to_string(), "support/assistant");
     }
 
     #[test]

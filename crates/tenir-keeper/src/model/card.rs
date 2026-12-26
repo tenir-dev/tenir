@@ -12,15 +12,15 @@ use std::fmt::Write as _;
 
 use tenir_githost::drafted::{MODEL, UNTYPED};
 use tenir_packs::needs::{MODEL_DOOR, PROMETHEUS};
-use tenir_packs::render::model_door::AUDIENCE as DOOR;
+use tenir_packs::render::model_door;
 use tenir_packs::render::model_proof::load::Unsendable;
-use tenir_record::Name;
 use tenir_record::agent::Caller;
 use tenir_record::charter::{Authority, AuthorityClass, Charter};
 use tenir_record::platform::Platform;
 use tenir_record::traffic::{Promise, Traffic};
 use tenir_record::values::WorkloadRef;
 use tenir_record::workload::{ModelWorkload, PassRule};
+use tenir_record::{Name, Snapshot};
 
 use super::beside::Meanwhile;
 use super::blanks::Blank;
@@ -664,6 +664,8 @@ pub struct Card<'a> {
     pub charter: &'a Charter,
     pub platform: Option<&'a Platform>,
     pub scenarios: usize,
+    /// What the files of its callers still have to say ([`to_be_named`]).
+    pub to_be_named: Vec<String>,
     /// The rows of [`tenir_api::card::model_needs`].
     pub needs: &'a [(&'static str, Vec<String>)],
     /// What happens to an accepted model until the change is there.
@@ -677,6 +679,15 @@ fn listed(items: &[&str], last: &str) -> String {
         [one] => (*one).to_owned(),
         [before @ .., end] => format!("{} {last} {end}", before.join(", ")),
     }
+}
+
+/// What a call of a model names, in the words of a card: `served` is what it
+/// sends as `model`.
+pub(crate) fn sends(served: &Name, classes: &[&str]) -> String {
+    format!(
+        "the model name {served} and the header Tenir-Class: {}",
+        listed(classes, "or")
+    )
 }
 
 /// `50ms` as `50 ms`.
@@ -702,6 +713,41 @@ fn caller(caller: &Caller) -> String {
         Caller::Workload(w) => w.to_string(),
         Caller::Pod { namespace, account } => format!("pods of {namespace}/{account}"),
     }
+}
+
+/// What the file of each task and agent among `callers` still has to say about
+/// `model`. One that names no model has no way to the door, so it calls none
+/// before its file does. One that names another has that way already, and the
+/// model's own list alone decides whether the door answers it: its file should
+/// say so too, since its proof waits for the models that its file names.
+pub fn to_be_named(record: &Snapshot, model: &WorkloadRef, callers: &[Caller]) -> Vec<String> {
+    let names = |w: &WorkloadRef| {
+        let file = record.workloads.get(w);
+        file.is_some_and(|dir| dir.workload.reach.models.contains(model))
+    };
+    let missing = callers.iter().filter_map(|caller| match caller {
+        Caller::Workload(w) if !names(w) => Some(w),
+        _ => None,
+    });
+    let calls_another = |w: &WorkloadRef| {
+        let file = record.workloads.get(w);
+        file.is_some_and(|dir| !dir.workload.reach.models.is_empty())
+    };
+    missing
+        .map(|w| {
+            if calls_another(w) {
+                format!(
+                    "{w} can call it as soon as it serves, since its file names another model and the callers of {model} decide here; team {} adds {model} under reach.models in workloads/{w}/workload.yaml too, so that its proof waits for {model}",
+                    w.team
+                )
+            } else {
+                format!(
+                    "{w} calls it once workloads/{w}/workload.yaml has {model} under reach.models, which team {} adds",
+                    w.team
+                )
+            }
+        })
+        .collect()
 }
 
 impl Card<'_> {
@@ -920,17 +966,16 @@ impl Card<'_> {
         )];
         let mut callers: Vec<String> = model.callers.iter().map(caller).collect();
         callers.push("nobody else".to_owned());
-        rows.push(("Called by", vec![callers.join(" · ")]));
-        rows.push((
-            "Called at",
-            vec![
-                format!("{DOOR}/{}/v1", self.workload),
-                format!(
-                    "with the model name {served} and the header Tenir-Class: {}",
-                    listed(&classes, "or")
-                ),
-            ],
-        ));
+        let mut called_by = vec![callers.join(" · ")];
+        called_by.extend(self.to_be_named.iter().cloned());
+        rows.push(("Called by", called_by));
+        let mut called_at = vec![model_door::address(self.workload)];
+        if let Some(theirs) = model_door::workloads_address(&model.callers, self.workload) {
+            called_at[0].push_str(" from a pod");
+            called_at.push(format!("{theirs} {}", model_door::WHOSE_WORKLOADS));
+        }
+        called_at.push(format!("with {}", sends(served, &classes)));
+        rows.push(("Called at", called_at));
         rows.push((
             "Keeps true",
             model
@@ -1087,5 +1132,39 @@ fn promised(promise: &Promise) -> String {
         Promise::Sheddable => {
             "answered when there is room, refused first when there is not".to_owned()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The caller whose file names the model already needs nothing more.
+    #[test]
+    fn a_card_says_whose_file_still_has_to_name_the_model() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/records/trees/models-called");
+        let (record, errors) = Snapshot::from_dir(&dir).unwrap();
+        assert!(errors.is_empty(), "{errors:#?}");
+        let answers = WorkloadRef::parse("growth/answers").unwrap();
+        let file = &record.workloads[&answers].workload;
+        let callers = &file.model.as_ref().unwrap().callers;
+        assert_eq!(callers.len(), 3);
+        assert_eq!(
+            to_be_named(&record, &answers, callers),
+            [
+                "support/triage calls it once workloads/support/triage/workload.yaml has growth/answers under reach.models, which team support adds"
+            ]
+        );
+
+        // The task names growth/answers, so the door already takes its calls
+        // for another model that lists it.
+        let other = WorkloadRef::parse("growth/drafts").unwrap();
+        assert_eq!(
+            to_be_named(&record, &other, &callers[..1]),
+            [
+                "growth/answers-eval can call it as soon as it serves, since its file names another model and the callers of growth/drafts decide here; team growth adds growth/drafts under reach.models in workloads/growth/answers-eval/workload.yaml too, so that its proof waits for growth/drafts"
+            ]
+        );
     }
 }
