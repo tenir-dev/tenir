@@ -29,6 +29,9 @@ type Time = Vec<(jiff::Timestamp, jiff::Timestamp)>;
 /// priority, how many tokens a prompt has and how many calls there are.
 type Sends = Box<dyn Fn(jiff::Timestamp) -> Vec<(i32, u32, u64)> + Send>;
 
+/// How long, and how many calls of that length.
+type Counts = Vec<(u32, u64)>;
+
 /// What it says, and when.
 #[derive(Default)]
 pub struct Says {
@@ -220,7 +223,7 @@ impl Says {
         add(&[("__name__", "up")], 1);
         let edges: &[u32] = if of_routers { &BYTES } else { &TOKENS };
         // Of each name, or priority, the lengths that it counts.
-        let mut of: Vec<(&str, String, Vec<(u32, u64)>)> = Vec::new();
+        let mut of: Vec<(&str, String, Counts)> = Vec::new();
         if of_routers {
             for (priority, tokens, calls) in &sends {
                 let bytes = vec![(tokens * BYTES_EACH, *calls)];
