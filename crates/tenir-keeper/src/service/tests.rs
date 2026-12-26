@@ -576,37 +576,41 @@ impl Of1 {
 /// proof counts for nothing, is not deleted by Tenir, and stops the next.
 #[test]
 fn a_job_that_tenir_did_not_start_proves_nothing() {
-    let change = |path: &'static str, value: Value| {
-        move |job: &mut Value| *job.pointer_mut(path).unwrap() = value
-    };
-    let pod = "/spec/template/spec";
-    let changes: Vec<Box<dyn FnOnce(&mut Value)>> = vec![
-        Box::new(change(
-            "/spec/template/spec/containers/0/image",
+    for (within, field, value) in [
+        (
+            "/spec/template/spec/containers/0",
+            "image",
             json!("evil/true:1"),
-        )),
-        Box::new(change(
-            "/spec/template/spec/serviceAccountName",
-            json!("service"),
-        )),
-        Box::new(change(
-            "/spec/template/spec/containers/0/args/2",
+        ),
+        (
+            "/spec/template/spec/containers/0",
+            "command",
+            json!(["true"]),
+        ),
+        (
+            "/spec/template/spec/containers/0/args",
+            "2",
             json!("http://mine.svc"),
-        )),
-        Box::new(change(
-            "/spec/template/spec/volumes/0/configMap/name",
+        ),
+        (
+            "/spec/template/spec",
+            "serviceAccountName",
+            json!("service"),
+        ),
+        (
+            "/spec/template/spec/volumes/0/configMap",
+            "name",
             json!("mine"),
-        )),
-        Box::new(change("/metadata/labels/tenir.dev~1team", json!("other"))),
-        Box::new(move |job| {
-            job.pointer_mut(pod).unwrap()["containers"][0]["command"] = json!(["true"]);
-        }),
-    ];
-    for change in changes {
+        ),
+        ("/metadata/labels", "tenir.dev/team", json!("other")),
+    ] {
         let mut one = Of1::serves();
         one.comes_up();
         let mut job = serde_json::to_value(one.proof(1)).unwrap();
-        change(&mut job);
+        match job.pointer_mut(within).unwrap() {
+            Value::Array(all) => all[field.parse::<usize>().unwrap()] = value,
+            object => object[field] = value,
+        }
         job["status"] = json!({ "succeeded": 1, "completionTime": at("14:07") });
         one.shown().jobs = vec![serde_json::from_value(job).unwrap()];
         let of = one.looks();

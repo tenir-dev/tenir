@@ -1,0 +1,5 @@
+---
+source: crates/tenir-keeper/tests/place_service.rs
+expression: said
+---
+kept: serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:10 UTC
