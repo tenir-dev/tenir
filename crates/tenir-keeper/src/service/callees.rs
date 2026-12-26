@@ -5,21 +5,28 @@
 //! scenarios may need their answers, so a first proof waits until they are
 //! open, and one that failed without them runs again once one of them is.
 //!
-//! None waits for a service that is not on its way any more, and two that call
-//! each other, over any number of others, do not wait for each other.
+//! None waits for a service that is not on its way any more, nor for long for
+//! one whose copies do not come up, and two that call each other, over any
+//! number of others, do not wait for each other.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
-use tenir_packs::render::service::checks::schedule_name;
+use tenir_packs::render::service::version_name;
 use tenir_record::agent::Caller;
+use tenir_record::charter::WorkloadType;
 use tenir_record::service::{PlacedService, ServicePhase, ServiceVersion};
 use tenir_record::snapshot::WorkloadDir;
 use tenir_record::values::{Timestamp, WorkloadRef};
 
 use super::asked::version_asked;
+use super::copies::copies;
 use super::evidence::{self, Proven};
-use super::leads::{Look, declared_words, is_service};
+use super::leads::{Lead, Look, declared_words, is_service, later};
 use super::rounds::{name, time};
+
+/// How long a service waits for the copies of another that it may call.
+const COMES_UP_WITHIN: Duration = Duration::from_secs(15 * 60);
 
 impl Look<'_> {
     fn placed_as(&self, w: &WorkloadRef) -> Option<&PlacedService> {
@@ -45,21 +52,56 @@ impl Look<'_> {
     }
 
     /// Whether the accepted service `w` is not open yet and Tenir still brings
-    /// it there: it did not fail its proof for good, and was not stopped, or
-    /// its file asks for something else by now.
+    /// it there: it can be placed and nobody closed that change, or it is
+    /// placed, did not fail its proof for good, was not stopped, and its copies
+    /// came up in time. One whose file asks for something else by now begins
+    /// again.
     fn is_on_its_way(&self, w: &WorkloadRef, dir: &WorkloadDir) -> bool {
-        if self.is_open(w) {
+        let Ok(asked) = version_asked(self.charter, w, dir) else {
+            return false;
+        };
+        if self.is_open(w) || self.unapplied.is_some() {
             return false;
         }
         let placed = self.placed_as(w);
         let Some((service, version)) = placed.and_then(|s| Some((s, s.versions.first()?))) else {
-            return true;
-        };
-        let Ok(asked) = version_asked(self.charter, w, dir) else {
-            return false;
+            let kind = WorkloadType::Service;
+            let declined = |lead: &Lead| self.declined.contains(&lead.branch);
+            return self.charter.allows(kind, kind.sandbox())
+                && self.taken.get(&w.team) != Some(&Ok(true))
+                && !declined(&self.place(w, dir, &asked, None, None));
         };
         let moves_on = asked.id != version.id || asked.promise != version.promise;
-        moves_on || (!version.stopped && self.failed_for_good(service, version).is_none())
+        if moves_on {
+            let lead = self.place(w, dir, &asked, Some(version), None);
+            return !self.declined.contains(&lead.branch);
+        }
+        !version.stopped
+            && self.failed_for_good(service, version).is_none()
+            && !self.is_late(service, version)
+    }
+
+    /// Whether the copies of `version`, which serves nobody yet, have not come
+    /// up for so long that nobody waits for it any more.
+    fn is_late(&self, service: &PlacedService, version: &ServiceVersion) -> bool {
+        let w = &service.workload;
+        let Some(Ok(shown)) = self.shown.get(&w.team) else {
+            return false;
+        };
+        let found = copies(service, version, self.charter, shown, self.now);
+        if found.ready >= version.at_least {
+            return false;
+        }
+        // Its entry was written when the change that places it was opened,
+        // which may be long before that merged.
+        let called = version_name(service, version);
+        let mut all = shown.deployments.iter();
+        let came = all
+            .find(|d| name(&d.metadata) == called)
+            .and_then(|d| d.metadata.creation_timestamp.as_ref())
+            .and_then(time);
+        let since = came.or_else(|| self.first_seen.get(w).copied());
+        since.is_some_and(|since| later(since, COMES_UP_WITHIN) <= self.now)
     }
 
     /// The services that the first proof of `w` waits for.
@@ -117,26 +159,15 @@ impl Look<'_> {
         (is_of_now && !last.passed && !opened_since()).then_some(last)
     }
 
-    /// When the service `w` was opened, if it is open and was proven: at the
-    /// end of the proof that opened it, or once its schedule came to the
-    /// cluster, which is with the same change and may be much later.
+    /// When the service `w` was opened, if it is open: its address came to the
+    /// cluster with that change.
     fn opened_at(&self, w: &WorkloadRef) -> Option<Timestamp> {
-        let service = self.placed_as(w)?;
-        let mut versions = service.versions.iter();
-        let version = versions.find(|v| v.phase == ServicePhase::Serving)?;
-        let proofs = evidence::all(self.record, self.cluster, w, &version.id);
-        let proven = proofs
-            .into_iter()
-            .find(|proven| proven.passed && proven.started >= service.placed_at)?;
-        let shown = self
-            .shown
-            .get(&w.team)
-            .and_then(|shown| shown.as_ref().ok());
-        let mut schedules = shown.into_iter().flat_map(|shown| &shown.schedules);
-        let scheduled = schedules
-            .find(|s| name(&s.metadata) == schedule_name(service))
-            .and_then(|s| s.metadata.creation_timestamp.as_ref())
-            .and_then(time);
-        scheduled.max(Some(proven.finished))
+        if !self.is_open(w) {
+            return None;
+        }
+        let shown = self.shown.get(&w.team)?.as_ref().ok()?;
+        let mut addresses = shown.addresses.iter();
+        let address = addresses.find(|a| name(&a.metadata) == w.name.as_str())?;
+        address.metadata.creation_timestamp.as_ref().and_then(time)
     }
 }

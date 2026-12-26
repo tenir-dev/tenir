@@ -22,16 +22,19 @@ pub mod evidence;
 mod leads;
 mod moves;
 pub mod on_cluster;
+mod proofs;
 pub mod rounds;
+mod serves;
 #[cfg(test)]
 mod tests;
 pub mod view;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sha2::{Digest, Sha256};
+use tenir_githost::Revision;
 use tenir_packs::Index;
 use tenir_packs::needs::ARGO_CD;
 use tenir_record::charter::WorkloadType;
@@ -156,6 +159,11 @@ pub struct Services {
     /// Why Argo CD does not apply services, as the keeper last found when it
     /// pinned the applications.
     unapplied: Mutex<Option<Unapplied>>,
+    /// The branches of changes of theirs that a person closed.
+    declined: Mutex<BTreeSet<String>>,
+    /// Whether nobody but Tenir pushed to an open change of theirs, by its
+    /// number, for the head that it had then.
+    ours: Mutex<BTreeMap<u64, (Revision, bool)>>,
     /// Whether this tick has looked at them.
     looked: AtomicBool,
     /// The record and the views of the last tick that read them, for one that
@@ -181,6 +189,14 @@ impl Services {
 
     fn last(&self) -> MutexGuard<'_, Option<(Arc<Snapshot>, Views)>> {
         self.last.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn declined(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.declined.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn ours(&self) -> MutexGuard<'_, BTreeMap<u64, (Revision, bool)>> {
+        self.ours.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Argo CD applies services, or does not, and why.

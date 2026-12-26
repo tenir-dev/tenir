@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 
 use tenir_record::agent::Caller;
 use tenir_record::service::{PlacedService, Scaling, ServiceVersion};
-use tenir_record::values::{Timestamp, WorkloadRef};
-use tenir_record::workload::Workload;
+use tenir_record::values::{Quantity, Timestamp, WorkloadRef};
+use tenir_record::workload::{Workload, WorkloadAllocation};
 
 /// How many copies of a service run at the least: two, so that one can be
 /// replaced while another answers, or the one that its file allows.
@@ -37,6 +37,25 @@ pub fn comes(
         leaving: false,
         placed_at,
     }
+}
+
+/// The most copies of `version` that may run: as many as the file allows, while
+/// they use no more than the file's copies would, or than those that may run
+/// already, as `was` has it. A version that the file does not ask for any more
+/// keeps the size that it came with, which may be larger.
+fn most_copies(version: &ServiceVersion, was: &ServiceVersion, file: &WorkloadAllocation) -> u32 {
+    let at_once = u128::from(file.at_once);
+    let within = |amount: &Quantity, size: &Quantity| {
+        amount.millis().saturating_mul(at_once) / size.millis().max(1)
+    };
+    let by_file = within(&file.cpu, &version.cpu).min(within(&file.memory, &version.memory));
+    let as_now = if (&version.cpu, &version.memory) == (&was.cpu, &was.memory) {
+        u128::from(was.at_most)
+    } else {
+        0
+    };
+    let most = by_file.max(as_now).min(at_once);
+    u32::try_from(most).unwrap_or(file.at_once).max(1)
 }
 
 /// How the entry of a service follows its file.
@@ -85,10 +104,6 @@ pub fn follows(
             service.at_once
         ));
         entry.at_once = at_once;
-        for version in &mut entry.versions {
-            version.at_least = floor(at_once);
-            version.at_most = at_once;
-        }
     }
     if serve.check_every != service.check_every {
         what.push(format!("its scenarios run every {}", serve.check_every()));
@@ -125,6 +140,32 @@ pub fn follows(
                     .to_owned(),
             );
             version.promise.clone_from(&asked.promise);
+        }
+    }
+    // Two versions share what the service may use, and their bounds move with
+    // the steps of the switch.
+    if let ([version], [was], Some(allocation)) = (
+        &mut entry.versions[..],
+        &service.versions[..],
+        &file.allocation,
+    ) {
+        let most = most_copies(version, was, allocation);
+        if most != version.at_most {
+            if at_once == service.at_once {
+                what.push(format!("up to {most} copies of it may run"));
+            } else if most < at_once {
+                what.push(format!(
+                    "up to {most} of them run meanwhile, since its copies are still larger than the ones that its file asks for"
+                ));
+            }
+            version.at_most = most;
+        }
+        let least = floor(at_once);
+        // The floor follows, as far as so many may run.
+        if least <= most {
+            version.at_least = least;
+        } else {
+            version.at_least = version.at_least.min(most);
         }
     }
     if what.is_empty() {
@@ -192,6 +233,34 @@ mod tests {
         assert_eq!(found.entry, wanted);
     }
 
+    /// A file with more copies, each half as large, and another version: those
+    /// that run keep their size, and no more of them come than the file's
+    /// amount holds. The rest of the file still reaches the service.
+    #[test]
+    fn larger_copies_than_the_file_asks_for_stay_as_few_as_fit() {
+        let service = checkout();
+        let mut asked = service.versions[0].clone();
+        asked.port = 9090;
+        asked.id = asked.computed_id();
+        asked.cpu = Quantity::parse("250m").unwrap();
+        let follow = |at_once: u32| {
+            let mut file = file();
+            file.service.as_mut().unwrap().serve.callers.remove(0);
+            let allocation = file.allocation.as_mut().unwrap();
+            allocation.cpu = asked.cpu.clone();
+            allocation.at_once = at_once;
+            follows(&service, &file, Some(&asked), None).unwrap().entry
+        };
+        // Six copies of 500m may run already, and fourteen of 250m hold seven.
+        for (at_once, most) in [(8, 6), (14, 7), (3, 3), (1, 1)] {
+            let entry = follow(at_once);
+            let version = &entry.versions[0];
+            assert_eq!((entry.at_once, version.at_most), (at_once, most));
+            assert!(version.at_least <= version.at_most && version.cpu == service.versions[0].cpu);
+            assert_eq!(entry.callers.len(), 1);
+        }
+    }
+
     #[test]
     fn the_version_that_the_file_asks_for_follows_it() {
         let service = checkout();
@@ -201,7 +270,9 @@ mod tests {
         asked.promise.answer_within = AnswerTime::parse("1s").unwrap();
         // Of these the version says where it is by itself.
         asked.phase = tenir_record::service::ServicePhase::Proving;
-        let found = follows(&service, &file(), Some(&asked), None).unwrap();
+        let mut file = file();
+        file.allocation.as_mut().unwrap().cpu = asked.cpu.clone();
+        let found = follows(&service, &file, Some(&asked), None).unwrap();
         let version = &found.entry.versions[0];
         assert_eq!(version.phase, service.versions[0].phase);
         assert_eq!(version.promise, asked.promise);

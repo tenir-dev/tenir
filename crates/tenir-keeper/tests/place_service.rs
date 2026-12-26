@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Pod, Service};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, Target};
@@ -182,6 +182,9 @@ impl OnLab {
         let mut there = self.has();
         let now = there.now.to_string();
         let (mut deployments, mut schedules) = (Vec::new(), Vec::new());
+        let mut addresses = Vec::new();
+        let created: k8s_openapi::apimachinery::pkg::apis::meta::v1::Time =
+            serde_json::from_value(json!(now)).unwrap();
         there.guard = String::new();
         for (path, bytes) in &record.files {
             let text = std::str::from_utf8(bytes).unwrap_or_default();
@@ -197,6 +200,10 @@ impl OnLab {
                     let mut new: Deployment = serde_json::from_value(object).unwrap();
                     let mut old = there.shown.deployments.iter();
                     let old = old.find(|d| d.metadata.name.as_deref() == Some(&called));
+                    new.metadata.creation_timestamp = match old {
+                        Some(old) => old.metadata.creation_timestamp.clone(),
+                        None => Some(created.clone()),
+                    };
                     new.status = old.and_then(|d| d.status.clone());
                     deployments.push(new);
                 } else if object["kind"] == "CronJob" {
@@ -205,14 +212,24 @@ impl OnLab {
                     let old = old.find(|s| s.metadata.name.as_deref() == Some(&called));
                     new.metadata.creation_timestamp = match old {
                         Some(old) => old.metadata.creation_timestamp.clone(),
-                        None => Some(serde_json::from_value(json!(now)).unwrap()),
+                        None => Some(created.clone()),
                     };
                     schedules.push(new);
+                } else if object["kind"] == "Service" {
+                    let mut new: Service = serde_json::from_value(object).unwrap();
+                    let mut old = there.shown.addresses.iter();
+                    let old = old.find(|s| s.metadata.name.as_deref() == Some(&called));
+                    new.metadata.creation_timestamp = match old {
+                        Some(old) => old.metadata.creation_timestamp.clone(),
+                        None => Some(created.clone()),
+                    };
+                    addresses.push(new);
                 }
             }
         }
         there.shown.deployments = deployments;
         there.shown.schedules = schedules;
+        there.shown.addresses = addresses;
     }
 
     /// So many copies of every version answer.
@@ -410,7 +427,8 @@ impl OnCluster for OnLab {
         Box::pin(async move { started })
     }
 
-    fn delete<'a>(&'a self, _: &'a Name, job: &'a str) -> Answer<'a, ()> {
+    fn delete<'a>(&'a self, _: &'a Name, job: &'a Job) -> Answer<'a, ()> {
+        let job = job.metadata.name.as_deref().unwrap();
         assert!(job.contains("-proof-"), "{job} is no proof of the keeper's");
         let mut there = self.has();
         let of = |pod: &Pod| {
@@ -1510,4 +1528,76 @@ async fn a_namespace_that_somebody_else_made_gets_nothing() {
     world.on.has().taken = false;
     world.lets_go();
     world.until("checkout", ServicePhase::Proving).await;
+}
+
+/// Somebody pushes a proof of their own to the branch of an open change. It is
+/// not taken for Tenir's: that change is closed, and the service is opened by
+/// what the Job said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_that_somebody_else_wrote_opens_nothing() {
+    let mut world = World::proving().await;
+    world.on.ends(PROOF, &[("browse", "ff"), ("pay", "ppppp")]);
+    world.hold("changelog/", Gate::Pending);
+    world.says().await;
+    let change = world.open().await.remove(0);
+    let path = "changelog/lab/prove-shop-checkout-a49eb7ec-1.yaml";
+    let (record, _) = Snapshot::from_git(&world.bare, &change.head.0).unwrap();
+    let forged = String::from_utf8(record.files[path].clone()).unwrap();
+    let forged = forged
+        .replace("result: failed", "result: passed")
+        .replace("outcome: failed", "outcome: done")
+        .replace("rounds ff", "rounds ppppp");
+    let host = &world.keeper.host;
+    host.push_to_change_as(&change.change, text(path, forged), "mallory")
+        .unwrap();
+    world.on.has().shown.jobs.clear();
+    world.starts_again();
+    world.says().await;
+    let was = world.keeper.host.change(&change.change).await.unwrap();
+    assert_eq!(was.state, tenir_githost::State::Closed);
+    assert!(
+        world.titles().await.is_empty(),
+        "{:?}",
+        world.titles().await
+    );
+    assert_eq!(world.phase("checkout").await, Some(ServicePhase::Proving));
+    // What it said is gone with the Job, so it runs again.
+    assert_eq!(world.on.started(), [PROOF, PROOF]);
+}
+
+/// Checkout's copies never come up, for want of a Secret. Cart waits for a
+/// quarter of an hour, says what checkout waits for, and is proven then.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_waits_for_ever_for_copies_that_do_not_come() {
+    let mut world = World::of(&with(&record(false), &cart(BY_WEB)));
+    world.until("cart", ServicePhase::Proving).await;
+    world.until("checkout", ServicePhase::Proving).await;
+    world.on.answers("cart", 2);
+    world.on.lacks_its_secret(true);
+    world.on.later(14);
+    world.goes_on(1).await;
+    let said = world.line("cart");
+    assert!(world.on.started().is_empty());
+    world.on.later(2);
+    world.goes_on(1).await;
+    let of_cart = world.proof_of("cart", 1).await;
+    assert_eq!(world.on.started(), [of_cart.as_str()]);
+    insta::assert_snapshot!(said);
+}
+
+/// The gate refuses the change that brings the first service, so it asks ops
+/// for nothing, and the next goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_service_that_the_gate_refuses_holds_up_no_other() {
+    let mut world = World::of(&with(&record(false), &cart(BY_WEB)));
+    let summary = "tenir verify: failed\n\nchanges:\n  refused  workload shop/cart placed on lab [team, undo revert]: shop may not\n";
+    let refused = Gate::Failed {
+        summary: summary.into(),
+    };
+    world.hold("platform/lab/services/shop/cart/", refused);
+    for _ in 0..3 {
+        world.tick().await;
+    }
+    world.until("checkout", ServicePhase::Proving).await;
+    assert!(world.placed("cart").await.is_none());
 }

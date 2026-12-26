@@ -5,17 +5,20 @@
 //! the test writes. The way from one state to the next, with the gate and the
 //! pull requests, is `tests/place_service.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::core::v1::Pod;
 use serde_json::{Value, json};
-use tenir_packs::render::service::checks::{CHECKS_LABEL, JOB_LABEL, PROMISE_LABEL, SCHEDULED_JOB};
+use tenir_packs::render::service::checks::{
+    CHECKS_LABEL, JOB_LABEL, PROMISE_LABEL, SCHEDULED_JOB, proof_job,
+};
 use tenir_packs::render::service::{SERVICE_LABEL, VERSION_LABEL};
-use tenir_record::service::{PlacedService, ServicePhase};
-use tenir_record::values::{Timestamp, WorkloadRef};
+use tenir_record::service::{PlacedService, Scaling, ServicePhase, ServicePromise};
+use tenir_record::values::{self, AnswerTime, Timestamp, WorkloadRef};
 use tenir_record::{Name, RecordError, Snapshot};
 
 use super::Unapplied;
@@ -101,6 +104,11 @@ struct Of1 {
     remembers: Remembers,
     unapplied: Option<String>,
     taken: BTreeMap<Name, Result<bool, String>>,
+    scales: Result<bool, String>,
+    open: BTreeMap<String, Snapshot>,
+    declined: BTreeSet<String>,
+    /// As long as any test goes without a look, but for the one about that.
+    gap: Duration,
 }
 
 impl Of1 {
@@ -113,6 +121,10 @@ impl Of1 {
             remembers: Remembers::new("a49eb7ec", at("14:00")),
             unapplied: None,
             taken: BTreeMap::new(),
+            scales: Ok(true),
+            open: BTreeMap::new(),
+            declined: BTreeSet::new(),
+            gap: Duration::from_secs(24 * 60 * 60),
         };
         one.proven(1, "14:05", &[("browse", "ppppp"), ("pay", "ppppp")]);
         one.schedule("14:06", false);
@@ -205,9 +217,12 @@ impl Of1 {
             now: self.now,
             shown: &shown,
             prefix: "tenir/",
-            scales: &Ok(true),
+            scales: &self.scales,
             taken: &self.taken,
-            open: &BTreeMap::new(),
+            open: &self.open,
+            declined: &self.declined,
+            first_seen: &BTreeMap::new(),
+            gap: self.gap,
             unapplied: self.unapplied.as_deref(),
         };
         let w = WorkloadRef::parse("shop/checkout").unwrap();
@@ -346,7 +361,7 @@ fn a_cluster_that_does_not_answer_moves_nothing() {
     one.shown = Err("503".into());
     let of = one.looks();
     assert!(of.leads.is_empty() && of.does.is_empty() && of.busy);
-    assert!(of.line.contains("cannot see its copies now"), "{}", of.line);
+    assert!(of.line.starts_with("open to its callers; "), "{}", of.line);
 }
 
 /// A new promise is proven on the version that serves, by a Job of its own
@@ -397,7 +412,7 @@ fn a_new_promise_is_proven_on_the_version_that_serves() {
     said.push(one.says(WorkloadState::Unmet));
     let of = one.looks();
     assert!(
-        matches!(of.does.as_slice(), [Do::Clean(job)] if job == "checkout-a49eb7ec-proof-2"),
+        matches!(of.does.as_slice(), [Do::Clean(job)] if job.metadata.name.as_deref() == Some("checkout-a49eb7ec-proof-2")),
         "{:?}",
         of.does
     );
@@ -523,4 +538,297 @@ fn a_version_that_was_stopped_is_not_missing() {
     let of = one.looks();
     assert!(of.leads.is_empty() && of.does.is_empty());
     assert!(of.line.contains("took its copies down"), "{}", of.line);
+}
+
+impl Of1 {
+    /// Its file and its entry promise something else by now.
+    fn promises(&mut self, change: impl Fn(&mut ServicePromise)) {
+        let promise = &mut self.service().versions[0].promise;
+        change(promise);
+        let promise = promise.clone();
+        let dir = self.record.workloads.values_mut().next().unwrap();
+        dir.scenarios
+            .retain(|name, _| promise.scenarios.contains_key(name));
+        let serve = &mut dir.workload.service.as_mut().unwrap().serve;
+        serve.answer_within = Some(promise.answer_within);
+    }
+
+    /// The version serves nobody yet, and nothing was proven.
+    fn comes_up(&mut self) {
+        self.service().versions[0].phase = ServicePhase::Proving;
+        self.record.changelog.clear();
+        self.shown().schedules.clear();
+    }
+
+    /// The Job that Tenir would start for the `number`th proof.
+    fn proof(&mut self, number: u32) -> Job {
+        let service = self.service().clone();
+        let image = "ghcr.io/tenir-dev/tenir:0.10.0";
+        let job = proof_job(&service, &service.versions[0], number, image).unwrap();
+        let mut job = serde_json::to_value(job).unwrap();
+        job["metadata"]["uid"] = json!("0f1e");
+        job["metadata"]["creationTimestamp"] = json!(at("14:06"));
+        serde_json::from_value(job).unwrap()
+    }
+}
+
+/// A Job opens a service to its callers, so one that only has the name of a
+/// proof counts for nothing, is not deleted by Tenir, and stops the next.
+#[test]
+fn a_job_that_tenir_did_not_start_proves_nothing() {
+    let change = |path: &'static str, value: Value| {
+        move |job: &mut Value| *job.pointer_mut(path).unwrap() = value
+    };
+    let pod = "/spec/template/spec";
+    let changes: Vec<Box<dyn FnOnce(&mut Value)>> = vec![
+        Box::new(change(
+            "/spec/template/spec/containers/0/image",
+            json!("evil/true:1"),
+        )),
+        Box::new(change(
+            "/spec/template/spec/serviceAccountName",
+            json!("service"),
+        )),
+        Box::new(change(
+            "/spec/template/spec/containers/0/args/2",
+            json!("http://mine.svc"),
+        )),
+        Box::new(change(
+            "/spec/template/spec/volumes/0/configMap/name",
+            json!("mine"),
+        )),
+        Box::new(change("/metadata/labels/tenir.dev~1team", json!("other"))),
+        Box::new(move |job| {
+            job.pointer_mut(pod).unwrap()["containers"][0]["command"] = json!(["true"]);
+        }),
+    ];
+    for change in changes {
+        let mut one = Of1::serves();
+        one.comes_up();
+        let mut job = serde_json::to_value(one.proof(1)).unwrap();
+        change(&mut job);
+        job["status"] = json!({ "succeeded": 1, "completionTime": at("14:07") });
+        one.shown().jobs = vec![serde_json::from_value(job).unwrap()];
+        let of = one.looks();
+        assert!(of.leads.is_empty() && of.does.is_empty(), "{:?}", of.does);
+        assert_eq!(
+            of.line,
+            "placed on lab; the Job checkout-a49eb7ec-proof-1 in tenir-services-shop has the name of its next proof, and Tenir did not start it. Ops delete it, with `kubectl delete job -n tenir-services-shop checkout-a49eb7ec-proof-1`, and its scenarios run then"
+        );
+    }
+}
+
+/// Tenir was upgraded while the proof ran: it is still Tenir's.
+#[test]
+fn a_job_of_the_release_before_counts() {
+    let mut one = Of1::serves();
+    one.comes_up();
+    let mut job = serde_json::to_value(one.proof(1)).unwrap();
+    job["spec"]["template"]["spec"]["containers"][0]["image"] =
+        json!("ghcr.io/tenir-dev/tenir:0.9.0@sha256:aa");
+    job["status"] = json!({ "succeeded": 1, "completionTime": at("14:07") });
+    one.shown().jobs = vec![serde_json::from_value(job).unwrap()];
+    let of = one.looks();
+    assert_eq!(of.leads.len(), 1, "{}", of.line);
+    assert!(of.leads[0].entry.is_some());
+}
+
+/// One look that fails changes nothing about how the copies are scaled.
+#[test]
+fn a_cluster_that_does_not_say_whether_it_scales_leaves_that_as_it_is() {
+    for (was, says, wanted) in [
+        (None, Err("503".to_owned()), None),
+        (
+            Some(Scaling::Fixed),
+            Err("503".to_owned()),
+            Some(Scaling::Fixed),
+        ),
+        (None, Ok(false), Some(Scaling::Fixed)),
+        (Some(Scaling::Fixed), Ok(true), None),
+    ] {
+        let mut one = Of1::serves();
+        one.service().scaling = was;
+        one.service().callers.remove(0);
+        one.scales = says;
+        let of = one.looks();
+        assert_eq!(of.leads.len(), 1, "{}", of.line);
+        assert_eq!(of.leads[0].next.as_ref().unwrap().scaling, wanted);
+    }
+}
+
+/// Whatever is checked in proofs alone has nothing on a schedule that could be
+/// late, before its team changes what it promises and after it.
+#[test]
+fn a_new_promise_of_a_service_without_a_schedule_is_not_late() {
+    let mut one = Of1::serves();
+    one.record.changelog.clear();
+    one.promises(|promise| promise.scenarios.retain(|name, _| name.as_str() == "pay"));
+    one.proven(1, "14:05", &[("pay", "ppppp")]);
+    one.shown().schedules.clear();
+    one.now = at("22:00");
+    one.promises(|promise| promise.answer_within = AnswerTime::parse("200ms").unwrap());
+    let said = one.says(WorkloadState::Kept);
+    assert!(said.contains("pay passed 5 of its last 5 rounds"), "{said}");
+}
+
+/// A shorter cadence begins to count when it reached the cluster, or when this
+/// keeper saw it, and not at the last round before it.
+#[test]
+fn a_shorter_cadence_has_its_own_time() {
+    let shorter = |one: &mut Of1| {
+        let every = Some(values::Duration::parse("1m").unwrap());
+        one.service().check_every = every.clone();
+        let dir = one.record.workloads.values_mut().next().unwrap();
+        dir.workload.service.as_mut().unwrap().serve.check_every = every;
+    };
+    let mut one = Of1::serves();
+    one.now = at("14:29");
+    one.says(WorkloadState::Kept);
+    shorter(&mut one);
+    one.now = at("14:30");
+    one.says(WorkloadState::Kept);
+    one.now = at("14:39");
+    one.says(WorkloadState::Kept);
+    one.now = at("14:41");
+    one.says(WorkloadState::Unmet);
+
+    // The keeper started again, and the cluster says when it was written.
+    let mut one = Of1::serves();
+    shorter(&mut one);
+    one.now = at("14:30");
+    one.says(WorkloadState::Unmet);
+    let schedule = &mut one.shown().schedules[0];
+    let mut written = serde_json::to_value(&schedule).unwrap();
+    written["metadata"]["managedFields"] = json!([
+        { "manager": "argocd-controller", "operation": "Apply", "time": at("14:29") },
+        { "manager": "kube-controller-manager", "operation": "Update", "subresource": "status",
+          "time": at("14:29") },
+    ]);
+    *schedule = serde_json::from_value(written).unwrap();
+    one.says(WorkloadState::Kept);
+}
+
+/// A question that the cluster does not answer is no fault of the service's.
+#[test]
+fn a_service_that_cannot_be_looked_at_keeps_its_state_for_five_minutes() {
+    let mut one = Of1::serves();
+    one.says(WorkloadState::Kept);
+    one.shown = Err("503".into());
+    one.now = at("14:14");
+    let mut said = vec![one.says(WorkloadState::Kept)];
+    let of = one.looks();
+    assert!(of.holds && of.leads.is_empty() && of.does.is_empty());
+    one.now = at("14:18");
+    said.push(one.says(WorkloadState::Unmet));
+    insta::assert_snapshot!(said.join("\n"));
+}
+
+/// Nobody knows how many copies answered while nobody looked.
+#[test]
+fn a_time_without_a_look_is_no_time_without_copies() {
+    let mut one = Of1::serves();
+    one.gap = Duration::from_secs(120);
+    one.says(WorkloadState::Kept);
+    one.copies(2, 1);
+    one.now = at("14:20");
+    one.says(WorkloadState::Kept);
+    for minute in ["14:21", "14:22", "14:23", "14:24"] {
+        one.now = at(minute);
+        one.says(WorkloadState::Kept);
+    }
+    one.now = at("14:25");
+    one.says(WorkloadState::Unmet);
+}
+
+/// A copy that is away for a moment takes back nothing that is open.
+#[test]
+fn the_change_that_opens_a_draft_stays_while_a_copy_is_away() {
+    let mut one = Of1::serves();
+    one.comes_up();
+    one.promises(|promise| promise.scenarios.clear());
+    let of = one.looks();
+    let [lead] = &of.leads[..] else {
+        panic!("{:?}", of.leads);
+    };
+    let branch = lead.branch.clone();
+    one.copies(2, 1);
+    one.now = at("14:13");
+    assert!(
+        one.looks().leads.is_empty(),
+        "nothing opens before all answer"
+    );
+    one.open.insert(branch, one.record.clone());
+    assert_eq!(one.looks().leads.len(), 1);
+    one.now = at("14:18");
+    assert!(one.looks().leads.is_empty(), "too few for five minutes");
+}
+
+/// While it serves nobody, its file is followed before its callers come in.
+#[test]
+fn a_caller_that_was_taken_out_never_comes_in() {
+    let mut one = Of1::serves();
+    one.comes_up();
+    let mut job = serde_json::to_value(one.proof(1)).unwrap();
+    job["status"] = json!({ "succeeded": 1, "completionTime": at("14:07") });
+    one.shown().jobs = vec![serde_json::from_value(job).unwrap()];
+    let of = one.looks();
+    assert_eq!(of.leads[0].is, "is opening it to its callers");
+    let dir = one.record.workloads.values_mut().next().unwrap();
+    dir.workload
+        .service
+        .as_mut()
+        .unwrap()
+        .serve
+        .callers
+        .remove(0);
+    let of = one.looks();
+    let [lead] = &of.leads[..] else {
+        panic!("{:?}", of.leads);
+    };
+    assert_eq!(lead.is, "is taking over what its file changed");
+    assert_eq!(lead.next.as_ref().unwrap().callers.len(), 1);
+}
+
+/// A draft that gets scenarios stays one until they have passed.
+#[test]
+fn a_draft_that_gets_scenarios_says_where_they_are() {
+    let mut one = Of1::serves();
+    one.record.changelog.clear();
+    let of = one.looks();
+    assert_eq!(of.state, WorkloadState::Draft);
+    assert_eq!(
+        of.line,
+        "serves its callers with 2 copies; its first scenarios have not passed yet"
+    );
+    assert!(matches!(of.does[..], [Do::Start { .. }]), "{:?}", of.does);
+}
+
+/// A proof that failed on what serves ends for a scenario with as many good
+/// rounds as the rule looks back over. One that no round runs stands.
+#[test]
+fn a_failed_proof_of_what_serves_ends_with_good_rounds() {
+    let mut one = Of1::serves();
+    one.proven(2, "14:07", &[("browse", "pff"), ("pay", "ppppp")]);
+    let mut said = vec![one.says(WorkloadState::Unmet)];
+    for time in ["14:16", "14:26", "14:36", "14:46"] {
+        one.round(time, "p");
+    }
+    one.now = at("14:47");
+    one.says(WorkloadState::Unmet);
+    one.round("14:56", "p");
+    one.now = at("14:57");
+    said.push(one.says(WorkloadState::Kept));
+    // And it is judged as any other from then on.
+    one.round("15:06", "f");
+    one.round("15:16", "f");
+    one.now = at("15:17");
+    one.says(WorkloadState::Unmet);
+
+    one.proven(3, "15:20", &[("browse", "ppppp"), ("pay", "ff")]);
+    for minute in 21..30 {
+        one.round(&format!("15:{minute}"), "p");
+    }
+    one.now = at("15:30");
+    said.push(one.says(WorkloadState::Unmet));
+    insta::assert_snapshot!(said.join("\n"));
 }

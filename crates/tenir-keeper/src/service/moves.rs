@@ -12,17 +12,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use tenir_cluster::gitops::GitOpsEngine;
 use tenir_githost::{ChangeStatus, Files, Gate, GitHost, NewChange, Revision};
 use tenir_packs::render::door::tenir_image;
 use tenir_record::charter::WorkloadType;
 use tenir_record::platform::Platform;
-use tenir_record::values::WorkloadRef;
+use tenir_record::values::{Timestamp, WorkloadRef};
 use tenir_record::{Name, RecordPath, Snapshot};
 
 use super::leads::{Do, Lead, Look, Of, Remembers};
 use super::on_cluster::OnCluster;
+use super::rounds::name;
 use super::{Kind, Said, by_the_record};
 use crate::branch::{self, Branch};
 use crate::execute::{self, Checker};
@@ -99,6 +101,35 @@ impl Lead {
         }
         next
     }
+}
+
+/// How long may lie between two looks at the services that count as one
+/// stretch, however often the keeper ticks.
+const GAP: Duration = Duration::from_secs(2 * 60);
+
+/// What the status says of each service. One that waits for others says what
+/// those wait for themselves.
+fn all_words(found: &BTreeMap<WorkloadRef, Found>) -> BTreeMap<WorkloadRef, String> {
+    let words = found.iter().map(|(w, one)| {
+        let mut words = one.words();
+        for other in &one.of.waits_for {
+            if let Some(theirs) = found.get(other) {
+                words.push_str(&format!(". {other} is {}", theirs.words()));
+            }
+        }
+        (w.clone(), words)
+    });
+    words.collect()
+}
+
+/// Whether `change` may be of the service `w`, by its branch.
+fn is_of<H, S, G, C>(keeper: &Keeper<H, S, G, C>, change: &ChangeStatus, w: &WorkloadRef) -> bool {
+    let rest = change.change.branch.strip_prefix(&keeper.branch_prefix);
+    rest.is_some_and(|rest| {
+        let mut kinds = Kind::ALL.iter();
+        let of = kinds.find_map(|kind| rest.strip_prefix(kind.prefix()));
+        of.is_some_and(|of| of.starts_with(&format!("{w}-")))
+    })
 }
 
 /// What a tick that ended before the services' turn makes them wait for, where
@@ -269,11 +300,35 @@ where
             }
         }
         let mut heads = BTreeMap::new();
+        let mut unsure = Vec::new();
         for change in &open {
-            if let Ok((there, _)) = self.source.record(&change.head).await {
-                heads.insert(change.change.branch.clone(), there);
+            match self.only_tenir_pushed(change).await {
+                Some(true) => {
+                    if let Ok((there, _)) = self.source.record(&change.head).await {
+                        heads.insert(change.change.branch.clone(), there);
+                    }
+                }
+                Some(false) if !matches!(may, May::Look(_)) => {
+                    self.withdraw_change(
+                        change,
+                        "Somebody else pushed to its branch, and what Tenir writes there is taken for its own word. Tenir opens the change again as it made it.",
+                    )
+                    .await?;
+                    self.forget_open();
+                }
+                Some(false) => {}
+                None => unsure.push(change),
             }
         }
+        // What was withdrawn is not open any more, and what the Git host cannot
+        // tell of yet stays as it is.
+        let withdrawn = |change: &&ChangeStatus| {
+            let is_unsure = unsure
+                .iter()
+                .any(|c| c.change.number == change.change.number);
+            is_unsure || heads.contains_key(&change.change.branch) || matches!(may, May::Look(_))
+        };
+        let open: Vec<ChangeStatus> = open.iter().filter(withdrawn).cloned().collect();
         // A namespace is looked at until the first service of its team is there.
         let mut taken = BTreeMap::new();
         for w in &known {
@@ -286,6 +341,12 @@ where
         let unapplied =
             unapplied.map(|why| why.words(record, &self.cluster, &self.packs, &self.inputs));
         let image = tenir_image(platform, &self.packs);
+        let declined = self.services.declined().clone();
+        let first_seen: BTreeMap<WorkloadRef, Timestamp> = {
+            let remembers = self.services.remembers();
+            let all = remembers.iter().map(|(w, of)| (w.clone(), of.first));
+            all.collect()
+        };
         let look = Look {
             record,
             cluster: &self.cluster,
@@ -298,6 +359,9 @@ where
             scales: &scales,
             taken: &taken,
             open: &heads,
+            declined: &declined,
+            first_seen: &first_seen,
+            gap: GAP.max(self.ticks_every * 4),
             unapplied: unapplied.as_deref(),
         };
         let mut found = BTreeMap::new();
@@ -312,6 +376,17 @@ where
             let steps = Vec::new();
             found.insert(w.clone(), Found { of, steps });
         }
+        for change in unsure {
+            let its = found.iter_mut().filter(|(w, _)| is_of(self, change, w));
+            for (_, found) in its {
+                found.of.holds = true;
+                found.of.does.clear();
+                found.steps.push(format!(
+                    "#{} waits until the Git host says who pushed to it",
+                    change.change.number
+                ));
+            }
+        }
         let held: BTreeSet<WorkloadRef> = found
             .iter()
             .filter(|(_, found)| found.of.holds)
@@ -321,7 +396,8 @@ where
         let moved = self
             .move_services(record, head, platform, &open, &may, &held, &mut found)
             .await;
-        self.say_services(record, &found);
+        let words = all_words(&found);
+        self.say_services(record, &found, &words);
         let moved = moved?;
         if moved.as_ref().is_some_and(acted) {
             return Ok(moved);
@@ -330,7 +406,7 @@ where
         Ok(moved.or_else(|| {
             busy.map(|(w, found)| Status::Materialising {
                 workload: w.to_string(),
-                why: found.words(),
+                why: words.get(w).cloned().unwrap_or_else(|| found.words()),
             })
         }))
     }
@@ -372,17 +448,19 @@ where
                         Ok(()) => {
                             let mut remembers = self.services.remembers();
                             if let Some(remembers) = remembers.get_mut(w) {
-                                remembers.told_nothing(&job);
+                                remembers.told_nothing(name(&job.metadata));
                             }
                         }
                         Err(why) => self.say_once(format!(
-                            "the proof {job} of {w} told nothing and could not be deleted: {why}"
+                            "the proof {} of {w} told nothing and could not be deleted: {why}",
+                            name(&job.metadata)
                         )),
                     },
                     (Do::Clean(job), _) => {
                         if let Err(why) = on.delete(&w.team, &job).await {
                             self.say_once(format!(
-                                "the proof {job} of {w}, which is over, could not be deleted: {why}"
+                                "the proof {} of {w}, which is over, could not be deleted: {why}",
+                                name(&job.metadata)
                             ));
                         }
                     }
@@ -419,7 +497,7 @@ where
         for change in open {
             let at = format!("#{}", change.change.number);
             let Some(lead) = leads.iter().find(|l| l.branch == change.change.branch) else {
-                if moves && !self.is_of_one(change, held) {
+                if moves && !held.iter().any(|w| is_of(self, change, w)) {
                     self.withdraw_change(
                         change,
                         "The service, its file, its copies or what its scenarios came to are not as they were, and Tenir opens what the service leads to now.",
@@ -429,7 +507,10 @@ where
                 }
                 continue;
             };
-            if lead.is_first {
+            let refused = matches!(change.gate, Gate::Failed { .. })
+                && matches!(self.unpassed(change).await, Unpassed::Refuses(_));
+            // One that the gate refuses asks ops for nothing.
+            if lead.is_first && !refused {
                 let team = lead.workload.team.clone();
                 first.entry(team).or_insert(change.change.number);
             }
@@ -472,7 +553,8 @@ where
                         }));
                     }
                 }
-                if *may == May::Move && passed && fits {
+                let is_held = held.contains(&lead.workload);
+                if *may == May::Move && passed && fits && !is_held {
                     let revision = self.host.merge(&change.change).await?;
                     return Ok(Some(Status::Merged {
                         change: change.change.number,
@@ -493,9 +575,12 @@ where
                 continue;
             }
             match self.closed.branch(&self.host, &lead.branch).await? {
-                Branch::Free | Branch::Orphan | Branch::Merged(_) => {}
+                Branch::Free | Branch::Orphan | Branch::Merged(_) => {
+                    self.services.declined().remove(&lead.branch);
+                }
                 Branch::Open(_) => continue,
                 Branch::Closed(closed) => {
+                    self.services.declined().insert(lead.branch.clone());
                     says(lead, lead.closed(closed.change.number));
                     continue;
                 }
@@ -533,14 +618,27 @@ where
         Ok(opened.or(waits))
     }
 
-    /// Whether `change` may be of one of `services`, by its branch.
-    fn is_of_one(&self, change: &ChangeStatus, services: &BTreeSet<WorkloadRef>) -> bool {
-        let rest = change.change.branch.strip_prefix(&self.branch_prefix);
-        rest.is_some_and(|rest| {
-            let mut kinds = Kind::ALL.iter();
-            let of = kinds.find_map(|kind| rest.strip_prefix(kind.prefix()));
-            of.is_some_and(|of| services.iter().any(|w| of.starts_with(&format!("{w}-"))))
-        })
+    /// Whether nobody but Tenir pushed the head of `open`. Nothing while the Git
+    /// host cannot say, which it may a little later.
+    async fn only_tenir_pushed(&self, open: &ChangeStatus) -> Option<bool> {
+        let number = open.change.number;
+        let known = self.services.ours().get(&number).cloned();
+        if let Some((_, is_ours)) = known.filter(|(head, _)| *head == open.head) {
+            return Some(is_ours);
+        }
+        let pushers = match self.host.pushers(&open.change).await {
+            Ok(Some(pushers)) => pushers,
+            Ok(None) => return None,
+            Err(why) => {
+                self.say_once(format!("who pushed to #{number} could not be read: {why}"));
+                return None;
+            }
+        };
+        let mut pushers = pushers.iter();
+        let is_ours = pushers.all(|by| by.eq_ignore_ascii_case(&open.author));
+        let known = (open.head.clone(), is_ours);
+        self.services.ours().insert(number, known);
+        Some(is_ours)
     }
 
     /// The files of the change that `lead` makes, or why they cannot be made.
@@ -568,13 +666,18 @@ where
 
     /// Has the status say what this tick found from now on: its views were
     /// made before this part of it.
-    fn say_services(&self, record: &Snapshot, found: &BTreeMap<WorkloadRef, Found>) {
+    fn say_services(
+        &self,
+        record: &Snapshot,
+        found: &BTreeMap<WorkloadRef, Found>,
+        words: &BTreeMap<WorkloadRef, String>,
+    ) {
         let said = found.iter().filter_map(|(w, found)| {
             let (_, by_record) = by_the_record(record, &self.cluster, w)?;
             let said = Said {
                 by_record,
                 state: found.of.state,
-                words: found.words(),
+                words: words.get(w).cloned().unwrap_or_else(|| found.words()),
                 view: found.of.view.clone(),
             };
             Some((w.clone(), said))

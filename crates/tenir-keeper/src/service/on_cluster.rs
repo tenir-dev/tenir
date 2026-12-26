@@ -9,7 +9,7 @@ use std::pin::Pin;
 
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
-use k8s_openapi::api::core::v1::{Event, Namespace, Pod};
+use k8s_openapi::api::core::v1::{Event, Namespace, Pod, Service};
 use kube::api::ListParams;
 use tenir_cluster::jobs::{JobState, result_of};
 use tenir_cluster::{Reader, Writer};
@@ -30,6 +30,9 @@ pub struct Shown {
     /// The checks: the keeper's proofs and the rounds of the schedules.
     pub jobs: Vec<Job>,
     pub schedules: Vec<CronJob>,
+    /// The addresses: one that a service's callers use is there from when it
+    /// was opened.
+    pub addresses: Vec<Service>,
     /// Read only while something there is not as it should be.
     pub events: Vec<Event>,
 }
@@ -73,8 +76,9 @@ pub trait OnCluster: Send + Sync {
     fn guarded<'a>(&'a self, team: &'a Name) -> Answer<'a, ()>;
     /// Creates the Job that proves a version there.
     fn start<'a>(&'a self, team: &'a Name, job: &'a Job) -> Answer<'a, ()>;
-    /// Deletes such a Job with its pod.
-    fn delete<'a>(&'a self, team: &'a Name, job: &'a str) -> Answer<'a, ()>;
+    /// Deletes such a Job with its pod: the very one that was read, and no
+    /// other that took its name since.
+    fn delete<'a>(&'a self, team: &'a Name, job: &'a Job) -> Answer<'a, ()>;
 }
 
 /// The API server. The keeper reads with its own account, and writes only
@@ -109,6 +113,7 @@ impl OnCluster for Cluster {
                 pods: list!(Pod),
                 jobs: list!(Job),
                 schedules: list!(CronJob),
+                addresses: list!(Service),
                 events: Vec::new(),
             };
             if shown.waits() {
@@ -155,9 +160,12 @@ impl OnCluster for Cluster {
         })
     }
 
-    fn delete<'a>(&'a self, team: &'a Name, job: &'a str) -> Answer<'a, ()> {
+    fn delete<'a>(&'a self, team: &'a Name, job: &'a Job) -> Answer<'a, ()> {
         Box::pin(async move {
-            let deleted = self.writer.delete_job(&services_namespace(team), job).await;
+            let deleted = self
+                .writer
+                .delete_this_job(&services_namespace(team), job)
+                .await;
             deleted.map_err(|e| e.to_string())
         })
     }

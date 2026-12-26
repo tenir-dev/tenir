@@ -252,12 +252,12 @@ fn counted(evidence: &str) -> Option<(String, PassRule)> {
     Some((letters, rule))
 }
 
-/// The proofs of version `id` of `w` that the changelog of `cluster` holds as
-/// over, the first one first. Two teams and services can share a stem, so the
-/// entry says whose it is.
-pub fn all(record: &Snapshot, cluster: &Name, w: &WorkloadRef, id: &str) -> Vec<Proven> {
+/// The last proof of version `id` of `w` that the changelog of `cluster` holds
+/// as over. Two teams and services can share a stem, so the entry says whose it
+/// is.
+pub fn last(record: &Snapshot, cluster: &Name, w: &WorkloadRef, id: &str) -> Option<Proven> {
     let stem = stem(w, id);
-    let mut all: Vec<Proven> = record
+    record
         .changelog
         .iter()
         .filter(|((c, _), entry)| c == cluster && entry.workloads.contains(w))
@@ -265,14 +265,7 @@ pub fn all(record: &Snapshot, cluster: &Name, w: &WorkloadRef, id: &str) -> Vec<
             let number = id.as_str().strip_prefix(&stem)?.parse().ok()?;
             Proven::read(number, entry)
         })
-        .collect();
-    all.sort_by_key(|proven| proven.number);
-    all
-}
-
-/// The last of them.
-pub fn last(record: &Snapshot, cluster: &Name, w: &WorkloadRef, id: &str) -> Option<Proven> {
-    all(record, cluster, w, id).pop()
+        .max_by_key(|proven| proven.number)
 }
 
 #[cfg(test)]

@@ -486,7 +486,7 @@ impl OnCluster for NoServices {
         Box::pin(async { Ok(()) })
     }
 
-    fn delete<'a>(&'a self, _: &'a Name, _: &'a str) -> Answer<'a, ()> {
+    fn delete<'a>(&'a self, _: &'a Name, _: &'a Job) -> Answer<'a, ()> {
         Box::pin(async { Ok(()) })
     }
 }

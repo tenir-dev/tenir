@@ -1,0 +1,5 @@
+---
+source: crates/tenir-keeper/tests/place_service.rs
+expression: said
+---
+unmet: placed on lab; its scenarios run once shop/checkout, which it may call, is open. shop/checkout is placed on lab; its copies wait for the Secret shop-stripe, which ops make in tenir-services-shop with the key `token`

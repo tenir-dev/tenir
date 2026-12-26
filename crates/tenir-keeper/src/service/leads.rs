@@ -10,11 +10,12 @@
 //! 2. Once its copies answer, and the services that it may call are open
 //!    ([`super::callees`]), its scenarios run against it, as many rounds as its
 //!    pass rule looks back over.
-//! 3. A proof that passed opens the version to its callers, in the change that
+//! 3. A proof ([`super::proofs`]) that passed opens the version to its callers, in the change that
 //!    records it. One that failed is recorded alone, and the version serves
 //!    nobody. A service without scenarios opens once its copies answer.
 //! 4. While it serves, its schedule checks it without Tenir, and Tenir reads
-//!    the rounds ([`super::rounds`]).
+//!    the rounds ([`super::rounds`]) and says whether it is kept
+//!    ([`super::serves`]).
 //! 5. The callers, the size and what is promised follow the file in place
 //!    ([`super::entry`]). A new promise is proven on the version that serves.
 //!
@@ -25,9 +26,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use k8s_openapi::api::batch::v1::Job;
-use tenir_packs::render::service::checks::{
-    CHECKS_LABEL, JOB_LABEL, PROMISE_LABEL, PROOF_JOB, proof_job, proof_name, schedule_name,
-};
 use tenir_packs::render::service::{address, services_namespace};
 use tenir_packs::render::service_plan::Plan;
 use tenir_record::agent::Caller;
@@ -41,26 +39,15 @@ use tenir_record::workload::Completeness;
 use tenir_record::{ChangelogEntry, Id, Name, Platform, Snapshot};
 
 use super::asked::version_asked;
-use super::copies::{Copies, copies, unchecked};
+use super::copies::{Copies, copies};
 use super::entry::{Follows, comes, floor, follows};
-use super::evidence::{self, Proven, Ran, rule};
+use super::evidence::{self, Proven, rule};
 use super::on_cluster::Shown;
-use super::rounds::{self, Round, Stands, label, made, name, rounds, stand};
-use super::view::{RoundsView, ServiceView, VersionView};
+use super::proofs::Proof;
+use super::serves::COPIES_WITHIN;
+use super::view::ServiceView;
 use super::{Kind, digest_of, short};
-use crate::checks::waits::{self, Seen};
-use crate::service_proof::{JobSaid, Seen as Told};
 use crate::state::WorkloadState;
-
-/// For how long fewer copies than the floor may answer before the service is
-/// unmet, so that a drained node or a replaced copy does not turn it.
-pub const COPIES_WITHIN: Duration = Duration::from_secs(5 * 60);
-
-/// The least time without a round that told anything before a service counts as
-/// not checked, however often it is.
-const UNCHECKED_LEAST: Duration = Duration::from_secs(10 * 60);
-/// How many times `checkEvery` may pass without one.
-const UNCHECKED_TIMES: u32 = 3;
 
 /// How long the cluster may lack a version that main has before the status
 /// says who looks into it.
@@ -86,8 +73,16 @@ pub(super) struct Look<'a> {
     /// made the namespace that its services get, or why that is not known.
     pub taken: &'a BTreeMap<Name, Result<bool, String>>,
     /// The record as the head of each open change of a service has it, by its
-    /// branch.
+    /// branch. Only of those that nobody but Tenir pushed to: what stands there
+    /// is taken for Tenir's own word.
     pub open: &'a BTreeMap<String, Snapshot>,
+    /// The branches of changes that a person closed.
+    pub declined: &'a BTreeSet<String>,
+    /// When this keeper first saw each service on the platform.
+    pub first_seen: &'a BTreeMap<WorkloadRef, Timestamp>,
+    /// How long may lie between two looks at the cluster that count as one
+    /// stretch: past it, nobody knows what was meanwhile.
+    pub gap: Duration,
     /// Why Argo CD does not apply services, where it does not.
     pub unapplied: Option<&'a str>,
 }
@@ -97,12 +92,20 @@ pub(super) struct Look<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Remembers {
     version: String,
-    /// When this keeper first looked at the version.
-    first: Timestamp,
+    /// When this keeper first looked at the version, or looked again after a
+    /// time without a look.
+    pub first: Timestamp,
+    /// When it looked last and saw something.
+    pub looked: Option<Timestamp>,
     /// When as many copies as the floor answered last.
-    answered: Option<Timestamp>,
+    pub answered: Option<Timestamp>,
     /// Since when the cluster has nothing of the version.
     absent: Option<Timestamp>,
+    /// How often it is checked, in seconds, and since when, where that changed
+    /// under this keeper's eyes.
+    cadence: Option<(u64, Option<Timestamp>)>,
+    /// What the last look came to.
+    pub last: Option<(WorkloadState, String)>,
     /// How many times a proof told nothing, by the name of its Job.
     untold: BTreeMap<String, u32>,
 }
@@ -112,16 +115,27 @@ impl Remembers {
         Self {
             version: version.to_owned(),
             first: now,
+            looked: None,
             answered: None,
             absent: None,
+            cadence: None,
+            last: None,
             untold: BTreeMap::new(),
         }
     }
 
-    fn sees(&mut self, version: &str, copies: &Copies, least: u32, now: Timestamp) {
+    fn sees(&mut self, version: &str, copies: &Copies, least: u32, look: &Look<'_>) {
+        let now = look.now;
         if self.version != version {
             *self = Self::new(version, now);
         }
+        // Nobody knows how many copies answered while nobody looked.
+        if self.looked.is_some_and(|at| later(at, look.gap) < now) {
+            self.first = now;
+            self.answered = None;
+            self.absent = None;
+        }
+        self.looked = Some(now);
         if copies.ready >= least {
             self.answered = Some(now);
         }
@@ -132,13 +146,27 @@ impl Remembers {
         }
     }
 
+    fn is_checked_every(&mut self, seconds: u64, now: Timestamp) {
+        match self.cadence {
+            Some((known, _)) if known == seconds => {}
+            Some(_) => self.cadence = Some((seconds, Some(now))),
+            None => self.cadence = Some((seconds, None)),
+        }
+    }
+
+    /// Since when it is checked as often as now, where this keeper saw that
+    /// begin.
+    pub fn cadence_since(&self) -> Option<Timestamp> {
+        self.cadence.and_then(|(_, since)| since)
+    }
+
     pub fn told_nothing(&mut self, job: &str) {
         *self.untold.entry(job.to_owned()).or_default() += 1;
     }
 
     /// How long Tenir waits before a proof that told nothing runs again: two
     /// minutes, then twice as long each time, and two hours at most.
-    fn pause(&self, job: &str) -> Duration {
+    pub fn pause(&self, job: &str) -> Duration {
         let times = self.untold.get(job).copied().unwrap_or(0);
         Duration::from_secs(120 * 2_u64.pow(times.min(6))).min(Duration::from_secs(2 * 60 * 60))
     }
@@ -178,9 +206,9 @@ pub(super) enum Do {
         cannot: &'static str,
     },
     /// It deletes a proof that told nothing, to run it again.
-    Again(String),
+    Again(Box<Job>),
     /// It deletes a proof that is over or that is of something else.
-    Clean(String),
+    Clean(Box<Job>),
 }
 
 /// What one service leads to.
@@ -200,10 +228,12 @@ pub(super) struct Of {
     /// Whether what is open for it stays as it is: it could not be told now
     /// what it leads to.
     pub holds: bool,
+    /// The services that its scenarios wait for.
+    pub waits_for: Vec<WorkloadRef>,
 }
 
 impl Of {
-    fn new(state: WorkloadState, line: impl Into<String>) -> Self {
+    pub(super) fn new(state: WorkloadState, line: impl Into<String>) -> Self {
         Self {
             state,
             line: line.into(),
@@ -213,6 +243,7 @@ impl Of {
             view: None,
             busy: false,
             holds: false,
+            waits_for: Vec::new(),
         }
     }
 
@@ -226,31 +257,6 @@ impl Of {
     }
 }
 
-/// Where the proof of a version against its promise is.
-enum Proof {
-    /// The changelog holds what it came to.
-    Over(Proven),
-    /// It ended, and no change has recorded it yet.
-    Ended {
-        entry: Box<(Id, ChangelogEntry)>,
-        proven: Proven,
-    },
-    Runs {
-        since: Timestamp,
-        waits: Option<String>,
-    },
-    /// It told nothing, and runs again at `again`.
-    Untold {
-        why: String,
-        again: Timestamp,
-        job: String,
-    },
-    /// An older Job of the same name goes first.
-    Leaves,
-    /// The `nth` has to start.
-    Due(u32),
-}
-
 /// How a time is said, with its day where that is not today.
 pub(super) fn clock(at: Timestamp, now: Timestamp) -> String {
     let (at, now) = (at.as_jiff(), now.as_jiff());
@@ -262,14 +268,14 @@ pub(super) fn clock(at: Timestamp, now: Timestamp) -> String {
     }
 }
 
-fn later(at: Timestamp, by: Duration) -> Timestamp {
+pub(super) fn later(at: Timestamp, by: Duration) -> Timestamp {
     let by = jiff::SignedDuration::try_from(by).unwrap_or(jiff::SignedDuration::MAX);
     let then = at.as_jiff().checked_add(by);
     Timestamp::from_jiff(then.unwrap_or(jiff::Timestamp::MAX))
 }
 
 /// `1 copy`, `2 copies`.
-fn counted(n: u32) -> String {
+pub(super) fn counted(n: u32) -> String {
     if n == 1 {
         "1 copy".to_owned()
     } else {
@@ -278,7 +284,7 @@ fn counted(n: u32) -> String {
 }
 
 /// `n` of the `wanted` copies, as the subject of a sentence.
-fn of_wanted(n: u32, wanted: u32) -> String {
+pub(super) fn of_wanted(n: u32, wanted: u32) -> String {
     match (n, wanted) {
         (0, 1) => "its copy does not answer".to_owned(),
         (0, wanted) => format!("none of its {wanted} copies answers"),
@@ -288,7 +294,7 @@ fn of_wanted(n: u32, wanted: u32) -> String {
 }
 
 /// `a`, `a and b`, `a, b and c`.
-fn listed<T: AsRef<str>>(items: &[T]) -> String {
+pub(super) fn listed<T: AsRef<str>>(items: &[T]) -> String {
     match items {
         [] => String::new(),
         [one] => one.as_ref().to_owned(),
@@ -307,7 +313,7 @@ fn open_words(others: &[&WorkloadRef]) -> String {
 }
 
 /// `5 rounds of each scenario`, as the proof of a version runs them.
-fn proof_words(version: &ServiceVersion) -> String {
+pub(super) fn proof_words(version: &ServiceVersion) -> String {
     let rounds = rule(&version.promise).runs;
     let rounds = if rounds == 1 {
         "1 round".to_owned()
@@ -321,9 +327,12 @@ fn proof_words(version: &ServiceVersion) -> String {
     }
 }
 
-/// Why scenarios of a proof did not pass.
-fn failed_words(proven: &Proven) -> String {
-    let failed = proven.scenarios.iter().filter(|(_, s)| !s.passed);
+/// Why these scenarios of a proof did not pass, or all that did not.
+pub(super) fn failed_words(proven: &Proven, only: Option<&[&str]>) -> String {
+    let failed = proven
+        .scenarios
+        .iter()
+        .filter(|(name, s)| !s.passed && only.is_none_or(|only| only.contains(&name.as_str())));
     let failed: Vec<String> = failed
         .map(|(name, s)| {
             let failed = s.letters.chars().filter(|l| *l == 'f').count();
@@ -359,21 +368,20 @@ impl Look<'_> {
         gone_words(self.cluster)
     }
 
-    fn scaling(&self) -> Option<Scaling> {
+    /// Whether something scales the copies: as the cluster says now, and as it
+    /// was before, `kept`, while the cluster does not say.
+    fn scaling(&self, kept: Option<Scaling>) -> Option<Scaling> {
         match self.scales {
             Ok(true) => None,
-            Ok(false) | Err(_) => Some(Scaling::Fixed),
+            Ok(false) => Some(Scaling::Fixed),
+            Err(_) => kept,
         }
     }
 
-    /// When the open change on `branch` placed the service, so that the same
-    /// change made again is the same.
-    fn placed_at(&self, branch: &str, w: &WorkloadRef) -> Timestamp {
-        let open = self.open.get(branch);
-        let platform = open.and_then(|record| record.platforms.get(self.cluster));
-        let mut services = platform.into_iter().flat_map(|p| &p.services);
-        let written = services.find(|s| s.workload == *w);
-        written.map_or(self.now, |s| s.placed_at)
+    /// The entry of the service as the open change on `branch` has it.
+    fn written_on(&self, branch: &str, w: &WorkloadRef) -> Option<&PlacedService> {
+        let platform = self.open.get(branch)?.platforms.get(self.cluster)?;
+        platform.services.iter().find(|s| s.workload == *w)
     }
 
     fn branch(&self, kind: Kind, w: &WorkloadRef, unique: &str) -> String {
@@ -381,23 +389,28 @@ impl Look<'_> {
     }
 
     /// The change that brings the version that the file asks for, where none
-    /// serves yet.
-    fn place(
+    /// serves yet. `kept` is how its copies are scaled now.
+    pub(super) fn place(
         &self,
         w: &WorkloadRef,
         dir: &WorkloadDir,
         asked: &ServiceVersion,
         was: Option<&ServiceVersion>,
+        kept: Option<Scaling>,
     ) -> Lead {
         let cluster = self.cluster;
-        let entry = |at| comes(w, &dir.workload, asked, self.scaling(), at);
+        let entry = |scaling, at| comes(w, &dir.workload, asked, scaling, at);
         let epoch = Timestamp::from_jiff(jiff::Timestamp::UNIX_EPOCH);
         // One branch for each file, whatever the cluster can do by then: a
         // placement that a person closed holds back no later one.
-        let mut of_the_file = entry(epoch);
-        of_the_file.scaling = None;
-        let branch = self.branch(Kind::Place, w, &digest_of(&of_the_file));
-        let entry = entry(self.placed_at(&branch, w));
+        let branch = self.branch(Kind::Place, w, &digest_of(&entry(None, epoch)));
+        // The same change made again is the same.
+        let written = self.written_on(&branch, w);
+        let kept = written.map_or(kept, |written| written.scaling);
+        let entry = entry(
+            self.scaling(kept),
+            written.map_or(self.now, |written| written.placed_at),
+        );
         let id = short(&asked.id);
         let (title, is, does) = match was {
             None => (
@@ -533,7 +546,7 @@ impl Look<'_> {
                 "accepted, and Tenir cannot place it on {cluster}: {why}"
             ));
         }
-        let lead = self.place(w, dir, &asked, None);
+        let lead = self.place(w, dir, &asked, None, None);
         let mut of = Of::new(WorkloadState::Unmet, "accepted");
         of.busy = true;
         // An open change stays what it is while the cluster does not say
@@ -566,14 +579,11 @@ impl Look<'_> {
         let shown = self.shown.get(&service.workload.team);
         let shown = match shown.unwrap_or(&nothing) {
             Ok(shown) => shown,
-            Err(why) => {
-                return Of::held(format!(
-                    "placed on {cluster}; Tenir cannot see its copies now, and asks again by itself. The cluster said: {why}"
-                ));
-            }
+            Err(why) => return self.unread(version, why, remembers),
         };
         let copies = copies(service, version, self.charter, shown, self.now);
-        remembers.sees(&version.id, &copies, floor(service.at_once), self.now);
+        remembers.sees(&version.id, &copies, floor(service.at_once), self);
+        remembers.is_checked_every(every(service).seconds(), self.now);
         let asked = match declared_words(dir) {
             // What serves was accepted before the file lost something.
             Some(why) => Err(why),
@@ -597,7 +607,33 @@ impl Look<'_> {
         self.follows_its_file(service, version, dir, &asked, &mut of);
         self.cleans(service, version, shown, &mut of);
         of.view = Some(self.view(service, version, &copies, shown, &of));
+        remembers.last = Some((of.state, of.line.clone()));
         of
+    }
+
+    /// The cluster did not answer. What was known of a service that serves
+    /// stands for as long as too few copies would: one question that fails is
+    /// no fault of the service's.
+    fn unread(&self, version: &ServiceVersion, why: &str, remembers: &Remembers) -> Of {
+        let blind = "Tenir cannot see its copies now, and asks again by itself";
+        if version.phase != ServicePhase::Serving {
+            return Of::held(format!(
+                "placed on {}; {blind}. The cluster said: {why}",
+                self.cluster
+            ));
+        }
+        let since = remembers.looked.unwrap_or(remembers.first);
+        match &remembers.last {
+            Some((state, line)) if later(since, COPIES_WITHIN) > self.now => Of {
+                state: *state,
+                notes: vec![format!("{blind}. The cluster said: {why}")],
+                ..Of::held(line.clone())
+            },
+            _ => Of::held(format!(
+                "open to its callers; Tenir has not been able to look at it since {}, and asks again by itself. The cluster said: {why}",
+                clock(since, self.now)
+            )),
+        }
     }
 
     /// Adds what the file changes by now: in place, by another version in the
@@ -630,7 +666,7 @@ impl Look<'_> {
         };
         let is_another = asked.id != version.id;
         if is_another && !serves {
-            let lead = self.place(w, dir, asked, Some(version));
+            let lead = self.place(w, dir, asked, Some(version), service.scaling);
             // What the one that goes led to is nobody's question any more.
             of.does.retain(|step| !matches!(step, Do::Start { .. }));
             of.leads.clear();
@@ -644,17 +680,26 @@ impl Look<'_> {
             of.busy = true;
             return;
         }
-        if let Some(found) = follows(service, &dir.workload, Some(asked), self.scaling()) {
+        if let Some(found) = follows(
+            service,
+            &dir.workload,
+            Some(asked),
+            self.scaling(service.scaling),
+        ) {
             let promises = found
                 .entry
                 .versions
                 .iter()
                 .any(|v| v.id == version.id && v.promise != version.promise);
+            // While it serves nobody, its file is followed first: a caller that
+            // its team took out would come in for a moment otherwise.
+            if !serves {
+                of.leads.clear();
+            }
             if promises {
                 // What it promised until now is nobody's question any more.
                 of.does.retain(|step| !matches!(step, Do::Start { .. }));
                 if !serves {
-                    of.leads.clear();
                     of.line = format!(
                         "placed on {}; its team changed what it promises",
                         self.cluster
@@ -711,160 +756,6 @@ impl Look<'_> {
         }
     }
 
-    /// Where the proof of `version` against what it promises now is.
-    fn proof(
-        &self,
-        service: &PlacedService,
-        version: &ServiceVersion,
-        shown: &Shown,
-        remembers: &Remembers,
-    ) -> Result<Proof, String> {
-        let w = &service.workload;
-        let digest = version.promise.digest();
-        let last = evidence::last(self.record, self.cluster, w, &version.id);
-        let opens = version.phase == ServicePhase::Proving;
-        let number = last.as_ref().map_or(0, |last| last.number) + 1;
-        // One that passed opens the version in the change that records it, so
-        // one that is over beside a version that serves nobody has failed, or
-        // was for an earlier stay of it.
-        let over = if opens {
-            self.failed_for_good(service, version)
-        } else {
-            last.filter(|last| last.promise == digest)
-        };
-        if let Some(over) = over {
-            return Ok(Proof::Over(over));
-        }
-        let id = format!("{}{number}", evidence::stem(w, &version.id));
-        let id = Id::new(id).map_err(|e| e.to_string())?;
-        let key = (self.cluster.clone(), id);
-        for open in self.open.values() {
-            if let Some(entry) = open.changelog.get(&key)
-                && let Some(proven) = Proven::read(number, entry)
-                && proven.promise == digest
-            {
-                let entry = Box::new((key.1, entry.clone()));
-                return Ok(Proof::Ended { entry, proven });
-            }
-        }
-        let called = proof_name(service, version, number);
-        let Some(job) = shown.jobs.iter().find(|j| name(&j.metadata) == called) else {
-            return Ok(Proof::Due(number));
-        };
-        let is_older = opens && made(job).is_some_and(|at| at < service.placed_at);
-        if job.metadata.deletion_timestamp.is_some()
-            || label(&job.metadata, PROMISE_LABEL) != digest
-            || is_older
-        {
-            return Ok(Proof::Leaves);
-        }
-        let status = job.status.as_ref();
-        let started = status.and_then(|s| s.start_time.as_ref());
-        let started = started.and_then(rounds::time).or_else(|| made(job));
-        let started = started.unwrap_or(self.now);
-        let ended = rounds::ended(job).unwrap_or(self.now);
-        let write = |passed: bool, seen: Option<&Told>| {
-            let ran = Ran {
-                workload: w,
-                version,
-                number,
-                passed,
-                seen,
-                // Whatever the clocks of the cluster say, it is of this stay.
-                started: started.max(service.placed_at),
-                finished: ended.max(started).max(service.placed_at),
-            };
-            let (id, entry) = evidence::entry(&ran, self.charter)?;
-            let proven = Proven::read(number, &entry)
-                .ok_or_else(|| format!("the entry {id} cannot be read back"))?;
-            Ok::<_, String>(Proof::Ended {
-                entry: Box::new((id, entry)),
-                proven,
-            })
-        };
-        match rounds::said(job, &shown.pods) {
-            JobSaid::NotYet => Ok(Proof::Runs {
-                since: started,
-                waits: self.waits_to_start(service, job, shown),
-            }),
-            JobSaid::Passed(seen) => write(true, seen.as_ref()),
-            JobSaid::Failed(seen) => write(false, Some(&seen)),
-            JobSaid::Nothing(why) => Ok(Proof::Untold {
-                why,
-                again: later(ended, remembers.pause(&called)),
-                job: called,
-            }),
-        }
-    }
-
-    /// Why the pod of a proof has not started, where the cluster says it.
-    fn waits_to_start(&self, service: &PlacedService, job: &Job, shown: &Shown) -> Option<String> {
-        let called = name(&job.metadata);
-        let pods = shown.pods.iter();
-        let pods: Vec<_> = pods
-            .filter(|p| label(&p.metadata, "job-name") == called)
-            .cloned()
-            .collect();
-        let runs = pods.iter().any(|pod| {
-            let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
-            phase.is_some_and(|phase| phase != "Pending")
-        });
-        if runs {
-            return None;
-        }
-        let events = shown.events.iter().filter(|event| {
-            let about = event.involved_object.name.as_deref().unwrap_or_default();
-            about == called || pods.iter().any(|p| name(&p.metadata) == about)
-        });
-        let there = Seen {
-            events: events.cloned().collect(),
-            claims: Vec::new(),
-            pods: pods.clone(),
-        };
-        let namespace = services_namespace(&service.workload.team);
-        let first = waits::first(&namespace, &there, self.now.as_jiff(), |pulls| {
-            let judged = |wait: crate::checks::platform::PullWait| {
-                let cause = crate::checks::platform::kubelet_cause(&wait);
-                let cause = crate::checks::platform::judge(&wait.image, cause.as_deref());
-                (wait, cause)
-            };
-            pulls.into_iter().map(judged).collect()
-        })?;
-        first.said.is_some().then(|| first.words())
-    }
-
-    /// The step that starts the `number`th proof, after `before`, what the
-    /// status says until then.
-    fn starts(
-        &self,
-        service: &PlacedService,
-        version: &ServiceVersion,
-        number: u32,
-        before: &str,
-    ) -> Result<Do, String> {
-        let job = proof_job(service, version, number, self.image)?;
-        Ok(Do::Start {
-            job: Box::new(job),
-            before: before.to_owned(),
-            began: self.runs_words(version, None),
-            cannot: "its scenarios cannot start yet: ",
-        })
-    }
-
-    /// That the scenarios of `version` run, since then.
-    fn runs_words(&self, version: &ServiceVersion, since: Option<Timestamp>) -> String {
-        let since = match since {
-            Some(at) => format!("since {}", clock(at, self.now)),
-            None => "now".to_owned(),
-        };
-        let until = if version.phase == ServicePhase::Proving {
-            ", and nobody may call it before they have passed"
-        } else {
-            ""
-        };
-        format!("its scenarios run {since}, {}{until}", proof_words(version))
-    }
-
     /// A version that serves nobody yet.
     fn comes_up(
         &self,
@@ -899,7 +790,7 @@ impl Look<'_> {
                 };
                 of.line = format!(
                     "{on}its scenarios did not pass, so nobody may call it: {}. Tenir runs them again once {once}{team} accepts a change of its image, its settings or its scenarios",
-                    failed_words(proven)
+                    failed_words(proven, None)
                 );
                 return of;
             }
@@ -911,7 +802,7 @@ impl Look<'_> {
                 } else {
                     of.line = format!(
                         "{on}its scenarios did not pass, so nobody may call it: {}",
-                        failed_words(proven)
+                        failed_words(proven, None)
                     );
                     of.leads.push(self.records(service, version, entry, proven));
                 }
@@ -924,10 +815,22 @@ impl Look<'_> {
                 };
                 return of;
             }
+            Some(other @ Proof::NotOurs(_)) => {
+                let words = self.retries(service, other, &mut of);
+                of.line = format!("{on}{words}");
+                return of;
+            }
             Some(Proof::Untold { .. } | Proof::Leaves | Proof::Due(_)) | None => {}
         }
         if copies.ready < version.at_least {
             of.line = format!("{on}{}", self.starting_words(version, copies, remembers));
+            // What opens a draft stays open while a copy is away for a moment.
+            let draft = proof.is_none().then(|| self.opens(service, version, None));
+            if let Some(draft) = draft.filter(|draft| self.open.contains_key(&draft.branch))
+                && self.answers(service, version, copies, remembers).is_ok()
+            {
+                of.leads.push(draft);
+            }
             return of;
         }
         let answers = if copies.ready == 1 {
@@ -944,6 +847,7 @@ impl Look<'_> {
                 let others = self.waits_for(&service.workload);
                 if !others.is_empty() {
                     of.line = format!("{on}its scenarios run once {}", open_words(&others));
+                    of.waits_for = others.into_iter().cloned().collect();
                     return of;
                 }
                 let before = format!("{on}{answers}, and ");
@@ -956,28 +860,11 @@ impl Look<'_> {
                 }
             }
             Some(other) => {
-                let words = self.retries(&other, &mut of);
+                let words = self.retries(service, &other, &mut of);
                 of.line = format!("{on}{words}");
             }
         }
         of
-    }
-
-    /// What is said of a proof that told nothing or that goes, with the step
-    /// that has it run again.
-    fn retries(&self, proof: &Proof, of: &mut Of) -> String {
-        match proof {
-            Proof::Untold { why, again, job } => {
-                let runs = if *again <= self.now {
-                    of.does.push(Do::Again(job.clone()));
-                    "Tenir runs them again now".to_owned()
-                } else {
-                    format!("Tenir runs them again at {}", clock(*again, self.now))
-                };
-                format!("its scenarios told nothing: {why}. {runs}")
-            }
-            _ => "its scenarios run again once the last of them are gone".to_owned(),
-        }
     }
 
     /// Why a version is not up yet.
@@ -1081,7 +968,7 @@ impl Look<'_> {
     }
 
     /// The change that records a proof and moves nothing.
-    fn records(
+    pub(super) fn records(
         &self,
         service: &PlacedService,
         version: &ServiceVersion,
@@ -1097,13 +984,13 @@ impl Look<'_> {
             ),
             (false, true) => format!(
                 "`{w}` does not do what its file promises by now: {}. This writes that into the changelog, and changes nothing else. Version `{}` goes on serving.",
-                failed_words(proven),
+                failed_words(proven, None),
                 version.id
             ),
             (false, false) => format!(
                 "Version `{}` of `{w}` did not pass its scenarios: {}. This writes that into the changelog, and changes nothing else. Nobody may call it.",
                 version.id,
-                failed_words(proven)
+                failed_words(proven, None)
             ),
         };
         Lead {
@@ -1118,361 +1005,10 @@ impl Look<'_> {
             does: "writes that into the changelog".to_owned(),
         }
     }
-
-    /// A version that its callers reach.
-    fn serves(
-        &self,
-        service: &PlacedService,
-        version: &ServiceVersion,
-        copies: &Copies,
-        shown: &Shown,
-        remembers: &Remembers,
-    ) -> Of {
-        let mut of = Of::new(WorkloadState::Unmet, String::new());
-        let has_scenarios = !version.promise.scenarios.is_empty();
-        let w = &service.workload;
-        let standing = has_scenarios
-            .then(|| evidence::last(self.record, self.cluster, w, &version.id))
-            .flatten();
-        let rounds = rounds(&shown.jobs, &shown.pods, w.name.as_str());
-        let judged = standing
-            .as_ref()
-            .map(|proven| self.judged(service, version, proven, &rounds, shown));
-        let (kept, promise) = match &judged {
-            Some(judged) => judged.clone(),
-            None => (
-                true,
-                "it has no scenarios, so nothing says that its answers are right".to_owned(),
-            ),
-        };
-        if let Err(few) = self.answers(service, version, copies, remembers) {
-            of.line = few;
-        } else if kept {
-            let answer = if copies.ready == 0 {
-                of_wanted(0, copies.wanted) + &format!(" on {} now", version.ready)
-            } else if copies.ready < copies.wanted {
-                format!(
-                    "serves its callers with {} of {} copies",
-                    copies.ready, copies.wanted
-                )
-            } else {
-                format!("serves its callers with {}", counted(copies.ready))
-            };
-            of.line = format!("{answer}; {promise}");
-            of.state = if judged.is_some() {
-                WorkloadState::Kept
-            } else {
-                WorkloadState::Draft
-            };
-            if copies.ready < copies.wanted
-                && let Some(waits) = &copies.waits
-            {
-                of.notes.push(capital(&waits.what));
-            }
-        } else {
-            of.line = promise;
-        }
-        if has_scenarios {
-            self.proves_again(service, version, shown, remembers, &mut of);
-        }
-        let asked = self.record.decisions.iter().find(|(_, d)| {
-            d.cluster == *self.cluster && d.is_open() && d.about.as_ref() == Some(w)
-        });
-        if let Some((id, decision)) = asked {
-            of.state = WorkloadState::Unmet;
-            of.notes
-                .push(format!("The decision {id} waits for {}", decision.owner));
-        }
-        of
-    }
-
-    /// Runs the scenarios against a version that serves, where its team
-    /// changed what it promises, or records what they came to. Until that is
-    /// over its last verdict stands.
-    fn proves_again(
-        &self,
-        service: &PlacedService,
-        version: &ServiceVersion,
-        shown: &Shown,
-        remembers: &Remembers,
-        of: &mut Of,
-    ) {
-        const CHANGED: &str = "Its team changed what it promises, and ";
-        let proof = match self.proof(service, version, shown, remembers) {
-            Ok(proof) => proof,
-            Err(why) => {
-                let words = format!("{CHANGED}its scenarios cannot run: {why}");
-                return of.notes.push(words);
-            }
-        };
-        let words = match &proof {
-            Proof::Over(_) => return,
-            Proof::Ended { entry, proven } => {
-                of.leads.push(self.records(service, version, entry, proven));
-                let came = if proven.passed {
-                    "its scenarios passed".to_owned()
-                } else {
-                    format!("its scenarios did not pass: {}", failed_words(proven))
-                };
-                format!("{CHANGED}{came}")
-            }
-            Proof::Runs { since, waits } => match waits {
-                Some(why) => format!("{CHANGED}its scenarios have not started yet: {why}"),
-                None => format!("{CHANGED}{}", self.runs_words(version, Some(*since))),
-            },
-            Proof::Untold { .. } | Proof::Leaves => {
-                format!("{CHANGED}{}", self.retries(&proof, of))
-            }
-            Proof::Due(_) if copies_are_few(service, version, shown) => {
-                format!("{CHANGED}its scenarios run once its copies answer")
-            }
-            Proof::Due(number) => match self.starts(service, version, *number, CHANGED) {
-                Ok(start) => {
-                    of.does.push(start);
-                    of.busy = true;
-                    return;
-                }
-                Err(why) => format!("{CHANGED}its scenarios cannot run: {why}"),
-            },
-        };
-        of.notes.push(words);
-        of.busy = true;
-    }
-
-    /// `Err` with what to say where fewer copies than the floor have answered
-    /// for five minutes.
-    fn answers(
-        &self,
-        service: &PlacedService,
-        version: &ServiceVersion,
-        copies: &Copies,
-        remembers: &Remembers,
-    ) -> Result<(), String> {
-        let least = floor(service.at_once);
-        let since = remembers.answered.unwrap_or(remembers.first);
-        if copies.ready >= least || later(since, COPIES_WITHIN) > self.now {
-            return Ok(());
-        }
-        let because = match (&copies.waits, copies.there, self.unapplied) {
-            (Some(waits), ..) => capital(&waits.what),
-            (None, false, Some(why)) => format!("Nothing of it is on the cluster: {why}"),
-            (None, false, None) => {
-                "Nothing of it is on the cluster. Ops look at why Argo CD has not applied tenir-services"
-                    .to_owned()
-            }
-            (None, true, _) => format!(
-                "Kubernetes starts a copy again that does not answer, and {} reads in their logs why",
-                service.workload.team
-            ),
-        };
-        let wanted = copies.wanted.max(least);
-        Err(format!(
-            "{} on {}, and there have been too few since {}. {because}",
-            of_wanted(copies.ready, wanted),
-            version.ready,
-            clock(since, self.now)
-        ))
-    }
-
-    /// Whether what a version that serves promises holds, by its last proof
-    /// and the rounds since, and what to say of that.
-    fn judged(
-        &self,
-        service: &PlacedService,
-        version: &ServiceVersion,
-        proven: &Proven,
-        rounds: &[Round],
-        shown: &Shown,
-    ) -> (bool, String) {
-        let team = &service.workload.team;
-        if !proven.passed {
-            return (
-                false,
-                format!(
-                    "its team asks more of it than it does: {}. It goes on serving, and Tenir runs its scenarios again once {team} accepts a change of its file",
-                    failed_words(proven)
-                ),
-            );
-        }
-        let is_now = proven.promise == version.promise.digest();
-        let scheduled = scheduled(version);
-        if is_now && scheduled.is_empty() {
-            return (
-                true,
-                format!(
-                    "no scenario runs on the cadence, so only {} says so",
-                    version.ready
-                ),
-            );
-        }
-        let stands = stand(proven, rounds, &version.id, is_now.then_some(&scheduled));
-        let counted =
-            |r: &&Round| r.version == version.id && r.promise == proven.promise && r.told();
-        let last = rounds.iter().rfind(counted).map(|r| r.at);
-        let last = last.unwrap_or(proven.finished).max(proven.finished);
-        let broken: Vec<String> = stands
-            .iter()
-            .filter(|s| !s.holds())
-            .map(|s| {
-                let why = s.why.as_ref().map(|why| format!(" ({why})"));
-                format!(
-                    "{} passed {} of its last {} rounds, and {} have to pass{}",
-                    s.scenario,
-                    s.passed,
-                    s.of,
-                    s.needed,
-                    why.unwrap_or_default()
-                )
-            })
-            .collect();
-        if !broken.is_empty() {
-            return (
-                false,
-                format!(
-                    "{}, the last at {}. It goes on serving, and is kept again once enough rounds pass: {team} looks at why they do not",
-                    broken.join("; "),
-                    clock(last, self.now)
-                ),
-            );
-        }
-        // Any round of the version says that its schedule runs, and one that
-        // has just begun to run has all of its time.
-        let told = rounds
-            .iter()
-            .filter(|r| r.version == version.id && r.told());
-        let told = told.map(|r| r.at).max();
-        let mut schedules = shown.schedules.iter();
-        let began = schedules
-            .find(|s| name(&s.metadata) == schedule_name(service))
-            .and_then(|s| s.metadata.creation_timestamp.as_ref())
-            .and_then(rounds::time);
-        let checked = told.max(began).max(Some(proven.finished));
-        let checked = checked.unwrap_or(proven.finished);
-        let within = Duration::from_secs(every(service).seconds()) * UNCHECKED_TIMES;
-        if later(checked, within.max(UNCHECKED_LEAST)) < self.now {
-            let why = unchecked(service, shown)
-                .map(|waits| waits.what)
-                .or_else(|| {
-                    let untold = rounds.iter().rfind(|r| r.version == version.id)?;
-                    let JobSaid::Nothing(why) = &untold.said else {
-                        return None;
-                    };
-                    Some(format!("its last round told nothing: {why}"))
-                })
-                .unwrap_or_else(|| {
-                    format!(
-                        "no round has ended since, and the cluster does not say why. Ops look at the CronJob {} in {}",
-                        schedule_name(service),
-                        services_namespace(team)
-                    )
-                });
-            return (
-                false,
-                format!("not checked since {}: {why}", clock(checked, self.now)),
-            );
-        }
-        (true, held_words(&stands, last, self.now))
-    }
-
-    /// Has the proofs go that are over, or that were of something else.
-    fn cleans(
-        &self,
-        service: &PlacedService,
-        version: &ServiceVersion,
-        shown: &Shown,
-        of: &mut Of,
-    ) {
-        let w = &service.workload;
-        let last = evidence::last(self.record, self.cluster, w, &version.id);
-        let next = last.as_ref().map_or(0, |last| last.number) + 1;
-        let next = proof_name(service, version, next);
-        let digest = version.promise.digest();
-        let opens = version.phase == ServicePhase::Proving;
-        for job in &shown.jobs {
-            let meta = &job.metadata;
-            if label(meta, CHECKS_LABEL) != w.name.as_str()
-                || label(meta, JOB_LABEL) != PROOF_JOB
-                || meta.deletion_timestamp.is_some()
-            {
-                continue;
-            }
-            let is_older = opens && made(job).is_some_and(|at| at < service.placed_at);
-            if name(meta) != next || label(meta, PROMISE_LABEL) != digest || is_older {
-                of.does.push(Do::Clean(name(meta).to_owned()));
-            }
-        }
-    }
-
-    fn view(
-        &self,
-        service: &PlacedService,
-        version: &ServiceVersion,
-        found: &Copies,
-        shown: &Shown,
-        of: &Of,
-    ) -> ServiceView {
-        let w = &service.workload;
-        let rounds = rounds(&shown.jobs, &shown.pods, w.name.as_str());
-        let last = evidence::last(self.record, self.cluster, w, &version.id);
-        let serves = version.phase == ServicePhase::Serving;
-        let stands = match last.filter(|last| serves && last.promise == version.promise.digest()) {
-            Some(proven) => stand(&proven, &rounds, &version.id, None),
-            None => Vec::new(),
-        };
-        let told = rounds.iter().rfind(|r| r.version == version.id && r.told());
-        ServiceView {
-            ready: found.ready,
-            wanted: found.wanted,
-            at_least: version.at_least,
-            at_most: version.at_most,
-            versions: service
-                .versions
-                .iter()
-                .map(|v| {
-                    let copies = copies(service, v, self.charter, shown, self.now);
-                    VersionView {
-                        id: v.id.clone(),
-                        phase: v.phase.as_str().to_owned(),
-                        ready: copies.ready,
-                        wanted: copies.wanted,
-                    }
-                })
-                .collect(),
-            rounds: stands.into_iter().map(RoundsView::from).collect(),
-            last_round: told.map(|r| r.at.to_string()),
-            waits: found.waits.clone().or_else(|| {
-                (of.state == WorkloadState::Unmet && serves)
-                    .then(|| unchecked(service, shown))
-                    .flatten()
-            }),
-        }
-    }
-}
-
-impl From<Stands> for RoundsView {
-    fn from(of: Stands) -> Self {
-        Self {
-            scenario: of.scenario,
-            passed: of.passed,
-            of: of.of,
-            needed: of.needed,
-        }
-    }
-}
-
-/// Whether fewer copies answer than a proof is started with.
-fn copies_are_few(service: &PlacedService, version: &ServiceVersion, shown: &Shown) -> bool {
-    let called = tenir_packs::render::service::version_name(service, version);
-    let mut all = shown.deployments.iter();
-    let found = all.find(|d| name(&d.metadata) == called);
-    let ready = found
-        .and_then(|d| d.status.as_ref())
-        .and_then(|s| s.ready_replicas);
-    u32::try_from(ready.unwrap_or(0)).unwrap_or(0) < floor(service.at_once)
 }
 
 /// The scenarios of a version that run on its schedule.
-fn scheduled(version: &ServiceVersion) -> BTreeSet<&str> {
+pub(super) fn scheduled(version: &ServiceVersion) -> BTreeSet<&str> {
     let Ok(plan) = Plan::of(&version.promise) else {
         return BTreeSet::new();
     };
@@ -1482,47 +1018,12 @@ fn scheduled(version: &ServiceVersion) -> BTreeSet<&str> {
 }
 
 /// How often the scenarios of a service run.
-fn every(service: &PlacedService) -> values::Duration {
+pub(super) fn every(service: &PlacedService) -> values::Duration {
     let written = service.check_every.clone();
     written.unwrap_or_else(|| {
         values::Duration::parse(CHECK_EVERY_DEFAULT)
             .unwrap_or_else(|e| unreachable!("the default is a duration: {e}"))
     })
-}
-
-/// That every scenario holds, by its last rounds.
-fn held_words(stands: &[Stands], last: Timestamp, now: Timestamp) -> String {
-    let last = clock(last, now);
-    let same = stands
-        .windows(2)
-        .all(|two| (two[0].passed, two[0].of) == (two[1].passed, two[1].of));
-    let names: Vec<&str> = stands.iter().map(|s| s.scenario.as_str()).collect();
-    match stands {
-        [] => format!("its scenarios passed at {last}"),
-        [one] => format!(
-            "{} passed {} of its last {} rounds, the last at {last}",
-            one.scenario, one.passed, one.of
-        ),
-        [one, ..] if same && stands.len() <= 3 => format!(
-            "{} each passed {} of their last {} rounds, the last at {last}",
-            listed(&names),
-            one.passed,
-            one.of
-        ),
-        all if all.len() <= 3 => {
-            let each: Vec<String> = all
-                .iter()
-                .map(|s| format!("{} passed {} of its last {}", s.scenario, s.passed, s.of))
-                .collect();
-            format!("{} rounds, the last at {last}", listed(&each))
-        }
-        [one, ..] => format!(
-            "each of its {} scenarios passed {} or more of its last {} rounds, the last at {last}",
-            stands.len(),
-            one.needed,
-            one.of
-        ),
-    }
 }
 
 /// A caller as a sentence names it.
@@ -1531,13 +1032,6 @@ fn caller_words(caller: &Caller) -> String {
         Caller::Namespace(namespace) => format!("every pod of the namespace `{namespace}`"),
         caller => format!("`{caller}`"),
     }
-}
-
-/// `text` as the start of a sentence, where it begins with a word.
-fn capital(text: &str) -> String {
-    let mut chars = text.chars();
-    let first = chars.next().map(|c| c.to_uppercase().to_string());
-    first.unwrap_or_default() + chars.as_str()
 }
 
 pub(super) fn is_service(dir: &WorkloadDir) -> bool {

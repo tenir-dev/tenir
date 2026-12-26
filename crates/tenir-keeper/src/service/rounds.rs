@@ -113,6 +113,8 @@ pub struct Stands {
     /// fewer where some of the proof's told nothing.
     pub of: u32,
     pub needed: u32,
+    /// How many of its rounds ended after the proof and told something.
+    pub since: u32,
     /// Why the last round that failed did.
     pub why: Option<String>,
 }
@@ -124,8 +126,9 @@ impl Stands {
 }
 
 /// Where the scenarios of a proof stand by now, with the rounds since, all of
-/// the same version and the same promise. Of the scenarios `scheduled`, or of
-/// all, where that is not known any more.
+/// the same version and the same promise. A round counts for the scenarios that
+/// ran in it. One that passed and whose pod is gone says no names, and counts
+/// for those that are `scheduled`, where that is still known.
 pub fn stand(
     proven: &Proven,
     rounds: &[Round],
@@ -137,7 +140,6 @@ pub fn stand(
         .filter(|r| r.version == version && r.promise == proven.promise && r.at > proven.finished)
         .collect();
     let of = proven.scenarios.iter();
-    let of = of.filter(|(name, _)| scheduled.is_none_or(|all| all.contains(name.as_str())));
     of.map(|(name, proof)| {
         let mut why = proof.why.clone();
         // A round that told nothing counts neither way.
@@ -147,24 +149,30 @@ pub fn stand(
             .filter(|letter| *letter != 'n')
             .map(|letter| letter == 'p')
             .collect();
+        let before = told.len();
         for round in &since {
-            match &round.said {
-                JobSaid::Passed(_) => told.push(true),
-                JobSaid::Failed(seen) => {
-                    let mut all = seen.scenarios.iter();
-                    let Some(one) = all.find(|s| s.name == *name) else {
-                        continue;
-                    };
-                    if one.failed() > 0 {
-                        told.push(false);
-                        why = one.why.last().map(|w| w.words().to_owned()).or(why);
-                    } else if one.passed() > 0 {
+            let seen = match &round.said {
+                JobSaid::Passed(Some(seen)) | JobSaid::Failed(seen) => seen,
+                JobSaid::Passed(None) => {
+                    if scheduled.is_some_and(|all| all.contains(name.as_str())) {
                         told.push(true);
                     }
+                    continue;
                 }
-                JobSaid::NotYet | JobSaid::Nothing(_) => {}
+                JobSaid::NotYet | JobSaid::Nothing(_) => continue,
+            };
+            let mut all = seen.scenarios.iter();
+            let Some(one) = all.find(|s| s.name == *name) else {
+                continue;
+            };
+            if one.failed() > 0 {
+                told.push(false);
+                why = one.why.last().map(|w| w.words().to_owned()).or(why);
+            } else if one.passed() > 0 {
+                told.push(true);
             }
         }
+        let since = (told.len() - before) as u32;
         let counted = &told[told.len().saturating_sub(proof.rule.runs as usize)..];
         let passed = counted.iter().filter(|passed| **passed).count() as u32;
         Stands {
@@ -172,6 +180,7 @@ pub fn stand(
             passed,
             of: counted.len() as u32,
             needed: proof.rule.passes,
+            since,
             why: why.filter(|_| (passed as usize) < counted.len()),
         }
     })
@@ -239,7 +248,12 @@ mod tests {
             .zip(rounds.chars())
             .map(|(m, l)| round(m, l))
             .collect();
-        let all = stand(&proven(proof), &rounds, "a49e", None);
+        let all = stand(
+            &proven(proof),
+            &rounds,
+            "a49e",
+            Some(&BTreeSet::from(["browse"])),
+        );
         (all[0].passed, all[0].of, all[0].holds())
     }
 
@@ -273,9 +287,30 @@ mod tests {
         let failed = [round(4, 'f'), round(5, 'f')];
         let all = stand(&proven("ppppp"), &failed, "a49e", None);
         assert_eq!(all[0].why.as_deref(), Some("late at 5"));
-        // One that runs in proofs alone is not judged by the schedule.
-        let none = BTreeSet::new();
-        assert!(stand(&proven("ppppp"), &failed, "a49e", Some(&none)).is_empty());
+    }
+
+    /// A round says for whom it counts: for the scenarios that ran in it, or,
+    /// once its pod is gone, for those on the schedule.
+    #[test]
+    fn a_round_counts_for_the_scenarios_that_ran_in_it() {
+        let mut proof = proven("ppppp");
+        let pay = proof.scenarios["browse"].clone();
+        proof.scenarios.insert("pay".into(), pay);
+        let mut seen = round(4, 'p');
+        seen.said = match round(4, 'f').said {
+            JobSaid::Failed(mut seen) => {
+                seen.scenarios[0].rounds = "p".into();
+                JobSaid::Passed(Some(seen))
+            }
+            other => other,
+        };
+        let on = BTreeSet::from(["browse"]);
+        for (scheduled, wanted) in [(Some(&on), [2, 0]), (None, [1, 0])] {
+            let rounds = [seen.clone(), round(5, 'p')];
+            let all = stand(&proof, &rounds, "a49e", scheduled);
+            let since: Vec<u32> = all.iter().map(|s| s.since).collect();
+            assert_eq!(since, wanted, "{all:?}");
+        }
     }
 
     #[test]

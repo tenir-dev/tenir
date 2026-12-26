@@ -125,6 +125,8 @@ A team's code runs in `tenir-services-<team>` with no sandbox around it, next to
 - **With nothing else**: no volume but that ConfigMap, no Secret, no host access, no node, toleration, priority or runtime class of its own.
 - **Under labels from a list**, the same on the Job and its pod, with no annotation, finalizer or owner. None of them is the label that callers are let in by.
 
+What a proof came to opens a service to its callers, so the keeper believes two things alone. A Job counts when it is the one that the keeper would start, by its labels, its account, its image, its arguments and its scenarios. Where another Job has the name of the next proof, the keeper starts nothing and asks ops to delete it. An entry of the changelog on the branch of an open change counts while nobody but Tenir pushed there. Otherwise the keeper closes that change and opens its own again.
+
 The keeper may delete only a Job that it started itself. A round of the schedule, passed or failed, stays: it carries another label and has its CronJob for an owner, and the policy refuses to give it the keeper's label.
 
 With this right, a keeper that is taken over can send the accepted scenarios to the version that serves as often as the namespace's quota lets it, those marked `during: proof` included. It can delete its own proofs, and read what the team's copies log.

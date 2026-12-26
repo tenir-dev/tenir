@@ -1,0 +1,6 @@
+---
+source: crates/tenir-keeper/src/service/tests.rs
+expression: "said.join(\"\\n\")"
+---
+serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:05 UTC. Tenir cannot see its copies now, and asks again by itself. The cluster said: 503
+open to its callers; Tenir has not been able to look at it since 14:12 UTC, and asks again by itself. The cluster said: 503

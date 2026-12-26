@@ -4,6 +4,6 @@ expression: "said.join(\"\\n\")"
 ---
 unmet: accepted; Tenir places it on lab once #1, which brings shop its first service, is merged
 unmet: accepted; Tenir places it on lab once #1, which brings shop its first service, is merged
-unmet: placed on lab; its scenarios run once shop/checkout, which it may call, is open
-unmet: placed on lab; its scenarios run once shop/checkout, which it may call, is open
+unmet: placed on lab; its scenarios run once shop/checkout, which it may call, is open. shop/checkout is placed on lab; none of its 2 copies answers on /healthz so far
+unmet: placed on lab; its scenarios run once shop/checkout, which it may call, is open. shop/checkout is placed on lab; its scenarios run since 14:00 UTC, 5 rounds of each, and nobody may call it before they have passed
 kept: serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:02 UTC
