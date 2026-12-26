@@ -214,11 +214,11 @@ a word where a list goes: reach.hosts: invalid type: string \"a.b\", expected a 
 a word where a number goes: allocation.atOnce: invalid type: string \"many\", expected a whole number
 less than none: allocation.atOnce: `-1` is too small
 more than there can be: allocation.atOnce: `5000000000` is too large
-no type: type: missing field `type`: write `task`, `agent` or `model`
-an empty type: type: missing field `type`: write `task`, `agent` or `model`
-a type misspelt: type: unknown variant `tsak`, expected one of `task`, `agent`, `model`
+no type: type: missing field `type`: write `task`, `agent`, `model` or `service`
+an empty type: type: missing field `type`: write `task`, `agent`, `model` or `service`
+a type misspelt: type: unknown variant `tsak`, expected one of `task`, `agent`, `model`, `service`
 a type that is none: type: invalid type: integer `3`, expected a string
-a field that is not there: gpu: unknown field `gpu`, expected one of `kind`, `version`, `type`, `team`, `image`, `model`, `run`, `serve`, `traffic`, `keep`, `reach`, `pass`, `allocation`, `askFirst`, `whileOpen`
+a field that is not there: gpu: unknown field `gpu`, expected one of `kind`, `version`, `type`, `team`, `image`, `model`, `run`, `serve`, `settings`, `traffic`, `keep`, `reach`, `pass`, `allocation`, `askFirst`, `whileOpen`
 a scenario: missing field `version`
 ";
 

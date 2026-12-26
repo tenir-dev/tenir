@@ -756,7 +756,7 @@ mod tests {
         platform.models = vec![serde_json::from_value(model).unwrap()];
         assert!(!more_than_one_copy(&record, &lab()));
         let platform = record.platforms.get_mut(&lab()).unwrap();
-        platform.models[0].scaling = Some(tenir_record::model::Scaling {
+        platform.models[0].scaling = Some(tenir_record::model::ModelScaling {
             least: 2,
             calls_per_copy: 32,
         });

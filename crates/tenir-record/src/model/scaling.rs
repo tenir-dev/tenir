@@ -60,7 +60,7 @@ const AT_LEAST: &str = " calls at a time on one copy at least, ";
 /// `replicas` of the version that serves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct Scaling {
+pub struct ModelScaling {
     /// How many copies run at least.
     pub least: u32,
     /// With how many calls at a time on each copy one more copy comes: 80% of
@@ -290,7 +290,7 @@ pub fn needed(measured: Option<Held>, calls: f64) -> Option<u32> {
 impl PlacedModel {
     /// By what the copies of `version`, one of this model's, follow its
     /// callers. None where their number is fixed.
-    pub fn scales(&self, version: &ModelVersion) -> Option<&Scaling> {
+    pub fn scales(&self, version: &ModelVersion) -> Option<&ModelScaling> {
         let serves = version.phase == ModelPhase::Serving;
         self.scaling.as_ref().filter(|_| serves)
     }

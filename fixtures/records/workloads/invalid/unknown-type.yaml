@@ -1,0 +1,7 @@
+# A type that Tenir does not have.
+# expect: type | unknown variant `cronjob`
+kind: Workload
+version: v1alpha1
+type: cronjob
+team: growth
+image: ghcr.io/acme/agent:1.0

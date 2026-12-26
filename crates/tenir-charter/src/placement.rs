@@ -70,6 +70,10 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
                 wrong(listed_elsewhere(w, "workloads"));
                 continue;
             }
+            if let Some(why) = crate::services::listed_elsewhere(w, accepted, "workloads") {
+                wrong(why);
+                continue;
+            }
             if accepted.completeness(dir.scenarios.len()) == Completeness::Declared {
                 wrong(format!(
                     "places {w}, which is not accepted: it lacks {}",
@@ -127,6 +131,10 @@ pub fn placements(base: &Snapshot, head: &Snapshot) -> Vec<RecordError> {
             let accepted = &dir.workload;
             if accepted.model.is_some() {
                 wrong(listed_elsewhere(w, "agents"));
+                continue;
+            }
+            if let Some(why) = crate::services::listed_elsewhere(w, accepted, "agents") {
+                wrong(why);
                 continue;
             }
             if !accepted.workload_type.has_sessions() {

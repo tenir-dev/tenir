@@ -1,0 +1,29 @@
+# A cluster that lets shop run services. The namespace web may call them.
+kind: Charter
+version: v1alpha1
+cluster: lab
+bot: tenir[bot]
+people:
+  ops: [avery]
+  teams: { shop: [alice, bob] }
+mayRun: [{ type: service, sandbox: none }]
+allocations:
+  shop: { cpu: "8", memory: 12Gi, atOnce: 8 }
+reach:
+  shop: { credentials: [shop-stripe], hosts: [api.stripe.com] }
+credentials:
+  shop-stripe: { host: api.stripe.com, env: STRIPE_KEY }
+callers:
+  shop: { namespaces: [web] }
+services:
+  pullSecret: shop-registry
+authority:
+  workload-same-version: alone
+  platform-patch: alone
+  platform-upgrade: ask
+  platform-install: ask
+  platform-swap: ask
+  platform-remove: ask
+  reach: ask
+  allocation: ask
+  team: ask

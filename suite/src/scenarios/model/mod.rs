@@ -11,18 +11,23 @@
 //! the ways around the door. [`argo`] says when Argo CD applied the record,
 //! [`watch`] keeps what a run saw, [`words`] holds what a team is told of its
 //! model to what it should read, [`heard`] keeps what the cluster refused the
-//! keeper, [`proof`] reads the proof that the keeper runs, and [`caller`] is a
-//! pod that calls.
+//! keeper, [`proof`] reads the proof that the keeper runs, [`caller`] is a pod
+//! that calls, [`asking`] one that asks all the time and has each request
+//! counted, [`written`] brings a platform up without a keeper, and [`still`]
+//! says what moved.
 
 pub mod argo;
+pub mod asking;
 pub mod caller;
 pub mod card;
 pub mod heard;
 pub mod leaving;
 pub mod prometheus;
 pub mod proof;
+pub mod still;
 pub mod watch;
 pub mod words;
+pub mod written;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -329,21 +334,8 @@ pub fn ready(cluster: &Cluster, served: &Served) -> Result<(), String> {
         {
             return Err(format!("the conditions of {}: {conditions}", version.name));
         }
-        let selector = of_the_server(&version.name);
-        let text = cluster
-            .kubectl(&[
-                "-n",
-                &served.namespace,
-                "get",
-                "pods",
-                "-l",
-                &selector,
-                "-o",
-                "json",
-            ])
+        let ready = copies_ready(cluster, &served.namespace, &version.name)
             .map_err(|e| format!("{e:#}"))?;
-        let pods: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        let ready = pods_ready(&pods);
         if ready < version.copies {
             return Err(format!(
                 "KServe says that {} is Ready, and {ready} of its server's {} pods are",
@@ -352,6 +344,15 @@ pub fn ready(cluster: &Cluster, served: &Served) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// How many copies of a version's server take calls.
+pub fn copies_ready(cluster: &Cluster, namespace: &str, version: &str) -> anyhow::Result<usize> {
+    let selector = of_the_server(version);
+    let pods = cluster.kubectl(&[
+        "-n", namespace, "get", "pods", "-l", &selector, "-o", "json",
+    ])?;
+    Ok(pods_ready(&serde_json::from_str(&pods)?))
 }
 
 /// The labels of the pods of a version's server.

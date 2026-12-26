@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       scenarios:
-        description: The scenarios to run, separated by spaces. Empty runs them all, but for those whose names start with model-, which run only when named.
+        description: The scenarios to run, separated by spaces. Empty runs them all, but for those whose names start with model- or service-, which run only when named.
         required: false
         default: ""
       candidate:
@@ -30,6 +30,12 @@ on:
         description: The issuer of service account tokens that the kind cluster's API server names, as a managed cluster's API server names its own (suite/cluster/substrate-issuer.patch). An https address the cluster's pods reach and that serves the discovery document, such as https://kubernetes.default.svc; a made-up host fails Agent Substrate's own install. Empty keeps Kubernetes' own. A candidate's acceptance ignores it.
         required: false
         default: ""
+      kubernetes:
+        description: The version of Kubernetes for the scenarios whose names start with service-. 1.34 is the oldest that Tenir is to support for services. Every other scenario ignores it.
+        required: false
+        type: choice
+        options: ["1.37", "1.34"]
+        default: "1.37"
 
 permissions:
   contents: read
@@ -74,7 +80,9 @@ jobs:
   # asks for more, so its workers stay pending. The scenarios whose names
   # start with model- run in the job "models", on one node without Agent
   # Substrate (suite/cluster/models-up.sh), and only when the list names them:
-  # Tenir ships with models off. The workflow is green when every job it
+  # Tenir ships with models off. Those whose names start with service- run in
+  # the job "services" in the same way, on a plain cluster of three nodes
+  # (suite/cluster/services-up.sh). The workflow is green when every job it
   # started is.
   plan:
     if: inputs.candidate == ''
@@ -101,24 +109,29 @@ jobs:
           fi
           one=true
           models=()
+          services=()
           rest=()
-          unmodelled=()
+          others=()
           if ((${#chosen[@]} > 0)); then
             for name in "${chosen[@]}"; do
               if [[ "${name}" == model-* ]]; then
                 models+=("${name}")
                 continue
               fi
-              unmodelled+=("${name}")
+              if [[ "${name}" == service-* ]]; then
+                services+=("${name}")
+                continue
+              fi
+              others+=("${name}")
               [[ "${name}" == agent-* ]] || rest+=("${name}")
             done
             ((${#rest[@]} > 0)) || one=false
             # On two nodes the suite would run the agents' scenarios of the
             # list too, which have jobs of their own: leave them out.
-            SCENARIOS="${unmodelled[*]}"
+            SCENARIOS="${others[*]}"
             if ((others_nodes == 2)); then SCENARIOS="${rest[*]}"; fi
           fi
-          clusters="$(jq -cn --arg scenarios "${SCENARIOS}" --arg chosen "${chosen[*]}" --argjson one "${one}" --argjson others "${others_nodes}" --arg models "${models[*]}" '
+          clusters="$(jq -cn --arg scenarios "${SCENARIOS}" --arg chosen "${chosen[*]}" --argjson one "${one}" --argjson others "${others_nodes}" --arg models "${models[*]}" --arg services "${services[*]}" '
             ($chosen | [splits("\\s+")] - [""]) as $asked
             | [ "agent-first agent-remove-tenir", "agent-tried-once agent-fault-worker", "agent-refused",
                 "agent-calls-agent agent-sessions", "agent-version", "agent-upgrade", "agent-called-by-task" ] as $agents
@@ -128,7 +141,8 @@ jobs:
                 ( $agents[] | [splits(" ")] as $names
                   | select($asked == [] or any($names[]; IN($asked[])))
                   | {name: "two nodes, \($names[0])", nodes: 2, scenarios: ($names | join(" ")), traces: $names[0]} ),
-                (if $models != "" then {name: "models", nodes: 1, scenarios: $models, traces: ""} else empty end) ]')"
+                (if $models != "" then {name: "models", nodes: 1, scenarios: $models, traces: ""} else empty end),
+                (if $services != "" then {name: "services", nodes: 3, scenarios: $services, traces: ""} else empty end) ]')"
           echo "clusters=${clusters}" >> "${GITHUB_OUTPUT}"
           echo "the clusters: ${clusters}"
 
@@ -158,9 +172,18 @@ jobs:
           fi
       # The runner's disk has 14 GB free, less than the suite's builds, the
       # kind nodes and the platform's images take. These toolchains are not
-      # used here.
+      # used here. To delete them takes up to two and a half minutes, and the
+      # scenarios of services need little room, so their job does it only when
+      # the disk has less than 40 GB free.
       - name: Room on the disk
+        env:
+          JOB: ${{ matrix.name }}
         run: |
+          free="$(df --output=avail -BG / | tail -n 1 | tr -dc 0-9)"
+          if [[ "${JOB}" == services ]] && ((free >= 40)); then
+            echo "${free} GB are free: enough"
+            exit 0
+          fi
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -176,21 +199,27 @@ jobs:
           ACTOR: ${{ github.actor }}
         run: crane auth login ghcr.io -u "${ACTOR}" --password-stdin <<< "${TOKEN}"
       # Agent Substrate's script builds a kind of its own. The cluster of the
-      # scenarios of models needs one that makes its node image's Kubernetes.
-      - name: kind, which makes the cluster for models
-        if: matrix.name == 'models'
+      # scenarios of models, and that of services, need one that makes their
+      # node images' Kubernetes.
+      - name: kind, which makes the clusters for models and for services
+        if: matrix.name == 'models' || matrix.name == 'services'
         run: |
           curl -fsSL -o kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
           echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind" | sha256sum -c -
           sudo install kind /usr/local/bin/kind && rm kind
-      # model-first and model-refused go through Tenir's gate and its keeper,
-      # which refuse every model in what Tenir ships, and no setting changes
-      # that. So this job changes that one line in its own checkout, before
-      # anything is built, and says so; it fails when the line is not the one
-      # it knows.
+      # model-first, model-refused and model-switch go through Tenir's gate and
+      # its keeper, which refuse every model in what Tenir ships, and no
+      # setting changes that. So this job changes that one line in its own
+      # checkout, before anything is built, and says so; it fails when the line
+      # is not the one it knows.
       - name: Models turned on, in this checkout alone
-        if: matrix.name == 'models' && (contains(matrix.scenarios, 'model-first') || contains(matrix.scenarios, 'model-refused'))
+        if: matrix.name == 'models' && (contains(matrix.scenarios, 'model-first') || contains(matrix.scenarios, 'model-refused') || contains(matrix.scenarios, 'model-switch'))
         run: suite/cluster/models-on.sh
+      # The same for services, for every scenario but service-cluster, which
+      # shows the cluster and the sample alone and asks nothing of Tenir.
+      - name: Services turned on, in this checkout alone
+        if: matrix.name == 'services' && matrix.scenarios != 'service-cluster'
+        run: suite/cluster/services-on.sh
       # Go builds the kind that Agent Substrate's script pins; GOTOOLCHAIN
       # fetches the Go release its tools ask for.
       # On one node, a list that names an agent's scenario ends with it NOT
@@ -202,6 +231,7 @@ jobs:
           SCENARIOS: ${{ matrix.scenarios }}
           TENIR_SUITE_NODES: ${{ matrix.nodes }}
           TENIR_SUITE_ISSUER: ${{ inputs.issuer }}
+          TENIR_SUITE_KUBERNETES: ${{ inputs.kubernetes }}
         run: |
           # A step's shell is bash -e without pipefail: without this, the
           # status would be tee's (suite run 48793786085 lost a 3 so).
@@ -247,22 +277,24 @@ jobs:
           path: suite/.tmp/${{ matrix.traces }}
           retention-days: 30
           if-no-files-found: error
-      # Each scenario of models keeps what it saw in the folder of its name
+      # Each scenario of models or of services keeps what it saw in the folder
+      # of its name
       # under suite/.tmp: its own lines, every pod's logs, every object and
       # Event of the cluster but the Secrets, the record of each step, each
       # answer, Prometheus' view, and what the node used. Masked and checked
-      # the same way, and kept as the artifact models, a folder for each
-      # scenario, only when nothing is left. The artifact is taken from a
+      # the same way, and kept as one artifact, models or services, a folder
+      # for each scenario, only when nothing is left. The artifact is taken from a
       # folder that is not hidden: a path below a hidden one that has a
       # wildcard finds nothing.
-      - name: The traces of the scenarios of models, checked for secrets
-        id: models-traces
-        if: always() && matrix.name == 'models' && hashFiles('suite/.tmp/model-*/summary.txt') != ''
+      - name: The traces of the scenarios of models or of services, checked for secrets
+        id: all-traces
+        if: always() && (matrix.name == 'models' || matrix.name == 'services') && hashFiles('suite/.tmp/model-*/summary.txt', 'suite/.tmp/service-*/summary.txt') != ''
         env:
-          KEPT: ${{ runner.temp }}/models
+          KEPT: ${{ runner.temp }}/kept
+          OF: ${{ matrix.name == 'models' && 'model' || 'service' }}
         run: |
           target="$(cargo metadata --format-version 1 --no-deps --quiet | grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4)"
-          for traces in suite/.tmp/model-*/; do
+          for traces in suite/.tmp/"${OF}"-*/; do
             "${target}/suite/tenir-suite" --mask-traces "${traces}"
             "${target}/suite/tenir-suite" --check-traces "${traces}"
             if grep -rlE 'PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}' "${traces}"; then
@@ -271,12 +303,12 @@ jobs:
             fi
           done
           mkdir -p "${KEPT}"
-          mv suite/.tmp/model-*/ "${KEPT}/"
+          mv suite/.tmp/"${OF}"-*/ "${KEPT}/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && steps.models-traces.outcome == 'success'
+        if: always() && steps.all-traces.outcome == 'success'
         with:
-          name: models
-          path: ${{ runner.temp }}/models
+          name: ${{ matrix.name }}
+          path: ${{ runner.temp }}/kept
           retention-days: 30
           if-no-files-found: error
       # A job that reaches its time limit is cancelled, and says no less.

@@ -178,6 +178,16 @@ pub struct Brought {
     pub at: Option<Timestamp>,
     /// The pull request, when one was merged as the commit.
     pub change: Option<u64>,
+    /// The commit that main was at until then, where the host says it: a
+    /// push, or a merge that keeps a pull request's commits apart, brings
+    /// every commit since at once, and the host names nobody for those.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// The commit of main that the pull request was made on, as it was last
+    /// pushed. What main no longer holds of it, the merge brings back, and
+    /// that is not the pull request's.
+    #[serde(default)]
+    pub made_on: Option<String>,
 }
 
 impl Brought {

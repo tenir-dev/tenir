@@ -8,7 +8,7 @@
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
-use tenir_charter::models::NOT_READY;
+use tenir_charter::{models, services};
 use tenir_githost::Gate;
 use tenir_record::charter::WorkloadType;
 use tokio::sync::RwLock;
@@ -740,7 +740,7 @@ pub fn card(
             line("serves", "an agent, one copy per session".to_owned());
         }
         // Told once a model can be placed.
-        (WorkloadType::Model, _) => {}
+        (WorkloadType::Model | WorkloadType::Service, _) => {}
         (WorkloadType::Task, _) => {
             let when = workload
                 .run
@@ -772,6 +772,14 @@ pub fn card(
                 WorkloadType::Agent => {
                     format!(
                         "{} CPU, {} memory per session, {} running at once",
+                        a.cpu.as_str(),
+                        a.memory.as_str(),
+                        a.at_once
+                    )
+                }
+                WorkloadType::Service => {
+                    format!(
+                        "{} CPU, {} memory per copy, {} copies at most",
                         a.cpu.as_str(),
                         a.memory.as_str(),
                         a.at_once
@@ -902,7 +910,10 @@ pub fn workload_views(
         let open_decisions = decisions(w);
         let completeness = dir.workload.completeness(dir.scenarios.len());
         let (state, because) = match (completeness, dir.workload.workload_type) {
-            (_, WorkloadType::Model) => (WorkloadState::Proposed, NOT_READY.to_owned()),
+            (_, WorkloadType::Model) => (WorkloadState::Proposed, models::NOT_READY.to_owned()),
+            (_, WorkloadType::Service) => {
+                (WorkloadState::Proposed, services::NOT_READY.to_owned())
+            }
             (Completeness::Declared, WorkloadType::Task | WorkloadType::Agent) => (
                 WorkloadState::Proposed,
                 if agent_on(w).is_some() {

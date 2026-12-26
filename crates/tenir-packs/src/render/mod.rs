@@ -14,6 +14,7 @@ pub mod model_proof;
 pub mod model_scale;
 mod patch;
 mod rebuild;
+pub mod service_plan;
 pub mod session_driver;
 mod system;
 mod waiting;

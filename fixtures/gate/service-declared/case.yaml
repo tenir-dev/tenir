@@ -1,0 +1,8 @@
+# A team declares a service. No release runs one yet: whatever the charter says, the gate refuses the file.
+base: services-serving
+author: alice
+approvals: []
+passes: false
+errors: ["services are not ready in this build of Tenir: leave it out of this change"]
+expect:
+  - { change: "workload shop/cart declared", outcome: refused, why: "not ready to accept: it still needs an image pinned by digest, an allocation, a ready path (serve.ready), how long an answer may take (serve.answerWithin), a caller (serve.callers)" }

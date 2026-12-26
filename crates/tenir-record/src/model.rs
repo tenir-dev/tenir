@@ -69,12 +69,12 @@ use crate::name::Name;
 use crate::parse::Errors;
 use crate::traffic::{PlacedClass, check_classes};
 use crate::values::{Date, ModelSource, Quantity, WorkloadRef};
-use crate::workload::{Workload, callers_once};
+use crate::workload::{Workload, callers_once, no_namespaces};
 
 pub mod scaling;
 mod switch;
 
-pub use scaling::Scaling;
+pub use scaling::ModelScaling;
 pub use switch::Step;
 
 /// The most characters in a model's name. The cluster runs each version
@@ -206,7 +206,7 @@ pub struct PlacedModel {
     /// measure what a copy holds, or the callers move to another version.
     /// Tenir writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scaling: Option<Scaling>,
+    pub scaling: Option<ModelScaling>,
     /// The versions that run, in the order they came: one, or two while one
     /// is tried beside the other or takes over from it.
     pub versions: Vec<ModelVersion>,
@@ -260,6 +260,7 @@ impl RetiredModel {
 
     pub(crate) fn validate(&self, errors: &mut Errors, field: &str) {
         callers_once(errors, &format!("{field}.callers"), &self.callers);
+        no_namespaces(errors, &format!("{field}.callers"), &self.callers);
     }
 }
 
@@ -574,6 +575,7 @@ impl PlacedModel {
             );
         }
         callers_once(errors, &format!("{field}.callers"), &self.callers);
+        no_namespaces(errors, &format!("{field}.callers"), &self.callers);
         check_classes(
             errors,
             &format!("{field}.classes"),
@@ -1044,7 +1046,7 @@ mod tests {
                 classes: vec![serde_json::from_value(class).unwrap()],
                 volume_size: None,
                 stopped: false,
-                scaling: Some(Scaling {
+                scaling: Some(ModelScaling {
                     least,
                     calls_per_copy,
                 }),

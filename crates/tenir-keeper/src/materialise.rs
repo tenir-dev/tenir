@@ -646,8 +646,8 @@ pub async fn materialise<H: GitHost + Sync>(
         .filter(|(_, dir)| match dir.workload.workload_type {
             WorkloadType::Task => accepts(dir),
             WorkloadType::Agent => accepts_agent(dir),
-            // The keeper places no model yet.
-            WorkloadType::Model => false,
+            // The keeper places neither yet.
+            WorkloadType::Model | WorkloadType::Service => false,
         })
         .map(|(w, dir)| (w, &dir.workload))
         .collect();
@@ -690,7 +690,7 @@ pub async fn materialise<H: GitHost + Sync>(
         };
         let is_agent = match file.workload_type {
             WorkloadType::Agent => true,
-            WorkloadType::Task | WorkloadType::Model => false,
+            WorkloadType::Task | WorkloadType::Model | WorkloadType::Service => false,
         };
         if is_agent {
             // An accepted agent's trial's entry is no placement of it.

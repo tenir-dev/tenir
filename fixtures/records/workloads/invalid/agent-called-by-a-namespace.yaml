@@ -1,0 +1,10 @@
+# expect: serve.callers[0] | only a service is called by a whole namespace: write pod:helpdesk/<account>
+# expect: serve.callers[1] | write the workload that calls, as team/name
+# expect: serve.callers[2] | a service calls no agent and no model yet
+# expect: serve.tenantsFrom[0] | only a service is called by a whole namespace
+kind: Workload
+version: v1alpha1
+type: agent
+team: growth
+image: ghcr.io/acme/agents/release-helper:1.0
+serve: { per: tenant, callers: ["namespace:helpdesk", "namespace:tenir-runs-growth", "namespace:tenir-services-shop"], tenantsFrom: ["namespace:helpdesk"] }

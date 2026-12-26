@@ -24,7 +24,7 @@ use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
 use serde_json::{Value, json};
 use tenir_packs::Index;
 use tenir_packs::render::{ArgoCd, Generated, RenderError, model, model_door, model_fetch, render};
-use tenir_record::model::{ModelPhase, PlacedModel, Router, Scaling};
+use tenir_record::model::{ModelPhase, ModelScaling, PlacedModel, Router};
 use tenir_record::values::{ModelSource, Quantity};
 use tenir_record::{Charter, Name, Platform, Snapshot, traffic};
 
@@ -175,7 +175,7 @@ fn scaled(platform: &mut Platform, charter: &mut Charter) {
     smallest(platform, charter);
     let model = &mut platform.models[0];
     model.versions[0].replicas = 3;
-    model.scaling = Some(Scaling {
+    model.scaling = Some(ModelScaling {
         least: 2,
         calls_per_copy: 12,
     });

@@ -9,7 +9,7 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | `allocations` | object | no | Each team's share of the cluster, and the `draft` allocation. |
 | `authority` | map of `Authority` | yes | For every class of change, whether Tenir may make it alone, must ask the owning crew, or must never make it. `model-climb` and `model-expose` may be left out, and are then read as `ask`. |
 | `bot` | `Login` | yes | The login that Tenir's pull requests come from. |
-| `callers` | object | no | Who may be named as a caller of each team's agents and models, besides the team's own tasks and agents. A caller outside it is a change of the class `reach`, which goes to ops. |
+| `callers` | object | no | Who may be named as a caller of each team's agents, models and services, besides the team's own workloads. A caller outside it is a change of the class `reach`, which goes to ops. |
 | `checkpoints` | `Checkpoints` | no | Where the models' files are kept on the cluster, and what reads them where they are published. |
 | `cluster` | `Name` | yes | The cluster this charter governs. It names the file: `charter/<cluster>.yaml`. |
 | `console` | `Console` | no | Tenir's console, in this cluster. Without it, no console runs. |
@@ -25,6 +25,7 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 | `pins` | list of `Pin` | no | Components that must stay where they are. |
 | `reach` | object | no | What each team's workloads may reach. |
 | `registry` | `Registry` | no | The registry Tenir pushes the images it builds to, the Secrets it uses there, and where pack images are pulled from. Without it, Tenir wraps no team's image. |
+| `services` | `Services` | no | What the services of every team share. Without it, the nodes pull their images as they are set up to. |
 | `slack` | `Slack` | no | Tenir in Slack. Without it, Tenir is in no channel. |
 | `snapshotStorage` | `SnapshotStorage` | no | Where Agent Substrate keeps sandbox snapshots: its own storage settings and its object-store plugin's environment, which Tenir passes on unchanged. Its keys are not in the record: ops make them where the plugin reads them. |
 | `state` | `CharterState` | no | `held` stops every change from Tenir until ops sets `active` again. |
@@ -34,7 +35,7 @@ Generated from the schemas under `schemas/` by `cargo test -p tenir-record schem
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `atOnce` | integer | yes | How many runs may exist at once. |
+| `atOnce` | integer | yes | How many runs of tasks may exist at once. Nothing else counts here: an agent's sessions and a service's copies count by their CPU and memory. |
 | `cpu` | `Quantity` | yes |  |
 | `expiresAfter` | `Duration` | no | How long a draft workload lives. Only the `draft` allocation has it. |
 | `gpus` | object | no | The GPUs that the team's models may hold at once, all together, by type. A model takes its CPU and memory from what the charter's `gpus` give with each GPU, not from `cpu` and `memory` here. Only a team's allocation has it. |
@@ -260,9 +261,17 @@ One of: string.
 
 ### `Sandbox`
 
-What a workload runs in: `gvisor` for a task and an agent, which are a team's own code, and `none` for a model, whose server runs none of it.
+What a workload runs in: `gvisor` for a task and an agent, which are a team's own code, and `none` for a model and a service. For a model, `none` means that no code of the team's runs there. For a service it means that the team's code runs there with no sandbox around it.
 
 One of: `gvisor` or `none`.
+
+### `Services`
+
+What the services of every team share.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `pullSecret` | `Name` | no | The Secret that pulls the services' images, of type `kubernetes.io/dockerconfigjson`, for a registry that asks for a sign-in. Ops make it in `tenir-trials`, in the `tenir-services-<team>` of each team, and in `tenir-system`, where the keeper reads the images' configurations with it. Without it, the nodes pull as they are set up to. |
 
 ### `Slack`
 
@@ -331,29 +340,36 @@ One of: `v1alpha1`.
 
 ### `WorkloadType`
 
-The kinds of workload: a task runs to its end, an agent serves HTTP until it is retired, and a model answers prompts until it is retired.
+The kinds of workload: a task runs to its end, an agent serves HTTP until it is retired, a model answers prompts until it is retired, and a service answers HTTP requests until it is retired.
 
-One of: `task` or `agent` or `model`.
+One of: `task` or `agent` or `model` or `service`.
 
 ## `workloads/<team>/<name>/workload.yaml`
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `allocation` | `WorkloadShare` | no | What the workload may use, out of the team's allocation: one run of a task, one running session of an agent, or the whole of a model. |
-| `askFirst` | list of `AskFirst` | no | What Tenir must ask the owner before changing. Without it, a task asks about its image, model, tools, hosts and repositories, and an agent about its image, model, tools, hosts, agents and callers. A model has none: its team accepts each change of its file. |
-| `image` | `ImageRef` | no | The image of a task or an agent, which must have one. A declaration may name a tag; an accepted workload is pinned by digest. Where the charter names a registry, an accepted agent's image is under it: Tenir copies a declared image there by its digest, and the gate refuses an agent's file that names an image outside it. A model has `model` instead. |
+| `allocation` | `WorkloadShare` | no | What the workload may use, out of the team's allocation: one run of a task, one running session of an agent, one copy of a service, or the whole of a model. |
+| `askFirst` | list of `AskFirst` | no | What Tenir must ask the owner before changing. Without it, a task asks about its image, model, tools, hosts and repositories, an agent about its image, model, tools, hosts, agents and callers, and a service about its image, hosts and callers. A model has none: its team accepts each change of its file. |
+| `image` | `ImageRef` | no | The image of a task, an agent or a service, which must have one. A declaration may name a tag; an accepted workload is pinned by digest. Where the charter names a registry, an accepted agent's image is under it: Tenir copies a declared image there by its digest, and the gate refuses an agent's file that names an image outside it. A model has `model` instead. |
 | `keep` | `Keep` | no | What each session of an agent keeps. Only an agent has it. |
 | `kind` | `WorkloadKind` | yes |  |
 | `model` | `Model` | no | The model to serve. Only a model has it, and must. |
-| `pass` | `PassRule` | no | How many runs of each scenario must pass, out of how many. |
-| `reach` | `WorkloadReach` | no | What a task or an agent may reach. A model reaches nothing. |
-| `run` | `Run` | no | How a task runs. An agent and a model have `serve` instead. |
-| `serve` | `Serve` | no | How an agent is called, per session or per tenant, or who may call a model, which has `callers` here and nothing else. A task has none. |
+| `pass` | `PassRule` | no | How many runs of each scenario must pass, out of how many. For a service, how many of the last rounds of its checks, out of at most 20. |
+| `reach` | `WorkloadReach` | no | What a task or an agent may reach, or the `hosts` that a service may. A model reaches nothing. |
+| `run` | `Run` | no | How a task runs. An agent, a model and a service have `serve` instead. |
+| `serve` | `WorkloadServe` | no | How an agent is called, per session or per tenant, how a service is called, or who may call a model, which has `callers` here and nothing else. A task has none. |
+| `settings` | map of string | no | The environment variables of every copy of a service, each a text. A change of one is a new version of the service. They are read by whoever reads this repository, so never write a secret here: ops give it as a credential. Tenir sets `PORT` itself. Only a service has them. |
 | `team` | `Name` | yes | The team that owns the workload. It names the directory: `workloads/<team>/<name>/`. |
 | `traffic` | map of `TrafficClass` | no | The classes of a model's calls, by their names. The order is their priority: when there is no room for all, the first class with an `slo` is served first, and a sheddable one after all of those. A model has at least one class with an `slo`, and only a model has any. |
 | `type` | `WorkloadType` | yes |  |
 | `version` | `Version` | yes |  |
-| `whileOpen` | `WhileOpen` | no | What runs while a decision about the workload is open. A model has none: it goes on answering. |
+| `whileOpen` | `WhileOpen` | no | What runs while a decision about the workload is open. A model has none, and a service is never paused: both go on answering. |
+
+### `AnswerTime`
+
+How long one answer may take, such as 300ms, 2s or 1m30s.
+
+One of: string.
 
 ### `AskFirst`
 
@@ -361,7 +377,7 @@ One of: `image` or `tools` or `hosts` or `repositories` or `model` or `agents` o
 
 ### `Caller`
 
-A caller of an agent: team/name for a Tenir task or agent, or pod:namespace/account for a pod's service account.
+A caller: team/name for a Tenir workload. For an agent or a model, also pod:namespace/account for a pod's service account. For a service, also namespace:name for every pod of a namespace.
 
 One of: string.
 
@@ -492,6 +508,18 @@ How an agent is called and kept running. Without `per`, one actor serves each se
 | `suspendAfter` | `Duration` | no | How long a session goes without a request in flight before it is suspended, synchronously when the agent keeps files. Without it, 10 minutes. The next request resumes it. |
 | `tenantsFrom` | list of `Caller` | no | For `per: tenant` only: the callers trusted to name the tenant in `Tenir-Tenant`. Without it, each caller is its own tenant. |
 
+### `ServiceServe`
+
+How a service is called. Each request stands alone, and any copy answers it. Its callers reach it at `http://<name>.tenir-services-<team>.svc`, on port 80.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `answerWithin` | `AnswerTime` | no | How long one answer may take, such as `300ms` or `2s`, at most 5 minutes. A scenario whose answer takes longer fails. An accepted service has one. |
+| `callers` | list of `Caller` | no | Who may call: `team/name` for another service, or `namespace:name` for every pod of a namespace, which is none of Tenir's own. |
+| `checkEvery` | `Duration` | no | How often the scenarios run against the version that serves: 1, 2, 3, 4, 5, 6, 10, 12, 15, 20 or 30 minutes, or 1, 2, 3, 4, 6, 8, 12 or 24 hours. Without it, 10 minutes. |
+| `port` | integer | no | The port that the image listens on, from 1024 to 65535. Without it, 8080. Tenir sets it as `PORT`, so an image that reads `PORT` needs nothing. Callers use port 80 whatever it is. |
+| `ready` | `UrlPath` | no | The path that answers 200 when a copy can take requests. An accepted service has one. |
+
 ### `Sessions`
 
 How many sessions of an agent may exist, and how long an idle one is kept.
@@ -541,7 +569,7 @@ One class of calls to a model. It has `shape`, and either `slo` or `sheddable: t
 
 ### `UrlPath`
 
-A path on the agent's HTTP server, such as /healthz.
+A path on the workload's HTTP server, such as /healthz.
 
 One of: string.
 
@@ -559,9 +587,9 @@ One of: `keep-last-version` or `pause`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `atOnce` | integer | yes | How many runs may exist at once: for an agent, how many sessions may run at once. |
-| `cpu` | `Quantity` | yes | CPU for one run. |
-| `memory` | `Quantity` | yes | Memory for one run. |
+| `atOnce` | integer | yes | How many runs may exist at once: for an agent, how many sessions may run at once, and for a service, how many copies. |
+| `cpu` | `Quantity` | yes | CPU for one run, one running session or one copy. |
+| `memory` | `Quantity` | yes | Memory for one run, one running session or one copy. |
 
 ### `WorkloadKind`
 
@@ -583,28 +611,35 @@ A workload by team and name, such as growth/release-notes.
 
 One of: string.
 
+### `WorkloadServe`
+
+How a workload is called: as an agent has it, or as a service has it. A model has `callers` alone.
+
+One of: `Serve` or `ServiceServe`.
+
 ### `WorkloadShare`
 
-What a workload may use: `cpu`, `memory` and `atOnce` for a task or an agent, and `gpus` for a model.
+What a workload may use: `cpu`, `memory` and `atOnce` for a task, an agent or a service, and `gpus` for a model.
 
 One of: `WorkloadAllocation` or `ModelAllocation`.
 
 ### `WorkloadType`
 
-The kinds of workload: a task runs to its end, an agent serves HTTP until it is retired, and a model answers prompts until it is retired.
+The kinds of workload: a task runs to its end, an agent serves HTTP until it is retired, a model answers prompts until it is retired, and a service answers HTTP requests until it is retired.
 
-One of: `task` or `agent` or `model`.
+One of: `task` or `agent` or `model` or `service`.
 
 ## `workloads/<team>/<name>/scenarios/<scenario>/scenario.yaml`
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `check` | `Check` | no | How a run of a task is judged, the answer to an agent's single request, or a model's answer. An agent's steps carry a check each. |
-| `goal` | string | no | What the agent is asked to achieve. The scenario of a task or an agent must have it. For a model it is a note that nobody sends. |
+| `check` | `Check` | no | How a run of a task is judged, the answer to the single request of an agent or a service, or a model's answer. An agent's steps carry a check each. |
+| `during` | `During` | no | `proof` keeps the scenario to the proof of a version, before it takes calls. Without it, the scenario also runs every `serve.checkEvery` while the version serves. Only a service's scenario has it. |
+| `goal` | string | no | What the agent is asked to achieve. The scenario of a task, an agent or a service must have it. For a service and a model it is a note that nobody sends. |
 | `kind` | `ScenarioKind` | yes |  |
 | `messages` | list of `Message` | no | The messages that a model's scenario sends, the last one a user's. Its `check` is `output`, on the answer to them. |
-| `request` | `Request` | no | The request of an agent's scenario that has one request and no steps. |
-| `runs` | integer | no | How many times the scenario runs. Without it, the workload's pass rule gives the number. |
+| `request` | `Request` | no | The request of a service's scenario, or of an agent's that has one request and no steps. |
+| `runs` | integer | no | How many times the scenario runs. Without it, the workload's pass rule gives the number. For a service it is always the pass rule's. |
 | `settings` | map of string | no | Environment variables for the run of a task. |
 | `steps` | list of `Step` | no | The requests of an agent's scenario, and the suspends between them. Every run is a fresh session, and its steps go to that one session in order. Tenir's proof of a placed agent runs them, through the door's candidate route of the version under proof. |
 | `version` | `Version` | yes |  |
@@ -615,7 +650,7 @@ What an answer must look like.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `body` | string | no | A regular expression that the answer's body must match. |
+| `body` | string | no | A regular expression that the answer's body must match. Only the first 64 KiB of a body are read. For a service, a match that needs the end of the text, such as one with `$`, does not count at the place where a longer body was cut. |
 | `status` | integer | yes | The HTTP status of the answer. |
 
 ### `Check`
@@ -623,6 +658,12 @@ What an answer must look like.
 How a run of the scenario is judged. Exactly one.
 
 One of: object or object or object or object or object.
+
+### `During`
+
+The part of a service's life that a scenario is kept to.
+
+One of: `proof`.
 
 ### `Message`
 
@@ -639,13 +680,14 @@ One of: `GET` or `POST` or `PUT` or `PATCH` or `DELETE`.
 
 ### `Request`
 
-One request to an agent's session.
+One request to an agent's session or to a service.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `body` | string | no | The request's body. |
+| `contentType` | string | no | What type the body is, such as `text/csv`. Without it, a body that is JSON is sent as `application/json`. Only a service's request has it. |
 | `method` | `Method` | no | The HTTP method. Without it, `GET`. |
-| `path` | `UrlPath` | yes | The path on the agent's server. |
+| `path` | `UrlPath` | yes | The path on the server of the agent or the service. |
 
 ### `Role`
 
@@ -669,7 +711,7 @@ One step of an agent's scenario: a request with the check on its answer, or a su
 
 ### `UrlPath`
 
-A path on the agent's HTTP server, such as /healthz.
+A path on the workload's HTTP server, such as /healthz.
 
 One of: string.
 
@@ -898,6 +940,7 @@ One of: string.
 | `models` | list of `PlacedModel` | no | The models on the platform, each with the versions that run. |
 | `release` | string | yes | The Tenir release whose packs the platform follows. |
 | `retiredModels` | list of `RetiredModel` | no | The models that left the platform, so that their callers read at the door that they are gone, instead of nothing. Tenir writes a note as it takes a model off. It stays for 30 days, and goes with Tenir's next change of a model after that. |
+| `services` | list of `PlacedService` | no | The services on the platform, each with the versions that run. |
 | `version` | `Version` | yes |  |
 | `workloads` | list of `Placed` | no | The workloads whose objects are on the platform, each as it was last accepted: a change to a workload file reaches the cluster only when Tenir materialises it here. |
 
@@ -916,6 +959,21 @@ One live version of a placed agent that new sessions no longer get: everything o
 | `ready` | `UrlPath` | no | The path that answers 200 when the agent can take requests. |
 | `template` | string | no | The name of the actor template the version served with, recorded when it stopped serving new sessions. A charter change, such as the variable of the model's credential, can render the same fields as another template; the sessions on the version stay on this one. So Tenir looks for actors on this name before it drops the version, and serves new sessions with the version again only while its fields still render this name. |
 
+### `AnswerCheck`
+
+What an answer must look like.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `body` | string | no | A regular expression that the answer's body must match. Only the first 64 KiB of a body are read. For a service, a match that needs the end of the text, such as one with `$`, does not count at the place where a longer body was cut. |
+| `status` | integer | yes | The HTTP status of the answer. |
+
+### `AnswerTime`
+
+How long one answer may take, such as 300ms, 2s or 1m30s.
+
+One of: string.
+
 ### `Build`
 
 The first build of an empty cluster, under way: every install step of every component in one change, judged once and checked step by step after it merges.
@@ -927,9 +985,15 @@ The first build of an empty cluster, under way: every install step of every comp
 
 ### `Caller`
 
-A caller of an agent: team/name for a Tenir task or agent, or pod:namespace/account for a pod's service account.
+A caller: team/name for a Tenir workload. For an agent or a model, also pod:namespace/account for a pod's service account. For a service, also namespace:name for every pod of a namespace.
 
 One of: string.
+
+### `Check`
+
+How a run of the scenario is judged. Exactly one.
+
+One of: object or object or object or object or object.
 
 ### `Component`
 
@@ -955,6 +1019,12 @@ One of: string.
 A length of time such as 90s, 10m, 72h or 1h30m.
 
 One of: string.
+
+### `During`
+
+The part of a service's life that a scenario is kept to.
+
+One of: `proof`.
 
 ### `FormerCaller`
 
@@ -1032,6 +1102,10 @@ A short time such as 50ms, 1s or 1.5s.
 
 One of: string.
 
+### `Method`
+
+One of: `GET` or `POST` or `PUT` or `PATCH` or `DELETE`.
+
 ### `ModelGpu`
 
 The GPUs of one copy of a model.
@@ -1046,6 +1120,15 @@ The GPUs of one copy of a model.
 Where a version of a model is in its life.
 
 One of: `fetching` or `proving` or `serving` or `leaving`.
+
+### `ModelScaling`
+
+By what the copies of a model follow its callers. The most that run are the `replicas` of the version that serves.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `callsPerCopy` | integer | yes | With how many calls at a time on each copy one more copy comes: 80% of what one was measured to hold in the proof that let the callers in. |
+| `least` | integer | yes | How many copies run at least. |
 
 ### `ModelSource`
 
@@ -1083,6 +1166,12 @@ One of: string.
 A parameter's value: text, a whole number, a flag, or a map of text by name, for a parameter that the pack takes as a map, such as settings passed on from the charter.
 
 One of: boolean or integer or string or map of string.
+
+### `PassRule`
+
+How many runs must pass, out of how many, such as "4 of 5".
+
+One of: string.
 
 ### `Per`
 
@@ -1165,12 +1254,37 @@ A model on the platform: what its accepted file says of its callers and of what 
 | `callers` | list of `Caller` | yes | Who may call it, as it was accepted. |
 | `classes` | list of `PlacedClass` | yes | The classes of its calls and what each is promised, as they were accepted, in the order of their priority. |
 | `name` | `Name` | yes | The model's name in the team's folder. |
-| `scaling` | `Scaling` | no | By what the copies of the version that serves follow the model's callers, between a least number and its `replicas`. Left out while their number is fixed: the GPUs leave no room for more, its proof did not measure what a copy holds, or the callers move to another version. Tenir writes it. |
+| `scaling` | `ModelScaling` | no | By what the copies of the version that serves follow the model's callers, between a least number and its `replicas`. Left out while their number is fixed: the GPUs leave no room for more, its proof did not measure what a copy holds, or the callers move to another version. Tenir writes it. |
 | `servedName` | `Name` | yes | The name that callers send as `model`, as it was accepted. |
 | `stopped` | boolean | no | Whether the server that was being started is taken down again: it did not come up, or its proof did not let its callers in. Its team is asked what to do, or ops where Tenir could not measure it, in a decision about this version. The version holds no GPU meanwhile, and its files stay in their volume. Left out while the server may run. Only a model that answers no caller can be stopped. Tenir writes it. |
 | `team` | `Name` | yes | The team that owns the model. |
 | `versions` | list of `ModelVersion` | yes | The versions that run, in the order they came: one, or two while one is tried beside the other or takes over from it. |
 | `volumeSize` | `Quantity` | no | The size of the volume that Tenir fetches the model's files into, as the charter's GPUs gave it when the model came. A volume never gets smaller, so it stays whatever becomes of the charter, and a version that comes may raise it. Left out when Tenir fetches no file of the model: the charter names no `checkpoints.storageClass`, or the files are in a volume already. Tenir writes it. |
+
+### `PlacedScenario`
+
+A scenario of a service on the platform: all of its file that a round is judged by. Its goal stays in the file, since nothing on the cluster reads it.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `check` | `Check` | yes | The check on the answer: `answer`. |
+| `during` | `During` | no | `proof` when it runs only in the proof of a version. |
+| `request` | `Request` | yes |  |
+
+### `PlacedService`
+
+A service on the platform: who may call it and how many copies it may have, as its accepted file says, and the versions that run. The size of a copy, the hosts it may call and what it is judged by are each version's own, so that a second one brings its own while the first keeps what it has. They follow the file too, in the version whose id the file still has: none of them makes another version.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `atOnce` | integer | yes | The most copies at once, as it was accepted. |
+| `callers` | list of `Caller` | yes | Who may call it, as it was accepted. |
+| `checkEvery` | `Duration` | no | How often the scenarios run against the version that serves, as it was accepted. Left out when the file has none, and then 10 minutes. |
+| `leaving` | boolean | no | Whether the service was retired and its copies are gone: it has no version, and only its network policies are left, for the copies that end their last answers. Left out until then. Tenir writes it. |
+| `placedAt` | `Timestamp` | yes | When Tenir placed it. |
+| `scaling` | `Scaling` | no | `fixed` where nothing on the cluster scales the copies. Left out where the cluster does. Tenir writes it. |
+| `versions` | list of `ServiceVersion` | no | The versions that run, in the order they came: one, or two while a second is on its way in, or while one is held or leaves. |
+| `workload` | `WorkloadRef` | yes |  |
 
 ### `PlatformKind`
 
@@ -1181,6 +1295,17 @@ One of: `Platform`.
 A Kubernetes quantity such as 4, 500m or 8Gi.
 
 One of: string or number.
+
+### `Request`
+
+One request to an agent's session or to a service.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `body` | string | no | The request's body. |
+| `contentType` | string | no | What type the body is, such as `text/csv`. Without it, a body that is JSON is sent as `application/json`. Only a service's request has it. |
+| `method` | `Method` | no | The HTTP method. Without it, `GET`. |
+| `path` | `UrlPath` | yes | The path on the server of the agent or the service. |
 
 ### `RetiredModel`
 
@@ -1201,12 +1326,9 @@ One of: `blind` or `cacheAware` or `precise`.
 
 ### `Scaling`
 
-By what the copies of a model follow its callers. The most that run are the `replicas` of the version that serves.
+How the number of copies of a service is kept.
 
-| Field | Type | Required | What it is |
-| --- | --- | --- | --- |
-| `callsPerCopy` | integer | yes | With how many calls at a time on each copy one more copy comes: 80% of what one was measured to hold in the proof that let the callers in. |
-| `least` | integer | yes | How many copies run at least. |
+One of: `fixed`.
 
 ### `Schedule`
 
@@ -1229,6 +1351,56 @@ How an agent is called and kept running. Without `per`, one actor serves each se
 | `sessions` | `Sessions` | no | How many sessions may exist, and how long an idle one is kept. |
 | `suspendAfter` | `Duration` | no | How long a session goes without a request in flight before it is suspended, synchronously when the agent keeps files. Without it, 10 minutes. The next request resumes it. |
 | `tenantsFrom` | list of `Caller` | no | For `per: tenant` only: the callers trusted to name the tenant in `Tenir-Tenant`. Without it, each caller is its own tenant. |
+
+### `ServiceCredential`
+
+A credential that a copy of a service reads from its environment.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `env` | string | yes | The variable that holds it. |
+| `key` | string | yes | The Secret's key that holds the value. |
+| `name` | `Name` | yes | The credential's name in the charter, which is the name of its Secret. |
+
+### `ServicePhase`
+
+Where a version of a service is in its life. A first version goes from `proving` to `serving`. A second one goes from `proving` to `raised` to `serving`, and the change that lets it serve makes the other `held`. When Tenir goes back, the one that is held serves again, and the other is `leaving`.
+
+One of: `proving` or `raised` or `serving` or `held` or `leaving`.
+
+### `ServicePromise`
+
+What the rounds of a version are judged by: what the file said when the version came, or says since, if the file still asks for this version.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `answerWithin` | `AnswerTime` | yes | How long one answer may take. |
+| `pass` | `PassRule` | no | How many of the last rounds of each scenario must pass. Left out when the file has none, as a draft's may. |
+| `scenarios` | object | no | What each scenario sends and how its answer is judged. |
+
+### `ServiceVersion`
+
+One way of running a service: everything that a copy runs by, what it is judged by, how large it is, and how many there are.
+
+| Field | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `anyway` | boolean | no | Whether the team said to use the version although it failed its scenarios. Left out otherwise. |
+| `architectures` | list of string | no | The architectures of the nodes that its copies run on, such as `amd64`. Left out when the image has one for every node of the cluster. Tenir writes it. |
+| `atLeast` | integer | yes | The fewest copies that run. |
+| `atMost` | integer | yes | The most copies that run, at most the service's `atOnce`. |
+| `cpu` | `Quantity` | yes | The CPU of one copy. |
+| `credentials` | list of `ServiceCredential` | no | The credentials that a copy gets, as the charter gave them when the version came. |
+| `hosts` | list of `Host` | no | The hosts it may call, as they were accepted. |
+| `id` | string | yes | Eight characters computed from what a copy runs by: `image`, `port`, `ready`, `settings` and `credentials`. Tenir writes it. |
+| `image` | `ImageRef` | yes | The image, pinned by digest, as it was accepted. |
+| `memory` | `Quantity` | yes | The memory of one copy. |
+| `phase` | `ServicePhase` | yes | Where the version is in its life. |
+| `port` | integer | yes | The port the image listens on. |
+| `promise` | `ServicePromise` | yes | What its rounds are judged by. |
+| `ready` | `UrlPath` | yes | The path that answers 200 when a copy can take requests. |
+| `restart` | integer | no | How many times Tenir restarted the copies. Left out until it does. |
+| `settings` | map of string | no | The environment variables that the file sets. |
+| `stopped` | boolean | no | Whether Tenir took the copies down, so that a version that cannot run holds nothing while its team is asked what to do. Left out while the version may run. |
 
 ### `Sessions`
 
@@ -1257,7 +1429,7 @@ One of: string.
 
 ### `UrlPath`
 
-A path on the agent's HTTP server, such as /healthz.
+A path on the workload's HTTP server, such as /healthz.
 
 One of: string.
 
@@ -1271,9 +1443,9 @@ One of: `v1alpha1`.
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `atOnce` | integer | yes | How many runs may exist at once: for an agent, how many sessions may run at once. |
-| `cpu` | `Quantity` | yes | CPU for one run. |
-| `memory` | `Quantity` | yes | Memory for one run. |
+| `atOnce` | integer | yes | How many runs may exist at once: for an agent, how many sessions may run at once, and for a service, how many copies. |
+| `cpu` | `Quantity` | yes | CPU for one run, one running session or one copy. |
+| `memory` | `Quantity` | yes | Memory for one run, one running session or one copy. |
 
 ### `WorkloadReach`
 

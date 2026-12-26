@@ -1,0 +1,20 @@
+# What a service may say beside what it must: another port, more settings, what
+# it asks its team about, and the longest that an answer may take.
+kind: Workload
+version: v1alpha1
+type: service
+team: shop
+image: ghcr.io/acme/shop/checkout@sha256:9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e9f2c1b7e
+serve:
+  ready: /ready?deep=1
+  port: 3000
+  callers: ["namespace:web"]
+  answerWithin: 5m
+  checkEvery: 24h
+settings:
+  LOG_LEVEL: ""
+  http_proxy: http://proxy.web.svc:3128
+  _FLAGS: "a=1\nb=2"
+pass: 19 of 20
+allocation: { cpu: "1", memory: 1Gi, atOnce: 1 }
+askFirst: [image]

@@ -19,7 +19,7 @@
 use serde_json::{Value, json};
 use tenir_record::Platform;
 use tenir_record::charter::Charter;
-use tenir_record::model::{ModelVersion, PlacedModel, Scaling};
+use tenir_record::model::{ModelScaling, ModelVersion, PlacedModel};
 
 use super::model_door::{self, models_namespace, version_name};
 use crate::needs::{KEDA, PROMETHEUS};
@@ -138,7 +138,7 @@ fn query(of: &str, calls_per_copy: u32) -> String {
 pub(super) fn object(
     model: &PlacedModel,
     version: &ModelVersion,
-    scaling: &Scaling,
+    scaling: &ModelScaling,
     prometheus: &str,
     metadata: &Value,
 ) -> Value {

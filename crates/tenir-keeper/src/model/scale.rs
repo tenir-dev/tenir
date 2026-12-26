@@ -44,7 +44,7 @@ use tenir_packs::render::model_scale::{
     DOWN_SECONDS, calls_lately, prometheus_address, series_of, unread,
 };
 use tenir_record::decision::{Crew, Decision, DecisionKind, Withdrawn};
-use tenir_record::model::scaling::{self, HEADROOM, Held, Scaling};
+use tenir_record::model::scaling::{self, HEADROOM, Held, ModelScaling};
 use tenir_record::model::{ModelVersion, PlacedModel};
 use tenir_record::values::{Timestamp, WorkloadRef};
 use tenir_record::{Id, Name, RecordPath, RelPath, Snapshot, Tree, Version};
@@ -260,7 +260,7 @@ impl Due {
             Some(_) => self.most,
             None => version.replicas.clamp(self.least, self.most),
         };
-        next.scaling = calls.map(|calls_per_copy| Scaling {
+        next.scaling = calls.map(|calls_per_copy| ModelScaling {
             least: self.least,
             calls_per_copy,
         });
@@ -975,7 +975,7 @@ struct Beside {
 /// Nothing of a model that never has another number than one.
 fn says(
     due: &Due,
-    scales: Option<&Scaling>,
+    scales: Option<&ModelScaling>,
     version: &ModelVersion,
     there: Option<&Copies>,
     beside: &Beside,
@@ -1046,7 +1046,7 @@ fn says(
 /// The same for the model's card, with what is kept free.
 fn card(
     due: &Due,
-    scales: Option<&Scaling>,
+    scales: Option<&ModelScaling>,
     version: &ModelVersion,
     there: Option<&Copies>,
 ) -> Option<String> {
