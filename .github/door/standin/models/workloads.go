@@ -58,6 +58,11 @@ func (w *world) calledByWorkloads(root string, matches *regexp.Regexp) error {
 		return err
 	}
 	w.door = door
+	// The cases before these end with nobody serving the API server's keys.
+	_ = w.keys.Close()
+	if err := w.serveKeys(); err != nil {
+		return err
+	}
 	for _, run := range []struct {
 		name  string
 		idp   bool
