@@ -1311,6 +1311,7 @@ mod tests {
             charter,
             platform: None,
             scenarios: 0,
+            to_be_named: Vec::new(),
             needs: &needs,
         };
         let card = card.comment(&drafted).expect("a card");
