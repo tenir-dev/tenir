@@ -1,0 +1,7 @@
+---
+source: crates/tenir-keeper/src/service/tests.rs
+expression: "said.join(\"\\n\")"
+---
+its team asks more of it than it does: browse failed 2 of 3 rounds, and 4 of 5 have to pass (GET `/items` took 412ms to answer, over 300ms). It goes on serving. It is kept again once browse passes 4 of 5 later rounds
+serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:56 UTC
+its team asks more of it than it does: pay failed 2 of 2 rounds, and 4 of 5 have to pass (GET `/items` took 412ms to answer, over 300ms). It goes on serving. pay runs in proofs alone, so this stands until shop changes serve.answerWithin, pass, the scenarios or the version

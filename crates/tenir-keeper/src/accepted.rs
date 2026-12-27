@@ -31,6 +31,7 @@ use tenir_record::{Name, RecordError, Snapshot, Version};
 
 use crate::branch;
 use crate::execute::Checker;
+use crate::service::Unapplied;
 use crate::{Error, Keeper, RecordSource, Status, now};
 
 /// What the gate checks besides the record, from the two revisions, as
@@ -530,7 +531,10 @@ where
             memory.keep(&accepted, &commits);
         }
         let mut unpinned = BTreeSet::new();
-        for app in [&self.app, &self.apps, &self.serving_app, &self.models] {
+        // The one for services is asked for in a build that runs them.
+        let services = self.services.on.is_some().then_some(&self.services_app);
+        let apps = [&self.app, &self.apps, &self.serving_app, &self.models];
+        for app in apps.into_iter().chain(services) {
             let at = if app == &self.app {
                 target.revision.clone()
             } else {
@@ -568,9 +572,20 @@ where
                         }
                         continue;
                     }
+                    // Nor does anything else wait for the services' one, which
+                    // comes in a change of Argo CD's settings once the charter
+                    // allows them. The status of each service that is placed
+                    // says what to do.
+                    Err(tenir_cluster::Error::Missing(_)) if app == &self.services_app => {
+                        self.services.are_applied(Some(Unapplied::Missing));
+                        continue;
+                    }
                     Err(e) => return Err(engine(e)),
                 }
             };
+            if app == &self.services_app {
+                self.services.are_applied(None);
+            }
             if at != accepted {
                 // The two for models hold models alone: where the keeper may
                 // not pin one, the plan tells ops what to apply.
@@ -584,6 +599,17 @@ where
                             "{}/{} could not be pinned to {accepted}, so nothing new for models reaches the cluster: \
                              {e}. The Role tenir-keeper-pin lets the keeper pin it; the keeper goes on with the rest \
                              of the platform and tries again at each tick",
+                            app.namespace, app.name
+                        ));
+                        continue;
+                    }
+                    Err(e) if app == &self.services_app => {
+                        if e.refused() {
+                            self.services.are_applied(Some(Unapplied::Unpinned));
+                        }
+                        self.say_once(format!(
+                            "{}/{} could not be pinned to {accepted}, so nothing new of a service reaches the cluster: {e}. \
+                             The keeper goes on with the rest of the platform and tries again at each tick",
                             app.namespace, app.name
                         ));
                         continue;

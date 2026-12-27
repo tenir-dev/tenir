@@ -6,7 +6,7 @@
 //! annotation `tenir.dev/result`.
 
 use k8s_openapi::api::batch::v1::Job;
-use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams};
+use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams, Preconditions};
 use serde_json::Value;
 
 use crate::Error;
@@ -66,6 +66,26 @@ impl Writer {
         Ok(())
     }
 
+    /// Deletes `job`, as it was read, with its pods, and no other that took its
+    /// name since.
+    pub async fn delete_this_job(&self, namespace: &str, job: &Job) -> Result<(), Error> {
+        self.check(namespace)?;
+        let jobs: Api<Job> = Api::namespaced(self.client.clone(), namespace);
+        let only = DeleteParams {
+            preconditions: Some(Preconditions {
+                uid: job.metadata.uid.clone(),
+                resource_version: None,
+            }),
+            ..DeleteParams::background()
+        };
+        let name = job.metadata.name.as_deref().unwrap_or_default();
+        match jobs.delete(name, &only).await {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(status)) if is_gone(&status) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Deletes a Job with its pods.
     pub async fn delete_job(&self, namespace: &str, name: &str) -> Result<(), Error> {
         self.check(namespace)?;
@@ -76,6 +96,12 @@ impl Writer {
             Err(e) => Err(e.into()),
         }
     }
+}
+
+/// Whether the API server refused to delete an object since another one has its
+/// name by now, or none.
+fn is_gone(status: &kube::core::Status) -> bool {
+    matches!(status.code, 404 | 409)
 }
 
 pub fn result_of(job: &Job) -> JobResult {

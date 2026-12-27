@@ -144,6 +144,7 @@ async fn the_keeper_gives_the_latest_proof_beside_the_workload() {
             card: Vec::new(),
             change: None,
             decisions: Vec::new(),
+            service: None,
         }];
         report.record = Some(std::sync::Arc::new(record()));
     }

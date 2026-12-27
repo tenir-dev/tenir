@@ -247,6 +247,17 @@ pub struct Why {
     pub why: String,
 }
 
+impl Why {
+    /// Why, in words, also where the line had no room for them.
+    pub fn words(&self) -> &str {
+        if self.why.is_empty() {
+            self.kind.words()
+        } else {
+            &self.why
+        }
+    }
+}
+
 /// What the rounds of one scenario came to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -299,14 +310,8 @@ impl ScenarioSeen {
 
     /// The first failure, in words.
     fn first_failure(&self) -> Option<String> {
-        self.why.first().map(|w| {
-            let why = if w.why.is_empty() {
-                w.kind.words()
-            } else {
-                &w.why
-            };
-            format!("round {}: {why}", w.round)
-        })
+        let first = self.why.first();
+        first.map(|w| format!("round {}: {}", w.round, w.words()))
     }
 }
 

@@ -1,0 +1,13 @@
+---
+source: crates/tenir-keeper/src/service/copies.rs
+expression: "said.join(\"\\n\")"
+---
+ops: its copies wait for the Secret shop-stripe, which ops make in tenir-services-shop with the key `token`
+ops: its copies wait for the key `token` of the Secret shop-stripe, which ops add in tenir-services-shop
+shop: its image runs as root, and a service may not: shop gives the image another user, by its number
+shop: its image names its user, and the cluster cannot tell that this is not root: shop writes the user's number into the image
+ops: the registry does not let the cluster pull its image: `failed to pull and unpack image: 401 Unauthorized`. Ops see to it that the Secret shop-registry in tenir-services-shop holds a sign-in to that registry
+shop: the cluster cannot pull its image: `ghcr.io/acme/shop/checkout: manifest unknown`. shop sees to it that the registry has it
+ops: no node has room for a copy of 500m CPU and 512Mi: `0/3 nodes are available: 3 Insufficient cpu`. Ops add a node, or free one
+shop: a copy ends again and again, since it takes more memory than its 512Mi: shop gives it more, as allocation.memory
+shop: a copy ends again and again, the last time with exit code 1: shop reads why in its log, with `kubectl logs --previous -n tenir-services-shop checkout-a49eb7ec-7d9-x`

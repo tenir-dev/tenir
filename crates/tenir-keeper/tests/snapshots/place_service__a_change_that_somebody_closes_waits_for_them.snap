@@ -1,0 +1,6 @@
+---
+source: crates/tenir-keeper/tests/place_service.rs
+expression: "said.join(\"\\n\")"
+---
+unmet: accepted; #1, which places it on lab, was closed without a merge. Tenir goes on once someone opens it again
+unmet: accepted; Tenir is placing it on lab in #2

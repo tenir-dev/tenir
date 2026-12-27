@@ -14,12 +14,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use k8s_openapi::api::batch::v1::Job;
 use tempfile::TempDir;
 use tenir_cluster::gitops::{AppRef, Applied, GitOpsEngine, ObjectRef, ObjectsApplied, Target};
 use tenir_githost::local::{GateFn, LocalHost};
 use tenir_githost::repo::{Identity, Workdir};
 use tenir_githost::{Brought, ChangeRef, Files, Gate, GitHost, NewChange, Revision};
 use tenir_keeper::accepted::{Judge, cause};
+use tenir_keeper::service::on_cluster::{Answer, OnCluster, Shown};
 use tenir_keeper::{GitDir, Keeper, NoChecks, Status};
 use tenir_packs::Index;
 use tenir_record::{Name, RecordError, Snapshot};
@@ -458,6 +460,63 @@ async fn a_models_application_that_is_gone_holds_up_nothing_else() {
             ("tenir-apps".to_owned(), setup.first.clone()),
         ]
     );
+}
+
+/// A cluster of services, none of which is looked at here.
+struct NoServices;
+
+impl OnCluster for NoServices {
+    fn shown<'a>(&'a self, _: &'a Name) -> Answer<'a, Shown> {
+        Box::pin(async { Ok(Shown::default()) })
+    }
+
+    fn is_taken<'a>(&'a self, _: &'a Name) -> Answer<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn scales(&self) -> Answer<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn guarded<'a>(&'a self, _: &'a Name) -> Answer<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn start<'a>(&'a self, _: &'a Name, _: &'a Job) -> Answer<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn delete<'a>(&'a self, _: &'a Name, _: &'a Job) -> Answer<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A build that runs services pins their application where there is one, and
+/// goes on without it where a cluster was set up before them.
+#[tokio::test]
+async fn the_services_application_is_pinned_and_not_waited_for() {
+    for (runs, has_it, pinned) in [
+        (true, true, vec!["tenir-services"]),
+        (true, false, vec![]),
+        (false, true, vec![]),
+    ] {
+        let mut setup = over("lab", |first| {
+            let argo = Argo::pinned_to(first);
+            if has_it {
+                let mut at = argo.at.lock().unwrap();
+                at.insert("tenir-services".into(), "main".into());
+            }
+            argo
+        });
+        if runs {
+            setup.keeper.services.on = Some(Arc::new(NoServices));
+        }
+        let status = setup.keeper.tick().await;
+        assert!(!matches!(status, Status::Failed { .. }), "{status:?}");
+        let pins = setup.argo.pins();
+        let pins: Vec<&str> = pins.iter().map(|(app, _)| app.as_str()).collect();
+        assert_eq!(pins, pinned, "{runs} {has_it}");
+    }
 }
 
 /// Where the record itself brings the application, Argo CD makes it once it

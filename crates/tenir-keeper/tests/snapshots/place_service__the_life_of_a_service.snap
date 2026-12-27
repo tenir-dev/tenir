@@ -1,0 +1,33 @@
+---
+source: crates/tenir-keeper/tests/place_service.rs
+expression: said
+---
+# With scenarios
+
+unmet: accepted; Tenir is placing it on lab in #1
+unmet: accepted; Tenir is placing it on lab in #1, which waits for ops (avery) to approve it
+unmet: placed on lab; none of its 2 copies answers on /healthz so far
+unmet: placed on lab; its copies wait for the Secret shop-stripe, which ops make in tenir-services-shop with the key `token`
+unmet: placed on lab; 1 of 2 copies answers on /healthz so far
+unmet: placed on lab; its 2 copies answer, and its scenarios run now, 5 rounds of each, and nobody may call it before they have passed
+unmet: placed on lab; its scenarios run since 14:01 UTC, 5 rounds of each, and nobody may call it before they have passed
+unmet: placed on lab; its scenarios passed. Tenir is opening it to its callers in #2
+kept: serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:03 UTC
+kept: serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 14:13 UTC
+kept: serves its callers with 2 copies; browse passed 4 of its last 5 rounds, the last at 14:23 UTC
+unmet: browse passed 3 of its last 5 rounds, and 4 have to pass (GET `/items` answered 502, and the scenario wants 200), the last at 14:33 UTC. It goes on serving, and is kept again once enough rounds pass: shop looks at why they do not
+unmet: browse passed 3 of its last 5 rounds, and 4 have to pass (GET `/items` answered 502, and the scenario wants 200), the last at 14:33 UTC. It goes on serving, and is kept again once enough rounds pass: shop looks at why they do not
+kept: serves its callers with 2 copies; browse passed 4 of its last 5 rounds, the last at 15:34 UTC
+unmet: not checked since 15:34 UTC: no round has ended since, and the cluster does not say why. Ops look at the CronJob checkout-check in tenir-services-shop
+kept: serves its callers with 2 copies; browse passed 5 of its last 5 rounds, the last at 16:15 UTC. Its file asks for a new version, 52fa. Tenir does not bring in new versions yet, so a49e goes on serving
+retired: its file is gone from the record. Tenir does not take a service off yet, so it stays on lab as it is
+
+# Without a scenario
+
+unmet: placed on lab; none of its 2 copies answers on /healthz so far
+unmet: placed on lab; its 2 copies answer, and it has no scenarios to pass first. Tenir is opening it to its callers in #2
+a draft: serves its callers with 2 copies; it has no scenarios, so nothing says that its answers are right
+
+# With scenarios for proofs alone
+
+kept: serves its callers with 2 copies; no scenario runs on the cadence, so only /healthz says so

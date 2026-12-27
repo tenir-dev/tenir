@@ -1,0 +1,5 @@
+---
+source: crates/tenir-keeper/tests/place_service.rs
+expression: said
+---
+unmet: placed on lab; Tenir cannot see its copies now, and asks again by itself. The cluster said: 503
