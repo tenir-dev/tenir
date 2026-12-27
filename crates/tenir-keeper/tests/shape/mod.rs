@@ -463,10 +463,12 @@ async fn an_approved_shape_waits_for_another_version() {
 /// is not kept, is being changed or has gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn there_is_a_time_to_say_nothing() {
-    let mut sending = Sending::new(9_100).await;
-    // One whole day, and 99 calls. Late in the evening `midnight` begins a day
-    // after the first whole one, so as not to miss it.
+    // Late in the evening `midnight` begins a day after the first whole one, so
+    // as not to miss it. That is told before the model serves: where midnight
+    // passes meanwhile, it has no whole day yet.
     let late = midnight(0) - jiff::SignedDuration::from_hours(DAY) > jiff::Timestamp::now();
+    let mut sending = Sending::new(9_100).await;
+    // One whole day, and 99 calls.
     sending.it_is(if late { 0 } else { 1 });
     sending.starts_again();
     sending.goes_on().await;
