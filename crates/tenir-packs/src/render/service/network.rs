@@ -58,7 +58,7 @@ fn policy(metadata: &Value, spec: &Value) -> Value {
 /// the cloud's own resolver. The last two have link-local addresses, such as
 /// 169.254.20.10 and 169.254.169.254. A cloud's metadata service has the same
 /// one as its resolver, on port 80, which this leaves closed.
-fn dns() -> Value {
+pub(in crate::render) fn dns() -> Value {
     json!({
         "to": [
             {
