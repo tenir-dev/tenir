@@ -320,13 +320,13 @@ where
         }
         // What was withdrawn is not open any more, and what the Git host cannot
         // tell of yet stays as it is.
-        let withdrawn = |change: &&ChangeStatus| {
+        let stays = |change: &&ChangeStatus| {
             let is_unsure = unsure
                 .iter()
                 .any(|c| c.change.number == change.change.number);
             is_unsure || heads.contains_key(&change.change.branch) || matches!(may, May::Look(_))
         };
-        let open: Vec<ChangeStatus> = open.iter().filter(withdrawn).cloned().collect();
+        let open: Vec<ChangeStatus> = open.iter().filter(stays).cloned().collect();
         // A namespace is looked at until the first service of its team is there.
         let mut taken = BTreeMap::new();
         for w in &known {

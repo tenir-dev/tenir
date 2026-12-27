@@ -7,14 +7,14 @@
 //!
 //! A placement of a task or an agent and a model's or a service's own change
 //! write next to each other in `platform.yaml`, and main may move past either
-//! while it is open. One rule holds for both (`Keeper::fits`): it stays as it is, with
-//! its approvals, while merging it gives what Tenir would write now and the
-//! gate would still judge it by the same charter. The gate judges by the
-//! charter of the main that the pull request was last pushed on, also when it
-//! runs again. Otherwise it is built again on the same pull request, where the
-//! gate judges it anew, and an approval given before counts for it no more. So
-//! no model's and no service's change merges while a placement has one approval
-//! and still lacks another.
+//! while it is open. One rule holds for both (`Keeper::fits`): it stays as it
+//! is, with its approvals, while merging it gives what Tenir would write now
+//! and the gate would still judge it by the same charter. The gate judges by
+//! the charter of the main that the pull request was last pushed on, also when
+//! it runs again. Otherwise it is built again on the same pull request, where
+//! the gate judges it anew, and an approval given before counts for it no more.
+//! So no model's and no service's change merges while a placement has one
+//! approval and still lacks another.
 
 use std::collections::BTreeSet;
 
